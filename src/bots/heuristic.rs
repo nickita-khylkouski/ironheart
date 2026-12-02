@@ -101,6 +101,12 @@ pub struct HeuristicWeights {
     pub lead_live_moon_void_pen: f64,       // 72: Penalty leading into a live moon candidate's void suit
     #[serde(default)]
     pub slough_break_hearts_pen: f64,       // 73: Explicit cost of being first to break hearts via slough
+
+    // --- Gen 6 Grandmaster Tactical Features (74..76) ---
+    #[serde(default = "default_lead_strip_ak_guard_pen")]
+    pub lead_strip_ak_guard_pen: f64,       // 74: Penalty for leading low spade when holding unprotected A♠/K♠
+    #[serde(default = "default_lead_flush_void_duck_bonus")]
+    pub lead_flush_void_duck_bonus: f64,    // 75: Bonus for leading guaranteed-duck card into an opponent's void (flushes Q♠/hearts!)
 }
 
 fn default_trick0_shed() -> f64 {
@@ -109,6 +115,14 @@ fn default_trick0_shed() -> f64 {
 
 fn default_lead_guaranteed_duck() -> f64 {
     3.8
+}
+
+fn default_lead_strip_ak_guard_pen() -> f64 {
+    -6.5
+}
+
+fn default_lead_flush_void_duck_bonus() -> f64 {
+    5.0
 }
 
 impl Default for HeuristicWeights {
@@ -201,6 +215,8 @@ impl HeuristicWeights {
             lead_guaranteed_duck_bonus: 3.8,
             lead_live_moon_void_pen: 0.0,
             slough_break_hearts_pen: 0.0,
+            lead_strip_ak_guard_pen: 0.0,
+            lead_flush_void_duck_bonus: 0.0,
         }
     }
 
@@ -298,10 +314,12 @@ impl HeuristicWeights {
             lead_guaranteed_duck_bonus: 3.8,
             lead_live_moon_void_pen: 0.0,
             slough_break_hearts_pen: 0.0,
+            lead_strip_ak_guard_pen: 0.0,
+            lead_flush_void_duck_bonus: 0.0,
         }
     }
 
-    pub const NUM_PARAMS: usize = 74;
+    pub const NUM_PARAMS: usize = 76;
 
     pub fn to_vec(&self) -> Vec<f64> {
         vec![
@@ -379,6 +397,8 @@ impl HeuristicWeights {
             self.lead_guaranteed_duck_bonus,
             self.lead_live_moon_void_pen,
             self.slough_break_hearts_pen,
+            self.lead_strip_ak_guard_pen,
+            self.lead_flush_void_duck_bonus,
         ]
     }
 
@@ -459,6 +479,8 @@ impl HeuristicWeights {
             lead_guaranteed_duck_bonus: v[71],
             lead_live_moon_void_pen: v[72],
             slough_break_hearts_pen: v[73],
+            lead_strip_ak_guard_pen: v[74],
+            lead_flush_void_duck_bonus: v[75],
         }
     }
 
@@ -468,13 +490,15 @@ impl HeuristicWeights {
             .into_iter()
             .map(|x| (x.abs() * 0.25).max(0.5))
             .collect();
-        // Give meaningful step scales to Gen 5 parameters initialized at 0.0
+        // Give meaningful step scales to Gen 5 & Gen 6 parameters
         s[68] = 1.5; // pass_ak_spade_left_pen
         s[69] = 1.5; // pass_qs_keep_left_bonus
         s[70] = 0.5; // trick0_shed_rank_bonus
         s[71] = 1.2; // lead_guaranteed_duck_bonus
         s[72] = 4.0; // lead_live_moon_void_pen
         s[73] = 1.5; // slough_break_hearts_pen
+        s[74] = 3.0; // lead_strip_ak_guard_pen
+        s[75] = 2.5; // lead_flush_void_duck_bonus
         s
     }
 }
@@ -1035,11 +1059,32 @@ impl HeuristicBot {
                     .map(|h| view.is_void(h, Suit::Spades))
                     .unwrap_or(false);
                 if !qs_holder_void {
-                    score += w.lead_bleed_spades_bonus + rank * w.lead_high_bleed_spade_scale;
-                    if view.hand.contains(Card::ACE_SPADES) || view.hand.contains(Card::KING_SPADES) {
-                        score -= 4.5;
+                    let has_as = view.hand.contains(Card::ACE_SPADES);
+                    let has_ks = view.hand.contains(Card::KING_SPADES);
+                    let ak_cnt = (has_as as u32) + (has_ks as u32);
+                    if ak_cnt == 0 {
+                        score += w.lead_bleed_spades_bonus + rank * w.lead_high_bleed_spade_scale;
+                        tag = "bleed-spades";
+                    } else if w.lead_strip_ak_guard_pen != 0.0 {
+                        // Guard-aware spade bleed: NEVER strip our last guard(s) for A♠/K♠!
+                        let low_spades =
+                            (view.hand.suit_bits(Suit::Spades) & ((1u16 << 10) - 1)).count_ones();
+                        if low_spades <= ak_cnt {
+                            score += w.lead_strip_ak_guard_pen;
+                            tag = "preserve-ak-guard";
+                        } else if low_spades == ak_cnt + 1 {
+                            score += (w.lead_bleed_spades_bonus + rank * w.lead_high_bleed_spade_scale)
+                                * 0.45
+                                - 2.5;
+                            tag = "cautious-bleed-spades";
+                        } else {
+                            score += w.lead_bleed_spades_bonus + rank * w.lead_high_bleed_spade_scale - 3.0;
+                            tag = "guarded-bleed-spades";
+                        }
+                    } else {
+                        score += w.lead_bleed_spades_bonus + rank * w.lead_high_bleed_spade_scale - 4.5;
+                        tag = "bleed-spades";
                     }
-                    tag = "bleed-spades";
                 }
             } else {
                 score += w.lead_ak_spade_qs_out_pen;
@@ -1060,9 +1105,8 @@ impl HeuristicBot {
             }
         }
 
-        score += (void_opps as f64) * w.lead_void_opp_penalty;
+        let mut qs_void_threat = false;
         if void_opps > 0 && view.qs_still_out() {
-            let mut qs_void_threat = false;
             for s in 0..4 {
                 if s != view.seat && view.is_void(s, suit) && !view.is_void(s, Suit::Spades) {
                     if view.known_qs_holder().map(|h| h == s).unwrap_or(true) {
@@ -1070,6 +1114,27 @@ impl HeuristicBot {
                     }
                 }
             }
+        }
+
+        let live_moon_risk = view
+            .live_moon_candidate()
+            .map(|c| c != view.seat && view.hand_points[c] >= 5)
+            .unwrap_or(false);
+
+        // Guaranteed-Duck Void Flush: if unseen_lower == 0 && unseen_higher >= 1, WE CANNOT WIN THIS TRICK!
+        // Leading into an opponent's void forces them to dump Q♠ or hearts onto ANOTHER opponent for free!
+        let guaranteed_duck = unseen_lower == 0.0 && unseen_higher >= 1.0;
+        if guaranteed_duck && void_opps > 0 && w.lead_flush_void_duck_bonus != 0.0 && !live_moon_risk
+        {
+            if qs_void_threat {
+                score += w.lead_flush_void_duck_bonus;
+                tag = "flush-qs-void";
+            } else if view.hearts_broken {
+                score += w.lead_flush_void_duck_bonus * 0.45;
+                tag = "flush-hearts-void";
+            }
+        } else {
+            score += (void_opps as f64) * w.lead_void_opp_penalty;
             if qs_void_threat {
                 score += w.lead_void_qs_risk_penalty;
             }

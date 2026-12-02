@@ -1,0 +1,38 @@
+[
+  {
+    "iter": 22,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.2527083333333333,
+    "win_rate_vs_prev": 0.2529166666666667,
+    "avg_pts_diff": 0.1343055555555554,
+    "accepted": true,
+    "elapsed_secs": 5.992462229
+  },
+  {
+    "iter": 101,
+    "stage": "pattern-s2",
+    "win_rate_vs_base": 0.2552083333333333,
+    "win_rate_vs_prev": 0.253125,
+    "avg_pts_diff": 0.06097222222222226,
+    "accepted": true,
+    "elapsed_secs": 23.766894155
+  },
+  {
+    "iter": 168,
+    "stage": "pattern-s3",
+    "win_rate_vs_base": 0.25354166666666667,
+    "win_rate_vs_prev": 0.25125,
+    "avg_pts_diff": 0.0630555555555556,
+    "accepted": true,
+    "elapsed_secs": 40.412727447
+  },
+  {
+    "iter": 190,
+    "stage": "pattern-s3",
+    "win_rate_vs_base": 0.25375,
+    "win_rate_vs_prev": 0.25125,
+    "avg_pts_diff": 0.05861111111111114,
+    "accepted": true,
+    "elapsed_secs": 45.998297644
+  }
+]

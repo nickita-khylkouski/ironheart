@@ -48,23 +48,23 @@ impl PimcConfig {
     /// Standard Grandmaster strength (~5-15ms/move) — crushes human experts.
     pub fn standard() -> Self {
         Self {
-            play_worlds: 40,
-            endgame_worlds: 32,
+            play_worlds: 48,
+            endgame_worlds: 40,
             endgame_exact_tricks: 5,
-            endgame_node_limit: 220_000,
+            endgame_node_limit: 250_000,
             pass_top_k: 8,
-            pass_worlds: 36,
+            pass_worlds: 40,
             parallel_worlds: false,
         }
     }
 
-    /// Deep Advisor / Tournament-Killer mode (multi-core parallel worlds, ~15-45ms/move).
+    /// Deep Advisor / Tournament-Killer mode (multi-core parallel worlds + 6-trick exact DD endgame).
     pub fn deep() -> Self {
         Self {
-            play_worlds: 96,
+            play_worlds: 112,
             endgame_worlds: 64,
-            endgame_exact_tricks: 5,
-            endgame_node_limit: 450_000,
+            endgame_exact_tricks: 6,
+            endgame_node_limit: 500_000,
             pass_top_k: 12,
             pass_worlds: 64,
             parallel_worlds: true,
@@ -232,27 +232,30 @@ impl GrandmasterBot {
             if self.cfg.parallel_worlds && worlds.len() >= 8 {
                 let partial: Vec<([f64; 52], f64, usize)> = worlds
                     .par_iter()
-                    .map(|w| {
-                        let mut solver = EndgameSolver::with_node_limit(self.cfg.endgame_node_limit);
-                        let eg = EndgameState::from_determinized(view, w.hands);
-                        let (solved, is_exact) = solver.solve_root_checked(&eg);
-                        let mut local = [0.0f64; 52];
-                        if is_exact {
-                            for (c, util) in solved {
-                                if pruned.contains(c) {
-                                    local[c.index()] = (util[my] as f64) * w.weight;
+                    .map_init(
+                        || EndgameSolver::with_node_limit(self.cfg.endgame_node_limit),
+                        |solver, w| {
+                            solver.reset_nodes();
+                            let eg = EndgameState::from_determinized(view, w.hands);
+                            let (solved, is_exact) = solver.solve_root_checked(&eg);
+                            let mut local = [0.0f64; 52];
+                            if is_exact {
+                                for (c, util) in solved {
+                                    if pruned.contains(c) {
+                                        local[c.index()] = (util[my] as f64) * w.weight;
+                                    }
                                 }
+                                (local, w.weight, 1usize)
+                            } else {
+                                let base_state = Self::build_determinized_state(view, w.hands);
+                                for rep in pruned.iter() {
+                                    local[rep.index()] =
+                                        self.rollout_move(&base_state, my, rep) * w.weight;
+                                }
+                                (local, w.weight, 0usize)
                             }
-                            (local, w.weight, 1usize)
-                        } else {
-                            let base_state = Self::build_determinized_state(view, w.hands);
-                            for rep in pruned.iter() {
-                                local[rep.index()] =
-                                    self.rollout_move(&base_state, my, rep) * w.weight;
-                            }
-                            (local, w.weight, 0usize)
-                        }
-                    })
+                        },
+                    )
                     .collect();
                 for (loc, ww, ex) in partial {
                     for rep in pruned.iter() {
