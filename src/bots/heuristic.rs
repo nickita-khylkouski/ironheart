@@ -87,6 +87,28 @@ pub struct HeuristicWeights {
     pub moon_def_kill_bonus: f64,           // 65: Massive bonus for taking/painting 1 point to kill moon
     pub moon_def_keep_high_heart: f64,      // 66: Penalty for discarding highest heart onto suspected shooter
     pub moon_def_feed_non_shooter: f64,     // 67: Bonus for sloughing heart onto a fellow defender winning trick
+
+    // --- Gen 5 Precision Asymmetry & Control Weights (68..74) ---
+    #[serde(default)]
+    pub pass_ak_spade_left_pen: f64,        // 68: Penalty passing A♠/K♠ to Left (acts after you)
+    #[serde(default)]
+    pub pass_qs_keep_left_bonus: f64,       // 69: Extra comfort keeping guarded Q♠ on Pass-Left
+    #[serde(default = "default_trick0_shed")]
+    pub trick0_shed_rank_bonus: f64,        // 70: Value of shedding high clubs on Trick 0 (2nd/3rd seat)
+    #[serde(default = "default_lead_guaranteed_duck")]
+    pub lead_guaranteed_duck_bonus: f64,    // 71: Bonus leading card with 0 unseen lower & >=2 higher
+    #[serde(default)]
+    pub lead_live_moon_void_pen: f64,       // 72: Penalty leading into a live moon candidate's void suit
+    #[serde(default)]
+    pub slough_break_hearts_pen: f64,       // 73: Explicit cost of being first to break hearts via slough
+}
+
+fn default_trick0_shed() -> f64 {
+    0.75
+}
+
+fn default_lead_guaranteed_duck() -> f64 {
+    3.8
 }
 
 impl Default for HeuristicWeights {
@@ -172,6 +194,13 @@ impl HeuristicWeights {
             moon_def_kill_bonus: 75.0,
             moon_def_keep_high_heart: -40.0,
             moon_def_feed_non_shooter: 65.0,
+
+            pass_ak_spade_left_pen: 0.0,
+            pass_qs_keep_left_bonus: 0.0,
+            trick0_shed_rank_bonus: 0.75,
+            lead_guaranteed_duck_bonus: 3.8,
+            lead_live_moon_void_pen: 0.0,
+            slough_break_hearts_pen: 0.0,
         }
     }
 
@@ -197,7 +226,7 @@ impl HeuristicWeights {
         w
     }
 
-    pub const NUM_PARAMS: usize = 68;
+    pub const NUM_PARAMS: usize = 74;
 
     pub fn to_vec(&self) -> Vec<f64> {
         vec![
@@ -269,6 +298,12 @@ impl HeuristicWeights {
             self.moon_def_kill_bonus,
             self.moon_def_keep_high_heart,
             self.moon_def_feed_non_shooter,
+            self.pass_ak_spade_left_pen,
+            self.pass_qs_keep_left_bonus,
+            self.trick0_shed_rank_bonus,
+            self.lead_guaranteed_duck_bonus,
+            self.lead_live_moon_void_pen,
+            self.slough_break_hearts_pen,
         ]
     }
 
@@ -296,14 +331,14 @@ impl HeuristicWeights {
             pass_side_high_card_pen: v[18],
             pass_side_short_high_pen: v[19],
             pass_low_card_bonus: v[20],
-            pass_moon_threshold: v[21].clamp(11.0, 32.0),
+            pass_moon_threshold: v[21].clamp(7.5, 32.0),
             pass_moon_desperation_shift: v[22].clamp(0.0, 12.0),
             pass_gift_top_hearts_pen: v[23],
             pass_gift_qs_with_heart_pen: v[24],
             pass_void_heart_bonus: v[25],
-            moon_shoot_threshold: v[26].clamp(11.0, 32.0),
-            moon_stop_pts_trigger: v[27].clamp(4.0, 18.0),
-            moon_stop_early_hearts: v[28].clamp(2.0, 8.0),
+            moon_shoot_threshold: v[26].clamp(9.0, 32.0),
+            moon_stop_pts_trigger: v[27].clamp(4.0, 20.0),
+            moon_stop_early_hearts: v[28].clamp(2.0, 9.0),
             lead_bleed_spades_bonus: v[29],
             lead_high_bleed_spade_scale: v[30],
             lead_rank_penalty: v[31],
@@ -343,14 +378,29 @@ impl HeuristicWeights {
             moon_def_kill_bonus: v[65],
             moon_def_keep_high_heart: v[66],
             moon_def_feed_non_shooter: v[67],
+            pass_ak_spade_left_pen: v[68],
+            pass_qs_keep_left_bonus: v[69],
+            trick0_shed_rank_bonus: v[70],
+            lead_guaranteed_duck_bonus: v[71],
+            lead_live_moon_void_pen: v[72],
+            slough_break_hearts_pen: v[73],
         }
     }
 
     pub fn param_scales() -> Vec<f64> {
         let base = Self::gen2_handcrafted().to_vec();
-        base.into_iter()
+        let mut s: Vec<f64> = base
+            .into_iter()
             .map(|x| (x.abs() * 0.25).max(0.5))
-            .collect()
+            .collect();
+        // Give meaningful step scales to Gen 5 parameters initialized at 0.0
+        s[68] = 1.5; // pass_ak_spade_left_pen
+        s[69] = 1.5; // pass_qs_keep_left_bonus
+        s[70] = 0.5; // trick0_shed_rank_bonus
+        s[71] = 1.2; // lead_guaranteed_duck_bonus
+        s[72] = 4.0; // lead_live_moon_void_pen
+        s[73] = 1.5; // slough_break_hearts_pen
+        s
     }
 }
 
@@ -493,6 +543,54 @@ impl HeuristicBot {
         score
     }
 
+    /// Compute separate `(defensive_score, moon_score, moon_potential)` for a candidate 3-card pass.
+    /// Used by `GrandmasterBot`'s stratified MC-Passer so moon passes never crowd out defensive passes.
+    pub fn evaluate_pass_components(
+        &self,
+        seat: usize,
+        kept: CardSet,
+        passed: CardSet,
+        pass_dir: PassDirection,
+        match_scores: [u16; 4],
+        target_score: u16,
+    ) -> (f64, f64, f64) {
+        let w = &self.w;
+        let desp = Self::desperation(seat, match_scores, target_score);
+        let protecting = Self::is_protecting_lead(seat, match_scores, target_score);
+
+        // 1. Pure moon-pass score
+        let moon_pot = Self::moon_hand_potential(kept);
+        let mut m_score = moon_pot * 3.0;
+        for c in passed.iter() {
+            if c.is_heart() && c.rank_u8() >= 9 {
+                m_score -= 11.0;
+            }
+            if c.is_queen_spades() || c == Card::ACE_SPADES || c == Card::KING_SPADES {
+                m_score -= 8.5;
+            }
+            if !c.is_heart() && c.rank_u8() <= 7 {
+                m_score += (8 - c.rank_u8()) as f64 * 0.95;
+            }
+        }
+        for suit in [Suit::Clubs, Suit::Diamonds] {
+            if kept.suit_len(suit) == 0 {
+                m_score += 2.6;
+            }
+        }
+
+        // 2. Pure defensive pass score
+        let def_score = self.evaluate_defensive_pass(
+            kept,
+            passed,
+            pass_dir,
+            desp,
+            protecting,
+            w,
+        );
+
+        (def_score, m_score, moon_pot)
+    }
+
     pub fn evaluate_pass_candidate(
         &self,
         seat: usize,
@@ -505,8 +603,6 @@ impl HeuristicBot {
         let w = &self.w;
         let desp = Self::desperation(seat, match_scores, target_score);
         let protecting = Self::is_protecting_lead(seat, match_scores, target_score);
-
-        // Moon-Pass mode check
         let moon_pot = Self::moon_hand_potential(kept);
         let moon_thresh = w.pass_moon_threshold - desp * w.pass_moon_desperation_shift;
         if moon_pot >= moon_thresh && !protecting {
@@ -530,6 +626,20 @@ impl HeuristicBot {
             return (m_score + 100.0, true);
         }
 
+        let def_score = self.evaluate_defensive_pass(kept, passed, pass_dir, desp, protecting, w);
+        (def_score, false)
+    }
+
+    #[inline]
+    fn evaluate_defensive_pass(
+        &self,
+        kept: CardSet,
+        passed: CardSet,
+        pass_dir: PassDirection,
+        desp: f64,
+        protecting: bool,
+        w: &HeuristicWeights,
+    ) -> f64 {
         let mut score = 0.0f64;
 
         // 1. Spade structure
@@ -545,6 +655,9 @@ impl HeuristicBot {
             if guard_delta >= 0.0 {
                 score += guard_delta * 2.0;
             }
+            if pass_dir == PassDirection::Left && low_spades >= 2.0 {
+                score += w.pass_qs_keep_left_bonus;
+            }
             if desp > 0.25 && low_spades >= 3.0 {
                 score += desp * 4.5;
             }
@@ -554,6 +667,14 @@ impl HeuristicBot {
                     PassDirection::Left => score += w.pass_qs_left_penalty,
                     PassDirection::Right => score += w.pass_qs_right_bonus,
                     _ => {}
+                }
+            }
+            if pass_dir == PassDirection::Left {
+                if passed.contains(Card::ACE_SPADES) {
+                    score += w.pass_ak_spade_left_pen;
+                }
+                if passed.contains(Card::KING_SPADES) {
+                    score += w.pass_ak_spade_left_pen * 0.8;
                 }
             }
             if has_as {
@@ -670,7 +791,7 @@ impl HeuristicBot {
             score -= 1.8;
         }
 
-        (score, false)
+        score
     }
 
     pub fn detect_mode(&self, view: &PlayerView) -> PlayMode {
@@ -792,6 +913,10 @@ impl HeuristicBot {
                 if suit == Suit::Hearts {
                     s -= 14.0;
                 }
+                if suit == Suit::Spades && view.qs_still_out() && !view.hand.has_qs() {
+                    // Never lead a non-boss spade while Q♠ is unseen elsewhere during a moon shot!
+                    s -= 28.0;
+                }
             }
             return (s, "moon-lead");
         }
@@ -871,6 +996,13 @@ impl HeuristicBot {
             }
         }
 
+        // Early moon-prevention: avoid leading into a live moon candidate's void suit!
+        if let Some(cand) = view.live_moon_candidate() {
+            if cand != view.seat && view.hand_points[cand] >= 5 && view.is_void(cand, suit) {
+                score += w.lead_live_moon_void_pen;
+            }
+        }
+
         if view.received.suit_len(suit) >= 2 && view.trick_idx <= 6 {
             score += w.lead_passed_suit_penalty;
         }
@@ -890,7 +1022,7 @@ impl HeuristicBot {
         }
 
         if unseen_higher >= 2.0 && unseen_lower == 0.0 {
-            score += 3.8;
+            score += w.lead_guaranteed_duck_bonus;
         }
 
         (score, tag)
@@ -1124,7 +1256,7 @@ impl HeuristicBot {
         }
 
         if !beats_current {
-            score += w.follow_duck_safety_bonus + (rank as f64) * w.follow_duck_high_bonus;
+            let mut duck_bonus = w.follow_duck_safety_bonus;
             if trick_pts > 0 {
                 let util_delta = marginal_point_value(
                     view.seat,
@@ -1134,8 +1266,12 @@ impl HeuristicBot {
                     view.hand_points,
                     view.target_score,
                 ) as f64;
+                if util_delta < -6.0 {
+                    duck_bonus = 0.0;
+                }
                 score += util_delta * pts_scale * 0.65;
             }
+            score += duck_bonus + (rank as f64) * w.follow_duck_high_bonus;
             tag = "duck-high";
         } else {
             let my_cost = marginal_point_value(
@@ -1148,7 +1284,7 @@ impl HeuristicBot {
             ) as f64;
 
             if exp_pts <= 0.25 && view.trick_idx == 0 {
-                score += (rank as f64) * 0.75;
+                score += (rank as f64) * w.trick0_shed_rank_bonus;
                 tag = "trick0-shed";
             } else {
                 score += win_prob * (my_cost * pts_scale - 1.5);
@@ -1191,8 +1327,12 @@ impl HeuristicBot {
             let mut s = 0.0;
             let is_4th = view.trick_len == 3;
             let winner_is_defender = cur_winner != shooter;
+            let (behind, n_behind) = view.remaining_actors_in_trick();
+            let lead_suit = view.lead_suit().unwrap();
+            let shooter_can_overtake = (0..n_behind)
+                .any(|i| behind[i] == shooter && !view.is_void(shooter, lead_suit));
 
-            if winner_is_defender && (is_4th || view.trick_len == 2) {
+            if winner_is_defender && (is_4th || !shooter_can_overtake) {
                 if card.is_heart() {
                     s += w.moon_def_feed_non_shooter - rank * 0.35;
                     return (s, "paint-defender-kill-moon");
@@ -1202,7 +1342,7 @@ impl HeuristicBot {
                     return (s, "paint-qs-kill-moon");
                 }
             } else {
-                // Shooter is winning! NEVER feed them Q♠ or hearts if we have non-hearts!
+                // Shooter is winning (or sits behind us and can overtake)! NEVER feed Q♠ or hearts!
                 if card.is_queen_spades() {
                     return (-95.0, "hold-qs-from-shooter");
                 }
@@ -1273,6 +1413,10 @@ impl HeuristicBot {
             score += heart_base
                 + rank * w.slough_heart_rank_scale
                 + util_delta * target_scale * if util_delta < -0.6 { 2.5 } else { 1.0 };
+
+            if !view.hearts_broken {
+                score += w.slough_break_hearts_pen;
+            }
 
             // Gen2 Boss-Heart Stopper Protection:
             // Only protect the boss heart when cur_winner is a genuine moon candidate (>= 3 pts and sole scorer)

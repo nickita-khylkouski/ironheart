@@ -1,0 +1,119 @@
+[
+  {
+    "iter": 12,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.27725,
+    "win_rate_vs_prev": 0.25275,
+    "avg_pts_diff": 0.45733333333333337,
+    "accepted": true,
+    "elapsed_secs": 2.2772965
+  },
+  {
+    "iter": 15,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.28825,
+    "win_rate_vs_prev": 0.26175,
+    "avg_pts_diff": 1.4835,
+    "accepted": true,
+    "elapsed_secs": 2.968278292
+  },
+  {
+    "iter": 26,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.295,
+    "win_rate_vs_prev": 0.25275,
+    "avg_pts_diff": 1.127833333333333,
+    "accepted": true,
+    "elapsed_secs": 5.282924583
+  },
+  {
+    "iter": 47,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.301,
+    "win_rate_vs_prev": 0.269,
+    "avg_pts_diff": -1.9218333333333333,
+    "accepted": true,
+    "elapsed_secs": 9.286393667
+  },
+  {
+    "iter": 50,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.31075,
+    "win_rate_vs_prev": 0.259,
+    "avg_pts_diff": 0.1411666666666667,
+    "accepted": true,
+    "elapsed_secs": 9.953095583
+  },
+  {
+    "iter": 54,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.31125,
+    "win_rate_vs_prev": 0.25375,
+    "avg_pts_diff": 0.04216666666666674,
+    "accepted": true,
+    "elapsed_secs": 10.898293708
+  },
+  {
+    "iter": 55,
+    "stage": "ride-s1",
+    "win_rate_vs_base": 0.31175,
+    "win_rate_vs_prev": 0.25375,
+    "avg_pts_diff": 0.04666666666666658,
+    "accepted": true,
+    "elapsed_secs": 11.182661
+  },
+  {
+    "iter": 74,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.309,
+    "win_rate_vs_prev": 0.2545,
+    "avg_pts_diff": 0.08083333333333334,
+    "accepted": true,
+    "elapsed_secs": 14.034349667
+  },
+  {
+    "iter": 76,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.31175,
+    "win_rate_vs_prev": 0.25375,
+    "avg_pts_diff": 0.29183333333333333,
+    "accepted": true,
+    "elapsed_secs": 14.589161333
+  },
+  {
+    "iter": 88,
+    "stage": "pattern-s2",
+    "win_rate_vs_base": 0.3155,
+    "win_rate_vs_prev": 0.25425,
+    "avg_pts_diff": 0.2238333333333332,
+    "accepted": true,
+    "elapsed_secs": 16.751085375
+  },
+  {
+    "iter": 127,
+    "stage": "pattern-s2",
+    "win_rate_vs_base": 0.31275,
+    "win_rate_vs_prev": 0.253,
+    "avg_pts_diff": 0.19216666666666674,
+    "accepted": true,
+    "elapsed_secs": 22.668050792
+  },
+  {
+    "iter": 295,
+    "stage": "es-full",
+    "win_rate_vs_base": 0.32,
+    "win_rate_vs_prev": 0.25575,
+    "avg_pts_diff": 0.07349999999999998,
+    "accepted": true,
+    "elapsed_secs": 54.81887125
+  },
+  {
+    "iter": 296,
+    "stage": "es-passing",
+    "win_rate_vs_base": 0.31725,
+    "win_rate_vs_prev": 0.254,
+    "avg_pts_diff": 0.15933333333333327,
+    "accepted": true,
+    "elapsed_secs": 55.874929667
+  }
+]

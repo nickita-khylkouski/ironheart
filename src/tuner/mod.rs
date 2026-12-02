@@ -315,12 +315,13 @@ pub fn run_spsa_self_play(
     // === Stage 2: Block-Wise (1 + 12) Evolution Strategy ===
     let es_rounds = cfg.iterations;
     let lambda = 12usize;
-    let blocks: [(&str, std::ops::Range<usize>); 6] = [
+    let blocks: [(&str, std::ops::Range<usize>); 7] = [
         ("passing", 0..26),
         ("moon", 21..29),
         ("lead", 29..41),
         ("follow", 41..53),
         ("slough+endgame", 53..68),
+        ("gen5-new", 68..dim),
         ("full", 0..dim),
     ];
     println!(
