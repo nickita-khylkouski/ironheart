@@ -1,0 +1,83 @@
+[
+  {
+    "iter": 42,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.6832142857142857,
+    "win_rate_vs_prev": 0.25125,
+    "avg_pts_diff": 0.05547619047619047,
+    "accepted": true,
+    "elapsed_secs": 16.873779888
+  },
+  {
+    "iter": 57,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.6825,
+    "win_rate_vs_prev": 0.2526785714285714,
+    "avg_pts_diff": 0.26547619047619053,
+    "accepted": true,
+    "elapsed_secs": 23.146523018
+  },
+  {
+    "iter": 58,
+    "stage": "ride-s1",
+    "win_rate_vs_base": 0.6891071428571428,
+    "win_rate_vs_prev": 0.2525,
+    "avg_pts_diff": 0.31607142857142856,
+    "accepted": true,
+    "elapsed_secs": 23.809402335
+  },
+  {
+    "iter": 61,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.69375,
+    "win_rate_vs_prev": 0.25125,
+    "avg_pts_diff": 0.15678571428571428,
+    "accepted": true,
+    "elapsed_secs": 25.720232474
+  },
+  {
+    "iter": 96,
+    "stage": "pattern-s2",
+    "win_rate_vs_base": 0.6923214285714285,
+    "win_rate_vs_prev": 0.2548214285714286,
+    "avg_pts_diff": -0.03964285714285718,
+    "accepted": true,
+    "elapsed_secs": 42.950679669
+  },
+  {
+    "iter": 102,
+    "stage": "pattern-s2",
+    "win_rate_vs_base": 0.6925,
+    "win_rate_vs_prev": 0.2530357142857143,
+    "avg_pts_diff": 0.1639285714285714,
+    "accepted": true,
+    "elapsed_secs": 47.256847959
+  },
+  {
+    "iter": 182,
+    "stage": "pattern-s3",
+    "win_rate_vs_base": 0.6948214285714286,
+    "win_rate_vs_prev": 0.2517857142857143,
+    "avg_pts_diff": 0.12880952380952382,
+    "accepted": true,
+    "elapsed_secs": 86.669198238
+  },
+  {
+    "iter": 335,
+    "stage": "es-full",
+    "win_rate_vs_base": 0.6955357142857143,
+    "win_rate_vs_prev": 0.2551785714285714,
+    "avg_pts_diff": 0.6786904761904761,
+    "accepted": true,
+    "elapsed_secs": 223.102481894
+  },
+  {
+    "iter": 387,
+    "stage": "es-lead",
+    "win_rate_vs_base": 0.6941071428571428,
+    "win_rate_vs_prev": 0.2532142857142857,
+    "avg_pts_diff": 0.3019047619047619,
+    "accepted": true,
+    "elapsed_secs": 394.831555086
+  }
+]

@@ -1,0 +1,20 @@
+[
+  {
+    "iter": 341,
+    "stage": "es-follow",
+    "win_rate_vs_base": 0.2717857142857143,
+    "win_rate_vs_prev": 0.25285714285714284,
+    "avg_pts_diff": 0.12500000000000003,
+    "accepted": true,
+    "elapsed_secs": 296.569859626
+  },
+  {
+    "iter": 372,
+    "stage": "es-lead",
+    "win_rate_vs_base": 0.26964285714285713,
+    "win_rate_vs_prev": 0.25214285714285717,
+    "avg_pts_diff": 0.06666666666666664,
+    "accepted": true,
+    "elapsed_secs": 430.178727677
+  }
+]

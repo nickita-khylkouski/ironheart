@@ -1,0 +1,29 @@
+[
+  {
+    "iter": 48,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.2521875,
+    "win_rate_vs_prev": 0.25234375,
+    "avg_pts_diff": 0.168125,
+    "accepted": true,
+    "elapsed_secs": 23.889005426
+  },
+  {
+    "iter": 73,
+    "stage": "pattern-s1",
+    "win_rate_vs_base": 0.2509375,
+    "win_rate_vs_prev": 0.251875,
+    "avg_pts_diff": 0.053124999999999964,
+    "accepted": true,
+    "elapsed_secs": 36.401835289
+  },
+  {
+    "iter": 328,
+    "stage": "es-slough+endgame",
+    "win_rate_vs_base": 0.25203125,
+    "win_rate_vs_prev": 0.25421875,
+    "avg_pts_diff": 0.0748958333333333,
+    "accepted": true,
+    "elapsed_secs": 283.94398433
+  }
+]
