@@ -1068,7 +1068,14 @@ impl HeuristicBot {
                     view.hand_points,
                     view.target_score,
                 ) as f64;
-                score += w.follow_duck_safety_bonus
+                // Endgame bust-guard: if letting cur_winner take these points severely hurts our match win prob
+                // (e.g. pushes 4th place over 100 while we trail 1st), do NOT blindly award duck safety bonus!
+                let duck_bonus = if util_delta < -6.0 {
+                    0.0
+                } else {
+                    w.follow_duck_safety_bonus
+                };
+                score += duck_bonus
                     + (rank as f64) * w.follow_duck_high_bonus
                     + util_delta * pts_scale;
                 tag = "4th-duck";
@@ -1226,10 +1233,12 @@ impl HeuristicBot {
                 view.hand_points,
                 view.target_score,
             ) as f64;
-            score += w.slough_qs_base + util_delta * target_scale;
-            if util_delta < -14.0 {
-                // Don't hand 1st place the match by busting 4th place over 100!
-                score -= 48.0;
+            // If dumping Q♠ onto cur_winner actively hurts our match win probability (bust-help!),
+            // suppress the naive dump bonus so we hold Q♠ for the actual match leader!
+            let base_qs = if util_delta < -4.0 { 0.0 } else { w.slough_qs_base };
+            score += base_qs + util_delta * target_scale;
+            if util_delta < -10.0 {
+                score -= 35.0;
                 tag = "hold-qs-dont-end-game";
             } else {
                 tag = "dump-qs";
@@ -1254,9 +1263,16 @@ impl HeuristicBot {
                 view.hand_points,
                 view.target_score,
             ) as f64;
-            score += w.slough_heart_base
+            // Endgame bust-guard: if dumping a heart onto cur_winner HURTS our match win prob
+            // (feeding 4th place near 100 while we trail 1st!), suppress naive dump bonus!
+            let heart_base = if util_delta < -0.6 {
+                0.0
+            } else {
+                w.slough_heart_base
+            };
+            score += heart_base
                 + rank * w.slough_heart_rank_scale
-                + util_delta * target_scale;
+                + util_delta * target_scale * if util_delta < -0.6 { 2.5 } else { 1.0 };
 
             // Gen2 Boss-Heart Stopper Protection:
             // Only protect the boss heart when cur_winner is a genuine moon candidate (>= 3 pts and sole scorer)
