@@ -26,7 +26,7 @@ use crate::core::rules::{legal_moves, resolve_trick};
 use crate::core::utility::hand_outcome_utility;
 
 /// Number of entries in the fixed-size transposition table (power of two).
-pub const TT_SIZE: usize = 65_536;
+pub const TT_SIZE: usize = 131_072;
 
 /// Default node budget for one [`EndgameSolver`] search.
 pub const DEFAULT_NODE_LIMIT: u64 = 2_000_000;
@@ -298,6 +298,14 @@ impl EndgameSolver {
         }
     }
 
+    /// Reset node counter ONLY, preserving transposition-table entries across worlds.
+    /// Sound because `tt_hash` includes all 4 hands, hand_points, match_scores, target_score,
+    /// trick_leader, trick_idx, and hearts_broken.
+    #[inline]
+    pub fn reset_nodes(&mut self) {
+        self.node_count = 0;
+    }
+
     /// Reset node counter and empty the transposition table.
     pub fn clear(&mut self) {
         for entry in self.tt.iter_mut() {
@@ -306,29 +314,35 @@ impl EndgameSolver {
         self.node_count = 0;
     }
 
-    /// Exact (or node-limited) utility for **every** legal move at the
-    /// root, in ascending card order.  Equivalent moves are searched once
-    /// via their representative and the resulting utility is expanded
-    /// back to every legal card.
-    pub fn solve_root(&mut self, state: &EndgameState) -> Vec<(Card, [f32; 4])> {
+    /// Exact (or node-limited) utility for **every** legal move at the root,
+    /// along with a boolean indicating whether every representative finished within
+    /// `node_limit` (`true` = exact Max^n values; `false` = budget exceeded).
+    pub fn solve_root_checked(&mut self, state: &EndgameState) -> (Vec<(Card, [f32; 4])>, bool) {
         let player = state.current_player();
         if state.hands[player].is_empty() {
-            return Vec::new();
+            return (Vec::new(), true);
         }
+        let lead_suit = state.lead_suit();
         let legal = legal_moves(
             state.hands[player],
-            state.lead_suit(),
+            lead_suit,
             state.trick_idx,
             state.hearts_broken,
         );
         let all_remaining = state.all_remaining();
         let pruned = prune_equivalent_moves(legal, all_remaining);
+        let move_count = pruned.len() as usize;
+        let ordered = order_moves(pruned, state, lead_suit);
 
-        // Search each representative once.
+        // Search each representative once, tracking exactness.
         let mut rep_utils: [Option<[f32; 4]>; 52] = [None; 52];
-        for rep in pruned.iter() {
+        let mut all_exact = true;
+        for &rep in ordered.iter().take(move_count) {
             let child = state.apply(rep);
-            let (value, _exact) = self.search(&child);
+            let (value, exact) = self.search(&child);
+            if !exact {
+                all_exact = false;
+            }
             rep_utils[rep.index()] = Some(value);
         }
 
@@ -339,7 +353,15 @@ impl EndgameSolver {
             let value = rep_utils[rep.index()].unwrap_or_else(|| state.terminal_utility());
             out.push((card, value));
         }
-        out
+        (out, all_exact)
+    }
+
+    /// Exact (or node-limited) utility for **every** legal move at the
+    /// root, in ascending card order.  Equivalent moves are searched once
+    /// via their representative and the resulting utility is expanded
+    /// back to every legal card.
+    pub fn solve_root(&mut self, state: &EndgameState) -> Vec<(Card, [f32; 4])> {
+        self.solve_root_checked(state).0
     }
 
     /// The provably optimal move (by the acting seat's own utility) and

@@ -96,6 +96,8 @@ pub fn sample_worlds<R: Rng + ?Sized>(
         c2_end += 1;
     }
 
+    let clues = PlayClues::extract(view);
+
     while worlds.len() < num_worlds && attempts < max_attempts {
         attempts += 1;
         // Shuffle within each constraint tier (2-allowed and 3-allowed)
@@ -145,7 +147,7 @@ pub fn sample_worlds<R: Rng + ?Sized>(
         }
 
         if ok {
-            let weight = compute_soft_weight(view, &hands);
+            let weight = compute_soft_weight(view, &hands, &clues);
             worlds.push(SampledWorld { hands, weight });
         }
     }
@@ -155,7 +157,7 @@ pub fn sample_worlds<R: Rng + ?Sized>(
         let mut hands = base_hands;
         let mut rem_need = need;
         if backtrack_assign(&unknown_cards[..n_unk], 0, &opps, &mut hands, &mut rem_need) {
-            let weight = compute_soft_weight(view, &hands);
+            let weight = compute_soft_weight(view, &hands, &clues);
             worlds.push(SampledWorld { hands, weight });
         } else {
             // Unconstrained fallback (only possible on corrupted manual input)
@@ -176,6 +178,109 @@ pub fn sample_worlds<R: Rng + ?Sized>(
     }
 
     worlds
+}
+
+/// Precomputed O(52) Bayesian play-history clues extracted ONCE per `sample_worlds` call.
+struct PlayClues {
+    /// Opponent led a spade < Q♠ while Q♠ was still unseen -> unlikely to hold Q♠.
+    led_low_spade_qs_out: [bool; 4],
+    /// Opponent followed a spade < Q♠ onto a trick already headed by K♠ or A♠ -> almost certainly does NOT hold Q♠!
+    ducked_under_ak_spade: [bool; 4],
+    /// Opponent played A♠ or K♠ in 2nd/3rd seat before Q♠ appeared -> likely holds Q♠ or no lower spades.
+    played_ak_spade_early: [bool; 4],
+    /// Opponent sloughed a non-point card of `suit` (stores `rank + 1`, 0 = none).
+    /// Holding strictly higher cards of that suit afterward is less likely.
+    sloughed_non_point_rank: [[u8; 4]; 4],
+    /// Live moon candidate (opponent with >= 5 pts and sole scorer).
+    live_moon_cand: Option<usize>,
+}
+
+impl PlayClues {
+    fn extract(view: &PlayerView) -> Self {
+        let mut c = Self {
+            led_low_spade_qs_out: [false; 4],
+            ducked_under_ak_spade: [false; 4],
+            played_ak_spade_early: [false; 4],
+            sloughed_non_point_rank: [[0u8; 4]; 4],
+            live_moon_cand: view.live_moon_candidate().filter(|&s| s != view.seat && view.hand_points[s] >= 5),
+        };
+
+        let mut qs_seen = false;
+        for t in 0..(view.history_len as usize) {
+            let tr = &view.history[t];
+            let leader = tr.leader as usize;
+            let lead_suit = tr.cards[0].suit();
+
+            if lead_suit == Suit::Spades && !qs_seen {
+                let lead_card = tr.cards[0];
+                if lead_card.rank_u8() < 10 {
+                    c.led_low_spade_qs_out[leader] = true;
+                }
+            }
+
+            let mut ak_spade_on_table = false;
+            for offset in 0..4usize {
+                let seat = (leader + offset) & 3;
+                let card = tr.cards[offset];
+                if card.is_queen_spades() {
+                    qs_seen = true;
+                }
+                if lead_suit == Suit::Spades && card.suit() == Suit::Spades {
+                    if !qs_seen && ak_spade_on_table && card.rank_u8() < 10 {
+                        c.ducked_under_ak_spade[seat] = true;
+                    }
+                    if card.rank_u8() >= 11 {
+                        if !qs_seen && (offset == 1 || offset == 2) {
+                            c.played_ak_spade_early[seat] = true;
+                        }
+                        ak_spade_on_table = true;
+                    }
+                } else if offset > 0 && card.suit() != lead_suit && !card.is_penalty() {
+                    let s_idx = card.suit() as usize;
+                    let r1 = card.rank_u8() + 1;
+                    if r1 > c.sloughed_non_point_rank[seat][s_idx] {
+                        c.sloughed_non_point_rank[seat][s_idx] = r1;
+                    }
+                }
+            }
+        }
+
+        // Also inspect cards already played in the CURRENT in-progress trick!
+        if view.trick_len > 0 {
+            let leader = view.trick_leader;
+            let lead_suit = view.trick_cards[0].suit();
+            if lead_suit == Suit::Spades && !qs_seen && view.trick_cards[0].rank_u8() < 10 {
+                c.led_low_spade_qs_out[leader] = true;
+            }
+            let mut ak_spade_on_table = false;
+            for offset in 0..(view.trick_len as usize) {
+                let seat = (leader + offset) & 3;
+                let card = view.trick_cards[offset];
+                if card.is_queen_spades() {
+                    qs_seen = true;
+                }
+                if lead_suit == Suit::Spades && card.suit() == Suit::Spades {
+                    if !qs_seen && ak_spade_on_table && card.rank_u8() < 10 {
+                        c.ducked_under_ak_spade[seat] = true;
+                    }
+                    if card.rank_u8() >= 11 {
+                        if !qs_seen && (offset == 1 || offset == 2) {
+                            c.played_ak_spade_early[seat] = true;
+                        }
+                        ak_spade_on_table = true;
+                    }
+                } else if offset > 0 && card.suit() != lead_suit && !card.is_penalty() {
+                    let s_idx = card.suit() as usize;
+                    let r1 = card.rank_u8() + 1;
+                    if r1 > c.sloughed_non_point_rank[seat][s_idx] {
+                        c.sloughed_non_point_rank[seat][s_idx] = r1;
+                    }
+                }
+            }
+        }
+
+        c
+    }
 }
 
 #[inline]
@@ -215,11 +320,13 @@ fn backtrack_assign(
     false
 }
 
-/// Bayesian soft-constraint weighting based on received pass clues and play inferences.
+/// Tempered Bayesian soft-constraint weighting based on received pass clues + O(52) play history.
+/// Clamped to `[-1.5, +1.5]` (weight ratio <= 20x) to prevent Effective Sample Size collapse!
 #[inline]
-fn compute_soft_weight(view: &PlayerView, hands: &[CardSet; 4]) -> f64 {
+fn compute_soft_weight(view: &PlayerView, hands: &[CardSet; 4], clues: &PlayClues) -> f64 {
     let mut log_w = 0.0f64;
 
+    // 1. Received-pass structural clues
     if let Some(sender) = view.received_from {
         if !view.received.is_empty() {
             let sender_full = hands[sender].union(view.played_by[sender]);
@@ -230,11 +337,11 @@ fn compute_soft_weight(view: &PlayerView, hands: &[CardSet; 4]) -> f64 {
                 if rec_len >= 2 {
                     let s_len = sender_full.suit_len(suit);
                     if s_len == 0 {
-                        log_w += 0.9 * (rec_len as f64 - 1.0);
+                        log_w += 0.65 * (rec_len as f64 - 1.0);
                     } else if s_len == 1 {
-                        log_w += 0.35;
+                        log_w += 0.25;
                     } else if s_len >= 4 {
-                        log_w -= 0.7;
+                        log_w -= 0.5;
                     }
                 }
             }
@@ -243,9 +350,9 @@ fn compute_soft_weight(view: &PlayerView, hands: &[CardSet; 4]) -> f64 {
             if view.received.has_qs() {
                 let low_spades = (sender_full.suit_bits(Suit::Spades) & ((1u16 << 10) - 1)).count_ones();
                 if low_spades <= 2 {
-                    log_w += 0.5;
+                    log_w += 0.35;
                 } else if low_spades >= 4 {
-                    log_w -= 0.8;
+                    log_w -= 0.6;
                 }
             }
 
@@ -253,10 +360,57 @@ fn compute_soft_weight(view: &PlayerView, hands: &[CardSet; 4]) -> f64 {
             let all_low = view.received.iter().all(|c| c.rank_u8() <= 5);
             if all_low {
                 let high_hearts = (sender_full.suit_bits(Suit::Hearts) >> 9).count_ones(); // J♥..A♥
-                log_w += (high_hearts as f64) * 0.45;
+                log_w += (high_hearts as f64) * 0.30;
             }
         }
     }
 
-    log_w.clamp(-4.0, 4.0).exp()
+    // 2. O(52) Play-history Bayesian likelihoods
+    let qs_out = view.qs_still_out();
+    for opp in 0..4usize {
+        if opp == view.seat {
+            continue;
+        }
+        let h = hands[opp];
+
+        if qs_out && h.has_qs() {
+            if clues.ducked_under_ak_spade[opp] {
+                // Nobody ducks Q♠ under A♠/K♠ unless shooting the moon!
+                if clues.live_moon_cand != Some(opp) {
+                    log_w -= 1.35;
+                }
+            }
+            if clues.led_low_spade_qs_out[opp] {
+                log_w -= 0.75;
+            }
+            if clues.played_ak_spade_early[opp] {
+                log_w += 0.45;
+            }
+        }
+
+        // Slough inference: players shed high cards of a suit before lower cards
+        for suit in [Suit::Clubs, Suit::Diamonds, Suit::Spades] {
+            let sl_r1 = clues.sloughed_non_point_rank[opp][suit as usize];
+            if sl_r1 > 0 {
+                let sl_rank = sl_r1 - 1;
+                let higher_left = h.count_above(suit, sl_rank);
+                if higher_left > 0 {
+                    // Don't penalize holding Q♠ or A♠/K♠ if those have special rules, just mild penalty
+                    log_w -= 0.20 * (higher_left as f64);
+                }
+            }
+        }
+    }
+
+    // 3. Live moon-shooter posterior: boost worlds where the candidate actually holds top hearts / Q♠
+    if let Some(cand) = clues.live_moon_cand {
+        let h = hands[cand];
+        let top_h = (h.suit_bits(Suit::Hearts) >> 10).count_ones(); // Q♥, K♥, A♥
+        log_w += (top_h as f64) * 0.28;
+        if h.has_qs() {
+            log_w += 0.30;
+        }
+    }
+
+    log_w.clamp(-1.5, 1.5).exp()
 }
