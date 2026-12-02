@@ -957,9 +957,12 @@ mod tests {
         assert!(report.by_pass_dir.iter().all(|b| b.hands == 8));
         assert!(report.ci_low <= report.mean_diff && report.mean_diff <= report.ci_high);
         assert!(report.se >= 0.0);
-        // Challenger + 3 defender seats average to 26/4 = 6.5 pts/hand.
+        // Total scored table points per hand is 26, or 78 (+52) whenever a moon is shot.
         let total_avg = report.challenger_avg_pts + 3.0 * report.defender_avg_pts;
-        assert!((total_avg - 26.0).abs() < 1e-9, "avg total {total_avg}");
+        let expected_avg = 26.0
+            + 52.0 * ((report.moons_challenger + report.moons_defenders) as f64)
+                / (report.total_hands as f64);
+        assert!((total_avg - expected_avg).abs() < 1e-9, "avg total {total_avg} vs {expected_avg}");
         let json = serde_json::to_string(&report).expect("report serialises");
         assert!(json.contains("mean_diff"));
     }

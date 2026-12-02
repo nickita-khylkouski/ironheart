@@ -145,10 +145,10 @@ pub fn run_spsa_self_play(
                 true
             } else {
                 match block_id {
-                    0 => i < 23,
-                    1 => (23..38).contains(&i),
-                    2 => (38..50).contains(&i),
-                    _ => i >= 50,
+                    0 => i < 26,
+                    1 => (26..41).contains(&i),
+                    2 => (41..53).contains(&i),
+                    _ => i >= 53,
                 }
             };
             if active {
@@ -247,6 +247,108 @@ pub fn run_spsa_self_play(
             accepted,
             elapsed_secs: elapsed,
         });
+    }
+
+    // === Stage 2: Elitist Coordinate Pattern Search (2 sweeps across all 68 parameters) ===
+    println!("\n[TUNE] Entering Stage 2: Elitist Coordinate Pattern Search ({} params x 2 sweeps)...", dim);
+    let coord_sets = (cfg.sets_per_eval * 2).max(250);
+    let sweep_factors = [0.60, 0.30];
+    let mut step_counter = cfg.iterations;
+
+    for (sweep_idx, &factor) in sweep_factors.iter().enumerate() {
+        let mut sweep_accepts = 0usize;
+        // Deterministic shuffle of coordinate order per sweep
+        let mut order: Vec<usize> = (0..dim).collect();
+        for i in (1..dim).rev() {
+            let j = rng.gen_range(0..=i);
+            order.swap(i, j);
+        }
+
+        for (pos, &idx) in order.iter().enumerate() {
+            step_counter += 1;
+            let step = scales[idx] * factor;
+            let batch_sets = generate_match_sets(
+                coord_sets,
+                cfg.seed.wrapping_add((step_counter as u64) * 31337 + idx as u64),
+            );
+
+            let mut theta_p = best_theta.clone();
+            let mut theta_m = best_theta.clone();
+            theta_p[idx] += step;
+            theta_m[idx] -= step;
+
+            let bot_p = HeuristicBot::new("coord+", HeuristicWeights::from_vec(&theta_p));
+            let bot_m = HeuristicBot::new("coord-", HeuristicWeights::from_vec(&theta_m));
+
+            // Head-to-head vs 3 copies of current champion (exact duplicate deals!)
+            let (wr_p, m_p) = eval_on_shared_deals(&bot_p, [&best_bot, &best_bot, &best_bot], &batch_sets, cfg.target_score);
+            let (wr_m, m_m) = eval_on_shared_deals(&bot_m, [&best_bot, &best_bot, &best_bot], &batch_sets, cfg.target_score);
+
+            let (best_cand_wr, best_cand_m, best_cand_theta, dir_ch) = if fitness(wr_p, m_p) >= fitness(wr_m, m_m) {
+                (wr_p, m_p, theta_p, '+')
+            } else {
+                (wr_m, m_m, theta_m, '-')
+            };
+
+            if (best_cand_wr > 0.256 && best_cand_m > 0.05) || best_cand_wr > 0.264 {
+                // Confirm on independent held-out batch vs current champion + anchor!
+                let cand_bot = HeuristicBot::new("coord-cand", HeuristicWeights::from_vec(&best_cand_theta));
+                let confirm_h2h_sets = generate_match_sets(
+                    cfg.confirm_sets,
+                    cfg.seed.wrapping_add((step_counter as u64) * 99991 + 7),
+                );
+                let (c_wr, c_m) = eval_on_shared_deals(
+                    &cand_bot,
+                    [&best_bot, &best_bot, &best_bot],
+                    &confirm_h2h_sets,
+                    cfg.target_score,
+                );
+                if c_wr > 0.253 && c_m > 0.0 {
+                    let (val_wr, val_m) = eval_on_shared_deals(
+                        &cand_bot,
+                        [anchor, anchor, anchor],
+                        &val_sets,
+                        cfg.target_score,
+                    );
+                    if val_wr >= best_val_wr - 0.002 {
+                        best_theta = best_cand_theta;
+                        best_bot = HeuristicBot::new("champ", HeuristicWeights::from_vec(&best_theta));
+                        if val_wr > best_val_wr {
+                            best_val_wr = val_wr;
+                        }
+                        sweep_accepts += 1;
+                        let elapsed = start.elapsed().as_secs_f64();
+                        println!(
+                            "[COORD S{} {:>2}/{}] param[{}] {}step => h2h={:.2}% ({:+.2}) | val={:.2}% ({:+.2}) ACCEPTED ✓ ({:.1}s)",
+                            sweep_idx + 1,
+                            pos + 1,
+                            dim,
+                            idx,
+                            dir_ch,
+                            c_wr * 100.0,
+                            c_m,
+                            val_wr * 100.0,
+                            val_m,
+                            elapsed
+                        );
+                        logs.push(TuneStepLog {
+                            iter: step_counter,
+                            win_rate_vs_base: val_wr,
+                            win_rate_vs_prev: c_wr,
+                            avg_pts_diff: c_m,
+                            accepted: true,
+                            elapsed_secs: elapsed,
+                        });
+                    }
+                }
+            }
+        }
+        println!(
+            "[COORD S{}] Sweep complete: {} accepted improvements | val vs anchor: {:.2}%",
+            sweep_idx + 1,
+            sweep_accepts,
+            best_val_wr * 100.0
+        );
     }
 
     (HeuristicWeights::from_vec(&best_theta), logs)

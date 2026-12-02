@@ -3,98 +3,102 @@ use crate::core::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Interpretable, fully tunable parameter vector for the IronHeart Heuristic Engine.
+/// Interpretable, fully tunable parameter vector for the IronHeart Heuristic Engine (Gen 2+).
 /// Every parameter has a clear Hearts strategic meaning and is directly optimizable
 /// via SPSA / CMA-ES / Evolutionary self-play.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeuristicWeights {
-    // --- Passing weights ---
-    pub pass_keep_qs_base: f64,            // Penalty for keeping Q♠ without enough guards
-    pub pass_qs_guard_bonus: f64,          // Value per low spade guard when holding Q♠
-    pub pass_qs_safe_threshold: f64,       // Low spade guards where holding Q♠ turns positive (~3.5-4.5)
-    pub pass_qs_left_penalty: f64,         // Extra caution passing Q♠ to Left (acts after you)
-    pub pass_qs_right_bonus: f64,          // Extra comfort passing Q♠ to Right (acts before you)
-    pub pass_keep_as_no_qs: f64,           // Penalty keeping A♠ without Q♠ when guards scarce
-    pub pass_keep_ks_no_qs: f64,           // Penalty keeping K♠ without Q♠ when guards scarce
-    pub pass_spade_guard_for_ak: f64,      // Relief per low spade when holding A♠/K♠
-    pub pass_void_diamond: f64,            // Bonus for voiding Diamonds
-    pub pass_void_spade: f64,              // Bonus for voiding Spades (safe from Q♠!)
-    pub pass_void_club: f64,               // Bonus/penalty for voiding Clubs (Trick 1 tell)
-    pub pass_singleton_side: f64,          // Bonus for singleton in Diamonds/Clubs
-    pub pass_doubleton_side: f64,          // Small bonus for doubleton in Diamonds/Clubs
-    pub pass_pass_2c_bonus: f64,           // Bonus for passing 2♣ away
-    pub pass_keep_ac_trick1_bonus: f64,    // Bonus for keeping A♣ (wins clean Trick 1 -> controls Trick 2)
-    pub pass_high_heart_penalty: f64,      // Base penalty per high heart rank (above 6)
-    pub pass_low_heart_guard: f64,         // Relief per low heart (2-6) guarding high hearts
-    pub pass_moon_stopper_ah: f64,         // Bonus for keeping A♥ as moon-stopper insurance
-    pub pass_side_high_card_pen: f64,      // Penalty for high cards (T-A) in Diamonds/Clubs
-    pub pass_side_short_high_pen: f64,     // Extra penalty for high cards in short side suits (<= 3 cards)
-    pub pass_low_card_bonus: f64,          // Bonus for low safe exit cards (2-5) in side suits
-    pub pass_moon_threshold: f64,          // Moon hand score threshold to flip into moon-passing mode
-    pub pass_moon_desperation_shift: f64,  // Threshold reduction when far behind in match score
+    // --- Passing weights (0..26) ---
+    pub pass_keep_qs_base: f64,             // 0: Penalty for keeping Q♠ without enough guards
+    pub pass_qs_guard_bonus: f64,           // 1: Value per low spade guard when holding Q♠
+    pub pass_qs_safe_threshold: f64,        // 2: Low spade guards where holding Q♠ turns positive (~3.5-4.5)
+    pub pass_qs_left_penalty: f64,          // 3: Extra caution passing Q♠ to Left (acts after you)
+    pub pass_qs_right_bonus: f64,           // 4: Extra comfort passing Q♠ to Right (acts before you)
+    pub pass_keep_as_no_qs: f64,            // 5: Penalty keeping A♠ without Q♠ when guards scarce
+    pub pass_keep_ks_no_qs: f64,            // 6: Penalty keeping K♠ without Q♠ when guards scarce
+    pub pass_spade_guard_for_ak: f64,       // 7: Relief per low spade when holding A♠/K♠
+    pub pass_void_diamond: f64,             // 8: Bonus for voiding Diamonds
+    pub pass_void_spade: f64,               // 9: Bonus for voiding Spades (safe from Q♠!)
+    pub pass_void_club: f64,                // 10: Bonus/penalty for voiding Clubs (Trick 1 tell)
+    pub pass_singleton_side: f64,           // 11: Bonus for singleton in Diamonds/Clubs
+    pub pass_doubleton_side: f64,           // 12: Small bonus for doubleton in Diamonds/Clubs
+    pub pass_pass_2c_bonus: f64,            // 13: Bonus for passing 2♣ away
+    pub pass_keep_ac_trick1_bonus: f64,     // 14: Bonus for keeping A♣ (when having safe T1 lead)
+    pub pass_high_heart_penalty: f64,       // 15: Base penalty per high heart rank (above 6)
+    pub pass_low_heart_guard: f64,          // 16: Relief per low heart (2-6) guarding high hearts
+    pub pass_moon_stopper_ah: f64,          // 17: Bonus for keeping A♥ as moon-stopper insurance
+    pub pass_side_high_card_pen: f64,       // 18: Penalty for high cards (T-A) in Diamonds/Clubs
+    pub pass_side_short_high_pen: f64,      // 19: Extra penalty for high cards in short side suits (<= 3 cards)
+    pub pass_low_card_bonus: f64,           // 20: Bonus for low safe exit cards (2-5) in side suits
+    pub pass_moon_threshold: f64,           // 21: Moon hand score threshold to flip into moon-passing mode
+    pub pass_moon_desperation_shift: f64,   // 22: Threshold reduction when far behind in match score
+    pub pass_gift_top_hearts_pen: f64,      // 23: Gen2: Penalty for gifting 2+ top hearts (Q/K/A♥) to same opp!
+    pub pass_gift_qs_with_heart_pen: f64,   // 24: Gen2: Penalty for gifting Q♠ + A♥/K♥ together!
+    pub pass_void_heart_bonus: f64,         // 25: Gen2: Value of voiding hearts cleanly
 
-    // --- Tactical Mode Detection ---
-    pub moon_shoot_threshold: f64,         // Score needed during play to commit to shooting the moon
-    pub moon_stop_pts_trigger: f64,        // Opponent hand_points triggering full StopMoon defense (e.g. 10-14)
-    pub moon_stop_early_hearts: f64,       // Hearts-only trigger when opponent has Q♠ or >= 5 hearts
+    // --- Tactical Mode Detection (26..29) ---
+    pub moon_shoot_threshold: f64,          // 26: Score needed during play to commit to shooting the moon
+    pub moon_stop_pts_trigger: f64,         // 27: Opponent hand_points triggering full StopMoon defense
+    pub moon_stop_early_hearts: f64,        // 28: Hearts-only trigger when opponent has no Q♠ yet
 
-    // --- Play: Lead Weights ---
-    pub lead_bleed_spades_bonus: f64,      // Bonus for leading spade < Q♠ when Q♠ is still out
-    pub lead_high_bleed_spade_scale: f64,  // Preference for higher spade < Q♠ (e.g. J♠ over 2♠) when bleeding
-    pub lead_rank_penalty: f64,            // General preference to lead lower ranks
-    pub lead_void_opp_penalty: f64,        // Penalty per opponent known void in led suit
-    pub lead_void_qs_risk_penalty: f64,    // Severe penalty leading into void opp when Q♠ still out
-    pub lead_passed_suit_penalty: f64,     // Penalty leading suit where opponent passed us cards (likely void!)
-    pub lead_hearts_low_bonus: f64,        // Bonus leading low heart once broken to drain opponents
-    pub lead_hearts_high_penalty: f64,     // Penalty leading high heart when not shooting moon
-    pub lead_short_suit_exit_bonus: f64,   // Bonus leading low card in a short suit to create void
-    pub lead_unseen_lower_penalty: f64,    // Penalty proportional to unseen lower cards (risk of winning trick)
-    pub lead_qs_dump_avoid: f64,           // Penalty for leading Q♠ itself when not shooting moon
-    pub lead_ak_spade_qs_out_pen: f64,     // Penalty leading A♠/K♠ while Q♠ is still out
+    // --- Play: Lead Weights (29..41) ---
+    pub lead_bleed_spades_bonus: f64,       // 29: Bonus for leading spade < Q♠ when Q♠ is still out
+    pub lead_high_bleed_spade_scale: f64,   // 30: Preference for higher spade < Q♠ (J♠ over 2♠) when bleeding
+    pub lead_rank_penalty: f64,             // 31: General preference to lead lower ranks
+    pub lead_void_opp_penalty: f64,         // 32: Penalty per opponent known void in led suit
+    pub lead_void_qs_risk_penalty: f64,     // 33: Severe penalty leading into void opp when Q♠ still out
+    pub lead_passed_suit_penalty: f64,      // 34: Penalty leading suit where opponent passed us cards
+    pub lead_hearts_low_bonus: f64,         // 35: Bonus leading low heart once broken to drain opponents
+    pub lead_hearts_high_penalty: f64,      // 36: Penalty leading high heart when not shooting moon
+    pub lead_short_suit_exit_bonus: f64,    // 37: Bonus leading low card in a short suit to create void
+    pub lead_unseen_lower_penalty: f64,     // 38: Penalty proportional to unseen lower cards
+    pub lead_qs_dump_avoid: f64,            // 39: Penalty for leading Q♠ itself when not shooting moon
+    pub lead_ak_spade_qs_out_pen: f64,      // 40: Penalty leading A♠/K♠ while Q♠ is still out
 
-    // --- Play: Follow-Suit Weights ---
-    pub follow_4th_clean_shed: f64,        // Bonus in 4th seat on 0-pt trick for shedding high dangerous cards
-    pub follow_4th_clean_spade_ak: f64,    // Extra bonus shedding A♠/K♠ for free in 4th seat when Q♠ out
-    pub follow_4th_clean_lead_cost: f64,   // Cost of taking the lead on a 4th-seat clean trick
-    pub follow_duck_safety_bonus: f64,     // Bonus for playing highest card below current winning rank
-    pub follow_duck_high_bonus: f64,       // Preference for higher ducking card (save lows for later!)
-    pub follow_win_pts_scale: f64,         // Weight on expected trick points * marginal utility
-    pub follow_2nd3rd_ak_qs_pen: f64,      // Huge penalty playing A♠/K♠ in 2nd/3rd seat while Q♠ unseen behind
-    pub follow_2nd3rd_qs_play_pen: f64,    // Penalty playing Q♠ onto a spade trick where nobody beat Q♠ yet
-    pub follow_qs_dump_on_ak_bonus: f64,   // Huge bonus playing Q♠ onto a spade trick ALREADY headed by K♠/A♠!
-    pub follow_overtake_low_pref: f64,     // When forced to overtake in 2nd/3rd seat, prefer lower card
-    pub follow_overtake_4th_shed: f64,     // When forced to overtake in 4th seat, shed highest card
-    pub follow_void_behind_risk: f64,      // Estimated points risk per void actor behind us
+    // --- Play: Follow-Suit Weights (41..53) ---
+    pub follow_4th_clean_shed: f64,         // 41: Bonus in 4th seat on 0-pt trick for shedding high cards
+    pub follow_4th_clean_spade_ak: f64,     // 42: Extra bonus shedding A♠/K♠ for free in 4th seat when Q♠ out
+    pub follow_4th_clean_lead_cost: f64,    // 43: Cost of taking the lead on a 4th-seat clean trick
+    pub follow_duck_safety_bonus: f64,      // 44: Bonus for playing highest card below current winning rank
+    pub follow_duck_high_bonus: f64,        // 45: Preference for higher ducking card (save lows for later!)
+    pub follow_win_pts_scale: f64,          // 46: Weight on expected trick points * marginal utility
+    pub follow_2nd3rd_ak_qs_pen: f64,       // 47: Huge penalty playing A♠/K♠ in 2nd/3rd seat while Q♠ unseen
+    pub follow_2nd3rd_qs_play_pen: f64,     // 48: Penalty playing Q♠ onto spade trick where nobody beat Q♠
+    pub follow_qs_dump_on_ak_bonus: f64,    // 49: Huge bonus playing Q♠ onto spade trick headed by K♠/A♠
+    pub follow_overtake_low_pref: f64,      // 50: When forced to overtake in 2nd/3rd seat, prefer lower card
+    pub follow_overtake_4th_shed: f64,      // 51: When forced to overtake in 4th seat, shed highest card
+    pub follow_void_behind_risk: f64,       // 52: Estimated points risk per void actor behind us
 
-    // --- Play: Slough (Off-Suit Discard) Weights ---
-    pub slough_qs_base: f64,               // Base value of dumping Q♠ when void
-    pub slough_ak_spade_qs_out: f64,       // Value of dumping A♠/K♠ when Q♠ is still out
-    pub slough_heart_base: f64,            // Base value of dumping a heart
-    pub slough_heart_rank_scale: f64,      // Extra value per rank of heart dumped (A♥ > 2♥)
-    pub slough_side_rank_scale: f64,       // Value of dumping high side-suit cards (A♦, K♦, etc.)
-    pub slough_create_void_bonus: f64,     // Bonus for sloughing the LAST card of a non-heart suit
-    pub slough_keep_stopper_pen: f64,      // Penalty for sloughing sole high heart when moon still possible
-    pub slough_target_utility_scale: f64,  // Multiplier on exact 100-pt match marginal utility of feeding winner
+    // --- Play: Slough (Off-Suit Discard) Weights (53..64) ---
+    pub slough_qs_base: f64,                // 53: Base value of dumping Q♠ when void
+    pub slough_ak_spade_qs_out: f64,        // 54: Value of dumping A♠/K♠ when Q♠ is still out
+    pub slough_heart_base: f64,             // 55: Base value of dumping a heart
+    pub slough_heart_rank_scale: f64,       // 56: Extra value per rank of heart dumped (A♥ > 2♥)
+    pub slough_side_rank_scale: f64,        // 57: Value of dumping high side-suit cards (A♦, K♦, etc.)
+    pub slough_create_void_bonus: f64,      // 58: Bonus for sloughing the LAST card of a non-heart suit
+    pub slough_keep_stopper_pen: f64,       // 59: Penalty for sloughing boss heart while moon possible
+    pub slough_boss_heart_to_scorer: f64,   // 60: Gen2: Severe penalty dumping boss heart onto live scorer!
+    pub slough_target_utility_scale: f64,   // 61: Multiplier on exact 100-pt match marginal utility
+    pub endgame_utility_boost: f64,         // 62: Gen2: Multiplier on marginal utility when max_score >= 78!
 
-    // --- Moon Offense & Defense Weights ---
-    pub moon_off_win_trick_bonus: f64,     // Bonus for winning tricks / taking points in ShootMoon mode
-    pub moon_off_stealth_duck: f64,        // Early-hand preference to duck 0-pt side tricks quietly
-    pub moon_def_kill_bonus: f64,          // Massive bonus for taking/painting 1 point to kill a live moon!
-    pub moon_def_keep_high_heart: f64,     // Penalty for discarding highest heart onto suspected shooter
-    pub moon_def_feed_non_shooter: f64,    // Bonus for sloughing heart onto a fellow defender winning the trick
+    // --- Moon Offense & Defense Weights (63..68) ---
+    pub moon_off_win_trick_bonus: f64,      // 63: Bonus for winning tricks / taking points in ShootMoon mode
+    pub moon_off_stealth_duck: f64,         // 64: Early-hand preference to duck 0-pt side tricks quietly
+    pub moon_def_kill_bonus: f64,           // 65: Massive bonus for taking/painting 1 point to kill moon
+    pub moon_def_keep_high_heart: f64,      // 66: Penalty for discarding highest heart onto suspected shooter
+    pub moon_def_feed_non_shooter: f64,     // 67: Bonus for sloughing heart onto a fellow defender winning trick
 }
 
 impl Default for HeuristicWeights {
     fn default() -> Self {
-        Self::gen1_handcrafted()
+        Self::gen2_handcrafted()
     }
 }
 
 impl HeuristicWeights {
-    /// Handcrafted Grandmaster Gen 1 weights grounded in advanced Hearts theory.
+    /// Original Gen 1 baseline weights (mapped into Gen 2 struct for exact A/B comparison).
     pub fn gen1_handcrafted() -> Self {
         Self {
-            // Passing
             pass_keep_qs_base: -18.0,
             pass_qs_guard_bonus: 5.2,
             pass_qs_safe_threshold: 3.8,
@@ -105,7 +109,7 @@ impl HeuristicWeights {
             pass_spade_guard_for_ak: 3.1,
             pass_void_diamond: 9.5,
             pass_void_spade: 6.5,
-            pass_void_club: 2.0, // Lower than diamond because Trick-1 club void is a tell
+            pass_void_club: 2.0,
             pass_singleton_side: 4.2,
             pass_doubleton_side: 1.4,
             pass_pass_2c_bonus: 2.4,
@@ -118,13 +122,14 @@ impl HeuristicWeights {
             pass_low_card_bonus: 0.75,
             pass_moon_threshold: 17.5,
             pass_moon_desperation_shift: 4.5,
+            pass_gift_top_hearts_pen: 0.0,
+            pass_gift_qs_with_heart_pen: 0.0,
+            pass_void_heart_bonus: 0.0,
 
-            // Tactical Mode Detection
             moon_shoot_threshold: 16.5,
             moon_stop_pts_trigger: 12.0,
             moon_stop_early_hearts: 5.0,
 
-            // Lead
             lead_bleed_spades_bonus: 7.5,
             lead_high_bleed_spade_scale: 0.55,
             lead_rank_penalty: -1.45,
@@ -138,7 +143,6 @@ impl HeuristicWeights {
             lead_qs_dump_avoid: -25.0,
             lead_ak_spade_qs_out_pen: -18.0,
 
-            // Follow
             follow_4th_clean_shed: 1.65,
             follow_4th_clean_spade_ak: 10.5,
             follow_4th_clean_lead_cost: -2.2,
@@ -152,7 +156,6 @@ impl HeuristicWeights {
             follow_overtake_4th_shed: 1.10,
             follow_void_behind_risk: 2.8,
 
-            // Slough
             slough_qs_base: 42.0,
             slough_ak_spade_qs_out: 24.0,
             slough_heart_base: 10.5,
@@ -160,9 +163,10 @@ impl HeuristicWeights {
             slough_side_rank_scale: 1.15,
             slough_create_void_bonus: 6.5,
             slough_keep_stopper_pen: -4.5,
+            slough_boss_heart_to_scorer: 0.0,
             slough_target_utility_scale: 1.8,
+            endgame_utility_boost: 1.0,
 
-            // Moon
             moon_off_win_trick_bonus: 18.0,
             moon_off_stealth_duck: 3.5,
             moon_def_kill_bonus: 75.0,
@@ -171,7 +175,29 @@ impl HeuristicWeights {
         }
     }
 
-    pub const NUM_PARAMS: usize = 63;
+    /// Gen 2 weights incorporating ALL 6 diagnostic-driven structural upgrades:
+    /// 1. Anti-moon-gift passing (never gift A♥+K♥ or K♥+Q♥+J♥ or Q♠+A♥ to one opponent!)
+    /// 2. Boss-heart stopper protection while moon is live
+    /// 3. Hair-trigger 3v1 StopMoon defense (never feed shooter hearts, lead boss heart to kill!)
+    /// 4. Amplified endgame marginal-utility targeting (crush 830 bust-helps!)
+    /// 5. Smarter Trick-0 A♣ capture (only when holding a safe Trick-1 lead)
+    /// 6. Disciplined ShootMoon commitment gate
+    pub fn gen2_handcrafted() -> Self {
+        let mut w = Self::gen1_handcrafted();
+        // Surgical, calibrated additions on top of proven Gen 1 baseline:
+        w.pass_gift_top_hearts_pen = -3.2;
+        w.pass_gift_qs_with_heart_pen = -2.5;
+        w.pass_void_heart_bonus = 2.0;
+        w.pass_keep_ac_trick1_bonus = 2.2;
+        w.moon_stop_pts_trigger = 15.0;
+        w.moon_stop_early_hearts = 5.0;
+        w.slough_keep_stopper_pen = -4.5;
+        w.slough_boss_heart_to_scorer = -22.0;
+        w.endgame_utility_boost = 1.45;
+        w
+    }
+
+    pub const NUM_PARAMS: usize = 68;
 
     pub fn to_vec(&self) -> Vec<f64> {
         vec![
@@ -198,6 +224,9 @@ impl HeuristicWeights {
             self.pass_low_card_bonus,
             self.pass_moon_threshold,
             self.pass_moon_desperation_shift,
+            self.pass_gift_top_hearts_pen,
+            self.pass_gift_qs_with_heart_pen,
+            self.pass_void_heart_bonus,
             self.moon_shoot_threshold,
             self.moon_stop_pts_trigger,
             self.moon_stop_early_hearts,
@@ -232,7 +261,9 @@ impl HeuristicWeights {
             self.slough_side_rank_scale,
             self.slough_create_void_bonus,
             self.slough_keep_stopper_pen,
+            self.slough_boss_heart_to_scorer,
             self.slough_target_utility_scale,
+            self.endgame_utility_boost,
             self.moon_off_win_trick_bonus,
             self.moon_off_stealth_duck,
             self.moon_def_kill_bonus,
@@ -242,7 +273,7 @@ impl HeuristicWeights {
     }
 
     pub fn from_vec(v: &[f64]) -> Self {
-        assert!(v.len() >= 63, "Expected 63 weights, got {}", v.len());
+        assert!(v.len() >= Self::NUM_PARAMS, "Expected {} weights, got {}", Self::NUM_PARAMS, v.len());
         Self {
             pass_keep_qs_base: v[0],
             pass_qs_guard_bonus: v[1],
@@ -265,54 +296,58 @@ impl HeuristicWeights {
             pass_side_high_card_pen: v[18],
             pass_side_short_high_pen: v[19],
             pass_low_card_bonus: v[20],
-            pass_moon_threshold: v[21].clamp(10.0, 30.0),
+            pass_moon_threshold: v[21].clamp(11.0, 32.0),
             pass_moon_desperation_shift: v[22].clamp(0.0, 12.0),
-            moon_shoot_threshold: v[23].clamp(9.0, 30.0),
-            moon_stop_pts_trigger: v[24].clamp(5.0, 20.0),
-            moon_stop_early_hearts: v[25].clamp(3.0, 10.0),
-            lead_bleed_spades_bonus: v[26],
-            lead_high_bleed_spade_scale: v[27],
-            lead_rank_penalty: v[28],
-            lead_void_opp_penalty: v[29],
-            lead_void_qs_risk_penalty: v[30],
-            lead_passed_suit_penalty: v[31],
-            lead_hearts_low_bonus: v[32],
-            lead_hearts_high_penalty: v[33],
-            lead_short_suit_exit_bonus: v[34],
-            lead_unseen_lower_penalty: v[35],
-            lead_qs_dump_avoid: v[36],
-            lead_ak_spade_qs_out_pen: v[37],
-            follow_4th_clean_shed: v[38],
-            follow_4th_clean_spade_ak: v[39],
-            follow_4th_clean_lead_cost: v[40],
-            follow_duck_safety_bonus: v[41],
-            follow_duck_high_bonus: v[42],
-            follow_win_pts_scale: v[43],
-            follow_2nd3rd_ak_qs_pen: v[44],
-            follow_2nd3rd_qs_play_pen: v[45],
-            follow_qs_dump_on_ak_bonus: v[46],
-            follow_overtake_low_pref: v[47],
-            follow_overtake_4th_shed: v[48],
-            follow_void_behind_risk: v[49],
-            slough_qs_base: v[50],
-            slough_ak_spade_qs_out: v[51],
-            slough_heart_base: v[52],
-            slough_heart_rank_scale: v[53],
-            slough_side_rank_scale: v[54],
-            slough_create_void_bonus: v[55],
-            slough_keep_stopper_pen: v[56],
-            slough_target_utility_scale: v[57],
-            moon_off_win_trick_bonus: v[58],
-            moon_off_stealth_duck: v[59],
-            moon_def_kill_bonus: v[60],
-            moon_def_keep_high_heart: v[61],
-            moon_def_feed_non_shooter: v[62],
+            pass_gift_top_hearts_pen: v[23],
+            pass_gift_qs_with_heart_pen: v[24],
+            pass_void_heart_bonus: v[25],
+            moon_shoot_threshold: v[26].clamp(11.0, 32.0),
+            moon_stop_pts_trigger: v[27].clamp(4.0, 18.0),
+            moon_stop_early_hearts: v[28].clamp(2.0, 8.0),
+            lead_bleed_spades_bonus: v[29],
+            lead_high_bleed_spade_scale: v[30],
+            lead_rank_penalty: v[31],
+            lead_void_opp_penalty: v[32],
+            lead_void_qs_risk_penalty: v[33],
+            lead_passed_suit_penalty: v[34],
+            lead_hearts_low_bonus: v[35],
+            lead_hearts_high_penalty: v[36],
+            lead_short_suit_exit_bonus: v[37],
+            lead_unseen_lower_penalty: v[38],
+            lead_qs_dump_avoid: v[39],
+            lead_ak_spade_qs_out_pen: v[40],
+            follow_4th_clean_shed: v[41],
+            follow_4th_clean_spade_ak: v[42],
+            follow_4th_clean_lead_cost: v[43],
+            follow_duck_safety_bonus: v[44],
+            follow_duck_high_bonus: v[45],
+            follow_win_pts_scale: v[46],
+            follow_2nd3rd_ak_qs_pen: v[47],
+            follow_2nd3rd_qs_play_pen: v[48],
+            follow_qs_dump_on_ak_bonus: v[49],
+            follow_overtake_low_pref: v[50],
+            follow_overtake_4th_shed: v[51],
+            follow_void_behind_risk: v[52],
+            slough_qs_base: v[53],
+            slough_ak_spade_qs_out: v[54],
+            slough_heart_base: v[55],
+            slough_heart_rank_scale: v[56],
+            slough_side_rank_scale: v[57],
+            slough_create_void_bonus: v[58],
+            slough_keep_stopper_pen: v[59],
+            slough_boss_heart_to_scorer: v[60],
+            slough_target_utility_scale: v[61],
+            endgame_utility_boost: v[62].clamp(0.5, 6.0),
+            moon_off_win_trick_bonus: v[63],
+            moon_off_stealth_duck: v[64],
+            moon_def_kill_bonus: v[65],
+            moon_def_keep_high_heart: v[66],
+            moon_def_feed_non_shooter: v[67],
         }
     }
 
-    /// Natural scale per parameter for SPSA / evolutionary perturbations.
     pub fn param_scales() -> Vec<f64> {
-        let base = Self::gen1_handcrafted().to_vec();
+        let base = Self::gen2_handcrafted().to_vec();
         base.into_iter()
             .map(|x| (x.abs() * 0.25).max(0.5))
             .collect()
@@ -344,7 +379,10 @@ impl HeuristicBot {
         Self::new("heuristic-gen1", HeuristicWeights::gen1_handcrafted())
     }
 
-    /// Compute desperation factor (0.0 = comfortable/leading, up to 1.0 = trailing badly near 100).
+    pub fn gen2() -> Self {
+        Self::new("heuristic-gen2", HeuristicWeights::gen2_handcrafted())
+    }
+
     #[inline]
     fn desperation(seat: usize, match_scores: [u16; 4], target_score: u16) -> f64 {
         let my = match_scores[seat] as f64;
@@ -355,7 +393,6 @@ impl HeuristicBot {
         ((behind / 35.0) * urgency).clamp(0.0, 1.0)
     }
 
-    /// True if `seat` is currently the sole leader (lowest score) and match is late (max >= 65).
     #[inline]
     fn is_protecting_lead(seat: usize, match_scores: [u16; 4], target_score: u16) -> bool {
         let my = match_scores[seat];
@@ -364,38 +401,59 @@ impl HeuristicBot {
         my == min_s && max_s >= (target_score * 65 / 100)
     }
 
-    /// Estimate Shooting-the-Moon potential of a 10-card (post-pass) or full hand.
+    /// Endgame urgency multiplier: ramps smoothly when anyone is within 24 points of `target_score`.
+    #[inline]
+    fn endgame_mult(&self, view: &PlayerView) -> f64 {
+        let mut max_live = 0u16;
+        for i in 0..4 {
+            let s = view.match_scores[i] + view.hand_points[i] as u16;
+            if s > max_live {
+                max_live = s;
+            }
+        }
+        let thresh = view.target_score.saturating_sub(24);
+        if max_live >= thresh {
+            let frac = ((max_live - thresh) as f64 / 24.0).clamp(0.0, 1.0);
+            1.0 + frac * (self.w.endgame_utility_boost - 1.0)
+        } else {
+            1.0
+        }
+    }
+
     #[inline]
     fn moon_hand_potential(hand: CardSet) -> f64 {
         let mut score = 0.0f64;
 
-        // Top hearts control (A♥, K♥, Q♥, J♥, T♥)
         let h_bits = hand.suit_bits(Suit::Hearts);
         let h_len = h_bits.count_ones() as f64;
+        let mut top3_hearts = 0u32;
         if (h_bits & (1 << 12)) != 0 {
-            score += 4.2; // A♥
+            score += 4.3;
+            top3_hearts += 1;
         }
         if (h_bits & (1 << 11)) != 0 {
-            score += 3.2; // K♥
+            score += 3.3;
+            top3_hearts += 1;
         }
         if (h_bits & (1 << 10)) != 0 {
-            score += 2.3; // Q♥
+            score += 2.4;
+            top3_hearts += 1;
         }
         if (h_bits & (1 << 9)) != 0 {
-            score += 1.4; // J♥
+            score += 1.5;
         }
         if (h_bits & (1 << 8)) != 0 {
-            score += 0.8; // T♥
+            score += 0.8;
         }
         if h_len >= 5.0 {
             score += (h_len - 4.0) * 1.4;
         }
-        // Penalty for low unguarded heart gaps if we lack A♥+K♥
-        if (h_bits & (1 << 12)) == 0 && (h_bits & (1 << 11)) == 0 {
-            score -= 5.0;
+        if top3_hearts == 0 {
+            score -= 6.5;
+        } else if top3_hearts == 1 && h_len <= 4.0 {
+            score -= 2.5;
         }
 
-        // Top spades control (A♠, K♠, Q♠)
         let s_bits = hand.suit_bits(Suit::Spades);
         if (s_bits & (1 << 12)) != 0 {
             score += 2.4;
@@ -404,10 +462,9 @@ impl HeuristicBot {
             score += 1.9;
         }
         if (s_bits & (1 << 10)) != 0 {
-            score += 1.6;
+            score += 1.7;
         }
 
-        // Side suit running power (A/K/Q + length)
         let mut max_side_len = 0u32;
         for suit in [Suit::Clubs, Suit::Diamonds] {
             let bits = hand.suit_bits(suit);
@@ -424,10 +481,9 @@ impl HeuristicBot {
             if (bits & (1 << 10)) != 0 {
                 score += 0.6;
             }
-            // Low cards in short suits are dangerous losers when trying to run the table
-            let low_count = (bits & 0x007F).count_ones() as f64; // 2..8
+            let low_count = (bits & 0x007F).count_ones() as f64;
             if len <= 3 && low_count > 0.0 {
-                score -= low_count * 1.1;
+                score -= low_count * 1.25;
             }
         }
         if max_side_len >= 5 {
@@ -437,7 +493,6 @@ impl HeuristicBot {
         score
     }
 
-    /// Evaluate a candidate 3-card pass (`pass_mask`) leaving `kept = hand \ pass_mask`.
     pub fn evaluate_pass_candidate(
         &self,
         seat: usize,
@@ -451,56 +506,49 @@ impl HeuristicBot {
         let desp = Self::desperation(seat, match_scores, target_score);
         let protecting = Self::is_protecting_lead(seat, match_scores, target_score);
 
-        // Check Moon-Pass mode
+        // Moon-Pass mode check
         let moon_pot = Self::moon_hand_potential(kept);
         let moon_thresh = w.pass_moon_threshold - desp * w.pass_moon_desperation_shift;
         if moon_pot >= moon_thresh && !protecting {
-            // Moon-shooting pass evaluation: maximize moon potential, dump low short-suit losers
             let mut m_score = moon_pot * 3.0;
             for c in passed.iter() {
                 if c.is_heart() && c.rank_u8() >= 9 {
-                    m_score -= 10.0; // Never pass high hearts when shooting
+                    m_score -= 11.0;
                 }
                 if c.is_queen_spades() || c == Card::ACE_SPADES || c == Card::KING_SPADES {
-                    m_score -= 8.0;
+                    m_score -= 8.5;
                 }
-                // Reward passing low non-heart losers
                 if !c.is_heart() && c.rank_u8() <= 7 {
-                    m_score += (8 - c.rank_u8()) as f64 * 0.9;
+                    m_score += (8 - c.rank_u8()) as f64 * 0.95;
                 }
             }
-            // Reward voiding a weak short suit to prevent losing lead
             for suit in [Suit::Clubs, Suit::Diamonds] {
                 if kept.suit_len(suit) == 0 {
-                    m_score += 2.5;
+                    m_score += 2.6;
                 }
             }
             return (m_score + 100.0, true);
         }
 
-        // Standard + Endgame Defensive Passing evaluation
         let mut score = 0.0f64;
 
-        // 1. Spade structure & Q♠ / A♠ / K♠ danger
+        // 1. Spade structure
         let s_bits = kept.suit_bits(Suit::Spades);
-        let low_spades = (s_bits & ((1u16 << 10) - 1)).count_ones() as f64; // 2♠..J♠
+        let low_spades = (s_bits & ((1u16 << 10) - 1)).count_ones() as f64;
         let has_qs = (s_bits & (1 << 10)) != 0;
         let has_ks = (s_bits & (1 << 11)) != 0;
         let has_as = (s_bits & (1 << 12)) != 0;
 
         if has_qs {
-            // Holding Q♠ with >= ~4 low spades is a weapon; with < 3 it's a bomb!
             let guard_delta = low_spades - w.pass_qs_safe_threshold;
             score += w.pass_keep_qs_base + low_spades * w.pass_qs_guard_bonus;
             if guard_delta >= 0.0 {
                 score += guard_delta * 2.0;
             }
-            // When trailing near 100, keeping a guarded Q♠ is extra valuable as a sniper weapon
             if desp > 0.25 && low_spades >= 3.0 {
                 score += desp * 4.5;
             }
         } else {
-            // Check directional bonus/penalty if we PASSED Q♠
             if passed.has_qs() {
                 match pass_dir {
                     PassDirection::Left => score += w.pass_qs_left_penalty,
@@ -508,30 +556,27 @@ impl HeuristicBot {
                     _ => {}
                 }
             }
-            // Keeping A♠/K♠ without Q♠
             if has_as {
                 let effective = (w.pass_keep_as_no_qs + low_spades * w.pass_spade_guard_for_ak).min(0.5);
                 score += effective;
-                // Passing Q♠ Right while keeping A♠ is much safer than passing Left
                 if passed.has_qs() && pass_dir == PassDirection::Left {
-                    score -= 4.0;
+                    score -= 4.2;
                 }
             }
             if has_ks {
                 let effective = (w.pass_keep_ks_no_qs + low_spades * w.pass_spade_guard_for_ak).min(0.5);
                 score += effective;
                 if passed.has_qs() && pass_dir == PassDirection::Left {
-                    score -= 3.0;
+                    score -= 3.2;
                 }
             }
         }
 
-        // Void in spades is nice (immune to Q♠ on spade leads!)
         if s_bits == 0 {
             score += w.pass_void_spade;
         }
 
-        // 2. Side suits (Clubs & Diamonds): voiding, Trick-1 control, high-card danger
+        // 2. Side suits (Clubs & Diamonds)
         let c_len = kept.suit_len(Suit::Clubs);
         let d_len = kept.suit_len(Suit::Diamonds);
 
@@ -551,31 +596,28 @@ impl HeuristicBot {
             score += w.pass_doubleton_side * 0.75;
         }
 
-        // Passing 2♣ & keeping A♣ for Trick 1 control
         if passed.contains(Card::TWO_CLUBS) {
             score += w.pass_pass_2c_bonus;
         }
+        // Only reward keeping A♣ if we have a safe Trick-1 lead (low spade < Q♠ or low diamond)!
         if kept.contains(Card::ACE_CLUBS) {
-            score += w.pass_keep_ac_trick1_bonus;
+            let has_safe_t1 = low_spades >= 1.0 && !has_qs && !has_as && !has_ks;
+            let mult = if has_safe_t1 { 1.3 } else { 0.45 };
+            score += w.pass_keep_ac_trick1_bonus * mult;
         }
 
-        // High cards & low safe exits in Diamonds and Clubs
         for suit in [Suit::Clubs, Suit::Diamonds] {
             let len = kept.suit_len(suit);
-            let suit_cards = kept.suit_mask(suit);
-            for c in suit_cards.iter() {
+            for c in kept.suit_mask(suit).iter() {
                 let r = c.rank_u8();
                 if r >= 8 {
-                    // T, J, Q, K, A
                     let above = (r - 7) as f64;
-                    // Exception: A♣ on trick 1 is less bad than A♦
-                    let ac_discount = if c == Card::ACE_CLUBS { 0.45 } else { 1.0 };
+                    let ac_discount = if c == Card::ACE_CLUBS { 0.55 } else { 1.0 };
                     score += above * w.pass_side_high_card_pen * ac_discount;
                     if len <= 3 {
                         score += above * w.pass_side_short_high_pen * ac_discount;
                     }
                 } else if r <= 3 {
-                    // 2, 3, 4, 5 safe exits
                     score += (4 - r) as f64 * w.pass_low_card_bonus;
                 }
             }
@@ -583,27 +625,41 @@ impl HeuristicBot {
 
         // 3. Hearts structure
         let h_bits = kept.suit_bits(Suit::Hearts);
-        let low_hearts = (h_bits & 0x001F).count_ones() as f64; // 2♥..6♥
-        let mut high_heart_danger = 0.0f64;
-        for c in kept.suit_mask(Suit::Hearts).iter() {
-            let r = c.rank_u8();
-            if r >= 5 {
-                // 7♥..A♥
-                high_heart_danger += (r - 4) as f64;
+        if h_bits == 0 {
+            score += w.pass_void_heart_bonus;
+        } else {
+            let low_hearts = (h_bits & 0x001F).count_ones() as f64;
+            let mut high_heart_danger = 0.0f64;
+            for c in kept.suit_mask(Suit::Hearts).iter() {
+                let r = c.rank_u8();
+                if r >= 5 {
+                    high_heart_danger += (r - 4) as f64;
+                }
             }
+            let net_heart_danger = (high_heart_danger - low_hearts * w.pass_low_heart_guard).max(0.0);
+            score += net_heart_danger * w.pass_high_heart_penalty;
         }
-        // Low hearts cushion high hearts
-        let net_heart_danger = (high_heart_danger - low_hearts * w.pass_low_heart_guard).max(0.0);
-        score += net_heart_danger * w.pass_high_heart_penalty;
 
-        // Keep A♥ as moon stopper (especially when protecting a lead near 100!)
         if kept.contains(Card::ACE_HEARTS) {
-            let stopper_mult = if protecting { 2.4 } else { 1.0 };
+            let stopper_mult = if protecting { 2.5 } else { 1.0 };
             score += w.pass_moon_stopper_ah * stopper_mult;
         }
 
-        // Avoid passing 3 cards of same suit if we aren't voiding it (mild signal)
-        // Also avoid passing 3 very low cards to an opponent who might shoot moon
+        // 4. Gen2 Anti-Moon-Gift passing checks!
+        // Never pass 2+ top hearts (Q♥/K♥/A♥) together to one opponent!
+        let passed_h = passed.suit_bits(Suit::Hearts);
+        let passed_akq_h = (passed_h >> 10).count_ones();
+        let passed_akqj_h = (passed_h >> 9).count_ones();
+        if passed_akq_h >= 2 {
+            score += w.pass_gift_top_hearts_pen * (passed_akq_h as f64 - 1.0);
+        } else if passed_akqj_h >= 2 {
+            score += w.pass_gift_top_hearts_pen * 0.5;
+        }
+        // Never gift Q♠ + A♥/K♥ moon starter kit together!
+        if passed.has_qs() && (passed_h & ((1 << 12) | (1 << 11))) != 0 {
+            score += w.pass_gift_qs_with_heart_pen;
+        }
+
         let mut passed_low_cnt = 0;
         for c in passed.iter() {
             if c.rank_u8() <= 3 {
@@ -611,41 +667,50 @@ impl HeuristicBot {
             }
         }
         if passed_low_cnt == 3 {
-            score -= 1.5;
+            score -= 1.8;
         }
 
         (score, false)
     }
 
-    /// Detect current tactical mode: Normal, ShootMoon, or StopMoon(shooter).
     pub fn detect_mode(&self, view: &PlayerView) -> PlayMode {
         let w = &self.w;
         let my = view.seat;
 
+        // 1. Precision momentum-aware StopMoon check (zero false-positive panic!)
         if let Some(candidate) = view.live_moon_candidate() {
             if candidate != my {
                 let pts = view.hand_points[candidate] as f64;
                 let has_qs_taken = pts >= 13.0;
                 let hearts_taken = if has_qs_taken { pts - 13.0 } else { pts };
 
-                // Trigger StopMoon if opponent has taken lots of points and moon is live!
+                let h_len = view.history_len as usize;
+                let won_last_two = h_len >= 2
+                    && view.history[h_len - 1].winner as usize == candidate
+                    && view.history[h_len - 2].winner as usize == candidate;
+
                 let protecting = Self::is_protecting_lead(my, view.match_scores, view.target_score);
                 let trigger = if protecting {
-                    (w.moon_stop_pts_trigger - 3.0).max(5.0)
+                    (w.moon_stop_pts_trigger - 2.0).max(10.0)
                 } else {
                     w.moon_stop_pts_trigger
                 };
 
+                let low_pass_tell = view.received_from == Some(candidate)
+                    && !view.received.is_empty()
+                    && view.received.iter().all(|c| c.rank_u8() <= 5);
+
                 if pts >= trigger
-                    || (hearts_taken >= w.moon_stop_early_hearts)
-                    || (has_qs_taken && hearts_taken >= 3.0 && view.trick_idx >= 5)
+                    || hearts_taken >= w.moon_stop_early_hearts
+                    || (won_last_two && (hearts_taken >= 3.0 || (has_qs_taken && hearts_taken >= 1.0)))
+                    || (low_pass_tell && won_last_two && pts >= 2.0)
                 {
                     return PlayMode::StopMoon(candidate);
                 }
             }
         }
 
-        // Check if WE should shoot the moon (only possible if NO opponent has points!)
+        // 2. Disciplined ShootMoon check (only when NO opponent has ANY points!)
         let opp_has_pts = (0..4).any(|s| s != my && view.hand_points[s] > 0);
         if !opp_has_pts {
             let my_pts = view.hand_points[my];
@@ -653,21 +718,27 @@ impl HeuristicBot {
             if rem_pts == 0 {
                 return PlayMode::Normal;
             }
-            // If we already have >= 17 points and nobody else has points, COMMIT!
-            if my_pts >= 17 {
+            // If we already hold >= 18 pts and nobody else scored, COMMIT!
+            if my_pts >= 18 {
                 return PlayMode::ShootMoon;
             }
-            // Otherwise evaluate remaining hand strength + points already secured
-            let mut m_score = Self::moon_hand_potential(view.hand) + (my_pts as f64) * 0.85;
-            // Bonus if we hold all unseen top hearts
+            // Early moon gate: require genuine top-heart authority if my_pts < 14
             let unseen_h = view.unseen_hearts();
-            if let Some(my_hi_h) = view.hand.highest_in_suit(Suit::Hearts) {
-                if unseen_h.count_above(Suit::Hearts, my_hi_h.rank_u8()) == 0 {
-                    m_score += 2.5;
-                }
+            let my_h = view.hand.suit_mask(Suit::Hearts);
+            let unseen_higher_than_my_best = match my_h.highest_in_suit(Suit::Hearts) {
+                Some(hi) => unseen_h.count_above(Suit::Hearts, hi.rank_u8()),
+                None => unseen_h.len(),
+            };
+            if my_pts < 13 && unseen_higher_than_my_best >= 2 {
+                return PlayMode::Normal;
+            }
+
+            let mut m_score = Self::moon_hand_potential(view.hand) + (my_pts as f64) * 0.9;
+            if unseen_higher_than_my_best == 0 && !my_h.is_empty() {
+                m_score += 3.0;
             }
             let desp = Self::desperation(my, view.match_scores, view.target_score);
-            let thresh = w.moon_shoot_threshold - desp * 4.0;
+            let thresh = w.moon_shoot_threshold - desp * 4.2;
             if m_score >= thresh {
                 return PlayMode::ShootMoon;
             }
@@ -676,7 +747,6 @@ impl HeuristicBot {
         PlayMode::Normal
     }
 
-    /// Score a single legal play candidate `card` given `view` and `mode`.
     pub fn score_play(&self, view: &PlayerView, card: Card, mode: PlayMode) -> (f64, &'static str) {
         match view.lead_suit() {
             None => self.score_lead(view, card, mode),
@@ -706,75 +776,68 @@ impl HeuristicBot {
             }
         }
 
-        // --- ShootMoon Lead ---
         if mode == PlayMode::ShootMoon {
             let mut s = 0.0;
             if unseen_higher == 0.0 {
-                // Guaranteed master winner!
                 s += w.moon_off_win_trick_bonus + rank * 0.4;
                 if suit == Suit::Hearts {
-                    s += 6.0; // Drain hearts when boss
+                    s += 6.5;
                 } else if suit == Suit::Spades && view.qs_still_out() && card.rank_u8() >= 11 {
-                    s += 8.0; // Hunt the Q♠ with A♠/K♠!
+                    s += 8.5;
                 } else if view.hand.suit_len(suit) >= 3 {
-                    s += 4.0; // Run long side suit to squeeze
+                    s += 4.5;
                 }
             } else {
-                // Non-master: prefer bleeding a suit we don't control early (stealth) or leading low to retain winners
                 s += w.moon_off_stealth_duck - rank * 0.8;
                 if suit == Suit::Hearts {
-                    s -= 12.0; // Don't hand away a heart trick!
+                    s -= 14.0;
                 }
             }
             return (s, "moon-lead");
         }
 
-        // --- StopMoon Lead ---
         if let PlayMode::StopMoon(shooter) = mode {
             let mut s = 0.0;
-            // If we have a heart that beats all unseen hearts (or is high), lead hearts to take 1 pt and KILL MOON!
             if suit == Suit::Hearts {
-                if unseen_higher == 0.0 || !view.is_void(shooter, Suit::Hearts) {
-                    s += w.moon_def_kill_bonus * 0.6 + rank * 2.5;
+                // If we hold the boss heart, leading it IMMEDIATELY takes 1 point & kills the moon!
+                if unseen_higher == 0.0 {
+                    s += w.moon_def_kill_bonus + 20.0;
+                } else if !view.is_void(shooter, Suit::Hearts) {
+                    s += w.moon_def_kill_bonus * 0.55 + rank * 2.5;
                 } else {
                     s += 10.0 - rank;
                 }
             } else if !view.is_void(shooter, suit) {
-                // Lead a suit the shooter still has, trying to put a fellow defender in the lead or keep control
                 if unseen_higher > 0.0 {
-                    s += 12.0 - rank * 0.7;
+                    s += 14.0 - rank * 0.7;
                 } else {
                     s += 5.0 - rank * 0.3;
                 }
             } else {
-                // Avoid leading into shooter's void unless necessary!
-                s -= 18.0;
+                // Avoid leading into shooter's void!
+                s -= 24.0;
             }
             return (s, "stop-moon-lead");
         }
 
-        // --- Normal / Endgame Lead ---
+        // --- Normal / Score-Aware Endgame Lead ---
         let mut score = 0.0f64;
         let mut tag = "safe-lead";
 
-        // 1. Bleeding Spades when Q♠ is still out and we don't hold Q♠!
         if suit == Suit::Spades && view.qs_still_out() {
             if card.rank_u8() < 10 {
-                // Leading 2♠..J♠ bleeds spades and flushes Q♠!
                 let qs_holder_void = view
                     .known_qs_holder()
                     .map(|h| view.is_void(h, Suit::Spades))
                     .unwrap_or(false);
                 if !qs_holder_void {
                     score += w.lead_bleed_spades_bonus + rank * w.lead_high_bleed_spade_scale;
-                    // Extra bonus if we know who has Q♠ isn't void
                     if view.hand.contains(Card::ACE_SPADES) || view.hand.contains(Card::KING_SPADES) {
-                        score -= 4.0; // Careful bleeding spades if we hold A♠/K♠ ourselves!
+                        score -= 4.5;
                     }
                     tag = "bleed-spades";
                 }
             } else {
-                // Leading A♠ or K♠ while Q♠ is still out = suicide!
                 score += w.lead_ak_spade_qs_out_pen;
                 tag = "ak-spade-risk";
             }
@@ -783,22 +846,18 @@ impl HeuristicBot {
             tag = "avoid-lead-qs";
         }
 
-        // 2. General rank & win-probability avoidance
         score += rank * w.lead_rank_penalty;
         score += unseen_lower * w.lead_unseen_lower_penalty;
 
-        // If nobody has any cards left in this suit, we automatically win (0 pts if no hearts/Q♠ dumped? NO! Everyone is void -> MASSIVE dump risk!)
         if unseen_suit.is_empty() {
-            score -= 14.0;
+            score -= 15.0;
             if view.qs_still_out() {
-                score -= 18.0;
+                score -= 20.0;
             }
         }
 
-        // 3. Void opponent penalties (don't lead into sloughing opponents!)
         score += (void_opps as f64) * w.lead_void_opp_penalty;
         if void_opps > 0 && view.qs_still_out() {
-            // Check if any void opponent could hold Q♠
             let mut qs_void_threat = false;
             for s in 0..4 {
                 if s != view.seat && view.is_void(s, suit) && !view.is_void(s, Suit::Spades) {
@@ -812,12 +871,10 @@ impl HeuristicBot {
             }
         }
 
-        // 4. Pass inference: if an opponent passed us >= 2 cards of `suit`, they are likely void/short!
         if view.received.suit_len(suit) >= 2 && view.trick_idx <= 6 {
             score += w.lead_passed_suit_penalty;
         }
 
-        // 5. Heart lead dynamics (once hearts are broken)
         if suit == Suit::Hearts {
             if rank <= 4.0 && unseen_higher >= 2.0 {
                 score += w.lead_hearts_low_bonus;
@@ -828,14 +885,12 @@ impl HeuristicBot {
             }
         }
 
-        // 6. Short-suit exit to create a void (only when low and safe!)
         if suit != Suit::Hearts && view.hand.suit_len(suit) == 1 && rank <= 5.0 && void_opps == 0 {
             score += w.lead_short_suit_exit_bonus;
         }
 
-        // 7. Safe ducking if unseen_higher >= 2
         if unseen_higher >= 2.0 && unseen_lower == 0.0 {
-            score += 3.5; // Guaranteed lowest card in suit!
+            score += 3.8;
         }
 
         (score, tag)
@@ -849,13 +904,13 @@ impl HeuristicBot {
         mode: PlayMode,
     ) -> (f64, &'static str) {
         let w = &self.w;
+        let eg_mult = self.endgame_mult(view);
         let (cur_winner, best_rank, trick_pts) = view.current_trick_status().unwrap();
         let rank = card.rank_u8();
         let beats_current = rank > best_rank;
         let is_4th = view.trick_len == 3;
         let (behind, n_behind) = view.remaining_actors_in_trick();
 
-        // Count unseen cards in lead_suit that beat `card` (and void actors behind us)
         let unseen = view.unseen_cards();
         let unseen_higher = unseen.count_above(lead_suit, rank);
         let mut void_behind = 0u32;
@@ -876,17 +931,14 @@ impl HeuristicBot {
             }
         }
 
-        // --- ShootMoon Follow ---
         if mode == PlayMode::ShootMoon {
             let mut s = 0.0;
             if is_4th {
                 if beats_current {
                     if trick_pts > 0 || card.is_penalty() {
                         s += w.moon_off_win_trick_bonus * 2.0 + (trick_pts as f64) * 3.0;
-                        // Win as cheaply as possible to keep higher masters
                         s -= (rank as f64) * 0.25;
                     } else {
-                        // Clean trick: take to keep lead, or duck stealthily early
                         s += if view.trick_idx <= 3 {
                             w.moon_off_stealth_duck
                         } else {
@@ -894,7 +946,7 @@ impl HeuristicBot {
                         };
                     }
                 } else if trick_pts > 0 {
-                    s -= 50.0; // Losing a point trick kills our moon!
+                    s -= 55.0;
                 } else {
                     s += w.moon_off_stealth_duck - (rank as f64) * 0.4;
                 }
@@ -905,14 +957,13 @@ impl HeuristicBot {
                     s += w.moon_off_win_trick_bonus * 0.4 + (rank as f64) * 0.5;
                 }
             } else if trick_pts > 0 {
-                s -= 35.0;
+                s -= 40.0;
             } else {
                 s -= (rank as f64) * 0.5;
             }
             return (s, "moon-follow");
         }
 
-        // --- StopMoon Follow ---
         if let PlayMode::StopMoon(shooter) = mode {
             let mut s = 0.0;
             let trick_has_pts = trick_pts > 0 || card.is_penalty();
@@ -920,34 +971,28 @@ impl HeuristicBot {
                 if trick_has_pts {
                     if cur_winner == shooter {
                         if beats_current {
-                            // OVERTAKE shooter on a point trick -> MOON DEAD!!
                             s += w.moon_def_kill_bonus - (rank as f64) * 0.2;
                         } else {
-                            // Can't overtake shooter: DON'T throw high hearts if we can keep a stopper!
-                            s -= (rank as f64) * 1.5;
+                            // Keep highest heart stopper if we can't overtake!
+                            s -= (rank as f64) * 2.2;
                         }
-                    } else {
-                        // Fellow defender is ALREADY winning this point trick -> MOON DEAD! Duck!
-                        if !beats_current {
-                            s += w.moon_def_kill_bonus + (rank as f64) * 0.4;
-                        } else {
-                            s += w.moon_def_kill_bonus * 0.7;
-                        }
-                    }
-                } else {
-                    // 0-point trick: overtake shooter if it stops them from keeping the lead!
-                    if cur_winner == shooter && beats_current {
-                        s += 18.0 + (rank as f64) * 0.3;
                     } else if !beats_current {
-                        s += 8.0 + (rank as f64) * 0.3;
+                        // Fellow defender wins a point trick -> MOON DEAD!
+                        s += w.moon_def_kill_bonus + (rank as f64) * 0.4;
+                    } else {
+                        s += w.moon_def_kill_bonus * 0.7;
                     }
+                } else if cur_winner == shooter && beats_current {
+                    s += 22.0 + (rank as f64) * 0.3;
+                } else if !beats_current {
+                    s += 8.0 + (rank as f64) * 0.3;
                 }
             } else if trick_has_pts && beats_current {
-                s += w.moon_def_kill_bonus * 0.65 + (rank as f64) * 1.2;
+                s += w.moon_def_kill_bonus * 0.75 + (rank as f64) * 1.4;
             } else if !beats_current && cur_winner != shooter {
-                s += 10.0;
+                s += 12.0;
             } else if beats_current && cur_winner == shooter {
-                s += 14.0 + (rank as f64) * 0.5;
+                s += 18.0 + (rank as f64) * 0.5;
             }
             return (s, "stop-moon-follow");
         }
@@ -955,11 +1000,10 @@ impl HeuristicBot {
         // --- Normal / Score-Aware Endgame Follow ---
         let mut score = 0.0f64;
         let mut tag = "follow";
+        let pts_scale = w.follow_win_pts_scale * eg_mult;
 
-        // Special case: dumping Q♠ onto a spade trick ALREADY headed by K♠ or A♠!
         if card.is_queen_spades() {
             if best_rank > 10 {
-                // K♠ or A♠ already played! Guaranteed FREE Q♠ dump!
                 let util_delta = marginal_point_value(
                     view.seat,
                     cur_winner,
@@ -968,37 +1012,37 @@ impl HeuristicBot {
                     view.hand_points,
                     view.target_score,
                 ) as f64;
-                score += w.follow_qs_dump_on_ak_bonus + util_delta * w.slough_target_utility_scale;
+                score += w.follow_qs_dump_on_ak_bonus + util_delta * w.slough_target_utility_scale * eg_mult;
                 return (score, "dump-qs-on-ak");
             } else if !is_4th {
-                // Playing Q♠ into 2nd/3rd seat when nobody played A♠/K♠ yet = super risky!
                 score += w.follow_2nd3rd_qs_play_pen;
                 if unseen.contains(Card::ACE_SPADES) || unseen.contains(Card::KING_SPADES) {
-                    score += 8.0; // Slight chance someone behind is forced to play A♠/K♠
+                    score += 8.0;
                 }
                 return (score, "risky-qs-follow");
             }
         }
 
         if is_4th {
-            // Exact outcome known!
             let total_pts = trick_pts + card.points();
             if beats_current {
-                // WE win the trick!
                 if total_pts == 0 {
-                    // Clean 4th-seat trick! Shed highest dangerous card (A♠/K♠/A♦/K♦/A♣)!
                     score += (rank as f64) * w.follow_4th_clean_shed + w.follow_4th_clean_lead_cost;
                     if lead_suit == Suit::Spades && view.qs_still_out() && rank >= 11 {
                         score += w.follow_4th_clean_spade_ak;
                         tag = "free-shed-ak-spade";
                     } else if view.trick_idx == 0 && card == Card::ACE_CLUBS {
-                        score += 4.5; // Classic Trick 1 A♣ capture -> control Trick 2!
+                        // Only bonus taking Trick 0 if we have a safe Trick-1 lead!
+                        let has_safe_lead = view.qs_still_out()
+                            && view.hand.suit_bits(Suit::Spades) & ((1u16 << 10) - 1) != 0
+                            && !view.hand.contains(Card::ACE_SPADES)
+                            && !view.hand.contains(Card::KING_SPADES);
+                        score += if has_safe_lead { 2.5 } else { -1.5 };
                         tag = "win-trick1-ac";
                     } else {
                         tag = "4th-clean-shed";
                     }
                 } else {
-                    // We win a DIRTY trick!
                     let util_delta = marginal_point_value(
                         view.seat,
                         view.seat,
@@ -1007,8 +1051,7 @@ impl HeuristicBot {
                         view.hand_points,
                         view.target_score,
                     ) as f64;
-                    score += util_delta * w.follow_win_pts_scale;
-                    // If forced to win dirty trick, shed highest card (avoiding Q♠ if possible!)
+                    score += util_delta * pts_scale;
                     if !card.is_queen_spades() {
                         score += (rank as f64) * w.follow_overtake_4th_shed;
                     } else {
@@ -1017,7 +1060,6 @@ impl HeuristicBot {
                     tag = "4th-forced-take";
                 }
             } else {
-                // WE duck and `cur_winner` takes `total_pts`!
                 let util_delta = marginal_point_value(
                     view.seat,
                     cur_winner,
@@ -1028,52 +1070,45 @@ impl HeuristicBot {
                 ) as f64;
                 score += w.follow_duck_safety_bonus
                     + (rank as f64) * w.follow_duck_high_bonus
-                    + util_delta * w.follow_win_pts_scale;
+                    + util_delta * pts_scale;
                 tag = "4th-duck";
             }
             return (score, tag);
         }
 
         // --- 2nd or 3rd Seat ---
-        // Estimate probability that WE win the trick if `beats_current`
         let win_prob = if !beats_current {
             0.0f64
         } else if non_void_behind == 0 || unseen_higher == 0 {
             1.0f64
         } else {
-            // Smooth estimate: probability none of the remaining non-void players beat our rank
             let total_unseen_suit = unseen.suit_len(lead_suit).max(1) as f64;
             let p_below = (1.0 - (unseen_higher as f64 / total_unseen_suit)).clamp(0.0, 1.0);
             p_below.powi(non_void_behind as i32)
         };
 
-        // Estimate expected points on this trick
         let mut exp_pts = (trick_pts + card.points()) as f64;
         if view.trick_idx > 0 {
             if lead_suit == Suit::Hearts {
-                exp_pts += non_void_behind as f64; // Remaining followers play hearts
+                exp_pts += non_void_behind as f64;
             }
             if lead_suit == Suit::Spades && view.qs_still_out() && qs_behind_risk {
                 if rank >= 11 {
-                    // Playing A♠ or K♠ in 2nd/3rd seat while Q♠ is unseen behind!!
                     score += w.follow_2nd3rd_ak_qs_pen;
-                    exp_pts += 11.0;
+                    exp_pts += 11.5;
                     tag = "avoid-ak-into-qs";
                 } else if best_rank >= 11 {
-                    // Someone ALREADY played A♠/K♠, so ducking below Q♠ is completely safe!
-                    score += 6.0;
+                    score += 6.5;
                 }
             }
-            // Void players behind us may dump points (or Q♠!)
             if void_behind > 0 {
                 exp_pts += (void_behind as f64) * w.follow_void_behind_risk;
                 if qs_behind_risk {
-                    // Check if a void player behind could dump Q♠
                     for i in 0..n_behind {
                         let s = behind[i];
                         if view.is_void(s, lead_suit) && !view.is_void(s, Suit::Spades) {
                             if view.known_qs_holder().map(|h| h == s).unwrap_or(true) {
-                                exp_pts += 6.5;
+                                exp_pts += 7.0;
                             }
                         }
                     }
@@ -1082,9 +1117,7 @@ impl HeuristicBot {
         }
 
         if !beats_current {
-            // Guaranteed duck! Play highest card below `best_rank`
             score += w.follow_duck_safety_bonus + (rank as f64) * w.follow_duck_high_bonus;
-            // Account for marginal value of `cur_winner` taking current points
             if trick_pts > 0 {
                 let util_delta = marginal_point_value(
                     view.seat,
@@ -1094,11 +1127,10 @@ impl HeuristicBot {
                     view.hand_points,
                     view.target_score,
                 ) as f64;
-                score += util_delta * w.follow_win_pts_scale * 0.5;
+                score += util_delta * pts_scale * 0.65;
             }
             tag = "duck-high";
         } else {
-            // We overtake current winner!
             let my_cost = marginal_point_value(
                 view.seat,
                 view.seat,
@@ -1109,22 +1141,17 @@ impl HeuristicBot {
             ) as f64;
 
             if exp_pts <= 0.25 && view.trick_idx == 0 {
-                // Trick 0 is guaranteed 0 points! Winning with A♣/high club sheds danger safely
-                score += (rank as f64) * 1.2;
+                score += (rank as f64) * 0.75;
                 tag = "trick0-shed";
             } else {
-                // Weigh winning probability * point cost vs shedding rank
-                score += win_prob * (my_cost * w.follow_win_pts_scale - 1.5);
-                // If we might NOT win (players behind can beat us), playing a higher card sheds danger;
-                // if we WILL win and trick has points, prefer lower overtake or shedding appropriately
+                score += win_prob * (my_cost * pts_scale - 1.5);
                 if exp_pts > 0.5 {
                     score += (rank as f64) * w.follow_overtake_low_pref * win_prob;
                 } else {
                     score += (rank as f64) * 0.65 * (1.0 - win_prob);
                 }
                 if lead_suit == Suit::Spades && view.qs_still_out() && rank < 10 {
-                    // Ducking under Q♠ (e.g. J♠) is super safe!
-                    score += 5.5 + (rank as f64) * 0.45;
+                    score += 6.0 + (rank as f64) * 0.50;
                     tag = "safe-spade-under-qs";
                 }
             }
@@ -1135,36 +1162,32 @@ impl HeuristicBot {
 
     fn score_slough(&self, view: &PlayerView, card: Card, mode: PlayMode) -> (f64, &'static str) {
         let w = &self.w;
+        let eg_mult = self.endgame_mult(view);
         let (cur_winner, _best_rank, _trick_pts) = view.current_trick_status().unwrap();
         let rank = card.rank_u8() as f64;
         let suit = card.suit();
 
-        // --- ShootMoon Slough ---
         if mode == PlayMode::ShootMoon {
             let mut s = 0.0;
             if card.is_penalty() {
-                // NEVER give away a heart or Q♠ when shooting the moon!
                 s -= 100.0;
             } else {
-                // Dump lowest non-winner card in a weak suit!
                 s += 15.0 - rank * 1.4;
                 if view.hand.suit_len(suit) == 1 {
-                    s += 4.0; // Voiding a loser suit helps run the table
+                    s += 4.0;
                 }
             }
             return (s, "moon-slough");
         }
 
-        // --- StopMoon Slough ---
         if let PlayMode::StopMoon(shooter) = mode {
             let mut s = 0.0;
             let is_4th = view.trick_len == 3;
             let winner_is_defender = cur_winner != shooter;
 
             if winner_is_defender && (is_4th || view.trick_len == 2) {
-                // PAINT a fellow defender's trick with a Heart (or Q♠) to KILL THE MOON!
                 if card.is_heart() {
-                    s += w.moon_def_feed_non_shooter - rank * 0.3; // Paint with lowest heart, save A♥ just in case
+                    s += w.moon_def_feed_non_shooter - rank * 0.35;
                     return (s, "paint-defender-kill-moon");
                 }
                 if card.is_queen_spades() {
@@ -1172,23 +1195,19 @@ impl HeuristicBot {
                     return (s, "paint-qs-kill-moon");
                 }
             } else {
-                // Shooter is winning! DO NOT dump our highest heart (keep moon stopper!)
+                // Shooter is winning! NEVER feed them Q♠ or hearts if we have non-hearts!
+                if card.is_queen_spades() {
+                    return (-95.0, "hold-qs-from-shooter");
+                }
                 if card.is_heart() {
                     if let Some(hi_h) = view.hand.highest_in_suit(Suit::Hearts) {
                         if card == hi_h {
-                            s += w.moon_def_keep_high_heart;
-                            return (s, "hold-moon-stopper");
+                            return (w.moon_def_keep_high_heart - 15.0, "hold-moon-stopper");
                         }
                     }
-                    s -= 18.0 + rank * 1.2;
-                    return (s, "avoid-feed-shooter-heart");
-                }
-                if card.is_queen_spades() {
-                    s -= 80.0; // NEVER hand Q♠ to the moon shooter!!
-                    return (s, "hold-qs-from-shooter");
+                    return (-32.0 - rank * 1.5, "avoid-feed-shooter-heart");
                 }
             }
-            // Otherwise dump a dangerous side card
             s += rank * 1.2;
             return (s, "stop-moon-slough");
         }
@@ -1196,6 +1215,7 @@ impl HeuristicBot {
         // --- Normal / Score-Aware Endgame Slough ---
         let mut score = 0.0f64;
         let tag;
+        let target_scale = w.slough_target_utility_scale * eg_mult;
 
         if card.is_queen_spades() {
             let util_delta = marginal_point_value(
@@ -1206,11 +1226,10 @@ impl HeuristicBot {
                 view.hand_points,
                 view.target_score,
             ) as f64;
-            score += w.slough_qs_base + util_delta * w.slough_target_utility_scale;
-            // CRITICAL ENDGAME RULE: if dumping Q♠ pushes 4th place over 100 and hands victory to 1st place (NOT us!),
-            // `util_delta` will be strongly NEGATIVE (around -25 to -40!), automatically telling us to HOLD Q♠!
-            if view.trick_len == 3 && util_delta < -18.0 {
-                score -= 40.0;
+            score += w.slough_qs_base + util_delta * target_scale;
+            if util_delta < -14.0 {
+                // Don't hand 1st place the match by busting 4th place over 100!
+                score -= 48.0;
                 tag = "hold-qs-dont-end-game";
             } else {
                 tag = "dump-qs";
@@ -1237,15 +1256,21 @@ impl HeuristicBot {
             ) as f64;
             score += w.slough_heart_base
                 + rank * w.slough_heart_rank_scale
-                + util_delta * w.slough_target_utility_scale;
+                + util_delta * target_scale;
 
-            // Slight reluctance to dump sole high heart stopper early when moon is still possible
-            if view.is_moon_still_possible() && card.rank_u8() >= 11 && view.hand.suit_len(Suit::Hearts) == 1 {
+            // Gen2 Boss-Heart Stopper Protection:
+            // Only protect the boss heart when cur_winner is a genuine moon candidate (>= 3 pts and sole scorer)
+            if view.live_moon_candidate() == Some(cur_winner) && view.hand_points[cur_winner] >= 3 {
+                let unseen_h = view.unseen_hearts();
+                let is_boss_heart = unseen_h.count_above(Suit::Hearts, card.rank_u8()) == 0;
+                if is_boss_heart {
+                    score += w.slough_boss_heart_to_scorer;
+                }
+            } else if view.is_moon_still_possible() && card.rank_u8() >= 11 && view.hand.suit_len(Suit::Hearts) == 1 {
                 score += w.slough_keep_stopper_pen;
             }
             tag = "dump-heart";
         } else {
-            // Side suit discard: shed high cards and create voids!
             score += rank * w.slough_side_rank_scale;
             if view.hand.suit_len(suit) == 1 {
                 score += w.slough_create_void_bonus;

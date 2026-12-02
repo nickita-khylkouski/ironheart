@@ -159,6 +159,8 @@ fn build_bot(spec: &str, weights: &HeuristicWeights, seed: u64) -> Box<dyn Bot> 
     match spec.to_ascii_lowercase().as_str() {
         "random" => Box::new(RandomBot::new(seed)),
         "greedy" => Box::new(GreedyBot),
+        "gen1" => Box::new(HeuristicBot::gen1()),
+        "gen2" => Box::new(HeuristicBot::gen2()),
         "heuristic" | "h" => Box::new(HeuristicBot::new("heuristic", weights.clone())),
         "gm-fast" => Box::new(GrandmasterBot::new(
             "gm-fast",
@@ -176,7 +178,7 @@ fn build_bot(spec: &str, weights: &HeuristicWeights, seed: u64) -> Box<dyn Bot> 
             PimcConfig::deep(),
         )),
         other => panic!(
-            "Unknown bot '{}'. Expected: random | greedy | heuristic | gm-fast | gm | gm-deep",
+            "Unknown bot '{}'. Expected: random | greedy | gen1 | gen2 | heuristic | gm-fast | gm | gm-deep",
             other
         ),
     }
@@ -294,7 +296,7 @@ fn main() {
             seed,
         } => {
             let initial = load_weights(&init_weights);
-            let anchor_w = HeuristicWeights::gen1_handcrafted();
+            let anchor_w = HeuristicWeights::default();
             let anchor_bot = build_bot(&anchor, &anchor_w, seed ^ 0x5555);
             let cfg = TuneConfig {
                 iterations: iters,
