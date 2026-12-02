@@ -1,0 +1,25 @@
+[package]
+name = "ironheart"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-fast non-neural-network Hearts engine in Rust (CardGames.io rules): tuned heuristics, belief-weighted PIMC, and exact double-dummy endgame solver"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+rand = { version = "0.8", features = ["small_rng"] }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

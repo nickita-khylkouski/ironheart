@@ -1,0 +1,392 @@
+use crate::core::belief::{CompletedTrick, PlayerView};
+use crate::core::card::{Card, CardSet, PassDirection, Suit, TWO_CLUBS_BIT};
+use crate::core::rules::{legal_moves, match_winner, resolve_trick, score_hand};
+use rand::Rng;
+
+pub const DEFAULT_TARGET_SCORE: u16 = 100;
+
+/// A pre-dealt 4-player hand deal (52 cards partitioned into 4x13).
+/// Enables exact duplicate-deal evaluation across seat rotations.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Deal {
+    pub hands: [CardSet; 4],
+}
+
+impl Deal {
+    pub fn random<R: Rng + ?Sized>(rng: &mut R) -> Deal {
+        let mut deck = [0u8; 52];
+        let mut i = 0;
+        while i < 52 {
+            deck[i] = i as u8;
+            i += 1;
+        }
+        // Fisher-Yates shuffle
+        let mut k = 51usize;
+        while k > 0 {
+            let j = rng.gen_range(0..=k);
+            deck.swap(k, j);
+            k -= 1;
+        }
+        let mut hands = [CardSet::EMPTY; 4];
+        for p in 0..4 {
+            let mut bits = 0u64;
+            for c in 0..13 {
+                bits |= 1u64 << deck[p * 13 + c];
+            }
+            hands[p] = CardSet(bits);
+        }
+        Deal { hands }
+    }
+
+    /// Rotate hands clockwise by `shift` seats (0..4) for duplicate-deal variance reduction.
+    #[inline(always)]
+    pub fn rotated(&self, shift: usize) -> Deal {
+        let mut hands = [CardSet::EMPTY; 4];
+        for p in 0..4 {
+            hands[(p + shift) & 3] = self.hands[p];
+        }
+        Deal { hands }
+    }
+}
+
+/// Complete, zero-allocation mutable state for a single 13-trick hand.
+#[derive(Copy, Clone, Debug)]
+pub struct HandState {
+    pub initial_hands: [CardSet; 4],
+    pub hands: [CardSet; 4],
+    pub pass_dir: PassDirection,
+    pub passed: [CardSet; 4],
+    pub received: [CardSet; 4],
+
+    pub played: CardSet,
+    pub played_by: [CardSet; 4],
+    pub void_mask: [u8; 4],
+    pub only_penalty_trick0: [bool; 4],
+
+    pub trick_idx: u8,
+    pub trick_leader: usize,
+    pub trick_cards: [Card; 4],
+    pub trick_len: u8,
+    pub hearts_broken: bool,
+
+    pub hand_points: [u8; 4],
+    pub match_scores: [u16; 4],
+    pub target_score: u16,
+
+    pub history: [CompletedTrick; 13],
+    pub history_len: u8,
+}
+
+impl HandState {
+    pub fn new(
+        deal: Deal,
+        pass_dir: PassDirection,
+        match_scores: [u16; 4],
+        target_score: u16,
+    ) -> HandState {
+        let leader = Self::find_two_clubs(deal.hands);
+        HandState {
+            initial_hands: deal.hands,
+            hands: deal.hands,
+            pass_dir,
+            passed: [CardSet::EMPTY; 4],
+            received: [CardSet::EMPTY; 4],
+            played: CardSet::EMPTY,
+            played_by: [CardSet::EMPTY; 4],
+            void_mask: [0u8; 4],
+            only_penalty_trick0: [false; 4],
+            trick_idx: 0,
+            trick_leader: leader,
+            trick_cards: [Card::TWO_CLUBS; 4],
+            trick_len: 0,
+            hearts_broken: false,
+            hand_points: [0u8; 4],
+            match_scores,
+            target_score,
+            history: [CompletedTrick::default(); 13],
+            history_len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn find_two_clubs(hands: [CardSet; 4]) -> usize {
+        for p in 0..4 {
+            if (hands[p].0 & TWO_CLUBS_BIT) != 0 {
+                return p;
+            }
+        }
+        0
+    }
+
+    /// Execute the 3-card pass for all 4 players.
+    pub fn apply_passes(&mut self, passes: [[Card; 3]; 4]) {
+        if self.pass_dir == PassDirection::Hold {
+            return;
+        }
+        for p in 0..4 {
+            let mut mask = 0u64;
+            for c in passes[p] {
+                debug_assert!(self.hands[p].contains(c), "Player {p} doesn't hold {:?}", c);
+                debug_assert!((mask & c.bit()) == 0, "Duplicate pass card {:?}", c);
+                mask |= c.bit();
+            }
+            self.passed[p] = CardSet(mask);
+            self.hands[p] = CardSet(self.hands[p].0 & !mask);
+        }
+        for p in 0..4 {
+            let to = self.pass_dir.recipient(p).unwrap();
+            self.received[to] = self.passed[p];
+            self.hands[to] = CardSet(self.hands[to].0 | self.passed[p].0);
+        }
+        self.trick_leader = Self::find_two_clubs(self.hands);
+    }
+
+    #[inline(always)]
+    pub fn current_player(&self) -> usize {
+        (self.trick_leader + self.trick_len as usize) & 3
+    }
+
+    #[inline(always)]
+    pub fn is_finished(&self) -> bool {
+        self.trick_idx >= 13
+    }
+
+    #[inline(always)]
+    pub fn lead_suit(&self) -> Option<Suit> {
+        if self.trick_len == 0 {
+            None
+        } else {
+            Some(self.trick_cards[0].suit())
+        }
+    }
+
+    #[inline(always)]
+    pub fn legal_moves_for_current(&self) -> CardSet {
+        let p = self.current_player();
+        legal_moves(self.hands[p], self.lead_suit(), self.trick_idx, self.hearts_broken)
+    }
+
+    /// Play `card` for the current player. Returns `Some(CompletedTrick)` if this card finished the trick.
+    #[inline]
+    pub fn play_card(&mut self, card: Card) -> Option<CompletedTrick> {
+        let p = self.current_player();
+        debug_assert!(
+            self.legal_moves_for_current().contains(card),
+            "Illegal move {:?} by seat {} (legal: {:?}, hand: {:?}, trick: {}, broken: {})",
+            card,
+            p,
+            self.legal_moves_for_current(),
+            self.hands[p],
+            self.trick_idx,
+            self.hearts_broken
+        );
+
+        // Update void & trick-0 signals
+        if self.trick_len > 0 {
+            let lead_suit = self.trick_cards[0].suit();
+            if card.suit() != lead_suit {
+                self.void_mask[p] |= 1u8 << (lead_suit as u8);
+                if self.trick_idx == 0 && card.is_penalty() {
+                    self.only_penalty_trick0[p] = true;
+                }
+            }
+        }
+
+        // Exact CardGames.io rule: ONLY Hearts break hearts (Q♠ does NOT break hearts!)
+        if card.is_heart() {
+            self.hearts_broken = true;
+        }
+
+        self.hands[p].remove(card);
+        self.played.insert(card);
+        self.played_by[p].insert(card);
+        self.trick_cards[self.trick_len as usize] = card;
+        self.trick_len += 1;
+
+        if self.trick_len == 4 {
+            let (winner, pts) = resolve_trick(self.trick_leader, self.trick_cards);
+            self.hand_points[winner] += pts;
+            let completed = CompletedTrick {
+                leader: self.trick_leader as u8,
+                winner: winner as u8,
+                points: pts,
+                cards: self.trick_cards,
+            };
+            self.history[self.history_len as usize] = completed;
+            self.history_len += 1;
+            self.trick_idx += 1;
+            self.trick_leader = winner;
+            self.trick_len = 0;
+            Some(completed)
+        } else {
+            None
+        }
+    }
+
+    /// Construct the strictly legal imperfect-information view for `seat`.
+    #[inline]
+    pub fn view_for(&self, seat: usize) -> PlayerView {
+        let mut hand_sizes = [0u8; 4];
+        for p in 0..4 {
+            hand_sizes[p] = self.hands[p].len() as u8;
+        }
+        PlayerView {
+            seat,
+            hand: self.hands[seat],
+            initial_hand: self.initial_hands[seat],
+            pass_dir: self.pass_dir,
+            passed_out: self.passed[seat],
+            passed_to: self.pass_dir.recipient(seat),
+            received: self.received[seat],
+            received_from: self.pass_dir.sender(seat),
+            played: self.played,
+            played_by: self.played_by,
+            void_mask: self.void_mask,
+            hand_sizes,
+            only_penalty_trick0: self.only_penalty_trick0,
+            trick_idx: self.trick_idx,
+            trick_leader: self.trick_leader,
+            trick_cards: self.trick_cards,
+            trick_len: self.trick_len,
+            hearts_broken: self.hearts_broken,
+            hand_points: self.hand_points,
+            match_scores: self.match_scores,
+            target_score: self.target_score,
+            history: self.history,
+            history_len: self.history_len,
+        }
+    }
+
+    /// Final scored points for this hand (applying Shoot the Moon) + optional moon shooter seat.
+    #[inline(always)]
+    pub fn final_hand_scores(&self) -> ([u8; 4], Option<usize>) {
+        debug_assert!(self.is_finished());
+        score_hand(self.hand_points)
+    }
+}
+
+/// Summary statistics for a completed single hand.
+#[derive(Copy, Clone, Debug)]
+pub struct HandOutcome {
+    pub raw_points: [u8; 4],
+    pub scored_points: [u8; 4],
+    pub moon_shooter: Option<usize>,
+    pub qs_taker: usize,
+}
+
+/// Summary statistics for a completed 100-point match.
+#[derive(Clone, Debug)]
+pub struct MatchOutcome {
+    pub final_scores: [u16; 4],
+    pub winner: usize,
+    pub hands_played: usize,
+    pub moons_shot: [u32; 4],
+    pub qs_taken: [u32; 4],
+    pub total_hand_points: [u32; 4],
+}
+
+/// Trait implemented by all Hearts bots.
+pub trait Bot: Send + Sync {
+    fn name(&self) -> &str;
+
+    /// Choose 3 distinct cards from `hand` to pass in `pass_dir`.
+    fn choose_pass(
+        &self,
+        seat: usize,
+        hand: CardSet,
+        pass_dir: PassDirection,
+        match_scores: [u16; 4],
+        target_score: u16,
+    ) -> [Card; 3];
+
+    /// Choose one legal card to play given the strictly imperfect-information `PlayerView`.
+    fn choose_play(&self, view: &PlayerView) -> Card;
+}
+
+/// Play a single complete hand using the 4 given bots and a pre-dealt `Deal`.
+pub fn play_hand(
+    deal: Deal,
+    pass_dir: PassDirection,
+    match_scores: [u16; 4],
+    target_score: u16,
+    bots: [&dyn Bot; 4],
+) -> (HandState, HandOutcome) {
+    let mut state = HandState::new(deal, pass_dir, match_scores, target_score);
+
+    if pass_dir != PassDirection::Hold {
+        let mut passes = [[Card::TWO_CLUBS; 3]; 4];
+        for p in 0..4 {
+            passes[p] = bots[p].choose_pass(p, state.hands[p], pass_dir, match_scores, target_score);
+        }
+        state.apply_passes(passes);
+    }
+
+    let mut qs_taker = 0usize;
+    while !state.is_finished() {
+        let p = state.current_player();
+        let view = state.view_for(p);
+        let card = bots[p].choose_play(&view);
+        if let Some(trick) = state.play_card(card) {
+            if trick.cards.iter().any(|c| c.is_queen_spades()) {
+                qs_taker = trick.winner as usize;
+            }
+        }
+    }
+
+    let (scored_points, moon_shooter) = state.final_hand_scores();
+    let outcome = HandOutcome {
+        raw_points: state.hand_points,
+        scored_points,
+        moon_shooter,
+        qs_taker,
+    };
+    (state, outcome)
+}
+
+/// Play a complete 100-point CardGames.io match using a stream of pre-generated deals
+/// (or generating more via `rng` if a match lasts longer than `deals.len()`).
+pub fn play_match<R: Rng + ?Sized>(
+    bots: [&dyn Bot; 4],
+    target_score: u16,
+    predealt: &[Deal],
+    seat_rotation: usize,
+    rng: &mut R,
+) -> MatchOutcome {
+    let mut scores = [0u16; 4];
+    let mut hand_idx = 0usize;
+    let mut moons_shot = [0u32; 4];
+    let mut qs_taken = [0u32; 4];
+    let mut total_hand_points = [0u32; 4];
+
+    loop {
+        let base_deal = if hand_idx < predealt.len() {
+            predealt[hand_idx]
+        } else {
+            Deal::random(rng)
+        };
+        let deal = base_deal.rotated(seat_rotation);
+        let pass_dir = PassDirection::from_hand_index(hand_idx);
+        let (_state, outcome) = play_hand(deal, pass_dir, scores, target_score, bots);
+
+        for p in 0..4 {
+            scores[p] += outcome.scored_points[p] as u16;
+            total_hand_points[p] += outcome.scored_points[p] as u32;
+        }
+        if let Some(m) = outcome.moon_shooter {
+            moons_shot[m] += 1;
+        }
+        qs_taken[outcome.qs_taker] += 1;
+        hand_idx += 1;
+
+        if let Some(winner) = match_winner(scores, target_score) {
+            return MatchOutcome {
+                final_scores: scores,
+                winner,
+                hands_played: hand_idx,
+                moons_shot,
+                qs_taken,
+                total_hand_points,
+            };
+        }
+    }
+}
