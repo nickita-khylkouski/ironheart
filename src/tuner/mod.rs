@@ -1,9 +1,12 @@
+use crate::bots::GreedyBot;
 use crate::bots::heuristic::{HeuristicBot, HeuristicWeights};
 use crate::core::{play_match, Bot, Deal, DEFAULT_TARGET_SCORE};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,6 +29,19 @@ pub struct TuneConfig {
     pub spsa_a: f64,
     pub seed: u64,
     pub target_score: u16,
+    /// Use fine-grained coordinate sweeps `[1.0, 0.5, 0.25, 0.12]` (ideal when polishing a strong champion).
+    #[serde(default)]
+    pub fine: bool,
+    /// Enable Mixed-League evaluation (`[champ, champ, champ]` + `[champ, gen2, greedy]`).
+    #[serde(default = "default_league")]
+    pub league: bool,
+    /// Optional path to write live weight checkpoints on every accepted improvement.
+    #[serde(skip)]
+    pub checkpoint_path: Option<PathBuf>,
+}
+
+fn default_league() -> bool {
+    true
 }
 
 impl Default for TuneConfig {
@@ -38,6 +54,9 @@ impl Default for TuneConfig {
             spsa_a: 0.30,
             seed: 20261202,
             target_score: DEFAULT_TARGET_SCORE,
+            fine: false,
+            league: true,
+            checkpoint_path: None,
         }
     }
 }
@@ -100,15 +119,29 @@ fn rand_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
-/// Supercharged 2-Stage Self-Play Optimizer:
+fn save_checkpoint(path: &Option<PathBuf>, theta: &[f64]) {
+    if let Some(p) = path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let w = HeuristicWeights::from_vec(theta);
+        if let Ok(json) = serde_json::to_string_pretty(&w) {
+            let _ = fs::write(p, json);
+        }
+    }
+}
+
+/// Supercharged 2-Stage Mixed-League Self-Play Optimizer:
 /// - **Stage 1: Multi-Scale Adaptive Step-Doubling Coordinate Pattern Search**
-///   Sweeps all 68 parameters across step scales `[2.0, 1.0, 0.5, 0.25]`. Whenever a coordinate
-///   improves on CRN self-play AND passes an independent 4,000-match gate, it immediately rides
-///   that gradient via step-doubling until peak!
-/// - **Stage 2: Block-Wise `(1 + 12)` Evolution Strategy (ES)**
-///   Jointly mutates correlated parameter blocks (Passing, Moon, Lead, Follow, Slough/Endgame, Full)
-///   with 12 offspring per generation on CRN batches, promoting winners via a 4,000-match independent
-///   self-play gate + anchor regression guard!
+///   Sweeps all 74 parameters across 4 scales. Candidates are screened on CRN self-play,
+///   confirmed on an independent `confirm_sets` gate vs 3x champion, AND checked against
+///   both the Anchor and Mixed-League (`[init_champ, gen2, greedy]`) guard tables!
+/// - **Stage 2: Block-Wise `(1 + 16)` Evolution Strategy (ES)**
+///   Jointly mutates correlated parameter blocks (Passing, Spades/QS, Moon, Lead, Follow,
+///   Slough/Endgame, Gen5-New, Full) with 16 offspring per generation on CRN batches,
+///   promoting winners through the independent self-play + league confirmation gates.
 pub fn run_spsa_self_play(
     initial: HeuristicWeights,
     anchor: &dyn Bot,
@@ -117,6 +150,10 @@ pub fn run_spsa_self_play(
     let start = Instant::now();
     let scales = HeuristicWeights::param_scales();
     let dim = scales.len();
+
+    let init_bot = HeuristicBot::new("init-champ", initial.clone());
+    let gen2_bot = HeuristicBot::gen2();
+    let greedy_bot = GreedyBot;
 
     let mut best_theta = initial.to_vec();
     let mut best_bot = HeuristicBot::new("champ", HeuristicWeights::from_vec(&best_theta));
@@ -127,20 +164,71 @@ pub fn run_spsa_self_play(
     let val_sets = generate_match_sets(cfg.confirm_sets, cfg.seed ^ 0x1234_5678_9ABC_DEF0);
     let (init_val_wr, init_val_m) =
         eval_on_shared_deals(&best_bot, [anchor, anchor, anchor], &val_sets, cfg.target_score);
+
+    let league_val_sets = if cfg.league {
+        generate_match_sets((cfg.confirm_sets / 2).max(200), cfg.seed ^ 0xDEAD_BEEF_CAFE_BABEu64)
+    } else {
+        Vec::new()
+    };
+    let (init_league_wr, init_league_m) = if cfg.league {
+        eval_on_shared_deals(
+            &best_bot,
+            [&init_bot, &gen2_bot, &greedy_bot],
+            &league_val_sets,
+            cfg.target_score,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+
     println!(
-        "[TUNE] Initial vs anchor ({} dup matches): win_rate={:.2}%, score_margin={:+.2} pts",
+        "[TUNE] Initial vs anchor ({} dup): wr={:.2}% ({:+.2}) | league={} wr={:.2}% ({:+.2})",
         cfg.confirm_sets * 4,
         init_val_wr * 100.0,
-        init_val_m
+        init_val_m,
+        cfg.league,
+        init_league_wr * 100.0,
+        init_league_m
     );
     let mut best_val_wr = init_val_wr;
+    let mut best_league_wr = init_league_wr;
+
+    // Helper closure logic via inline macro-like helper function for dual validation gate
+    let check_guards = |cand_bot: &HeuristicBot,
+                        best_v_wr: f64,
+                        best_l_wr: f64|
+     -> (bool, f64, f64, f64) {
+        let (val_wr, val_m) =
+            eval_on_shared_deals(cand_bot, [anchor, anchor, anchor], &val_sets, cfg.target_score);
+        if val_wr < best_v_wr - 0.0025 {
+            return (false, val_wr, val_m, best_l_wr);
+        }
+        if cfg.league {
+            let (l_wr, _l_m) = eval_on_shared_deals(
+                cand_bot,
+                [&init_bot, &gen2_bot, &greedy_bot],
+                &league_val_sets,
+                cfg.target_score,
+            );
+            if l_wr < best_l_wr - 0.0030 {
+                return (false, val_wr, val_m, l_wr);
+            }
+            (true, val_wr, val_m, l_wr)
+        } else {
+            (true, val_wr, val_m, 0.0)
+        }
+    };
 
     // === Stage 1: Multi-Scale Adaptive Step-Doubling Coordinate Pattern Search ===
-    let sweep_factors = [2.0, 1.0, 0.5, 0.25];
+    let sweep_factors: [f64; 4] = if cfg.fine {
+        [1.0, 0.5, 0.25, 0.12]
+    } else {
+        [2.0, 1.0, 0.5, 0.25]
+    };
     println!(
-        "\n[STAGE 1] Adaptive Step-Doubling Pattern Search ({} params x {} scales, {} eval / {} confirm matches)",
+        "\n[STAGE 1] Adaptive Step-Doubling Pattern Search ({} params x {:?}, {} eval / {} confirm matches)",
         dim,
-        sweep_factors.len(),
+        sweep_factors,
         cfg.sets_per_eval * 4,
         cfg.confirm_sets * 4
     );
@@ -188,8 +276,7 @@ pub fn run_spsa_self_play(
                 (wr_m, m_m, -1.0f64, theta_m)
             };
 
-            if (cand_wr > 0.2525 && cand_m > 0.04) || cand_wr > 0.256 {
-                // Independent confirmation gate vs 3x current champion
+            if (cand_wr > 0.2520 && cand_m > 0.03) || cand_wr > 0.2555 {
                 let cand_bot = HeuristicBot::new("cand", HeuristicWeights::from_vec(&cand_theta));
                 let confirm_sets = generate_match_sets(
                     cfg.confirm_sets,
@@ -202,23 +289,24 @@ pub fn run_spsa_self_play(
                     cfg.target_score,
                 );
 
-                if (c_wr > 0.2515 && c_m > 0.02) || c_wr > 0.255 {
-                    let (val_wr, val_m) = eval_on_shared_deals(
-                        &cand_bot,
-                        [anchor, anchor, anchor],
-                        &val_sets,
-                        cfg.target_score,
-                    );
-                    if val_wr >= best_val_wr - 0.003 {
+                if (c_wr > 0.2512 && c_m > 0.015) || c_wr > 0.2545 {
+                    let (ok, val_wr, _val_m, l_wr) =
+                        check_guards(&cand_bot, best_val_wr, best_league_wr);
+                    if ok {
                         best_theta = cand_theta;
-                        best_bot = HeuristicBot::new("champ", HeuristicWeights::from_vec(&best_theta));
+                        best_bot =
+                            HeuristicBot::new("champ", HeuristicWeights::from_vec(&best_theta));
                         if val_wr > best_val_wr {
                             best_val_wr = val_wr;
                         }
+                        if l_wr > best_league_wr {
+                            best_league_wr = l_wr;
+                        }
+                        save_checkpoint(&cfg.checkpoint_path, &best_theta);
                         sweep_accepts += 1;
                         let elapsed = start.elapsed().as_secs_f64();
                         println!(
-                            "[PAT S{} {:>2}/{}] param[{:>2}] {}({:.2}) => h2h={:.2}% ({:+.2}) | val={:.2}% ({:+.2}) ✓ ({:.1}s)",
+                            "[PAT S{} {:>2}/{}] param[{:>2}] {}({:.2}) => h2h={:.2}% ({:+.2}) | val={:.2}% | lg={:.2}% ✓ ({:.1}s)",
                             s_idx + 1,
                             pos + 1,
                             dim,
@@ -228,7 +316,7 @@ pub fn run_spsa_self_play(
                             c_wr * 100.0,
                             c_m,
                             val_wr * 100.0,
-                            val_m,
+                            l_wr * 100.0,
                             elapsed
                         );
                         logs.push(TuneStepLog {
@@ -241,13 +329,14 @@ pub fn run_spsa_self_play(
                             elapsed_secs: elapsed,
                         });
 
-                        // Adaptive step-doubling: keep riding this winning direction up to 3x!
+                        // Adaptive step-doubling: ride this winning gradient up to 3x!
                         let mut ride_step = base_step * 1.5;
                         for _ride in 0..3 {
                             step_id += 1;
                             let mut next_theta = best_theta.clone();
                             next_theta[idx] += cand_dir * ride_step;
-                            let next_bot = HeuristicBot::new("ride", HeuristicWeights::from_vec(&next_theta));
+                            let next_bot =
+                                HeuristicBot::new("ride", HeuristicWeights::from_vec(&next_theta));
                             let ride_sets = generate_match_sets(
                                 cfg.confirm_sets,
                                 cfg.seed.wrapping_add((step_id as u64) * 65537 + 99),
@@ -258,30 +347,33 @@ pub fn run_spsa_self_play(
                                 &ride_sets,
                                 cfg.target_score,
                             );
-                            if (r_wr > 0.252 && r_m > 0.02) || r_wr > 0.256 {
-                                let (rv_wr, rv_m) = eval_on_shared_deals(
-                                    &next_bot,
-                                    [anchor, anchor, anchor],
-                                    &val_sets,
-                                    cfg.target_score,
-                                );
-                                if rv_wr >= best_val_wr - 0.003 {
+                            if (r_wr > 0.2515 && r_m > 0.015) || r_wr > 0.255 {
+                                let (rok, rv_wr, _rv_m, rl_wr) =
+                                    check_guards(&next_bot, best_val_wr, best_league_wr);
+                                if rok {
                                     best_theta = next_theta;
-                                    best_bot = HeuristicBot::new("champ", HeuristicWeights::from_vec(&best_theta));
+                                    best_bot = HeuristicBot::new(
+                                        "champ",
+                                        HeuristicWeights::from_vec(&best_theta),
+                                    );
                                     if rv_wr > best_val_wr {
                                         best_val_wr = rv_wr;
                                     }
+                                    if rl_wr > best_league_wr {
+                                        best_league_wr = rl_wr;
+                                    }
+                                    save_checkpoint(&cfg.checkpoint_path, &best_theta);
                                     sweep_accepts += 1;
                                     let el = start.elapsed().as_secs_f64();
                                     println!(
-                                        "   ↳ [RIDE] param[{:>2}] {}({:.2}) => h2h={:.2}% ({:+.2}) | val={:.2}% ({:+.2}) ✓ ({:.1}s)",
+                                        "   ↳ [RIDE] param[{:>2}] {}({:.2}) => h2h={:.2}% ({:+.2}) | val={:.2}% | lg={:.2}% ✓ ({:.1}s)",
                                         idx,
                                         if cand_dir > 0.0 { "+" } else { "-" },
                                         ride_step,
                                         r_wr * 100.0,
                                         r_m,
                                         rv_wr * 100.0,
-                                        rv_m,
+                                        rl_wr * 100.0,
                                         el
                                     );
                                     logs.push(TuneStepLog {
@@ -304,19 +396,21 @@ pub fn run_spsa_self_play(
             }
         }
         println!(
-            "[PAT S{}] Sweep complete: {} improvements accepted | best val vs anchor = {:.2}% ({:.1}s)",
+            "[PAT S{}] Sweep complete: {} improvements accepted | val={:.2}% | league={:.2}% ({:.1}s)",
             s_idx + 1,
             sweep_accepts,
             best_val_wr * 100.0,
+            best_league_wr * 100.0,
             start.elapsed().as_secs_f64()
         );
     }
 
-    // === Stage 2: Block-Wise (1 + 12) Evolution Strategy ===
+    // === Stage 2: Block-Wise (1 + 16) Evolution Strategy ===
     let es_rounds = cfg.iterations;
-    let lambda = 12usize;
-    let blocks: [(&str, std::ops::Range<usize>); 7] = [
-        ("passing", 0..26),
+    let lambda = 16usize;
+    let blocks: [(&str, std::ops::Range<usize>); 8] = [
+        ("passing-spades", 0..10),
+        ("passing-all", 0..26),
         ("moon", 21..29),
         ("lead", 29..41),
         ("follow", 41..53),
@@ -325,7 +419,7 @@ pub fn run_spsa_self_play(
         ("full", 0..dim),
     ];
     println!(
-        "\n[STAGE 2] Block-Wise (1+{}) Evolution Strategy ({} rounds)",
+        "\n[STAGE 2] Block-Wise (1+{}) Mixed-League Evolution Strategy ({} rounds)",
         lambda, es_rounds
     );
 
@@ -347,8 +441,7 @@ pub fn run_spsa_self_play(
         for _k in 0..lambda {
             let mut cand = best_theta.clone();
             let block_len = range.end - range.start;
-            // Mutate ~35-60% of the block (or all if small block)
-            let p_mut = if block_len <= 10 { 0.85 } else { 0.40 };
+            let p_mut = if block_len <= 10 { 0.85 } else { 0.35 };
             let mut touched = 0;
             for i in range.clone() {
                 if rng.gen_bool(p_mut) {
@@ -377,7 +470,7 @@ pub fn run_spsa_self_play(
             }
         }
 
-        if (best_off_wr > 0.254 && best_off_m > 0.05) || best_off_wr > 0.258 {
+        if (best_off_wr > 0.2535 && best_off_m > 0.04) || best_off_wr > 0.257 {
             let cand_bot = HeuristicBot::new("es-cand", HeuristicWeights::from_vec(&best_off_theta));
             let confirm_sets = generate_match_sets(
                 cfg.confirm_sets,
@@ -389,30 +482,30 @@ pub fn run_spsa_self_play(
                 &confirm_sets,
                 cfg.target_score,
             );
-            if (c_wr > 0.252 && c_m > 0.02) || c_wr > 0.256 {
-                let (val_wr, val_m) = eval_on_shared_deals(
-                    &cand_bot,
-                    [anchor, anchor, anchor],
-                    &val_sets,
-                    cfg.target_score,
-                );
-                if val_wr >= best_val_wr - 0.003 {
+            if (c_wr > 0.2515 && c_m > 0.015) || c_wr > 0.255 {
+                let (ok, val_wr, _val_m, l_wr) =
+                    check_guards(&cand_bot, best_val_wr, best_league_wr);
+                if ok {
                     best_theta = best_off_theta;
                     best_bot = HeuristicBot::new("champ", HeuristicWeights::from_vec(&best_theta));
                     if val_wr > best_val_wr {
                         best_val_wr = val_wr;
                     }
+                    if l_wr > best_league_wr {
+                        best_league_wr = l_wr;
+                    }
+                    save_checkpoint(&cfg.checkpoint_path, &best_theta);
                     es_accepts += 1;
                     let el = start.elapsed().as_secs_f64();
                     println!(
-                        "[ES {:>2}/{}] block={:<14} => h2h={:.2}% ({:+.2}) | val={:.2}% ({:+.2}) ACCEPTED ✓ ({:.1}s)",
+                        "[ES {:>2}/{}] block={:<14} => h2h={:.2}% ({:+.2}) | val={:.2}% | lg={:.2}% ACCEPTED ✓ ({:.1}s)",
                         r,
                         es_rounds,
                         block_name,
                         c_wr * 100.0,
                         c_m,
                         val_wr * 100.0,
-                        val_m,
+                        l_wr * 100.0,
                         el
                     );
                     logs.push(TuneStepLog {
@@ -429,9 +522,10 @@ pub fn run_spsa_self_play(
         }
     }
     println!(
-        "[STAGE 2] ES complete: {} improvements accepted | final val vs anchor = {:.2}% ({:.1}s)",
+        "[STAGE 2] ES complete: {} improvements accepted | final val={:.2}% | league={:.2}% ({:.1}s)",
         es_accepts,
         best_val_wr * 100.0,
+        best_league_wr * 100.0,
         start.elapsed().as_secs_f64()
     );
 

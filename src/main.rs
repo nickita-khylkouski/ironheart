@@ -126,6 +126,12 @@ enum Commands {
         out_weights: PathBuf,
         #[arg(long)]
         log_out: Option<PathBuf>,
+        /// Use fine-grained coordinate scales [1.0, 0.5, 0.25, 0.12]
+        #[arg(long)]
+        fine: bool,
+        /// Disable Mixed-League validation guard ([init, gen2, greedy])
+        #[arg(long)]
+        no_league: bool,
         #[arg(long, default_value_t = 20261202)]
         seed: u64,
     },
@@ -161,6 +167,7 @@ fn build_bot(spec: &str, weights: &HeuristicWeights, seed: u64) -> Box<dyn Bot> 
         "greedy" => Box::new(GreedyBot),
         "gen1" => Box::new(HeuristicBot::gen1()),
         "gen2" => Box::new(HeuristicBot::gen2()),
+        "gen5" => Box::new(HeuristicBot::gen5()),
         "heuristic" | "h" => Box::new(HeuristicBot::new("heuristic", weights.clone())),
         "gm-fast" => Box::new(GrandmasterBot::new(
             "gm-fast",
@@ -178,7 +185,7 @@ fn build_bot(spec: &str, weights: &HeuristicWeights, seed: u64) -> Box<dyn Bot> 
             PimcConfig::deep(),
         )),
         other => panic!(
-            "Unknown bot '{}'. Expected: random | greedy | gen1 | gen2 | heuristic | gm-fast | gm | gm-deep",
+            "Unknown bot '{}'. Expected: random | greedy | gen1 | gen2 | gen5 | heuristic | gm-fast | gm | gm-deep",
             other
         ),
     }
@@ -293,6 +300,8 @@ fn main() {
             init_weights,
             out_weights,
             log_out,
+            fine,
+            no_league,
             seed,
         } => {
             let initial = load_weights(&init_weights);
@@ -306,6 +315,9 @@ fn main() {
                 spsa_a,
                 seed,
                 target_score: DEFAULT_TARGET_SCORE,
+                fine,
+                league: !no_league,
+                checkpoint_path: Some(out_weights.clone()),
             };
 
             let (best_w, logs) = run_spsa_self_play(initial, anchor_bot.as_ref(), &cfg);

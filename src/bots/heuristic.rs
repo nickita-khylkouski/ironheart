@@ -508,6 +508,10 @@ impl HeuristicBot {
         Self::new("heuristic-gen2", HeuristicWeights::gen2_handcrafted())
     }
 
+    pub fn gen5() -> Self {
+        Self::new("heuristic-gen5", HeuristicWeights::gen5_champion())
+    }
+
     #[inline]
     fn desperation(seat: usize, match_scores: [u16; 4], target_score: u16) -> f64 {
         let my = match_scores[seat] as f64;
@@ -1480,14 +1484,14 @@ impl HeuristicBot {
             ) as f64;
             // Endgame bust-guard: if dumping a heart onto cur_winner HURTS our match win prob
             // (feeding 4th place near 100 while we trail 1st!), suppress naive dump bonus!
-            let heart_base = if util_delta < -0.6 {
+            let heart_base = if util_delta < -0.15 {
                 0.0
             } else {
                 w.slough_heart_base
             };
             score += heart_base
                 + rank * w.slough_heart_rank_scale
-                + util_delta * target_scale * if util_delta < -0.6 { 2.5 } else { 1.0 };
+                + util_delta * target_scale * if util_delta < -0.15 { 3.0 } else { 1.0 };
 
             if !view.hearts_broken {
                 score += w.slough_break_hearts_pen;

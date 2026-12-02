@@ -520,25 +520,83 @@ fn nonzero_scorers(state: &EndgameState) -> u8 {
     n
 }
 
-/// Best utility `player` could still reach if they take 0 more points and
-/// every remaining penalty point goes to one single opponent (the best
-/// recipient for `player`).  Valid as an upper bound when the moon is
-/// dead (see caller).
+/// Provably sound upper bound on `player`'s terminal utility when the moon
+/// is dead (`nonzero_scorers >= 2`) and `remaining_points` penalty points
+/// remain unallocated.
+///
+/// * If no opponent can reach `target_score` even with all `remaining_points`,
+///   `match_scores_utility[player]` is strictly non-decreasing in every
+///   opponent's score, so adding `remaining_points` to ALL opponents
+///   simultaneously is a guaranteed (and tight for small `remaining_points`)
+///   upper bound.
+/// * Near the `target_score` cliff, if `player` is already strictly ahead of
+///   at least one opponent (or could overtake via opponent scoring), return
+///   `MAX_UTILITY` unless `player` cannot possibly achieve a unique minimum
+///   even if every opponent takes `remaining_points`.
 fn upper_bound_for(state: &EndgameState, player: usize, remaining_points: u8) -> f32 {
-    let mut best = f32::NEG_INFINITY;
+    let mut max_opp_possible = 0u16;
+    let mut all_opps_pts = state.hand_points;
     let mut q = 0;
     while q < 4 {
         if q != player {
-            let mut pts = state.hand_points;
-            pts[q] = pts[q].saturating_add(remaining_points);
-            let u = hand_outcome_utility(state.match_scores, pts, state.target_score)[player];
-            if u > best {
-                best = u;
+            all_opps_pts[q] = all_opps_pts[q].saturating_add(remaining_points);
+            let s = state.match_scores[q] + all_opps_pts[q] as u16;
+            if s > max_opp_possible {
+                max_opp_possible = s;
             }
         }
         q += 1;
     }
-    best
+    let my_score = state.match_scores[player] + state.hand_points[player] as u16;
+    if max_opp_possible < state.target_score && my_score < state.target_score {
+        // Non-terminal regime: utility[player] is strictly monotone in every opponent score.
+        let mut next_scores = [0u16; 4];
+        let mut i = 0;
+        while i < 4 {
+            next_scores[i] = state.match_scores[i] + all_opps_pts[i] as u16;
+            i += 1;
+        }
+        crate::core::utility::match_scores_utility(next_scores, state.target_score)[player]
+    } else {
+        // Near match-ending cliff: check best single-opponent terminal/non-terminal jump,
+        // and stay conservative (MAX_UTILITY) whenever player can still hold unique minimum.
+        let mut min_opp_best = u16::MAX;
+        let mut i = 0;
+        while i < 4 {
+            if i != player {
+                let s = state.match_scores[i] + all_opps_pts[i] as u16;
+                if s < min_opp_best {
+                    min_opp_best = s;
+                }
+            }
+            i += 1;
+        }
+        if my_score < min_opp_best {
+            MAX_UTILITY
+        } else {
+            // Even if every opponent took ALL remaining points, someone still beats or ties player.
+            let mut best = f32::NEG_INFINITY;
+            let mut k = 0;
+            while k < 4 {
+                if k != player {
+                    let mut pts = state.hand_points;
+                    pts[k] = pts[k].saturating_add(remaining_points);
+                    let u = hand_outcome_utility(state.match_scores, pts, state.target_score)[player];
+                    if u > best {
+                        best = u;
+                    }
+                }
+                k += 1;
+            }
+            let mut next_scores = [0u16; 4];
+            let mut j = 0;
+            while j < 4 {
+                next_scores[j] = state.match_scores[j] + all_opps_pts[j] as u16;
+                j += 1;
+            }
+            best.max(crate::core::utility::match_scores_utility(next_scores, state.target_score)[player])
+        }
+    }
 }
 
 /// Order the (<= 13) pruned moves to maximise Max^n cutoffs:
