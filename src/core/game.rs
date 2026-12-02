@@ -285,6 +285,22 @@ pub struct MatchOutcome {
     pub total_hand_points: [u32; 4],
 }
 
+/// Candidate play evaluation for advisor/explain mode.
+#[derive(Clone, Debug)]
+pub struct MoveEval {
+    pub card: Card,
+    pub score: f64,
+    pub reason: String,
+}
+
+/// Candidate pass evaluation for advisor/explain mode.
+#[derive(Clone, Debug)]
+pub struct PassEval {
+    pub cards: [Card; 3],
+    pub score: f64,
+    pub reason: String,
+}
+
 /// Trait implemented by all Hearts bots.
 pub trait Bot: Send + Sync {
     fn name(&self) -> &str;
@@ -301,6 +317,33 @@ pub trait Bot: Send + Sync {
 
     /// Choose one legal card to play given the strictly imperfect-information `PlayerView`.
     fn choose_play(&self, view: &PlayerView) -> Card;
+
+    /// Ranked candidate passes with scores and human-readable reasoning.
+    fn explain_pass(
+        &self,
+        seat: usize,
+        hand: CardSet,
+        pass_dir: PassDirection,
+        match_scores: [u16; 4],
+        target_score: u16,
+    ) -> Vec<PassEval> {
+        let best = self.choose_pass(seat, hand, pass_dir, match_scores, target_score);
+        vec![PassEval {
+            cards: best,
+            score: 0.0,
+            reason: format!("{} recommendation", self.name()),
+        }]
+    }
+
+    /// Ranked legal plays with scores and human-readable reasoning.
+    fn explain_play(&self, view: &PlayerView) -> Vec<MoveEval> {
+        let best = self.choose_play(view);
+        vec![MoveEval {
+            card: best,
+            score: 0.0,
+            reason: format!("{} recommendation", self.name()),
+        }]
+    }
 }
 
 /// Play a single complete hand using the 4 given bots and a pre-dealt `Deal`.

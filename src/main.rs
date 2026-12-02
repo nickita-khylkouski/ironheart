@@ -1,35 +1,360 @@
-use ironheart::bots::{GreedyBot, RandomBot};
-use ironheart::core::{play_match, Bot, Deal, DEFAULT_TARGET_SCORE};
+use clap::{Parser, Subcommand};
+use ironheart::arena::{run_challenger_benchmark, run_diagnostics, run_single_hand_benchmark};
+use ironheart::bots::{GreedyBot, HeuristicBot, HeuristicWeights, RandomBot};
+use ironheart::cli::{run_interactive_play, run_live_advisor};
+use ironheart::core::{play_hand, Bot, Deal, PassDirection, DEFAULT_TARGET_SCORE};
+use ironheart::search::{GrandmasterBot, PimcConfig};
+use ironheart::tuner::{run_spsa_self_play, TuneConfig};
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
+use rayon::prelude::*;
+use std::fs;
+use std::path::PathBuf;
 use std::time::Instant;
 
-fn main() {
-    let mut rng = SmallRng::seed_from_u64(42);
-    let greedy = GreedyBot;
-    let r1 = RandomBot::new(1);
-    let r2 = RandomBot::new(2);
-    let r3 = RandomBot::new(3);
-    let bots: [&dyn Bot; 4] = [&greedy, &r1, &r2, &r3];
+#[derive(Parser)]
+#[command(
+    name = "ironheart",
+    version,
+    about = "IronHeart: Ultra-fast non-NN Rust Hearts engine for CardGames.io rules"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
 
-    let n_matches = 2000;
-    let mut wins = [0u32; 4];
-    let mut total_hands = 0usize;
-    let start = Instant::now();
-    let deals: Vec<Deal> = (0..16).map(|_| Deal::random(&mut rng)).collect();
+#[derive(Subcommand)]
+enum Commands {
+    /// Play interactive Hearts in the terminal against 3 bots
+    Play {
+        /// Opponent bot tier: random | greedy | heuristic | gm-fast | gm | gm-deep
+        #[arg(long, default_value = "gm-fast")]
+        bot: String,
+        /// Advisor bot tier used when typing 'hint' or with --explain
+        #[arg(long, default_value = "gm")]
+        advisor: String,
+        /// Optional JSON weights file for heuristic / gm bots
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        /// Automatically show top-3 move recommendations on every turn
+        #[arg(long)]
+        explain: bool,
+        /// Target match score (CardGames.io default = 100)
+        #[arg(long, default_value_t = DEFAULT_TARGET_SCORE)]
+        target: u16,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
 
-    for _ in 0..n_matches {
-        let out = play_match(bots, DEFAULT_TARGET_SCORE, &deals[..0], 0, &mut rng);
-        wins[out.winner] += 1;
-        total_hands += out.hands_played;
+    /// Live CardGames.io advisor: enter cards & tricks for real-time optimal pass/play + EV
+    Advise {
+        /// Advisor tier: heuristic | gm-fast | gm | gm-deep
+        #[arg(long, default_value = "gm-deep")]
+        bot: String,
+        /// Optional JSON weights file
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_TARGET_SCORE)]
+        target: u16,
+    },
+
+    /// Run parallel duplicate-deal tournament benchmark (4-seat rotated matches)
+    Arena {
+        /// Challenger bot: random | greedy | heuristic | gm-fast | gm | gm-deep
+        #[arg(long, default_value = "heuristic")]
+        challenger: String,
+        /// Defender bot (3 copies): random | greedy | heuristic | gm-fast | gm
+        #[arg(long, default_value = "greedy")]
+        defender: String,
+        /// Optional JSON weights file for challenger
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        /// Optional JSON weights file for defender
+        #[arg(long)]
+        defender_weights: Option<PathBuf>,
+        /// Number of duplicate sets (each set = 4 seat-rotated 100-pt matches)
+        #[arg(long, default_value_t = 250)]
+        sets: usize,
+        /// Also run single-hand duplicate benchmark across all 4 pass directions
+        #[arg(long)]
+        single_hand: bool,
+        #[arg(long, default_value_t = DEFAULT_TARGET_SCORE)]
+        target: u16,
+        #[arg(long, default_value_t = 1337)]
+        seed: u64,
+        /// Optional path to write JSON report
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+
+    /// Run deep diagnostic analysis (Q♠ rate, moon defense, endgame blunders, worst hands)
+    Analyze {
+        #[arg(long, default_value = "heuristic")]
+        bot: String,
+        #[arg(long, default_value = "heuristic")]
+        opponents: String,
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        #[arg(long)]
+        opp_weights: Option<PathBuf>,
+        #[arg(long, default_value_t = 1000)]
+        matches: usize,
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+
+    /// Run parallel SPSA + Self-Play Hall-of-Fame weight optimization
+    Tune {
+        #[arg(long, default_value_t = 60)]
+        iters: usize,
+        #[arg(long, default_value_t = 160)]
+        sets: usize,
+        #[arg(long, default_value_t = 400)]
+        confirm_sets: usize,
+        #[arg(long, default_value_t = 0.14)]
+        spsa_c: f64,
+        #[arg(long, default_value_t = 0.22)]
+        spsa_a: f64,
+        /// Anchor bot to prevent regression: greedy | heuristic
+        #[arg(long, default_value = "heuristic")]
+        anchor: String,
+        #[arg(long)]
+        init_weights: Option<PathBuf>,
+        #[arg(long, default_value = "weights/tuned.json")]
+        out_weights: PathBuf,
+        #[arg(long)]
+        log_out: Option<PathBuf>,
+        #[arg(long, default_value_t = 20261202)]
+        seed: u64,
+    },
+
+    /// Microbenchmark simulation throughput across all CPU cores
+    Bench {
+        #[arg(long, default_value_t = 100_000)]
+        hands: usize,
+        #[arg(long, default_value = "heuristic")]
+        bot: String,
+        #[arg(long)]
+        weights: Option<PathBuf>,
+    },
+}
+
+fn load_weights(path: &Option<PathBuf>) -> HeuristicWeights {
+    match path {
+        Some(p) => {
+            let txt = fs::read_to_string(p).unwrap_or_else(|e| {
+                panic!("Failed to read weights file {}: {}", p.display(), e);
+            });
+            serde_json::from_str(&txt).unwrap_or_else(|e| {
+                panic!("Failed to parse weights JSON {}: {}", p.display(), e);
+            })
+        }
+        None => HeuristicWeights::default(),
     }
-    let dt = start.elapsed().as_secs_f64();
-    println!(
-        "IronHeart bootstrap sanity: {} matches ({} hands) in {:.3}s ({:.0} hands/sec)",
-        n_matches,
-        total_hands,
-        dt,
-        total_hands as f64 / dt
-    );
-    println!("Wins [Greedy, R1, R2, R3]: {:?}", wins);
+}
+
+fn build_bot(spec: &str, weights: &HeuristicWeights, seed: u64) -> Box<dyn Bot> {
+    match spec.to_ascii_lowercase().as_str() {
+        "random" => Box::new(RandomBot::new(seed)),
+        "greedy" => Box::new(GreedyBot),
+        "heuristic" | "h" => Box::new(HeuristicBot::new("heuristic", weights.clone())),
+        "gm-fast" => Box::new(GrandmasterBot::new(
+            "gm-fast",
+            weights.clone(),
+            PimcConfig::fast(),
+        )),
+        "gm" | "grandmaster" => Box::new(GrandmasterBot::new(
+            "gm",
+            weights.clone(),
+            PimcConfig::standard(),
+        )),
+        "gm-deep" => Box::new(GrandmasterBot::new(
+            "gm-deep",
+            weights.clone(),
+            PimcConfig::deep(),
+        )),
+        other => panic!(
+            "Unknown bot '{}'. Expected: random | greedy | heuristic | gm-fast | gm | gm-deep",
+            other
+        ),
+    }
+}
+
+fn main() {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Play {
+            bot,
+            advisor,
+            weights,
+            explain,
+            target,
+            seed,
+        } => {
+            let w = load_weights(&weights);
+            let b1 = build_bot(&bot, &w, seed + 1);
+            let b2 = build_bot(&bot, &w, seed + 2);
+            let b3 = build_bot(&bot, &w, seed + 3);
+            let adv = build_bot(&advisor, &w, seed + 99);
+            run_interactive_play([b1.as_ref(), b2.as_ref(), b3.as_ref()], adv.as_ref(), target, explain, seed);
+        }
+
+        Commands::Advise {
+            bot,
+            weights,
+            target,
+        } => {
+            let w = load_weights(&weights);
+            let adv = build_bot(&bot, &w, 777);
+            run_live_advisor(adv.as_ref(), target);
+        }
+
+        Commands::Arena {
+            challenger,
+            defender,
+            weights,
+            defender_weights,
+            sets,
+            single_hand,
+            target,
+            seed,
+            json_out,
+        } => {
+            let cw = load_weights(&weights);
+            let dw = load_weights(&defender_weights);
+            let c_bot = build_bot(&challenger, &cw, seed);
+            let d_bot = build_bot(&defender, &dw, seed + 100);
+
+            let t0 = Instant::now();
+            let report = run_challenger_benchmark(c_bot.as_ref(), d_bot.as_ref(), sets, target, seed);
+            report.print_report();
+            println!("Elapsed: {:.2}s", t0.elapsed().as_secs_f64());
+
+            if single_hand {
+                let sh = run_single_hand_benchmark(c_bot.as_ref(), d_bot.as_ref(), sets * 4, seed ^ 0xBEEF);
+                sh.print_report();
+            }
+
+            if let Some(path) = json_out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                let json = serde_json::to_string_pretty(&report).unwrap();
+                fs::write(&path, json).expect("Failed to write JSON report");
+                println!("Saved JSON report to {}", path.display());
+            }
+        }
+
+        Commands::Analyze {
+            bot,
+            opponents,
+            weights,
+            opp_weights,
+            matches,
+            seed,
+            json_out,
+        } => {
+            let tw = load_weights(&weights);
+            let ow = load_weights(&opp_weights);
+            let t_bot = build_bot(&bot, &tw, seed);
+            let o_bot = build_bot(&opponents, &ow, seed + 55);
+
+            let t0 = Instant::now();
+            let diag = run_diagnostics(t_bot.as_ref(), o_bot.as_ref(), matches, seed);
+            diag.print_report();
+            println!("Elapsed: {:.2}s", t0.elapsed().as_secs_f64());
+
+            if let Some(path) = json_out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                let json = serde_json::to_string_pretty(&diag).unwrap();
+                fs::write(&path, json).expect("Failed to write diagnostics JSON");
+                println!("Saved diagnostics JSON to {}", path.display());
+            }
+        }
+
+        Commands::Tune {
+            iters,
+            sets,
+            confirm_sets,
+            spsa_c,
+            spsa_a,
+            anchor,
+            init_weights,
+            out_weights,
+            log_out,
+            seed,
+        } => {
+            let initial = load_weights(&init_weights);
+            let anchor_w = HeuristicWeights::gen1_handcrafted();
+            let anchor_bot = build_bot(&anchor, &anchor_w, seed ^ 0x5555);
+            let cfg = TuneConfig {
+                iterations: iters,
+                sets_per_eval: sets,
+                confirm_sets,
+                spsa_c,
+                spsa_a,
+                seed,
+                target_score: DEFAULT_TARGET_SCORE,
+            };
+
+            let (best_w, logs) = run_spsa_self_play(initial, anchor_bot.as_ref(), &cfg);
+
+            if let Some(parent) = out_weights.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            let json = serde_json::to_string_pretty(&best_w).unwrap();
+            fs::write(&out_weights, json).expect("Failed to write tuned weights");
+            println!("Saved tuned weights to {}", out_weights.display());
+
+            if let Some(log_path) = log_out {
+                if let Some(parent) = log_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                fs::write(&log_path, serde_json::to_string_pretty(&logs).unwrap())
+                    .expect("Failed to write tune log");
+                println!("Saved tuning telemetry to {}", log_path.display());
+            }
+        }
+
+        Commands::Bench { hands, bot, weights } => {
+            let w = load_weights(&weights);
+            let b = build_bot(&bot, &w, 99);
+            let start = Instant::now();
+            let total_pts: u64 = (0..hands)
+                .into_par_iter()
+                .map(|i| {
+                    let mut rng = SmallRng::seed_from_u64((i as u64).wrapping_mul(0x9E3779B97F4A7C15));
+                    let deal = Deal::random(&mut rng);
+                    let dir = PassDirection::from_hand_index(i);
+                    let bots: [&dyn Bot; 4] = [b.as_ref(), b.as_ref(), b.as_ref(), b.as_ref()];
+                    let (_st, out) = play_hand(deal, dir, [0; 4], DEFAULT_TARGET_SCORE, bots);
+                    out.scored_points[0] as u64
+                })
+                .sum();
+            let dt = start.elapsed().as_secs_f64();
+            println!(
+                "Bench [{}]: {} hands ({} tricks) in {:.3}s => {:.0} hands/sec ({:.2}M tricks/sec) | seat0 avg {:.2} pts",
+                b.name(),
+                hands,
+                hands * 13,
+                dt,
+                hands as f64 / dt,
+                (hands * 13) as f64 / dt / 1e6,
+                total_pts as f64 / hands as f64
+            );
+        }
+    }
 }
