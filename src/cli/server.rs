@@ -114,6 +114,32 @@ fn handle_client(mut stream: TcpStream) {
         return;
     }
 
+    if method == "POST" && path == "/log" {
+        if content_length > 256 * 1024 {
+            write_response(
+                &mut stream,
+                "413 Payload Too Large",
+                "application/json",
+                r#"{"ok":false,"error":"Payload too large"}"#,
+            );
+            return;
+        }
+        let mut buf = vec![0u8; content_length];
+        if reader.read_exact(&mut buf).is_ok() {
+            let line = String::from_utf8_lossy(&buf).replace('\n', " ");
+            let _ = std::fs::create_dir_all("ml/data");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("ml/data/live_hands.jsonl")
+            {
+                let _ = writeln!(f, "{}", line);
+            }
+        }
+        write_response(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#);
+        return;
+    }
+
     write_response(
         &mut stream,
         "404 Not Found",
