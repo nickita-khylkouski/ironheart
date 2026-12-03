@@ -878,6 +878,20 @@ def encode_play_obs_gpu(
     return dense_208, sparse_106, tactical_24, g
 
 
+def sparse_for_rules_id(
+    sparse_106: torch.Tensor, model_rules_id: int | None, state_rules_id: int
+) -> torch.Tensor:
+    """Remap the global rules_id token (col 52+50=102) to match a checkpoint's native header."""
+    if model_rules_id is None or int(model_rules_id) == int(state_rules_id):
+        return sparse_106
+    tb = _EnvTables.get(sparse_106.device)
+    rid = int(model_rules_id)
+    tok = tb.global_base_offsets[50] + (0 if rid == 3 else rid)
+    out = sparse_106.clone()
+    out[:, 102] = tok
+    return out
+
+
 def _target_bytes(target, batch_size, tables):
     if isinstance(target, torch.Tensor):
         return torch.stack([target & 255, (target >> 8) & 255], dim=1)

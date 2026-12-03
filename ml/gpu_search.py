@@ -73,6 +73,7 @@ from gpu_env import (
     encode_play_obs_gpu,
     heuristic_pass_gpu,
     legal_mask_gpu,
+    sparse_for_rules_id,
     outcome_context_gpu,
     step_gpu,
 )
@@ -635,9 +636,11 @@ def _rollout_utility_gpu(
     mode = cfg.resolved_bootstrap(oracle_net)
     n_play = total if to_end else max(0, int(steps))
 
+    play_rid = getattr(play_net, "ihbn_rules_id", None)
     for _ in range(n_play):
         legal = legal_mask_gpu(state)
         dense, sparse, tac, _ = encode_play_obs_gpu(state, legal_mask=legal)
+        sparse = sparse_for_rules_id(sparse, play_rid, state.rules_id)
         with _autocast(dev, amp_dtype):
             pol, _ = play_net.forward_gpu(dense, sparse, tac, policy_only=True)
         step_gpu(state, _sample_actions(pol, legal, cfg.rollout_temp, generator))
@@ -659,6 +662,7 @@ def _rollout_utility_gpu(
     if mode == "value":
         legal_t = legal_mask_as_acting(state, target_seat)
         dense, sparse, tac, _ = encode_play_obs_gpu(state, seat=target_seat, legal_mask=legal_t)
+        sparse = sparse_for_rules_id(sparse, play_rid, state.rules_id)
         with _autocast(dev, amp_dtype):
             _, val = play_net.forward_gpu(dense, sparse, tac)
         return value_head_expected_u01_gpu(
@@ -766,8 +770,9 @@ def gumbel_root_search_gpu(
     if prior is None:
         legal = legal_mask_gpu(state)
         dense, sparse, tac, _ = encode_play_obs_gpu(state, legal_mask=legal)
+        sparse_p = sparse_for_rules_id(sparse, getattr(play_net, "ihbn_rules_id", None), state.rules_id)
         with _autocast(dev, amp_dtype):
-            pol, val_logits = play_net.forward_gpu(dense, sparse, tac)
+            pol, val_logits = play_net.forward_gpu(dense, sparse_p, tac)
         pol = pol.float()
         val_logits = None if val_logits is None else val_logits.float()
     else:
@@ -838,8 +843,9 @@ def gumbel_root_search_gpu(
             bel = None
             if belief_net is not None:
                 dense, sparse, _, _ = encode_play_obs_gpu(state, legal_mask=legal)
+                sparse_b = sparse_for_rules_id(sparse, getattr(belief_net, "ihbn_rules_id", None), state.rules_id)
                 with _autocast(dev, amp_dtype):
-                    bel = belief_net.forward_gpu(dense, sparse).float().view(B, N_CARDS, N_OPP)
+                    bel = belief_net.forward_gpu(dense, sparse_b).float().view(B, N_CARDS, N_OPP)
             hands, det_info = sample_determinization_gpu(
                 state,
                 belief_logits=bel,

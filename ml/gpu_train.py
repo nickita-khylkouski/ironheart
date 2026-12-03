@@ -42,6 +42,7 @@ from gpu_env import (  # noqa: E402
     heuristic_play_gpu,
     legal_mask_gpu,
     precompute_oracle_hand_baselines,
+    sparse_for_rules_id,
     step_gpu,
     unpack_tactical_bits_gpu,
 )
@@ -371,9 +372,14 @@ def collect_selfplay_rollout(
             precomputed_u=precomputed_u,
         )
 
+        reg_rid = getattr(_unwrap_mod(reg_exec), "ihbn_rules_id", None) if use_reg else None
         with ac_ctx:
             pol_cur, _ = play_exec(dense_208, sparse_106, tactical_24, policy_only=True)
-            pol_reg = reg_exec(dense_208, sparse_106, tactical_24, policy_only=True)[0] if use_reg else None
+            if use_reg:
+                sparse_reg = sparse_for_rules_id(sparse_106, reg_rid, state.rules_id)
+                pol_reg = reg_exec(dense_208, sparse_reg, tactical_24, policy_only=True)[0]
+            else:
+                pol_reg = None
 
         act_cur, logp_cur, _ = _sample_categorical_gumbel(pol_cur, legal, temp=t_explore)
         is_learner = is_self_game | (actor == learner_seat)
@@ -884,17 +890,20 @@ def evaluate_gpu_arena(
     )
 
     # Hoist passes ONCE across both duplicate halves (halves pass eval compute!)
+    cand_pass_rid = getattr(_unwrap_mod(cand_pass), "ihbn_rules_id", rules_id)
     p_cand = choose_passes_net(
-        cand_pass, pre_hands, pass_dir, match_scores, target_score, rules_id, explore_eps=0.0, amp_dtype=amp_dtype
+        cand_pass, pre_hands, pass_dir, match_scores, target_score, cand_pass_rid, explore_eps=0.0, amp_dtype=amp_dtype
     )
     if opp_pass is not None:
+        opp_pass_rid = getattr(_unwrap_mod(opp_pass), "ihbn_rules_id", rules_id)
         p_opp = choose_passes_net(
-            opp_pass, pre_hands, pass_dir, match_scores, target_score, rules_id, explore_eps=0.0, amp_dtype=amp_dtype
+            opp_pass, pre_hands, pass_dir, match_scores, target_score, opp_pass_rid, explore_eps=0.0, amp_dtype=amp_dtype
         )
     else:
         p_opp = heuristic_pass_gpu(pre_hands, pass_dir)
 
     tac_dtype = amp_dtype if amp_dtype is not None else torch.float32
+    opp_play_rid = getattr(_unwrap_mod(opp_play), "ihbn_rules_id", None) if opp_play is not None else None
 
     def run_half(cand_is_seat0: bool):
         passes = p_opp.clone() if cand_is_seat0 else p_cand.clone()
@@ -914,8 +923,9 @@ def evaluate_gpu_arena(
                     pol_c, _ = cand_play(d208, s106, tac24, policy_only=True)
                 act_c = pol_c.float().masked_fill(~legal, -1e9).argmax(dim=1)
                 if opp_play is not None:
+                    s106_o = sparse_for_rules_id(s106, opp_play_rid, rules_id)
                     with ac_ctx:
-                        pol_o, _ = opp_play(d208, s106, tac24, policy_only=True)
+                        pol_o, _ = opp_play(d208, s106_o, tac24, policy_only=True)
                     act_o = pol_o.float().masked_fill(~legal, -1e9).argmax(dim=1)
                 else:
                     act_o = heuristic_play_gpu(state, legal, exploiter_mode=True)
@@ -1166,6 +1176,16 @@ def run_training(
     base_pass = copy.deepcopy(pass_net).eval()
     reg_net = copy.deepcopy(play_net).eval()
     hist_net = copy.deepcopy(play_net).eval()
+    if v6_raw is not None:
+        v6_rid = int(ihbn_mod.read_ihbn(v6_raw)["rules_id"])
+        base_play.ihbn_rules_id = v6_rid
+        reg_net.ihbn_rules_id = v6_rid
+    elif cfg.warm_start_dir and (Path(cfg.warm_start_dir) / "play.ihbn").exists():
+        play_rid = int(ihbn_mod.read_ihbn((Path(cfg.warm_start_dir) / "play.ihbn").read_bytes())["rules_id"])
+        base_play.ihbn_rules_id = play_rid
+        reg_net.ihbn_rules_id = play_rid
+    if cfg.warm_start_dir and (Path(cfg.warm_start_dir) / "pass.ihbn").exists():
+        base_pass.ihbn_rules_id = int(ihbn_mod.read_ihbn((Path(cfg.warm_start_dir) / "pass.ihbn").read_bytes())["rules_id"])
     for m in (base_play, base_pass, reg_net, hist_net):
         for p in m.parameters():
             p.requires_grad_(False)
@@ -1608,7 +1628,7 @@ def run_training(
             print(f"[profile_only] SUMMARY: {json.dumps(summary, indent=2)}", flush=True)
             return summary
 
-        final_paths = export_all_ihbn(play_net, pass_net, belief_net, out_dir, cfg.rules_id)
+        final_paths = export_all_ihbn(play_net, pass_net, belief_net, out_dir, cfg.rules_id, tag="latest")
         total_elapsed = prior_elapsed_sec + (time.time() - t_start)
         save_training_checkpoint(
             latest_ckpt_path,

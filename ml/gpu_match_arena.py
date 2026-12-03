@@ -3,7 +3,14 @@ import math
 
 import torch
 
-from gpu_env import apply_passes_gpu, deal_hands_gpu, encode_play_obs_gpu, legal_mask_gpu, step_gpu
+from gpu_env import (
+    apply_passes_gpu,
+    deal_hands_gpu,
+    encode_play_obs_gpu,
+    legal_mask_gpu,
+    sparse_for_rules_id,
+    step_gpu,
+)
 from gpu_search import GumbelSearchConfig, gumbel_root_search_gpu, index_state
 
 
@@ -41,6 +48,8 @@ def duplicate_winners(head, candidate, anchor, incumbent, utility, choose_passes
     done = torch.zeros(games*n, device=device, dtype=torch.bool)
     search = GumbelSearchConfig(m=4, worlds=4, determinize="belief", horizon=0,
                                 rollout_temp=0, root_value=False, rules_id=3)
+    anchor_pass_rid = getattr(anchor["pass"], "ihbn_rules_id", 3)
+    anchor_play_rid = getattr(anchor["play"], "ihbn_rules_id", 3)
     hand = 0
     while not bool(done.all()):
         dirs = torch.full_like(row, hand % 4)
@@ -50,12 +59,13 @@ def duplicate_winners(head, candidate, anchor, incumbent, utility, choose_passes
         if hand % 4 == 3:
             passes = None
         else:
-            passes = choose_passes(anchor["pass"], cards, dirs, scores, targets, 3, explore_eps=0)
+            passes = choose_passes(anchor["pass"], cards, dirs, scores, targets, anchor_pass_rid, explore_eps=0)
             if head == "pass":
                 for arm, net in enumerate(arms[1:], 1):
                     sl = slice(arm*games, (arm+1)*games)
+                    net_rid = getattr(net, "ihbn_rules_id", 3)
                     passes[sl, 0] = choose_passes(net, cards[sl], dirs[sl], scores[sl], target,
-                                                  3, explore_eps=0, seats=(0,))[:, 0]
+                                                  net_rid, explore_eps=0, seats=(0,))[:, 0]
         state = apply_passes_gpu(cards, dirs, passes, scores, rules_id=3, target_score=targets)
         for ply in range(52):
             legal = legal_mask_gpu(state)
@@ -63,12 +73,14 @@ def duplicate_winners(head, candidate, anchor, incumbent, utility, choose_passes
                 action = legal.long().argmax(1)
             else:
                 dense, sparse, tac, _ = encode_play_obs_gpu(state, legal_mask=legal)
-                logits = anchor["play"](dense, sparse, tac, policy_only=True)[0]
+                sparse_anchor = sparse_for_rules_id(sparse, anchor_play_rid, 3)
+                logits = anchor["play"](dense, sparse_anchor, tac, policy_only=True)[0]
                 action = logits.masked_fill(~legal, -1e9).argmax(1)
                 if head == "play":
                     for arm, net in enumerate(arms[1:], 1):
                         sl = slice(arm*games, (arm+1)*games)
-                        pol = net(dense[sl], sparse[sl], tac[sl], policy_only=True)[0]
+                        sp_arm = sparse_for_rules_id(sparse[sl], getattr(net, "ihbn_rules_id", 3), 3)
+                        pol = net(dense[sl], sp_arm, tac[sl], policy_only=True)[0]
                         focal = pol.masked_fill(~legal[sl], -1e9).argmax(1)
                         action[sl] = torch.where(state.current_actor[sl] == 0, focal, action[sl])
                 elif head == "belief" and ply // 4 in (8, 10):

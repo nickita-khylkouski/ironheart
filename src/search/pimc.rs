@@ -826,50 +826,64 @@ impl GrandmasterBot {
                 return fb;
             }
 
+            let dd_expired = || deadline.is_some_and(|t| std::time::Instant::now() >= t);
+
             // Pre-screen large move sets in deep endgames (6+ tricks, > 4 moves) on UNBIASED
             // pre-deduplication random draws (never on a lexicographic bitboard prefix!).
             let mut active_indices: Vec<usize> = (0..num_moves).collect();
             let mut screen_ev: Option<Vec<f64>> = None;
             let mut screen_leader_idx = 0usize;
 
-            if cards_left >= 21 && num_moves > 4 {
+            if cards_left >= 21 && num_moves > 4 && !dd_expired() {
                 let screen_n = raw_worlds.len().min(12);
-                let screen_weights: Vec<f64> =
-                    raw_worlds[..screen_n].iter().map(|w| w.weight).collect();
-                let screen_scores = self.rollout_moves_on_worlds(
-                    view,
-                    &raw_worlds[..screen_n],
-                    &active_indices,
-                    &moves,
-                    0,
-                );
-                let means: Vec<f64> = screen_scores
-                    .iter()
-                    .map(|v| weighted_mean(v, &screen_weights))
-                    .collect();
-                let mut order: Vec<usize> = (0..num_moves).collect();
-                order.sort_by(|&a, &b| means[b].total_cmp(&means[a]));
-                let leader = order[0];
-                screen_leader_idx = leader;
+                let mut screen_scores = vec![Vec::with_capacity(screen_n); num_moves];
+                let mut screen_weights = Vec::with_capacity(screen_n);
+                let screen_chunk = if self.cfg.parallel_worlds { 4 } else { 1 };
+                for chunk in raw_worlds[..screen_n].chunks(screen_chunk) {
+                    if dd_expired() {
+                        break;
+                    }
+                    let chunk_scores = self.rollout_moves_on_worlds(
+                        view,
+                        chunk,
+                        &active_indices,
+                        &moves,
+                        screen_weights.len(),
+                    );
+                    for (m_idx, vals) in chunk_scores.into_iter().enumerate() {
+                        screen_scores[m_idx].extend(vals);
+                    }
+                    screen_weights.extend(chunk.iter().map(|w| w.weight));
+                }
+                if !screen_weights.is_empty() {
+                    let means: Vec<f64> = screen_scores
+                        .iter()
+                        .map(|v| weighted_mean(v, &screen_weights))
+                        .collect();
+                    let mut order: Vec<usize> = (0..num_moves).collect();
+                    order.sort_by(|&a, &b| means[b].total_cmp(&means[a]));
+                    let leader = order[0];
+                    screen_leader_idx = leader;
 
-                let mut survivors = Vec::with_capacity(num_moves);
-                for (rank, &m_idx) in order.iter().enumerate() {
-                    if rank < 4 {
-                        survivors.push(m_idx);
-                    } else {
-                        let gap = means[leader] - means[m_idx];
-                        let se = paired_se(
-                            &screen_scores[leader],
-                            &screen_scores[m_idx],
-                            &screen_weights,
-                        );
-                        if gap <= 3.0 * se.max(0.05) {
+                    let mut survivors = Vec::with_capacity(num_moves);
+                    for (rank, &m_idx) in order.iter().enumerate() {
+                        if rank < 4 {
                             survivors.push(m_idx);
+                        } else {
+                            let gap = means[leader] - means[m_idx];
+                            let se = paired_se(
+                                &screen_scores[leader],
+                                &screen_scores[m_idx],
+                                &screen_weights,
+                            );
+                            if gap <= 3.0 * se.max(0.05) {
+                                survivors.push(m_idx);
+                            }
                         }
                     }
+                    active_indices = survivors;
+                    screen_ev = Some(means);
                 }
-                active_indices = survivors;
-                screen_ev = Some(means);
             }
 
             let worlds = deduplicate_worlds(raw_worlds);
@@ -886,7 +900,7 @@ impl GrandmasterBot {
                     || matches!(mode, PlayMode::ShootMoon | PlayMode::StopMoon(_)));
             let dd_alpha = self.search_weights.dd_uncertain_blend.clamp(0.0, 1.0);
 
-            let lut = (self.dd_lut && cards_left >= 17).then(|| {
+            let lut = (self.dd_lut && cards_left >= 17 && !dd_expired()).then(|| {
                 super::endgame::TerminalLut::new(
                     view.match_scores,
                     view.target_score,
@@ -967,36 +981,51 @@ impl GrandmasterBot {
                 1
             };
             let mut completed = 0;
-            for block in order.chunks(block_size.max(1)) {
-                #[cfg(feature = "native")]
-                let results: Option<Vec<_>> = if self.cfg.parallel_worlds && worlds.len() >= 8 {
-                    block
-                        .par_iter()
-                        .map(|&i| solve_one_world(i, &worlds[i]))
-                        .collect()
-                } else {
-                    block
+            if !dd_expired() {
+                for block in order.chunks(block_size.max(1)) {
+                    #[cfg(feature = "native")]
+                    let results: Option<Vec<_>> = if self.cfg.parallel_worlds && worlds.len() >= 8 {
+                        block
+                            .par_iter()
+                            .map(|&i| solve_one_world(i, &worlds[i]))
+                            .collect()
+                    } else {
+                        block
+                            .iter()
+                            .map(|&i| solve_one_world(i, &worlds[i]))
+                            .collect()
+                    };
+                    #[cfg(not(feature = "native"))]
+                    let results: Option<Vec<_>> = block
                         .iter()
                         .map(|&i| solve_one_world(i, &worlds[i]))
-                        .collect()
-                };
-                #[cfg(not(feature = "native"))]
-                let results: Option<Vec<_>> = block
-                    .iter()
-                    .map(|&i| solve_one_world(i, &worlds[i]))
-                    .collect();
-                let Some(results) = results else { break };
-                completed += block.len();
-                for (loc, ww, ex) in results {
-                    for &m_idx in &active_indices {
-                        let idx = moves[m_idx].index();
-                        rep_sum[idx] += loc[idx];
+                        .collect();
+                    let Some(results) = results else { break };
+                    completed += block.len();
+                    for (loc, ww, ex) in results {
+                        for &m_idx in &active_indices {
+                            let idx = moves[m_idx].index();
+                            rep_sum[idx] += loc[idx];
+                        }
+                        total_w += ww;
+                        exact_worlds_count += ex;
                     }
-                    total_w += ww;
-                    exact_worlds_count += ex;
                 }
             }
             if completed == 0 {
+                if let Some(ref s_ev) = screen_ev {
+                    let mut out: Vec<MoveEval> = moves
+                        .iter()
+                        .enumerate()
+                        .map(|(m_idx, &c)| MoveEval {
+                            card: c,
+                            score: s_ev[m_idx],
+                            reason: "DD deadline (pre-screen rollout)".to_string(),
+                        })
+                        .collect();
+                    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+                    return out;
+                }
                 let mut fallback = self.rollout_bot.explain_play(view);
                 for m in &mut fallback {
                     m.reason.push_str(" | DD deadline (0 complete blocks)");

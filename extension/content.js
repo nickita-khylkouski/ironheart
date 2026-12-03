@@ -1136,8 +1136,16 @@
         ) {
           activeHandLog.completed_tricks = state.completed_tricks.slice();
         }
-        flushActiveHandLog(state.phase, sameTable ? state.match_scores : null, state.my_rating,
-          sameTable ? state.game_outcome : undefined);
+        const delayedSettlement =
+          state.site === "playok" &&
+          sameTable &&
+          state.phase === "hand_over" &&
+          activeHandLog.completed_tricks.length === 13 &&
+          !scoresChanged(activeHandLog.start_match_scores, state.match_scores);
+        if (!delayedSettlement) {
+          flushActiveHandLog(state.phase, sameTable ? state.match_scores : null, state.my_rating,
+            sameTable ? state.game_outcome : undefined);
+        }
       }
       if (state.phase === "lobby" || state.phase === "waiting_table") {
         clearTrick13FlushTimer();

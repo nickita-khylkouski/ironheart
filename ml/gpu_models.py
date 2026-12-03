@@ -805,6 +805,7 @@ def frozen_ihbn(raw: bytes, device: torch.device):
         net = BeliefNetGPU()
         layers = [net.emb, net.l1, net.l2, net.head]
     net.load_from_ihbn(raw)
+    net.ihbn_rules_id = int(model["rules_id"])
     net.eval().requires_grad_(False).to(device)
     net.qat = True
     for layer, desc in zip(layers, model["descriptors"], strict=True):
