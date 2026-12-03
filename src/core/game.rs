@@ -225,8 +225,9 @@ impl HandState {
                 | (1u8 << (Suit::Spades as u8));
         }
 
-        // Exact CardGames.io rule: ONLY Hearts break hearts (Q♠ does NOT break hearts!)
-        if card.is_heart() {
+        // Classic CardGames.io (`allow_moon_minus_26 = false`): ONLY Hearts break hearts.
+        // PlayOK (`allow_moon_minus_26 = true`): Q♠ ALSO breaks hearts (verified 17/17 in live logs).
+        if card.is_heart() || (self.allow_moon_minus_26 && card == Card::QUEEN_SPADES) {
             self.hearts_broken = true;
         }
 

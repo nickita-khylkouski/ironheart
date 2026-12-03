@@ -374,6 +374,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               mode: "moon_choice",
               ...msg.payload,
             });
+            if (!res || !res.ok) {
+              throw new Error((res && res.error) || "Native moon_choice returned ok:false");
+            }
             sendResponse(res);
             return;
           } catch (nativeErr) {

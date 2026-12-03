@@ -188,30 +188,40 @@
     });
   }
 
-  function moonFallback(scores, target) {
+  function wtaPayoff(scoresArr) {
+    const minScore = Math.min(...scoresArr);
+    const winners = scoresArr.filter((s) => s === minScore).length;
+    return scoresArr.map((s) => (s === minScore ? 100 / winners : 0));
+  }
+
+  function moonFallback(scores, target, objective = "winner_take_all") {
     const me = scores[0] || 0;
     const opps = [scores[1] || 0, scores[2] || 0, scores[3] || 0];
     const minusScores = [me - 26, ...opps];
     const plusScores = [me, ...opps.map((s) => s + 26)];
     const minusTerm = Math.max(...minusScores) >= target;
     const plusTerm = Math.max(...plusScores) >= target;
+    const isPairwise = objective === "playok_pairwise";
+    const payFn = isPairwise ? pairwisePayoff : wtaPayoff;
+    const maxPay = isPairwise ? 50 : 100;
+    const neutralPay = isPairwise ? 25 : 25;
     if (minusTerm || plusTerm) {
-      const minusPay = minusTerm ? pairwisePayoff(minusScores)[0] : null;
-      const plusPay = plusTerm ? pairwisePayoff(plusScores)[0] : null;
-      // Exact terminal payoff of 50 (me strictly lowest: me < minOpp + 26) is
-      // the global maximum, so it always wins.
-      if (plusPay === 50) return 1;
-      if (minusPay === 50) return -1;
+      const minusPay = minusTerm ? payFn(minusScores)[0] : null;
+      const plusPay = plusTerm ? payFn(plusScores)[0] : null;
+      // Exact terminal max payoff (solo 1st) always wins immediately.
+      if (plusPay === maxPay) return 1;
+      if (minusPay === maxPay) return -1;
       if (minusTerm && plusTerm) return plusPay >= minusPay ? 1 : -1;
-      if (plusTerm) return plusPay >= 25 ? 1 : -1;
-      return minusPay >= 25 ? -1 : 1;
+      if (plusTerm) return plusPay >= neutralPay ? 1 : -1;
+      return minusPay >= neutralPay ? -1 : 1;
     }
     // Neither branch ends the match. Both branches shift my relative gap by
-    // the same 26; they differ only in r (distance to target): +26 brings the
-    // match 26pt closer to ending, -26 pushes it 26pt further away. A leader
-    // wants the match to end sooner (+26), a trailer wants more hands (-26).
+    // the same 26; they differ only in distance to target: +26 brings the
+    // match 26pt closer to ending, -26 pushes it 26pt further away. Compare
+    // our POST-moon standing (`me - 26` vs `minOpp`): if we lead after the moon,
+    // shorten the match (+26); if we still trail, extend it (-26).
     const minOpp = Math.min(...opps);
-    if (me <= minOpp) return 1;
+    if (me - 26 <= minOpp) return 1;
     return -1;
   }
 
@@ -274,15 +284,15 @@
   }
 
   function getOptimalMoonDecision(scores, targetScore, objective) {
-    const obj = objective || "playok_pairwise";
-    const target = targetScore || (obj === "playok_pairwise" ? 75 : 100);
+    const obj = objective || "winner_take_all";
+    const target = targetScore || 75;
     const key = `${scores.join(",")}@${target}:${obj}`;
     if (moonChoiceCache.has(key)) {
       return moonChoiceCache.get(key);
     }
     queryMoonChoiceWasm(scores, target, obj);
     return {
-      choice: moonFallback(scores, target),
+      choice: moonFallback(scores, target, obj),
       source: "js_fallback",
       backend: "js",
       native_fallback_reason: null,
@@ -764,7 +774,7 @@
       ts: Date.now(),
       match_scores: Array.isArray(state.match_scores) ? state.match_scores.slice() : null,
       target_score: state.target_score || (state.site === "playok" ? 75 : 100),
-      objective: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
+      objective: state.site === "playok" ? "winner_take_all" : state.objective || "winner_take_all",
       choice: chosenVal,
       choice_name: chosenVal === 1 ? "plus_26" : "minus_26",
       source: decision ? decision.source : "manual",
@@ -792,7 +802,7 @@
       return;
     }
     if (latestState.phase === "moon_choice") {
-      const obj = latestState.site === "playok" ? "playok_pairwise" : latestState.objective;
+      const obj = latestState.site === "playok" ? "winner_take_all" : latestState.objective;
       const decision = getOptimalMoonDecision(latestState.match_scores, latestState.target_score, obj);
       recordMoonChoiceTelemetry(latestState, decision, decision.choice);
       sendToPage("MOON_CHOICE", { choice: decision.choice });
@@ -1136,7 +1146,7 @@
         table_desc: state.table_desc || "",
         game_outcome: typeof state.game_outcome === "number" ? state.game_outcome : 8,
         target_score: state.target_score || (state.site === "playok" ? 75 : 100),
-        objective: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
+        objective: state.site === "playok" ? "winner_take_all" : state.objective || "winner_take_all",
         allow_moon_minus_26: state.site === "playok" ? true : Boolean(state.allow_moon_minus_26),
         jack_minus_10: Boolean(state.jack_minus_10),
         pass_dir: state.pass_dir || "hold",
@@ -1512,7 +1522,7 @@
       lastEvalKey = "";
       evalFailureKey = "";
       evalFailureCount = 0;
-      const obj = state.site === "playok" ? "playok_pairwise" : state.objective;
+      const obj = state.site === "playok" ? "winner_take_all" : state.objective;
       const decision = getOptimalMoonDecision(state.match_scores, state.target_score, obj);
       const opt = decision.choice;
       if (phaseEl) phaseEl.textContent = "Shoot the Moon!";
@@ -1573,7 +1583,7 @@
       po: state.passed_out,
       ts: state.target_score,
       ms: state.match_scores,
-      obj: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
+      obj: state.site === "playok" ? "winner_take_all" : state.objective || "winner_take_all",
       moon: state.site === "playok" ? true : Boolean(state.allow_moon_minus_26),
     });
     if (evalKey === lastEvalKey) return;
@@ -1595,7 +1605,7 @@
       mode: state.phase,
       match_scores: state.match_scores,
       target_score: state.target_score || (state.site === "playok" ? 75 : 100),
-      objective: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
+      objective: state.site === "playok" ? "winner_take_all" : state.objective || "winner_take_all",
       allow_moon_minus_26: state.site === "playok" ? true : Boolean(state.allow_moon_minus_26),
       pass_dir: state.pass_dir || "hold",
       hand: state.hand,

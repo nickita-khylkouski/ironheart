@@ -817,6 +817,13 @@ impl GrandmasterBot {
         if use_exact {
             let raw_worlds = self.sample_worlds_for_view(view, self.cfg.endgame_worlds, &mut rng);
             let raw_count = raw_worlds.len();
+            if raw_count == 0 {
+                let mut fb = self.rollout_bot.explain_play(view);
+                for mv in &mut fb {
+                    mv.reason = format!("HeuristicFallback (0w) | {}", mv.reason);
+                }
+                return fb;
+            }
 
             // Pre-screen large move sets in deep endgames (6+ tricks, > 4 moves) on UNBIASED
             // pre-deduplication random draws (never on a lexicographic bitboard prefix!).
@@ -1010,6 +1017,13 @@ impl GrandmasterBot {
                 .min(adaptive_worlds);
             let worlds1 = self.sample_worlds_with_prepared(prepared_belief.as_ref(), view, w1, &mut rng);
             let n1 = worlds1.len();
+            if n1 == 0 {
+                let mut fb = self.rollout_bot.explain_play(view);
+                for mv in &mut fb {
+                    mv.reason = format!("HeuristicFallback (0w) | {}", mv.reason);
+                }
+                return fb;
+            }
             let r1_scores = self.rollout_moves_on_worlds(view, &worlds1, &active, &moves, 0);
             for (slot, &m_idx) in active.iter().enumerate() {
                 world_scores[m_idx].extend_from_slice(&r1_scores[slot]);

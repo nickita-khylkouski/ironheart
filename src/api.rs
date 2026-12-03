@@ -106,7 +106,15 @@ pub struct EvalRequest {
     /// PlayOK moon rule: shooter chooses `-26` vs `+26` optimally.
     #[serde(default)]
     pub allow_moon_minus_26: bool,
-    /// Seat 0 (human/bottom) current visible cards.
+    /// Optional explicit override for whether Q♠ breaks hearts (defaults to `allow_moon_minus_26`,
+    /// matching PlayOK where Q♠ breaks hearts and CardGames.io where only Hearts break hearts).
+    #[serde(default)]
+    pub qs_breaks_hearts: Option<bool>,
+    /// Moon shooter seat (0..=3) for `mode: "moon_choice"` (defaults to 0 = self).
+    #[serde(default)]
+    pub shooter: usize,
+    /// Seat 0 (human/bottom) current visible cards (optional for `mode: "moon_choice"`).
+    #[serde(default)]
     pub hand: Vec<String>,
     /// Cards seat 0 passed out this hand (if any).
     #[serde(default)]
@@ -443,22 +451,15 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         req.target_score
     };
 
-    let hand = match parse_card_set(&req.hand) {
-        Ok(h) => h,
-        Err(e) => return EvalResponse::err(mode, bot_name, e),
-    };
-
-    let (bot, dd_cards_thresh) = build_bot(&bot_name, objective, req.allow_moon_minus_26);
-
     if mode == "moon_choice" || mode == "moon" {
-        let shooter = 0usize;
+        let shooter = req.shooter & 3;
         let (minus_u, plus_u) = moon_choice_utilities(req.match_scores, shooter, target, objective);
         let choice = choose_moon_option(req.match_scores, shooter, target, objective);
         return EvalResponse {
             ok: true,
             error: None,
             mode,
-            bot: bot.name().to_string(),
+            bot: bot_name,
             best_pass: None,
             pass_candidates: None,
             pass_dir_fallback: None,
@@ -477,6 +478,13 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             loaded_models: Some(loaded_models()),
         };
     }
+
+    let hand = match parse_card_set(&req.hand) {
+        Ok(h) => h,
+        Err(e) => return EvalResponse::err(mode, bot_name, e),
+    };
+
+    let (bot, dd_cards_thresh) = build_bot(&bot_name, objective, req.allow_moon_minus_26);
 
     if mode == "pass" {
         if hand.len() != 13 {
@@ -579,6 +587,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
     let mut only_penalty_trick0 = [false; 4];
     let mut hand_sizes = [13u8; 4];
     let mut hearts_broken = false;
+    let qs_breaks_hearts = req.qs_breaks_hearts.unwrap_or(req.allow_moon_minus_26);
     let mut hand_points = [0u8; 4];
     let mut history = [CompletedTrick::default(); 13];
     let mut history_len = 0u8;
@@ -620,7 +629,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                     }
                 }
             }
-            if c.is_heart() {
+            if c.is_heart() || (qs_breaks_hearts && c == Card::QUEEN_SPADES) {
                 hearts_broken = true;
             }
             cards[i] = c;
@@ -685,7 +694,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                         }
                     }
                 }
-                if c.is_heart() {
+                if c.is_heart() || (qs_breaks_hearts && c == Card::QUEEN_SPADES) {
                     hearts_broken = true;
                 }
                 trick_cards[i] = c;
@@ -1093,6 +1102,116 @@ mod tests {
         assert!(
             ["7H", "QH"].contains(&best_late),
             "must follow hearts on late reconnect: {best_late}"
+        );
+    }
+
+    #[test]
+    fn moon_choice_without_hand_succeeds_over_eval_endpoint() {
+        // Exact payload sent by extension/background.js for IRONHEART_MOON_CHOICE (no `hand` field!)
+        let req = r#"{
+            "mode": "moon_choice",
+            "match_scores": [23, 30, 14, 37],
+            "target_score": 75,
+            "objective": "winner_take_all",
+            "shooter": 0
+        }"#;
+        let out = evaluate_json(req);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], true, "moon_choice without hand failed: {out}");
+        assert_eq!(
+            v["moon_choice"], 1,
+            "leading after moon (23 vs 40/56/63) should pick +26 under WTA: {out}"
+        );
+    }
+
+    #[test]
+    fn playok_qs_breaks_hearts_prevents_zero_world_moon_concession() {
+        // Exact live replay of playok:226:12 Trick 9:
+        // Q♠ fell on T7, Seat 1 legally led KH on T8 under PlayOK rules, then led JH on T9.
+        // Without Q♠ breaking hearts, Seat 1 was falsely marked void in C/D/S -> 0w -> ducked 2H!
+        let req = r#"{
+            "bot": "gm-fast",
+            "mode": "play",
+            "match_scores": [36, 28, 64, 54],
+            "target_score": 75,
+            "pass_dir": "hold",
+            "objective": "winner_take_all",
+            "allow_moon_minus_26": true,
+            "hand": ["QH", "3H", "2H", "5C", "4C"],
+            "completed_tricks": [
+                {"leader": 1, "cards": ["2C", "KC", "AC", "7C"]},
+                {"leader": 3, "cards": ["AD", "7D", "QD", "8D"]},
+                {"leader": 3, "cards": ["TD", "9D", "JD", "KD"]},
+                {"leader": 2, "cards": ["QC", "JC", "TC", "9C"]},
+                {"leader": 2, "cards": ["TS", "2S", "JS", "6S"]},
+                {"leader": 0, "cards": ["3S", "KS", "9S", "AS"]},
+                {"leader": 3, "cards": ["8S", "5S", "QS", "7S"]},
+                {"leader": 1, "cards": ["KH", "TH", "9H", "8H"]}
+            ],
+            "current_trick": {"leader": 1, "cards": ["JH", "7H", "6H"]}
+        }"#;
+        let out = evaluate_json(req);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], true, "playok:226:12 T9 failed: {out}");
+        assert_eq!(v["hearts_broken"], true, "hearts must be broken: {out}");
+        let top_reason = v["move_candidates"][0]["reason"].as_str().unwrap_or("");
+        assert!(
+            !top_reason.contains(", 0w)")
+                && !top_reason.contains("(0w)")
+                && !top_reason.contains("HeuristicFallback"),
+            "must NOT collapse to 0w after Q♠ breaks hearts: {top_reason}"
+        );
+        let top_score = v["move_candidates"][0]["score"].as_f64().unwrap_or(0.0);
+        assert!(
+            top_score > 50.0,
+            "expected real non-zero WTA DD EV instead of 0w EV=0.00, got {top_score}: {out}"
+        );
+
+        // Verify PlayOK allows Seat 0 to lead Hearts after Q♠ is played (before any Heart),
+        // while classic rules (`allow_moon_minus_26: false`) forbid it when holding non-hearts.
+        let lead_after_qs = |allow_moon: bool| {
+            format!(
+                r#"{{
+                    "bot": "gen7",
+                    "mode": "play",
+                    "match_scores": [0, 0, 0, 0],
+                    "target_score": 75,
+                    "pass_dir": "hold",
+                    "objective": "winner_take_all",
+                    "allow_moon_minus_26": {allow_moon},
+                    "hand": ["QH", "2H", "5C", "4C", "9D", "7D", "JS", "5S", "3S", "8H", "3H", "TC"],
+                    "completed_tricks": [
+                        {{"leader": 1, "cards": ["2C", "KC", "QS", "AC"]}}
+                    ]
+                }}"#
+            )
+        };
+        let v_playok: serde_json::Value =
+            serde_json::from_str(&evaluate_json(&lead_after_qs(true))).unwrap();
+        assert_eq!(v_playok["hearts_broken"], true);
+        let playok_legal: Vec<&str> = v_playok["legal_moves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert!(
+            playok_legal.contains(&"QH"),
+            "PlayOK must allow leading Hearts after Q♠: {playok_legal:?}"
+        );
+
+        let v_classic: serde_json::Value =
+            serde_json::from_str(&evaluate_json(&lead_after_qs(false))).unwrap();
+        assert_eq!(v_classic["hearts_broken"], false);
+        let classic_legal: Vec<&str> = v_classic["legal_moves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert!(
+            !classic_legal.contains(&"QH"),
+            "Classic Hearts must NOT allow leading Hearts after Q♠ alone: {classic_legal:?}"
         );
     }
 }

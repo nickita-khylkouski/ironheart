@@ -181,14 +181,15 @@ impl EndgameState {
     }
 
     /// Apply `card` (assumed legal for the current player), returning the
-    /// successor state. Only a heart breaks hearts — Q♠ never does.
+    /// successor state. Under classic rules only a heart breaks hearts;
+    /// under PlayOK rules (`allow_moon_minus_26`) Q♠ also breaks hearts.
     #[allow(dead_code)]
     #[inline(always)]
     fn apply(self, card: Card) -> EndgameState {
         let player = self.current_player();
         let mut next = self;
         next.hands[player] = next.hands[player].without(card);
-        if card.is_heart() {
+        if card.is_heart() || (self.allow_moon_minus_26 && card == Card::QUEEN_SPADES) {
             next.hearts_broken = true;
         }
         next.trick_cards[next.trick_len as usize] = card;
@@ -353,13 +354,14 @@ impl NodeState {
     }
 
     /// Apply `card` in-place (assumed legal for `self.current_player()`).
-    /// Only a heart breaks hearts — Q♠ never does.
+    /// Under classic rules only a heart breaks hearts; under PlayOK rules
+    /// (`qs_breaks_hearts = true`), Q♠ also breaks hearts.
     #[inline(always)]
-    fn apply_in_place(&mut self, card: Card) {
+    fn apply_in_place(&mut self, card: Card, qs_breaks_hearts: bool) {
         let player = self.current_player();
         self.hands[player] = self.hands[player].without(card);
         self.all_hands = self.all_hands.without(card);
-        if card.is_heart() {
+        if card.is_heart() || (qs_breaks_hearts && card == Card::QUEEN_SPADES) {
             self.hearts_broken = true;
         }
         let pts = card.points();
@@ -1141,7 +1143,7 @@ impl EndgameSolver {
         let mut all_exact = true;
         for &rep in ordered.iter().take(move_count) {
             let mut child = root_node;
-            child.apply_in_place(rep);
+            child.apply_in_place(rep, ctx.allow_moon_minus_26);
             // At root we need exact values for EVERY move (for PIMC averaging), so no Korf bound.
             let (value, exact, _korf_cut) = self.search_node(child, &ctx, 4, 0.0);
             if !exact {
@@ -1224,7 +1226,7 @@ impl EndgameSolver {
                 return None;
             }
             let mut child = root_node;
-            child.apply_in_place(rep);
+            child.apply_in_place(rep, ctx.allow_moon_minus_26);
             let (value, exact, _korf_cut) = self.search_node_until(child, &ctx, 4, 0.0, expired);
             if !exact {
                 return None;
@@ -1519,7 +1521,7 @@ impl EndgameSolver {
                 #[cfg(test)]
                 { self.prof.forced_single += 1; }
                 let card = pruned.first().unwrap();
-                node.apply_in_place(card);
+                node.apply_in_place(card, ctx.allow_moon_minus_26);
                 continue;
             }
 
@@ -1628,7 +1630,7 @@ impl EndgameSolver {
                     tried += 1;
                 }
                 let mut child = node;
-                child.apply_in_place(card);
+                child.apply_in_place(card, ctx.allow_moon_minus_26);
 
                 // Pass parent bound once we have a baseline (enables Parent-UB for all children
                 // and exact Pairwise LB-Korf whenever the child's acting seat != player).
@@ -3211,9 +3213,9 @@ mod tests {
             st.allow_moon_minus_26,
         );
         let mut after_club = node;
-        after_club.apply_in_place(card("2C"));
+        after_club.apply_in_place(card("2C"), st.allow_moon_minus_26);
         let mut after_diamond = node;
-        after_diamond.apply_in_place(card("4D"));
+        after_diamond.apply_in_place(card("4D"), st.allow_moon_minus_26);
         assert_ne!(
             canonical_tt_hash(&after_club, &ctx),
             canonical_tt_hash(&after_diamond, &ctx),
