@@ -1,10 +1,16 @@
 use clap::{Parser, Subcommand};
-use ironheart::arena::{run_challenger_benchmark, run_diagnostics, run_single_hand_benchmark};
+use ironheart::arena::{
+    collect_empirical_outcomes, run_challenger_benchmark, run_diagnostics, run_move_diff,
+    run_single_hand_benchmark,
+};
 use ironheart::bots::{GreedyBot, HeuristicBot, HeuristicWeights, RandomBot};
 use ironheart::cli::{run_interactive_play, run_live_advisor};
+use ironheart::core::utility::calibrate_utility_table;
 use ironheart::core::{play_hand, Bot, Deal, PassDirection, DEFAULT_TARGET_SCORE};
-use ironheart::search::{GrandmasterBot, PimcConfig};
-use ironheart::tuner::{run_spsa_self_play, TuneConfig};
+use ironheart::search::{GrandmasterBot, PimcConfig, SearchWeights};
+use ironheart::tuner::{
+    run_cma_es_search_weights, run_cma_es_self_play, run_spsa_self_play, TuneConfig,
+};
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
 use rayon::prelude::*;
@@ -27,7 +33,7 @@ struct Cli {
 enum Commands {
     /// Play interactive Hearts in the terminal against 3 bots
     Play {
-        /// Opponent bot tier: random | greedy | heuristic | gm-fast | gm | gm-deep
+        /// Opponent bot tier: random | greedy | gen1 | gen2 | gen5 | gen6 | heuristic | gm-fast | gm | gm-deep
         #[arg(long, default_value = "gm-fast")]
         bot: String,
         /// Advisor bot tier used when typing 'hint' or with --explain
@@ -36,6 +42,9 @@ enum Commands {
         /// Optional JSON weights file for heuristic / gm bots
         #[arg(long)]
         weights: Option<PathBuf>,
+        /// Optional JSON search weights file for gm bots
+        #[arg(long)]
+        search_weights: Option<PathBuf>,
         /// Automatically show top-3 move recommendations on every turn
         #[arg(long)]
         explain: bool,
@@ -54,16 +63,19 @@ enum Commands {
         /// Optional JSON weights file
         #[arg(long)]
         weights: Option<PathBuf>,
+        /// Optional JSON search weights file
+        #[arg(long)]
+        search_weights: Option<PathBuf>,
         #[arg(long, default_value_t = DEFAULT_TARGET_SCORE)]
         target: u16,
     },
 
     /// Run parallel duplicate-deal tournament benchmark (4-seat rotated matches)
     Arena {
-        /// Challenger bot: random | greedy | heuristic | gm-fast | gm | gm-deep
+        /// Challenger bot: random | greedy | gen1 | gen2 | gen5 | gen6 | heuristic | gm-fast | gm | gm-deep
         #[arg(long, default_value = "heuristic")]
         challenger: String,
-        /// Defender bot (3 copies): random | greedy | heuristic | gm-fast | gm
+        /// Defender bot (3 copies)
         #[arg(long, default_value = "greedy")]
         defender: String,
         /// Optional JSON weights file for challenger
@@ -72,6 +84,12 @@ enum Commands {
         /// Optional JSON weights file for defender
         #[arg(long)]
         defender_weights: Option<PathBuf>,
+        /// Optional JSON search weights file for challenger
+        #[arg(long)]
+        search_weights: Option<PathBuf>,
+        /// Optional JSON search weights file for defender
+        #[arg(long)]
+        defender_search_weights: Option<PathBuf>,
         /// Number of duplicate sets (each set = 4 seat-rotated 100-pt matches)
         #[arg(long, default_value_t = 250)]
         sets: usize,
@@ -97,6 +115,8 @@ enum Commands {
         weights: Option<PathBuf>,
         #[arg(long)]
         opp_weights: Option<PathBuf>,
+        #[arg(long)]
+        search_weights: Option<PathBuf>,
         #[arg(long, default_value_t = 1000)]
         matches: usize,
         #[arg(long, default_value_t = 2026)]
@@ -105,31 +125,74 @@ enum Commands {
         json_out: Option<PathBuf>,
     },
 
-    /// Run parallel SPSA + Self-Play Hall-of-Fame weight optimization
+    /// Compare student vs teacher move-by-move & pass-by-pass for EV-regret forensics
+    Diff {
+        #[arg(long, default_value = "heuristic")]
+        student: String,
+        #[arg(long, default_value = "gm")]
+        teacher: String,
+        #[arg(long, default_value = "heuristic")]
+        opponents: String,
+        #[arg(long)]
+        student_weights: Option<PathBuf>,
+        #[arg(long)]
+        teacher_weights: Option<PathBuf>,
+        #[arg(long)]
+        search_weights: Option<PathBuf>,
+        #[arg(long, default_value_t = 100)]
+        matches: usize,
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        #[arg(long, default_value_t = 202607)]
+        seed: u64,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+
+    /// Calibrate the 4D exact empirical Markov DP match-win utility table from self-play hands
+    CalibrateUtility {
+        #[arg(long, default_value = "heuristic")]
+        bot: String,
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        #[arg(long, default_value_t = 400_000)]
+        hands: usize,
+        #[arg(long, default_value = "src/core/utility_table.bin")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 20260707)]
+        seed: u64,
+    },
+
+    /// Run parallel Self-Play weight optimization (Mirrored sep-CMA-ES, Pattern Polish, or SearchWeights)
     Tune {
-        #[arg(long, default_value_t = 60)]
+        /// Tuning mode: cma (default Mirrored sep-CMA-ES) | pattern | search
+        #[arg(long, default_value = "cma")]
+        mode: String,
+        #[arg(long, default_value_t = 40)]
         iters: usize,
         #[arg(long, default_value_t = 160)]
         sets: usize,
         #[arg(long, default_value_t = 400)]
         confirm_sets: usize,
-        #[arg(long, default_value_t = 0.14)]
+        #[arg(long, default_value_t = 0.22)]
         spsa_c: f64,
         #[arg(long, default_value_t = 0.22)]
         spsa_a: f64,
-        /// Anchor bot to prevent regression: greedy | heuristic
-        #[arg(long, default_value = "heuristic")]
+        /// Anchor bot: greedy | gen6 | heuristic
+        #[arg(long, default_value = "gen6")]
         anchor: String,
         #[arg(long)]
         init_weights: Option<PathBuf>,
+        #[arg(long)]
+        init_search_weights: Option<PathBuf>,
         #[arg(long, default_value = "weights/tuned.json")]
         out_weights: PathBuf,
         #[arg(long)]
         log_out: Option<PathBuf>,
-        /// Use fine-grained coordinate scales [1.0, 0.5, 0.25, 0.12]
+        /// Use fine-grained step sizes (ideal when polishing an already strong champion)
         #[arg(long)]
         fine: bool,
-        /// Disable Mixed-League validation guard ([init, gen2, greedy])
+        /// Disable Mixed-League tables (pure self-play only)
         #[arg(long)]
         no_league: bool,
         #[arg(long, default_value_t = 20261202)]
@@ -161,33 +224,98 @@ fn load_weights(path: &Option<PathBuf>) -> HeuristicWeights {
     }
 }
 
-fn build_bot(spec: &str, weights: &HeuristicWeights, seed: u64) -> Box<dyn Bot> {
+fn load_search_weights(path: &Option<PathBuf>) -> SearchWeights {
+    match path {
+        Some(p) => {
+            let txt = fs::read_to_string(p).unwrap_or_else(|e| {
+                panic!("Failed to read search weights file {}: {}", p.display(), e);
+            });
+            serde_json::from_str(&txt).unwrap_or_else(|e| {
+                panic!("Failed to parse search weights JSON {}: {}", p.display(), e);
+            })
+        }
+        None => SearchWeights::default(),
+    }
+}
+
+fn build_bot_with_sw(
+    spec: &str,
+    weights: &HeuristicWeights,
+    sw: &SearchWeights,
+    seed: u64,
+) -> Box<dyn Bot> {
     match spec.to_ascii_lowercase().as_str() {
         "random" => Box::new(RandomBot::new(seed)),
         "greedy" => Box::new(GreedyBot),
         "gen1" => Box::new(HeuristicBot::gen1()),
         "gen2" => Box::new(HeuristicBot::gen2()),
         "gen5" => Box::new(HeuristicBot::gen5()),
+        "gen6" => Box::new(HeuristicBot::gen6()),
+        "gen7" => Box::new(HeuristicBot::gen7()),
         "heuristic" | "h" => Box::new(HeuristicBot::new("heuristic", weights.clone())),
-        "gm-fast" => Box::new(GrandmasterBot::new(
+        "gm-fast" => Box::new(GrandmasterBot::with_search_weights(
             "gm-fast",
             weights.clone(),
+            sw.clone(),
             PimcConfig::fast(),
         )),
-        "gm" | "grandmaster" => Box::new(GrandmasterBot::new(
+        "gm" | "grandmaster" => Box::new(GrandmasterBot::with_search_weights(
             "gm",
             weights.clone(),
+            sw.clone(),
             PimcConfig::standard(),
         )),
-        "gm-deep" => Box::new(GrandmasterBot::new(
+        "gm-deep" => Box::new(GrandmasterBot::with_search_weights(
             "gm-deep",
             weights.clone(),
+            sw.clone(),
             PimcConfig::deep(),
         )),
         other => panic!(
-            "Unknown bot '{}'. Expected: random | greedy | gen1 | gen2 | gen5 | heuristic | gm-fast | gm | gm-deep",
+            "Unknown bot '{}'. Expected: random | greedy | gen1 | gen2 | gen5 | gen6 | gen7 | heuristic | gm-fast | gm | gm-deep",
             other
         ),
+    }
+}
+
+fn build_gm_opt(
+    spec: &str,
+    weights: &HeuristicWeights,
+    sw: &SearchWeights,
+) -> Option<GrandmasterBot> {
+    match spec.to_ascii_lowercase().as_str() {
+        "gm-fast" => Some(GrandmasterBot::with_search_weights(
+            "gm-fast",
+            weights.clone(),
+            sw.clone(),
+            PimcConfig::fast(),
+        )),
+        "gm" | "grandmaster" => Some(GrandmasterBot::with_search_weights(
+            "gm",
+            weights.clone(),
+            sw.clone(),
+            PimcConfig::standard(),
+        )),
+        "gm-deep" => Some(GrandmasterBot::with_search_weights(
+            "gm-deep",
+            weights.clone(),
+            sw.clone(),
+            PimcConfig::deep(),
+        )),
+        _ => None,
+    }
+}
+
+fn write_json_if<T: serde::Serialize>(path: &Option<PathBuf>, value: &T, label: &str) {
+    if let Some(p) = path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let json = serde_json::to_string_pretty(value).unwrap();
+        fs::write(p, json).expect("Failed to write JSON");
+        println!("Saved {} to {}", label, p.display());
     }
 }
 
@@ -199,25 +327,35 @@ fn main() {
             bot,
             advisor,
             weights,
+            search_weights,
             explain,
             target,
             seed,
         } => {
             let w = load_weights(&weights);
-            let b1 = build_bot(&bot, &w, seed + 1);
-            let b2 = build_bot(&bot, &w, seed + 2);
-            let b3 = build_bot(&bot, &w, seed + 3);
-            let adv = build_bot(&advisor, &w, seed + 99);
-            run_interactive_play([b1.as_ref(), b2.as_ref(), b3.as_ref()], adv.as_ref(), target, explain, seed);
+            let sw = load_search_weights(&search_weights);
+            let b1 = build_bot_with_sw(&bot, &w, &sw, seed + 1);
+            let b2 = build_bot_with_sw(&bot, &w, &sw, seed + 2);
+            let b3 = build_bot_with_sw(&bot, &w, &sw, seed + 3);
+            let adv = build_bot_with_sw(&advisor, &w, &sw, seed + 99);
+            run_interactive_play(
+                [b1.as_ref(), b2.as_ref(), b3.as_ref()],
+                adv.as_ref(),
+                target,
+                explain,
+                seed,
+            );
         }
 
         Commands::Advise {
             bot,
             weights,
+            search_weights,
             target,
         } => {
             let w = load_weights(&weights);
-            let adv = build_bot(&bot, &w, 777);
+            let sw = load_search_weights(&search_weights);
+            let adv = build_bot_with_sw(&bot, &w, &sw, 777);
             run_live_advisor(adv.as_ref(), target);
         }
 
@@ -226,6 +364,8 @@ fn main() {
             defender,
             weights,
             defender_weights,
+            search_weights,
+            defender_search_weights,
             sets,
             single_hand,
             target,
@@ -234,8 +374,10 @@ fn main() {
         } => {
             let cw = load_weights(&weights);
             let dw = load_weights(&defender_weights);
-            let c_bot = build_bot(&challenger, &cw, seed);
-            let d_bot = build_bot(&defender, &dw, seed + 100);
+            let csw = load_search_weights(&search_weights);
+            let dsw = load_search_weights(&defender_search_weights);
+            let c_bot = build_bot_with_sw(&challenger, &cw, &csw, seed);
+            let d_bot = build_bot_with_sw(&defender, &dw, &dsw, seed + 100);
 
             let t0 = Instant::now();
             let report = run_challenger_benchmark(c_bot.as_ref(), d_bot.as_ref(), sets, target, seed);
@@ -243,20 +385,16 @@ fn main() {
             println!("Elapsed: {:.2}s", t0.elapsed().as_secs_f64());
 
             if single_hand {
-                let sh = run_single_hand_benchmark(c_bot.as_ref(), d_bot.as_ref(), sets * 4, seed ^ 0xBEEF);
+                let sh = run_single_hand_benchmark(
+                    c_bot.as_ref(),
+                    d_bot.as_ref(),
+                    sets * 4,
+                    seed ^ 0xBEEF,
+                );
                 sh.print_report();
             }
 
-            if let Some(path) = json_out {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                }
-                let json = serde_json::to_string_pretty(&report).unwrap();
-                fs::write(&path, json).expect("Failed to write JSON report");
-                println!("Saved JSON report to {}", path.display());
-            }
+            write_json_if(&json_out, &report, "JSON report");
         }
 
         Commands::Analyze {
@@ -264,33 +402,104 @@ fn main() {
             opponents,
             weights,
             opp_weights,
+            search_weights,
             matches,
             seed,
             json_out,
         } => {
             let tw = load_weights(&weights);
             let ow = load_weights(&opp_weights);
-            let t_bot = build_bot(&bot, &tw, seed);
-            let o_bot = build_bot(&opponents, &ow, seed + 55);
+            let sw = load_search_weights(&search_weights);
+            let t_bot = build_bot_with_sw(&bot, &tw, &sw, seed);
+            let o_bot = build_bot_with_sw(&opponents, &ow, &sw, seed + 55);
 
             let t0 = Instant::now();
             let diag = run_diagnostics(t_bot.as_ref(), o_bot.as_ref(), matches, seed);
             diag.print_report();
             println!("Elapsed: {:.2}s", t0.elapsed().as_secs_f64());
 
-            if let Some(path) = json_out {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = fs::create_dir_all(parent);
-                    }
+            write_json_if(&json_out, &diag, "diagnostics JSON");
+        }
+
+        Commands::Diff {
+            student,
+            teacher,
+            opponents,
+            student_weights,
+            teacher_weights,
+            search_weights,
+            matches,
+            top,
+            seed,
+            json_out,
+        } => {
+            let stu_w = load_weights(&student_weights);
+            let tea_w = load_weights(&teacher_weights);
+            let sw = load_search_weights(&search_weights);
+            let stu_bot = build_bot_with_sw(&student, &stu_w, &sw, seed);
+            let tea_gm = build_gm_opt(&teacher, &tea_w, &sw);
+            let tea_box = build_bot_with_sw(&teacher, &tea_w, &sw, seed + 17);
+            let opp_bot = build_bot_with_sw(&opponents, &tea_w, &sw, seed + 33);
+
+            let t0 = Instant::now();
+            let report = run_move_diff(
+                stu_bot.as_ref(),
+                tea_box.as_ref(),
+                tea_gm.as_ref(),
+                opp_bot.as_ref(),
+                matches,
+                top,
+                seed,
+            );
+            report.print_report();
+            println!("Elapsed: {:.2}s", t0.elapsed().as_secs_f64());
+
+            write_json_if(&json_out, &report, "diff report");
+        }
+
+        Commands::CalibrateUtility {
+            bot,
+            weights,
+            hands,
+            out,
+            seed,
+        } => {
+            let w = load_weights(&weights);
+            let sw = SearchWeights::default();
+            let b = build_bot_with_sw(&bot, &w, &sw, seed);
+            let t0 = Instant::now();
+            let outcomes = collect_empirical_outcomes(b.as_ref(), hands, seed);
+            let moon_rate: f64 = outcomes
+                .iter()
+                .filter(|(s, _)| *s == [0, 26, 26, 26])
+                .map(|(_, p)| *p)
+                .sum();
+            println!(
+                "Collected {} unique outcomes from {} {} hands in {:.2}s (moon rate = {:.2}%)",
+                outcomes.len(),
+                hands,
+                b.name(),
+                t0.elapsed().as_secs_f64(),
+                moon_rate * 100.0
+            );
+            let t1 = Instant::now();
+            let bytes = calibrate_utility_table(&outcomes);
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
                 }
-                let json = serde_json::to_string_pretty(&diag).unwrap();
-                fs::write(&path, json).expect("Failed to write diagnostics JSON");
-                println!("Saved diagnostics JSON to {}", path.display());
             }
+            fs::write(&out, &bytes).expect("Failed to write utility_table.bin");
+            println!(
+                "Solved Markov DP & wrote {} bytes to {} in {:.2}s",
+                bytes.len(),
+                out.display(),
+                t1.elapsed().as_secs_f64()
+            );
         }
 
         Commands::Tune {
+            mode,
             iters,
             sets,
             confirm_sets,
@@ -298,6 +507,7 @@ fn main() {
             spsa_a,
             anchor,
             init_weights,
+            init_search_weights,
             out_weights,
             log_out,
             fine,
@@ -305,8 +515,6 @@ fn main() {
             seed,
         } => {
             let initial = load_weights(&init_weights);
-            let anchor_w = HeuristicWeights::default();
-            let anchor_bot = build_bot(&anchor, &anchor_w, seed ^ 0x5555);
             let cfg = TuneConfig {
                 iterations: iters,
                 sets_per_eval: sets,
@@ -320,37 +528,42 @@ fn main() {
                 checkpoint_path: Some(out_weights.clone()),
             };
 
-            let (best_w, logs) = run_spsa_self_play(initial, anchor_bot.as_ref(), &cfg);
-
-            if let Some(parent) = out_weights.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = fs::create_dir_all(parent);
+            match mode.to_ascii_lowercase().as_str() {
+                "search" => {
+                    let init_sw = load_search_weights(&init_search_weights);
+                    let (best_sw, logs) = run_cma_es_search_weights(initial, init_sw, &cfg);
+                    write_json_if(&Some(out_weights), &best_sw, "tuned search weights");
+                    write_json_if(&log_out, &logs, "tuning telemetry");
                 }
-            }
-            let json = serde_json::to_string_pretty(&best_w).unwrap();
-            fs::write(&out_weights, json).expect("Failed to write tuned weights");
-            println!("Saved tuned weights to {}", out_weights.display());
-
-            if let Some(log_path) = log_out {
-                if let Some(parent) = log_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = fs::create_dir_all(parent);
-                    }
+                "pattern" => {
+                    let anchor_w = HeuristicWeights::default();
+                    let sw = SearchWeights::default();
+                    let anchor_bot = build_bot_with_sw(&anchor, &anchor_w, &sw, seed ^ 0x5555);
+                    let (best_w, logs) = run_spsa_self_play(initial, anchor_bot.as_ref(), &cfg);
+                    write_json_if(&Some(out_weights), &best_w, "tuned weights");
+                    write_json_if(&log_out, &logs, "tuning telemetry");
                 }
-                fs::write(&log_path, serde_json::to_string_pretty(&logs).unwrap())
-                    .expect("Failed to write tune log");
-                println!("Saved tuning telemetry to {}", log_path.display());
+                _ => {
+                    let anchor_w = HeuristicWeights::default();
+                    let sw = SearchWeights::default();
+                    let anchor_bot = build_bot_with_sw(&anchor, &anchor_w, &sw, seed ^ 0x5555);
+                    let (best_w, logs) = run_cma_es_self_play(initial, anchor_bot.as_ref(), &cfg);
+                    write_json_if(&Some(out_weights), &best_w, "tuned weights");
+                    write_json_if(&log_out, &logs, "tuning telemetry");
+                }
             }
         }
 
         Commands::Bench { hands, bot, weights } => {
             let w = load_weights(&weights);
-            let b = build_bot(&bot, &w, 99);
+            let sw = SearchWeights::default();
+            let b = build_bot_with_sw(&bot, &w, &sw, 99);
             let start = Instant::now();
             let total_pts: u64 = (0..hands)
                 .into_par_iter()
                 .map(|i| {
-                    let mut rng = SmallRng::seed_from_u64((i as u64).wrapping_mul(0x9E3779B97F4A7C15));
+                    let mut rng =
+                        SmallRng::seed_from_u64((i as u64).wrapping_mul(0x9E3779B97F4A7C15));
                     let deal = Deal::random(&mut rng);
                     let dir = PassDirection::from_hand_index(i);
                     let bots: [&dyn Bot; 4] = [b.as_ref(), b.as_ref(), b.as_ref(), b.as_ref()];

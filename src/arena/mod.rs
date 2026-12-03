@@ -889,6 +889,455 @@ pub fn run_diagnostics(
 }
 
 // ---------------------------------------------------------------------------
+// 4. Empirical Outcome Collector (for Exact Markov DP Utility Calibration)
+// ---------------------------------------------------------------------------
+
+/// Play `num_hands` self-play hands across all 4 pass directions in parallel and return
+/// the exact empirical probability distribution over sorted scored hand outcomes `[u8; 4]`
+/// (the 220 integer partitions of 26 plus `[0, 26, 26, 26]` for Shooting the Moon).
+pub fn collect_empirical_outcomes(
+    bot: &dyn Bot,
+    num_hands: usize,
+    seed: u64,
+) -> Vec<([u8; 4], f64)> {
+    use std::collections::HashMap;
+    let bots: [&dyn Bot; 4] = [bot, bot, bot, bot];
+    let counts = (0..num_hands)
+        .into_par_iter()
+        .fold(HashMap::<[u8; 4], u64>::new, |mut acc, idx| {
+            let mut rng = SmallRng::seed_from_u64(
+                seed.wrapping_add((idx as u64).wrapping_mul(SEED_MIX)),
+            );
+            let deal = Deal::random(&mut rng);
+            let pass_dir = PassDirection::from_hand_index(idx);
+            let (_st, out) = play_hand(deal, pass_dir, [0, 0, 0, 0], DEFAULT_TARGET_SCORE, bots);
+            let mut s = out.scored_points;
+            s.sort_unstable();
+            *acc.entry(s).or_insert(0) += 1;
+            acc
+        })
+        .reduce(HashMap::new, |mut a, b| {
+            for (k, v) in b {
+                *a.entry(k).or_insert(0) += v;
+            }
+            a
+        });
+
+    let total = counts.values().sum::<u64>().max(1) as f64;
+    let mut out: Vec<([u8; 4], f64)> = counts
+        .into_iter()
+        .map(|(k, v)| (k, v as f64 / total))
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 5. Move & Pass EV-Regret Forensics (`ironheart diff`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BucketRegret {
+    pub bucket: String,
+    pub decisions: usize,
+    pub disagreements: usize,
+    pub agreement_rate: f64,
+    pub total_regret: f64,
+    pub mean_regret: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RegretEvent {
+    pub match_idx: usize,
+    pub hand_idx: usize,
+    pub bucket: String,
+    pub trick_idx: u8,
+    pub pre_scores: [u16; 4],
+    pub hand_pts: [u8; 4],
+    pub hand: String,
+    pub trick: String,
+    pub student_choice: String,
+    pub teacher_choice: String,
+    pub teacher_reason: String,
+    pub student_ev: f32,
+    pub teacher_ev: f32,
+    pub regret: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DiffReport {
+    pub student_name: String,
+    pub teacher_name: String,
+    pub opponents_name: String,
+    pub num_matches: usize,
+    pub total_decisions: usize,
+    pub total_disagreements: usize,
+    pub overall_agreement_rate: f64,
+    pub total_regret_per_match: f64,
+    pub endgame_regret_per_match: f64,
+    pub buckets: Vec<BucketRegret>,
+    pub top_regrets: Vec<RegretEvent>,
+}
+
+impl DiffReport {
+    pub fn print_report(&self) {
+        println!(
+            "=== Move & Pass Diff: student={} vs teacher={} (opp={}) ===",
+            self.student_name, self.teacher_name, self.opponents_name
+        );
+        println!(
+            "Matches: {}  Decisions: {}  Agreement: {:.2}%  Regret/match: {:.2} EV pts (Endgame: {:.2})",
+            self.num_matches,
+            self.total_decisions,
+            self.overall_agreement_rate * 100.0,
+            self.total_regret_per_match,
+            self.endgame_regret_per_match
+        );
+        println!("Regret breakdown by phase:");
+        for b in &self.buckets {
+            if b.decisions > 0 {
+                println!(
+                    "  {:<14} dec={:>5}  agree={:>5.1}%  total_reg={:>7.1}  mean_reg={:.3}",
+                    b.bucket,
+                    b.decisions,
+                    b.agreement_rate * 100.0,
+                    b.total_regret,
+                    b.mean_regret
+                );
+            }
+        }
+        println!("Top {} highest-regret blunders:", self.top_regrets.len());
+        for (i, e) in self.top_regrets.iter().enumerate() {
+            println!(
+                "  {:>2}. [{}] M{} H{} T{} scores={:?} hpts={:?} regret={:+.2} | stu={} ({:.2}) vs tea={} ({:.2}) [{}] | hand={} | trick={}",
+                i + 1,
+                e.bucket,
+                e.match_idx,
+                e.hand_idx,
+                e.trick_idx,
+                e.pre_scores,
+                e.hand_pts,
+                e.regret,
+                e.student_choice,
+                e.student_ev,
+                e.teacher_choice,
+                e.teacher_ev,
+                e.teacher_reason,
+                e.hand,
+                e.trick
+            );
+        }
+    }
+}
+
+/// Compare `student` against `teacher` decision-by-decision across `num_matches`
+/// (with `student` at seat 0 vs 3x `opponents`), surfacing exact EV regret by phase
+/// and the worst concrete blunders so development never gets locked into a blind spot.
+pub fn run_move_diff(
+    student: &dyn Bot,
+    teacher: &dyn Bot,
+    teacher_gm: Option<&crate::search::GrandmasterBot>,
+    opponents: &dyn Bot,
+    num_matches: usize,
+    top_n: usize,
+    seed: u64,
+) -> DiffReport {
+    use crate::core::HandState;
+
+    const BUCKET_NAMES: [&str; 8] = [
+        "Pass-Left",
+        "Pass-Right",
+        "Pass-Across",
+        "Lead-Early",
+        "Lead-Late",
+        "Follow-2nd3rd",
+        "Follow-4th",
+        "Slough",
+    ];
+
+    struct MatchAcc {
+        dec: [usize; 8],
+        dis: [usize; 8],
+        reg: [f64; 8],
+        endgame_reg: f64,
+        events: Vec<RegretEvent>,
+    }
+
+    let per_match: Vec<MatchAcc> = (0..num_matches)
+        .into_par_iter()
+        .map(|m_idx| {
+            let mut rng = SmallRng::seed_from_u64(
+                seed.wrapping_add((m_idx as u64).wrapping_mul(SEED_MIX)) ^ 0xD1FF_BEEF,
+            );
+            let mut scores = [0u16; 4];
+            let mut hand_idx = 0usize;
+            let mut acc = MatchAcc {
+                dec: [0; 8],
+                dis: [0; 8],
+                reg: [0.0; 8],
+                endgame_reg: 0.0,
+                events: Vec::new(),
+            };
+
+            while match_winner(scores, DEFAULT_TARGET_SCORE).is_none() && hand_idx < 40 {
+                let deal = Deal::random(&mut rng);
+                let pass_dir = PassDirection::from_hand_index(hand_idx);
+                let mut state = HandState::new(deal, pass_dir, scores, DEFAULT_TARGET_SCORE);
+                let is_endgame = scores.iter().copied().max().unwrap_or(0) >= 75;
+
+                // Pass phase
+                if pass_dir != PassDirection::Hold {
+                    let mut passes = [[crate::core::Card::TWO_CLUBS; 3]; 4];
+                    let stu_pass = student.choose_pass(
+                        0,
+                        state.hands[0],
+                        pass_dir,
+                        scores,
+                        DEFAULT_TARGET_SCORE,
+                    );
+                    passes[0] = stu_pass;
+                    for p in 1..4 {
+                        passes[p] = opponents.choose_pass(
+                            p,
+                            state.hands[p],
+                            pass_dir,
+                            scores,
+                            DEFAULT_TARGET_SCORE,
+                        );
+                    }
+                    let stu_pass_set = CardSet(
+                        stu_pass[0].bit() | stu_pass[1].bit() | stu_pass[2].bit(),
+                    );
+
+                    let evals = if let Some(gm) = teacher_gm {
+                        gm.evaluate_pass_candidates(
+                            state.hands[0],
+                            pass_dir,
+                            scores,
+                            0,
+                            DEFAULT_TARGET_SCORE,
+                            Some(stu_pass_set),
+                        )
+                    } else {
+                        teacher.explain_pass(
+                            0,
+                            state.hands[0],
+                            pass_dir,
+                            scores,
+                            DEFAULT_TARGET_SCORE,
+                        )
+                    };
+
+                    let b_idx = match pass_dir {
+                        PassDirection::Left => 0,
+                        PassDirection::Right => 1,
+                        PassDirection::Across => 2,
+                        PassDirection::Hold => 0,
+                    };
+                    acc.dec[b_idx] += 1;
+                    if let Some(best) = evals.first() {
+                        let best_set = CardSet(
+                            best.cards[0].bit() | best.cards[1].bit() | best.cards[2].bit(),
+                        );
+                        if best_set != stu_pass_set {
+                            acc.dis[b_idx] += 1;
+                            let stu_ev = evals
+                                .iter()
+                                .find(|e| {
+                                    CardSet(
+                                        e.cards[0].bit() | e.cards[1].bit() | e.cards[2].bit(),
+                                    ) == stu_pass_set
+                                })
+                                .map(|e| e.score)
+                                .unwrap_or_else(|| {
+                                    evals.last().map(|e| e.score).unwrap_or(best.score)
+                                });
+                            let regret = (best.score - stu_ev).max(0.0);
+                            acc.reg[b_idx] += regret;
+                            if is_endgame {
+                                acc.endgame_reg += regret;
+                            }
+                            if regret >= 0.75 {
+                                acc.events.push(RegretEvent {
+                                    match_idx: m_idx,
+                                    hand_idx,
+                                    bucket: BUCKET_NAMES[b_idx].to_string(),
+                                    trick_idx: 0,
+                                    pre_scores: scores,
+                                    hand_pts: [0; 4],
+                                    hand: format!("{}", state.hands[0]),
+                                    trick: format!("Pass {:?}", pass_dir),
+                                    student_choice: format!("{}", stu_pass_set),
+                                    teacher_choice: format!("{}", best_set),
+                                    teacher_reason: best.reason.clone(),
+                                    student_ev: stu_ev as f32,
+                                    teacher_ev: best.score as f32,
+                                    regret: regret as f32,
+                                });
+                            }
+                        }
+                    }
+                    state.apply_passes(passes);
+                }
+
+                // Play phase (52 plies)
+                while !state.is_finished() {
+                    let seat = state.current_player();
+                    let view = state.view_for(seat);
+                    let card = if seat == 0 {
+                        let legal = view.legal_moves();
+                        let stu_card = student.choose_play(&view);
+                        if legal.len() > 1 {
+                            let b_idx = match view.trick_len {
+                                0 => {
+                                    if view.trick_idx < 6 {
+                                        3
+                                    } else {
+                                        4
+                                    }
+                                }
+                                1 | 2 => {
+                                    if view.hand.has_suit(view.lead_suit().unwrap()) {
+                                        5
+                                    } else {
+                                        7
+                                    }
+                                }
+                                _ => {
+                                    if view.hand.has_suit(view.lead_suit().unwrap()) {
+                                        6
+                                    } else {
+                                        7
+                                    }
+                                }
+                            };
+                            acc.dec[b_idx] += 1;
+                            let evals = teacher.explain_play(&view);
+                            if let Some(best) = evals.first() {
+                                if best.card != stu_card {
+                                    let stu_ev = evals
+                                        .iter()
+                                        .find(|e| e.card == stu_card)
+                                        .map(|e| e.score)
+                                        .unwrap_or(best.score);
+                                    let regret = (best.score - stu_ev).max(0.0);
+                                    if regret > 0.05 {
+                                        acc.dis[b_idx] += 1;
+                                    }
+                                    acc.reg[b_idx] += regret;
+                                    if is_endgame {
+                                        acc.endgame_reg += regret;
+                                    }
+                                    if regret >= 1.5 {
+                                        let trick_s = (0..view.trick_len as usize)
+                                            .map(|i| format!("{}", view.trick_cards[i]))
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        acc.events.push(RegretEvent {
+                                            match_idx: m_idx,
+                                            hand_idx,
+                                            bucket: BUCKET_NAMES[b_idx].to_string(),
+                                            trick_idx: view.trick_idx,
+                                            pre_scores: scores,
+                                            hand_pts: view.hand_points,
+                                            hand: format!("{}", view.hand),
+                                            trick: trick_s,
+                                            student_choice: format!("{}", stu_card),
+                                            teacher_choice: format!("{}", best.card),
+                                            teacher_reason: best.reason.clone(),
+                                            student_ev: stu_ev as f32,
+                                            teacher_ev: best.score as f32,
+                                            regret: regret as f32,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        stu_card
+                    } else {
+                        opponents.choose_play(&view)
+                    };
+                    state.play_card(card);
+                }
+
+                let (scored, _) = crate::core::score_hand(state.hand_points);
+                for p in 0..4 {
+                    scores[p] += scored[p] as u16;
+                }
+                hand_idx += 1;
+            }
+            acc
+        })
+        .collect();
+
+    let mut dec = [0usize; 8];
+    let mut dis = [0usize; 8];
+    let mut reg = [0.0f64; 8];
+    let mut endgame_reg = 0.0f64;
+    let mut events = Vec::new();
+    for m in per_match {
+        for i in 0..8 {
+            dec[i] += m.dec[i];
+            dis[i] += m.dis[i];
+            reg[i] += m.reg[i];
+        }
+        endgame_reg += m.endgame_reg;
+        events.extend(m.events);
+    }
+
+    events.sort_by(|a, b| b.regret.total_cmp(&a.regret));
+    events.truncate(top_n);
+
+    let total_decisions: usize = dec.iter().sum();
+    let total_disagreements: usize = dis.iter().sum();
+    let total_regret: f64 = reg.iter().sum();
+    let buckets: Vec<BucketRegret> = (0..8)
+        .map(|i| BucketRegret {
+            bucket: BUCKET_NAMES[i].to_string(),
+            decisions: dec[i],
+            disagreements: dis[i],
+            agreement_rate: if dec[i] == 0 {
+                1.0
+            } else {
+                1.0 - (dis[i] as f64 / dec[i] as f64)
+            },
+            total_regret: reg[i],
+            mean_regret: if dec[i] == 0 {
+                0.0
+            } else {
+                reg[i] / dec[i] as f64
+            },
+        })
+        .collect();
+
+    DiffReport {
+        student_name: student.name().to_string(),
+        teacher_name: teacher.name().to_string(),
+        opponents_name: opponents.name().to_string(),
+        num_matches,
+        total_decisions,
+        total_disagreements,
+        overall_agreement_rate: if total_decisions == 0 {
+            1.0
+        } else {
+            1.0 - (total_disagreements as f64 / total_decisions as f64)
+        },
+        total_regret_per_match: if num_matches == 0 {
+            0.0
+        } else {
+            total_regret / num_matches as f64
+        },
+        endgame_regret_per_match: if num_matches == 0 {
+            0.0
+        } else {
+            endgame_reg / num_matches as f64
+        },
+        buckets,
+        top_regrets: events,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

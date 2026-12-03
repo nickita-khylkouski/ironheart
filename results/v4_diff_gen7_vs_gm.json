@@ -1,0 +1,339 @@
+{
+  "student_name": "heuristic-gen7",
+  "teacher_name": "gm",
+  "opponents_name": "heuristic-gen7",
+  "num_matches": 120,
+  "total_decisions": 13987,
+  "total_disagreements": 4588,
+  "overall_agreement_rate": 0.6719811253306642,
+  "total_regret_per_match": 74.11942809356592,
+  "endgame_regret_per_match": 25.529146973247244,
+  "buckets": [
+    {
+      "bucket": "Pass-Left",
+      "decisions": 361,
+      "disagreements": 276,
+      "agreement_rate": 0.23545706371191133,
+      "total_regret": 590.7645380390968,
+      "mean_regret": 1.6364668643742293
+    },
+    {
+      "bucket": "Pass-Right",
+      "decisions": 330,
+      "disagreements": 253,
+      "agreement_rate": 0.23333333333333328,
+      "total_regret": 648.9334731470963,
+      "mean_regret": 1.966465070142716
+    },
+    {
+      "bucket": "Pass-Across",
+      "decisions": 305,
+      "disagreements": 220,
+      "agreement_rate": 0.2786885245901639,
+      "total_regret": 569.6979853403059,
+      "mean_regret": 1.8678622470173962
+    },
+    {
+      "bucket": "Lead-Early",
+      "decisions": 1540,
+      "disagreements": 943,
+      "agreement_rate": 0.3876623376623377,
+      "total_regret": 2271.6182029093334,
+      "mean_regret": 1.4750767551359307
+    },
+    {
+      "bucket": "Lead-Late",
+      "decisions": 1821,
+      "disagreements": 569,
+      "agreement_rate": 0.6875343218012081,
+      "total_regret": 1149.572410319514,
+      "mean_regret": 0.6312863318613475
+    },
+    {
+      "bucket": "Follow-2nd3rd",
+      "decisions": 4075,
+      "disagreements": 1115,
+      "agreement_rate": 0.7263803680981595,
+      "total_regret": 1769.6575103766613,
+      "mean_regret": 0.4342717816875242
+    },
+    {
+      "bucket": "Follow-4th",
+      "decisions": 1916,
+      "disagreements": 381,
+      "agreement_rate": 0.8011482254697286,
+      "total_regret": 718.0242679378707,
+      "mean_regret": 0.37475170560431664
+    },
+    {
+      "bucket": "Slough",
+      "decisions": 3639,
+      "disagreements": 831,
+      "agreement_rate": 0.7716405605935697,
+      "total_regret": 1176.0629831580322,
+      "mean_regret": 0.32318301268426275
+    }
+  ],
+  "top_regrets": [
+    {
+      "match_idx": 117,
+      "hand_idx": 10,
+      "bucket": "Lead-Early",
+      "trick_idx": 3,
+      "pre_scores": [
+        62,
+        43,
+        72,
+        83
+      ],
+      "hand_pts": [
+        1,
+        0,
+        0,
+        0
+      ],
+      "hand": "K♣  |  K♦  |  J♠  |  A♥ K♥ Q♥ J♥ 6♥ 3♥ 2♥",
+      "trick": "",
+      "student_choice": "A♥",
+      "teacher_choice": "J♠",
+      "teacher_reason": "PIMC-Race (24w) | EV=71.59 (moon-lead)",
+      "student_ev": 3.7476556,
+      "teacher_ev": 71.46534,
+      "regret": 67.71768
+    },
+    {
+      "match_idx": 117,
+      "hand_idx": 10,
+      "bucket": "Lead-Early",
+      "trick_idx": 2,
+      "pre_scores": [
+        62,
+        43,
+        72,
+        83
+      ],
+      "hand_pts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "hand": "K♣  |  A♦ K♦  |  J♠  |  A♥ K♥ Q♥ J♥ 6♥ 3♥ 2♥",
+      "trick": "",
+      "student_choice": "A♦",
+      "teacher_choice": "J♠",
+      "teacher_reason": "PIMC-Race (60w) | EV=69.52 (moon-lead)",
+      "student_ev": 26.836662,
+      "teacher_ev": 69.4399,
+      "regret": 42.60324
+    },
+    {
+      "match_idx": 13,
+      "hand_idx": 0,
+      "bucket": "Lead-Early",
+      "trick_idx": 4,
+      "pre_scores": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "hand_pts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "hand": "K♠ Q♠  |  A♥ K♥ Q♥ T♥ 9♥ 4♥ 2♥",
+      "trick": "",
+      "student_choice": "Q♠",
+      "teacher_choice": "K♠",
+      "teacher_reason": "PIMC-Race (24w) | EV=55.62 (moon-lead)",
+      "student_ev": 15.86331,
+      "teacher_ev": 55.614285,
+      "regret": 39.750977
+    },
+    {
+      "match_idx": 5,
+      "hand_idx": 12,
+      "bucket": "Follow-2nd3rd",
+      "trick_idx": 6,
+      "pre_scores": [
+        59,
+        95,
+        67,
+        91
+      ],
+      "hand_pts": [
+        0,
+        8,
+        0,
+        0
+      ],
+      "hand": "5♣  |  Q♦ J♦ 9♦ 2♦  |  3♠ 2♠",
+      "trick": "3♦ T♦",
+      "student_choice": "Q♦",
+      "teacher_choice": "9♦",
+      "teacher_reason": "PIMC-Race (96w) | EV=98.96 (stop-moon-follow)",
+      "student_ev": 59.336292,
+      "teacher_ev": 98.95437,
+      "regret": 39.61808
+    },
+    {
+      "match_idx": 15,
+      "hand_idx": 12,
+      "bucket": "Follow-4th",
+      "trick_idx": 5,
+      "pre_scores": [
+        72,
+        70,
+        77,
+        93
+      ],
+      "hand_pts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "hand": "9♣  |  Q♦  |  Q♠ 2♠  |  J♥ 4♥ 3♥ 2♥",
+      "trick": "5♠ 3♠ K♠",
+      "student_choice": "2♠",
+      "teacher_choice": "Q♠",
+      "teacher_reason": "PIMC-Race (60w) | EV=76.49 (hold-qs-dont-end-game)",
+      "student_ev": 38.72411,
+      "teacher_ev": 76.41347,
+      "regret": 37.689358
+    },
+    {
+      "match_idx": 42,
+      "hand_idx": 6,
+      "bucket": "Follow-2nd3rd",
+      "trick_idx": 9,
+      "pre_scores": [
+        21,
+        40,
+        40,
+        55
+      ],
+      "hand_pts": [
+        1,
+        0,
+        7,
+        0
+      ],
+      "hand": "T♦ 6♦  |  8♥ 7♥",
+      "trick": "9♦ Q♣",
+      "student_choice": "6♦",
+      "teacher_choice": "T♦",
+      "teacher_reason": "DD-Exact (16/16u, 40w) | EV=70.09 (follow)",
+      "student_ev": 34.409573,
+      "teacher_ev": 70.06365,
+      "regret": 35.654076
+    },
+    {
+      "match_idx": 67,
+      "hand_idx": 14,
+      "bucket": "Lead-Early",
+      "trick_idx": 1,
+      "pre_scores": [
+        80,
+        92,
+        97,
+        95
+      ],
+      "hand_pts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "hand": "9♣ 7♣ 4♣  |  A♦ Q♦ J♦ 5♦  |  K♠  |  J♥ 9♥ 8♥ 6♥",
+      "trick": "",
+      "student_choice": "5♦",
+      "teacher_choice": "4♣",
+      "teacher_reason": "PIMC-Race (60w) | EV=61.43 (safe-lead)",
+      "student_ev": 27.857998,
+      "teacher_ev": 61.401417,
+      "regret": 33.543423
+    },
+    {
+      "match_idx": 7,
+      "hand_idx": 1,
+      "bucket": "Lead-Late",
+      "trick_idx": 7,
+      "pre_scores": [
+        0,
+        11,
+        0,
+        15
+      ],
+      "hand_pts": [
+        14,
+        0,
+        0,
+        0
+      ],
+      "hand": "Q♦ T♦ 8♦ 7♦ 4♦  |  Q♥",
+      "trick": "",
+      "student_choice": "Q♦",
+      "teacher_choice": "Q♥",
+      "teacher_reason": "DD-Blend (5/40u, 40w) | EV=53.70 (moon-lead)",
+      "student_ev": 20.570045,
+      "teacher_ev": 53.608685,
+      "regret": 33.038643
+    },
+    {
+      "match_idx": 117,
+      "hand_idx": 10,
+      "bucket": "Lead-Early",
+      "trick_idx": 1,
+      "pre_scores": [
+        62,
+        43,
+        72,
+        83
+      ],
+      "hand_pts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "hand": "A♣ K♣  |  A♦ K♦  |  J♠  |  A♥ K♥ Q♥ J♥ 6♥ 3♥ 2♥",
+      "trick": "",
+      "student_choice": "A♣",
+      "teacher_choice": "J♠",
+      "teacher_reason": "PIMC-Race (60w) | EV=77.85 (moon-lead)",
+      "student_ev": 46.35071,
+      "teacher_ev": 77.768745,
+      "regret": 31.41803
+    },
+    {
+      "match_idx": 67,
+      "hand_idx": 11,
+      "bucket": "Slough",
+      "trick_idx": 7,
+      "pre_scores": [
+        66,
+        83,
+        56,
+        81
+      ],
+      "hand_pts": [
+        0,
+        8,
+        0,
+        1
+      ],
+      "hand": "3♦ 2♦  |  Q♠ 4♠  |  A♥ 8♥",
+      "trick": "3♣ T♣",
+      "student_choice": "Q♠",
+      "teacher_choice": "A♥",
+      "teacher_reason": "DD-Exact (39/40u, 40w) | EV=56.48 (dump-heart)",
+      "student_ev": 25.16026,
+      "teacher_ev": 56.41785,
+      "regret": 31.257593
+    }
+  ]
+}

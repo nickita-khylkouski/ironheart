@@ -1,6 +1,7 @@
-use crate::bots::GreedyBot;
 use crate::bots::heuristic::{HeuristicBot, HeuristicWeights};
+use crate::bots::GreedyBot;
 use crate::core::{play_match, Bot, Deal, DEFAULT_TARGET_SCORE};
+use crate::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
@@ -32,7 +33,7 @@ pub struct TuneConfig {
     /// Use fine-grained coordinate sweeps `[1.0, 0.5, 0.25, 0.12]` (ideal when polishing a strong champion).
     #[serde(default)]
     pub fine: bool,
-    /// Enable Mixed-League evaluation (`[champ, champ, champ]` + `[champ, gen2, greedy]`).
+    /// Enable Mixed-League evaluation.
     #[serde(default = "default_league")]
     pub league: bool,
     /// Optional path to write live weight checkpoints on every accepted improvement.
@@ -48,8 +49,8 @@ impl Default for TuneConfig {
     fn default() -> Self {
         Self {
             iterations: 40,
-            sets_per_eval: 400, // 400 * 4 = 1,600 duplicate matches per fast eval
-            confirm_sets: 1000, // 1,000 * 4 = 4,000 duplicate matches for confirmation gate
+            sets_per_eval: 200,
+            confirm_sets: 600,
             spsa_c: 0.25,
             spsa_a: 0.30,
             seed: 20261202,
@@ -61,17 +62,17 @@ impl Default for TuneConfig {
     }
 }
 
-/// Evaluate candidate vs 3 opponent bots on an IDENTICAL set of duplicate match deals
+/// Evaluate ANY challenger bot vs 3 opponent bots on an IDENTICAL set of duplicate match deals
 /// (Common Random Numbers -> minimal variance!).
-/// Returns `(win_rate, avg_score_margin_vs_opps)` where higher is better.
-pub fn eval_on_shared_deals(
-    cand: &HeuristicBot,
+/// Returns `(win_rate, avg_score_margin_vs_opps, paired_se_win_rate)`.
+pub fn eval_bot_on_shared_deals(
+    cand: &dyn Bot,
     opps: [&dyn Bot; 3],
     match_deals: &[Vec<Deal>],
     target_score: u16,
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
     let bots: [&dyn Bot; 4] = [cand, opps[0], opps[1], opps[2]];
-    let (wins, margin_sum, total_matches) = match_deals
+    let per_set: Vec<(f64, f64)> = match_deals
         .par_iter()
         .enumerate()
         .map(|(set_idx, deals)| {
@@ -89,25 +90,54 @@ pub fn eval_on_shared_deals(
                     (out.final_scores[1] + out.final_scores[2] + out.final_scores[3]) as f64 / 3.0;
                 local_margin += opp_avg - (out.final_scores[0] as f64);
             }
-            (local_wins, local_margin, 4usize)
+            (local_wins / 4.0, local_margin / 4.0)
         })
-        .reduce(
-            || (0.0, 0.0, 0),
-            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
-        );
+        .collect();
 
-    (wins / total_matches as f64, margin_sum / total_matches as f64)
+    let n = per_set.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let nf = n as f64;
+    let mean_wr = per_set.iter().map(|x| x.0).sum::<f64>() / nf;
+    let mean_m = per_set.iter().map(|x| x.1).sum::<f64>() / nf;
+    let se_wr = if n > 1 {
+        let var = per_set
+            .iter()
+            .map(|x| {
+                let d = x.0 - mean_wr;
+                d * d
+            })
+            .sum::<f64>()
+            / (nf - 1.0);
+        (var / nf).sqrt()
+    } else {
+        0.0
+    };
+    (mean_wr, mean_m, se_wr)
+}
+
+/// Legacy wrapper for `HeuristicBot` callers.
+pub fn eval_on_shared_deals(
+    cand: &HeuristicBot,
+    opps: [&dyn Bot; 3],
+    match_deals: &[Vec<Deal>],
+    target_score: u16,
+) -> (f64, f64) {
+    let (wr, m, _) = eval_bot_on_shared_deals(cand, opps, match_deals, target_score);
+    (wr, m)
 }
 
 #[inline]
 fn fitness(win_rate: f64, score_margin: f64) -> f64 {
-    win_rate * 100.0 + score_margin * 0.55
+    // Low margin tiebreak weight (0.12 vs legacy 0.55) so desperation moon risk is never penalized.
+    win_rate * 100.0 + score_margin * 0.12
 }
 
 fn generate_match_sets(num_sets: usize, seed: u64) -> Vec<Vec<Deal>> {
     let mut rng = SmallRng::seed_from_u64(seed);
     (0..num_sets)
-        .map(|_| (0..22).map(|_| Deal::random(&mut rng)).collect())
+        .map(|_| (0..24).map(|_| Deal::random(&mut rng)).collect())
         .collect()
 }
 
@@ -133,15 +163,615 @@ fn save_checkpoint(path: &Option<PathBuf>, theta: &[f64]) {
     }
 }
 
-/// Supercharged 2-Stage Mixed-League Self-Play Optimizer:
-/// - **Stage 1: Multi-Scale Adaptive Step-Doubling Coordinate Pattern Search**
-///   Sweeps all 74 parameters across 4 scales. Candidates are screened on CRN self-play,
-///   confirmed on an independent `confirm_sets` gate vs 3x champion, AND checked against
-///   both the Anchor and Mixed-League (`[init_champ, gen2, greedy]`) guard tables!
-/// - **Stage 2: Block-Wise `(1 + 16)` Evolution Strategy (ES)**
-///   Jointly mutates correlated parameter blocks (Passing, Spades/QS, Moon, Lead, Follow,
-///   Slough/Endgame, Gen5-New, Full) with 16 offspring per generation on CRN batches,
-///   promoting winners through the independent self-play + league confirmation gates.
+fn save_search_checkpoint(path: &Option<PathBuf>, theta: &[f64]) {
+    if let Some(p) = path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let w = SearchWeights::from_vec(theta);
+        if let Ok(json) = serde_json::to_string_pretty(&w) {
+            let _ = fs::write(p, json);
+        }
+    }
+}
+
+/// Mirrored-Sampling Separable CMA-ES (`sep-CMA-ES`, Ros & Hansen 2008) with
+/// Active Multi-Table Mixed-League Fitness & Unbiased Fresh-Seed Paired-z Confirmation Gate.
+///
+/// Key Gen 7 breakthroughs over legacy Pattern + (1+16)-ES:
+/// 1. **Antithetic Mirrored Pairs (`m ± σ · D ⊙ z_k`)** on shared CRN deals cancel 1st-order deal variance.
+/// 2. **2-Stage CRN Racing** inside each generation (screen λ=24 on half batch, promote top 10 to full batch).
+/// 3. **Active Multi-Table League Objective**: 40% Frontier Self-Play + 25% PFSP Hall-of-Fame + 20% Gen 6 Anchor + 15% Exploit.
+/// 4. **Zero Fixed-Seed Validation Ratchet**: confirmation always uses FRESH paired-z tests (`z >= 1.5`).
+pub fn run_cma_es_self_play(
+    initial: HeuristicWeights,
+    anchor: &dyn Bot,
+    cfg: &TuneConfig,
+) -> (HeuristicWeights, Vec<TuneStepLog>) {
+    let start = Instant::now();
+    let scales = HeuristicWeights::param_scales();
+    let dim = scales.len();
+    let d_f = dim as f64;
+
+    let gen6_bot = HeuristicBot::gen6();
+    let gen5_bot = HeuristicBot::gen5();
+    let gen2_bot = HeuristicBot::gen2();
+    let greedy_bot = GreedyBot;
+
+    let mut mean = initial.to_vec();
+    let mut best_theta = mean.clone();
+    let mut best_bot = HeuristicBot::new("champ", HeuristicWeights::from_vec(&best_theta));
+
+    // Hall of Fame archive for PFSP mixed-table diversity
+    let mut hof: Vec<HeuristicBot> = vec![
+        HeuristicBot::gen6(),
+        HeuristicBot::gen5(),
+        HeuristicBot::gen2(),
+        HeuristicBot::new("init", initial.clone()),
+    ];
+
+    // sep-CMA-ES state (Ros & Hansen 2008)
+    let lambda = 24usize; // 12 mirrored pairs
+    let mu = 10usize;
+    let raw_w: Vec<f64> = (1..=mu)
+        .map(|i| ((mu as f64 + 0.5).ln() - (i as f64).ln()).max(0.0))
+        .collect();
+    let w_sum: f64 = raw_w.iter().sum();
+    let weights: Vec<f64> = raw_w.iter().map(|w| w / w_sum).collect();
+    let mu_eff = 1.0 / weights.iter().map(|w| w * w).sum::<f64>();
+
+    let c_sigma = (mu_eff + 2.0) / (d_f + mu_eff + 5.0);
+    let d_sigma = 1.0 + 2.0 * (((mu_eff - 1.0) / (d_f + 1.0)).sqrt() - 1.0).max(0.0) + c_sigma;
+    let c_c = (4.0 + mu_eff / d_f) / (d_f + 4.0 + 2.0 * mu_eff / d_f);
+    let c_1 = 2.0 / ((d_f + 1.3).powi(2) + mu_eff);
+    let c_mu = (2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((d_f + 2.0).powi(2) + mu_eff))
+        .min(1.0 - c_1);
+    let chi_n = d_f.sqrt() * (1.0 - 1.0 / (4.0 * d_f) + 1.0 / (21.0 * d_f * d_f));
+
+    let mut sigma = if cfg.fine { cfg.spsa_c * 0.55 } else { cfg.spsa_c };
+    let mut diag_d: Vec<f64> = scales.iter().map(|&s| s.max(1e-3)).collect();
+    let mut p_sigma = vec![0.0f64; dim];
+    let mut p_c = vec![0.0f64; dim];
+
+    let mut rng = SmallRng::seed_from_u64(cfg.seed);
+    let mut logs = Vec::new();
+
+    // Read-only initial telemetry against anchor & Gen 6 (never ratcheted!)
+    let init_sets = generate_match_sets(cfg.confirm_sets, cfg.seed ^ 0xA11C_E001);
+    let (init_anc_wr, init_anc_m, _) = eval_bot_on_shared_deals(
+        &best_bot,
+        [anchor, anchor, anchor],
+        &init_sets,
+        cfg.target_score,
+    );
+    let (init_g6_wr, init_g6_m, _) = eval_bot_on_shared_deals(
+        &best_bot,
+        [&gen6_bot, &gen6_bot, &gen6_bot],
+        &init_sets,
+        cfg.target_score,
+    );
+    println!(
+        "[CMA-ES] Init ({} params, λ={}, μ={}, σ={:.3}) | vs anchor={:.2}% ({:+.2}) | vs Gen6={:.2}% ({:+.2})",
+        dim,
+        lambda,
+        mu,
+        sigma,
+        init_anc_wr * 100.0,
+        init_anc_m,
+        init_g6_wr * 100.0,
+        init_g6_m
+    );
+
+    let eval_mixed_league = |cand: &HeuristicBot,
+                             champ: &HeuristicBot,
+                             hof_a: &HeuristicBot,
+                             hof_b: &HeuristicBot,
+                             sets_sp: &[Vec<Deal>],
+                             sets_hof: &[Vec<Deal>],
+                             sets_g6: &[Vec<Deal>],
+                             sets_exp: &[Vec<Deal>]|
+     -> (f64, f64) {
+        let (wr_sp, m_sp, _) =
+            eval_bot_on_shared_deals(cand, [champ, champ, champ], sets_sp, cfg.target_score);
+        if !cfg.league {
+            return (wr_sp, fitness(wr_sp, m_sp));
+        }
+        let (wr_hof, m_hof, _) =
+            eval_bot_on_shared_deals(cand, [hof_a, hof_b, champ], sets_hof, cfg.target_score);
+        let (wr_g6, m_g6, _) = eval_bot_on_shared_deals(
+            cand,
+            [&gen6_bot, &gen6_bot, &gen6_bot],
+            sets_g6,
+            cfg.target_score,
+        );
+        let (wr_exp, m_exp, _) = eval_bot_on_shared_deals(
+            cand,
+            [&gen2_bot, &greedy_bot, champ],
+            sets_exp,
+            cfg.target_score,
+        );
+        let wr = 0.40 * wr_sp + 0.25 * wr_hof + 0.20 * wr_g6 + 0.15 * wr_exp;
+        let fit = 0.40 * fitness(wr_sp, m_sp)
+            + 0.25 * fitness(wr_hof, m_hof)
+            + 0.20 * fitness(wr_g6, m_g6)
+            + 0.15 * fitness(wr_exp, m_exp);
+        (wr, fit)
+    };
+
+    let mut accepts = 0usize;
+    let total_gens = cfg.iterations.max(1);
+
+    for gen_idx in 1..=total_gens {
+        let g_seed = cfg.seed.wrapping_add((gen_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let half_sets = (cfg.sets_per_eval / 2).max(40);
+        let sp_n = ((half_sets as f64) * 0.45).round().max(24.0) as usize;
+        let hof_n = ((half_sets as f64) * 0.25).round().max(16.0) as usize;
+        let g6_n = ((half_sets as f64) * 0.20).round().max(12.0) as usize;
+        let exp_n = ((half_sets as f64) * 0.15).round().max(10.0) as usize;
+
+        let sets_sp_1 = generate_match_sets(sp_n, g_seed ^ 0x1111);
+        let sets_hof_1 = generate_match_sets(hof_n, g_seed ^ 0x2222);
+        let sets_g6_1 = generate_match_sets(g6_n, g_seed ^ 0x3333);
+        let sets_exp_1 = generate_match_sets(exp_n, g_seed ^ 0x4444);
+
+        let hof_a_idx = rng.gen_range(0..hof.len());
+        let hof_b_idx = rng.gen_range(0..hof.len());
+        let hof_a = &hof[hof_a_idx];
+        let hof_b = &hof[hof_b_idx];
+
+        // Generate λ/2 antithetic mirrored pairs
+        let mut z_vecs: Vec<Vec<f64>> = Vec::with_capacity(lambda);
+        let mut x_vecs: Vec<Vec<f64>> = Vec::with_capacity(lambda);
+        for _ in 0..(lambda / 2) {
+            let z: Vec<f64> = (0..dim).map(|_| rand_normal(&mut rng)).collect();
+            let xp: Vec<f64> = (0..dim)
+                .map(|i| mean[i] + sigma * diag_d[i] * z[i])
+                .collect();
+            let xm: Vec<f64> = (0..dim)
+                .map(|i| mean[i] - sigma * diag_d[i] * z[i])
+                .collect();
+            let zm: Vec<f64> = z.iter().map(|&v| -v).collect();
+            z_vecs.push(z);
+            x_vecs.push(xp);
+            z_vecs.push(zm);
+            x_vecs.push(xm);
+        }
+
+        // Stage 1 screen across all λ candidates
+        let mut stage1: Vec<(usize, f64, f64)> = (0..lambda)
+            .map(|k| {
+                let cand_bot = HeuristicBot::new("cma", HeuristicWeights::from_vec(&x_vecs[k]));
+                let (wr, fit) = eval_mixed_league(
+                    &cand_bot,
+                    &best_bot,
+                    hof_a,
+                    hof_b,
+                    &sets_sp_1,
+                    &sets_hof_1,
+                    &sets_g6_1,
+                    &sets_exp_1,
+                );
+                (k, fit, wr)
+            })
+            .collect();
+        stage1.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        // Stage 2 CRN race for top (mu + 2) finalists on fresh extra sets
+        let finalists = (mu + 2).min(lambda);
+        let sets_sp_2 = generate_match_sets(sp_n, g_seed ^ 0x5555);
+        let sets_hof_2 = generate_match_sets(hof_n, g_seed ^ 0x6666);
+        let sets_g6_2 = generate_match_sets(g6_n, g_seed ^ 0x7777);
+        let sets_exp_2 = generate_match_sets(exp_n, g_seed ^ 0x8888);
+
+        let mut ranked: Vec<(usize, f64, f64)> = stage1[..finalists]
+            .iter()
+            .map(|&(k, fit1, wr1)| {
+                let cand_bot = HeuristicBot::new("cma2", HeuristicWeights::from_vec(&x_vecs[k]));
+                let (wr2, fit2) = eval_mixed_league(
+                    &cand_bot,
+                    &best_bot,
+                    hof_a,
+                    hof_b,
+                    &sets_sp_2,
+                    &sets_hof_2,
+                    &sets_g6_2,
+                    &sets_exp_2,
+                );
+                (k, 0.5 * (fit1 + fit2), 0.5 * (wr1 + wr2))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        // Weighted recombination update
+        let old_mean = mean.clone();
+        let mut z_mean = vec![0.0f64; dim];
+        for (rank_i, &(k, _, _)) in ranked.iter().take(mu).enumerate() {
+            let wi = weights[rank_i];
+            for d in 0..dim {
+                z_mean[d] += wi * z_vecs[k][d];
+            }
+        }
+        for d in 0..dim {
+            mean[d] = old_mean[d] + sigma * diag_d[d] * z_mean[d];
+        }
+        // Clamp mean into valid physical parameter space
+        mean = HeuristicWeights::from_vec(&mean).to_vec();
+
+        // Update isotropic evolution path p_sigma & global step size sigma (CSA)
+        let coeff_ps = (c_sigma * (2.0 - c_sigma) * mu_eff).sqrt();
+        let mut ps_norm_sq = 0.0f64;
+        for d in 0..dim {
+            p_sigma[d] = (1.0 - c_sigma) * p_sigma[d] + coeff_ps * z_mean[d];
+            ps_norm_sq += p_sigma[d] * p_sigma[d];
+        }
+        let ps_norm = ps_norm_sq.sqrt();
+        sigma *= ((c_sigma / d_sigma) * (ps_norm / chi_n - 1.0)).exp();
+        sigma = sigma.clamp(0.03, 0.65);
+
+        // Update covariance evolution path p_c & separable diagonal D
+        let h_sig = if ps_norm / (1.0 - (1.0 - c_sigma).powi(2 * gen_idx as i32)).sqrt()
+            < (1.4 + 2.0 / (d_f + 1.0)) * chi_n
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let coeff_pc = h_sig * (c_c * (2.0 - c_c) * mu_eff).sqrt();
+        for d in 0..dim {
+            p_c[d] = (1.0 - c_c) * p_c[d] + coeff_pc * diag_d[d] * z_mean[d];
+        }
+
+        // Diagonal variance update (Ros & Hansen sep-CMA-ES)
+        let c1_adj = c_1 * (d_f + 2.0) / 3.0;
+        let cmu_adj = (c_mu * (d_f + 2.0) / 3.0).min(1.0 - c1_adj);
+        let base_decay = (1.0 - c1_adj - cmu_adj).max(0.1);
+        for d in 0..dim {
+            let mut rank_mu_d = 0.0f64;
+            for (rank_i, &(k, _, _)) in ranked.iter().take(mu).enumerate() {
+                let y = diag_d[d] * z_vecs[k][d];
+                rank_mu_d += weights[rank_i] * y * y;
+            }
+            let c_dd = base_decay * diag_d[d] * diag_d[d]
+                + c1_adj * p_c[d] * p_c[d]
+                + cmu_adj * rank_mu_d;
+            let lo = scales[d] * 0.15;
+            let hi = scales[d] * 2.50;
+            diag_d[d] = c_dd.max(1e-12).sqrt().clamp(lo, hi);
+        }
+
+        // Every 2 generations (or final gen): unbiased FRESH-seed confirmation gate!
+        if gen_idx % 2 == 0 || gen_idx == total_gens {
+            // Test both the recombined mean AND the generation's single best offspring on fresh deals
+            let best_off_idx = ranked[0].0;
+            let cand_mean = HeuristicBot::new("cma-mean", HeuristicWeights::from_vec(&mean));
+            let cand_off =
+                HeuristicBot::new("cma-off", HeuristicWeights::from_vec(&x_vecs[best_off_idx]));
+            let c_sets = generate_match_sets(
+                cfg.confirm_sets,
+                cfg.seed.wrapping_add((gen_idx as u64).wrapping_mul(104729) + 77),
+            );
+            let (wr_m, mg_m, se_m) = eval_bot_on_shared_deals(
+                &cand_mean,
+                [&best_bot, &best_bot, &best_bot],
+                &c_sets,
+                cfg.target_score,
+            );
+            let (wr_o, mg_o, se_o) = eval_bot_on_shared_deals(
+                &cand_off,
+                [&best_bot, &best_bot, &best_bot],
+                &c_sets,
+                cfg.target_score,
+            );
+            let (pick_theta, pick_wr, pick_mg, pick_se, pick_tag) =
+                if fitness(wr_m, mg_m) >= fitness(wr_o, mg_o) {
+                    (mean.clone(), wr_m, mg_m, se_m, "mean")
+                } else {
+                    (
+                        HeuristicWeights::from_vec(&x_vecs[best_off_idx]).to_vec(),
+                        wr_o,
+                        mg_o,
+                        se_o,
+                        "off",
+                    )
+                };
+            let z_stat = if pick_se > 1e-9 {
+                (pick_wr - 0.25) / pick_se
+            } else {
+                0.0
+            };
+            let accepted = z_stat >= 1.5 && pick_wr > 0.254;
+            let elapsed = start.elapsed().as_secs_f64();
+
+            let mut g6_wr = 0.0;
+            if accepted {
+                best_theta = pick_theta;
+                best_bot = HeuristicBot::new("champ", HeuristicWeights::from_vec(&best_theta));
+                // Pull mean gently toward accepted champion if offspring won
+                if pick_tag == "off" {
+                    for d in 0..dim {
+                        mean[d] = 0.6 * best_theta[d] + 0.4 * mean[d];
+                    }
+                }
+                hof.push(HeuristicBot::new(
+                    format!("hof-g{}", gen_idx),
+                    HeuristicWeights::from_vec(&best_theta),
+                ));
+                if hof.len() > 10 {
+                    hof.remove(3); // keep gen6, gen5, gen2 anchored in slots 0..3
+                }
+                save_checkpoint(&cfg.checkpoint_path, &best_theta);
+                accepts += 1;
+
+                let g6_sets = generate_match_sets(
+                    (cfg.confirm_sets / 2).max(200),
+                    cfg.seed.wrapping_add((gen_idx as u64) * 31337 + 999),
+                );
+                let (w6, _, _) = eval_bot_on_shared_deals(
+                    &best_bot,
+                    [&gen6_bot, &gen6_bot, &gen6_bot],
+                    &g6_sets,
+                    cfg.target_score,
+                );
+                g6_wr = w6;
+                println!(
+                    "[CMA G{:>2}/{}] σ={:.3} {} h2h={:.2}% (z={:+.2}, {:+.2}pts) | vs Gen6={:.2}% ✓ ({:.1}s)",
+                    gen_idx,
+                    total_gens,
+                    sigma,
+                    pick_tag,
+                    pick_wr * 100.0,
+                    z_stat,
+                    pick_mg,
+                    g6_wr * 100.0,
+                    elapsed
+                );
+            } else {
+                println!(
+                    "[CMA G{:>2}/{}] σ={:.3} {} h2h={:.2}% (z={:+.2}, {:+.2}pts) · ({:.1}s)",
+                    gen_idx,
+                    total_gens,
+                    sigma,
+                    pick_tag,
+                    pick_wr * 100.0,
+                    z_stat,
+                    pick_mg,
+                    elapsed
+                );
+            }
+            logs.push(TuneStepLog {
+                iter: gen_idx,
+                stage: format!("cma-{}", pick_tag),
+                win_rate_vs_base: g6_wr,
+                win_rate_vs_prev: pick_wr,
+                avg_pts_diff: pick_mg,
+                accepted,
+                elapsed_secs: elapsed,
+            });
+        }
+    }
+
+    let final_sets = generate_match_sets(cfg.confirm_sets, cfg.seed ^ 0xF1FA_0007);
+    let (fin_anc_wr, fin_anc_m, _) = eval_bot_on_shared_deals(
+        &best_bot,
+        [anchor, anchor, anchor],
+        &final_sets,
+        cfg.target_score,
+    );
+    let (fin_g6_wr, fin_g6_m, _) = eval_bot_on_shared_deals(
+        &best_bot,
+        [&gen6_bot, &gen6_bot, &gen6_bot],
+        &final_sets,
+        cfg.target_score,
+    );
+    let (fin_g5_wr, fin_g5_m, _) = eval_bot_on_shared_deals(
+        &best_bot,
+        [&gen5_bot, &gen5_bot, &gen5_bot],
+        &final_sets,
+        cfg.target_score,
+    );
+    println!(
+        "[CMA-ES] Complete: {} accepts in {:.1}s | vs anchor={:.2}% ({:+.2}) | vs Gen6={:.2}% ({:+.2}) | vs Gen5={:.2}% ({:+.2})",
+        accepts,
+        start.elapsed().as_secs_f64(),
+        fin_anc_wr * 100.0,
+        fin_anc_m,
+        fin_g6_wr * 100.0,
+        fin_g6_m,
+        fin_g5_wr * 100.0,
+        fin_g5_m
+    );
+
+    (HeuristicWeights::from_vec(&best_theta), logs)
+}
+
+/// Track 2 Gen 7 Co-Evolution: Directly tune `SearchWeights` (Bayesian belief weights +
+/// MH rejuvenation + PIMC prior blend + DD uncertainty blend) via Mirrored `sep-CMA-ES`
+/// running `gm-fast` against `[heuristic, heuristic, heuristic]` (60%) + `[gm-fast-champ]` (40%).
+pub fn run_cma_es_search_weights(
+    base_heuristic: HeuristicWeights,
+    initial_search: SearchWeights,
+    cfg: &TuneConfig,
+) -> (SearchWeights, Vec<TuneStepLog>) {
+    let start = Instant::now();
+    let scales = SearchWeights::param_scales();
+    let dim = scales.len();
+    let d_f = dim as f64;
+
+    let h_opp = HeuristicBot::new("h-opp", base_heuristic.clone());
+    let mut mean = initial_search.to_vec();
+    let mut best_theta = mean.clone();
+    let mut best_gm = GrandmasterBot::with_search_weights(
+        "gm-champ",
+        base_heuristic.clone(),
+        SearchWeights::from_vec(&best_theta),
+        PimcConfig::fast(),
+    );
+
+    let lambda = 12usize; // 6 mirrored pairs (fast on 16 cores!)
+    let mu = 5usize;
+    let raw_w: Vec<f64> = (1..=mu)
+        .map(|i| ((mu as f64 + 0.5).ln() - (i as f64).ln()).max(0.0))
+        .collect();
+    let w_sum: f64 = raw_w.iter().sum();
+    let weights: Vec<f64> = raw_w.iter().map(|w| w / w_sum).collect();
+    let mu_eff = 1.0 / weights.iter().map(|w| w * w).sum::<f64>();
+
+    let c_sigma = (mu_eff + 2.0) / (d_f + mu_eff + 5.0);
+    let d_sigma = 1.0 + 2.0 * (((mu_eff - 1.0) / (d_f + 1.0)).sqrt() - 1.0).max(0.0) + c_sigma;
+    let chi_n = d_f.sqrt() * (1.0 - 1.0 / (4.0 * d_f) + 1.0 / (21.0 * d_f * d_f));
+
+    let mut sigma = cfg.spsa_c.clamp(0.10, 0.45);
+    let diag_d: Vec<f64> = scales.iter().map(|&s| s.max(1e-3)).collect();
+    let mut p_sigma = vec![0.0f64; dim];
+    let mut rng = SmallRng::seed_from_u64(cfg.seed);
+    let mut logs = Vec::new();
+    let mut accepts = 0usize;
+
+    println!(
+        "[SEARCH-CMA] Tuning {} SearchWeights params (λ={}, μ={}, eval_sets={}, confirm_sets={})",
+        dim, lambda, mu, cfg.sets_per_eval, cfg.confirm_sets
+    );
+
+    for gen_idx in 1..=cfg.iterations.max(1) {
+        let g_seed = cfg.seed.wrapping_add((gen_idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+        let sets_h = generate_match_sets(((cfg.sets_per_eval as f64) * 0.6).round().max(12.0) as usize, g_seed ^ 0x101);
+        let sets_m = generate_match_sets(((cfg.sets_per_eval as f64) * 0.4).round().max(8.0) as usize, g_seed ^ 0x202);
+
+        let mut z_vecs = Vec::with_capacity(lambda);
+        let mut x_vecs = Vec::with_capacity(lambda);
+        for _ in 0..(lambda / 2) {
+            let z: Vec<f64> = (0..dim).map(|_| rand_normal(&mut rng)).collect();
+            let xp: Vec<f64> = (0..dim).map(|i| mean[i] + sigma * diag_d[i] * z[i]).collect();
+            let xm: Vec<f64> = (0..dim).map(|i| mean[i] - sigma * diag_d[i] * z[i]).collect();
+            let zm: Vec<f64> = z.iter().map(|&v| -v).collect();
+            z_vecs.push(z);
+            x_vecs.push(xp);
+            z_vecs.push(zm);
+            x_vecs.push(xm);
+        }
+
+        let mut ranked: Vec<(usize, f64, f64)> = (0..lambda)
+            .map(|k| {
+                let sw = SearchWeights::from_vec(&x_vecs[k]);
+                let cand = GrandmasterBot::with_search_weights(
+                    "gm-cand",
+                    base_heuristic.clone(),
+                    sw,
+                    PimcConfig::fast(),
+                );
+                let (wr_h, m_h, _) = eval_bot_on_shared_deals(
+                    &cand,
+                    [&h_opp, &h_opp, &h_opp],
+                    &sets_h,
+                    cfg.target_score,
+                );
+                let (wr_m, m_m, _) = eval_bot_on_shared_deals(
+                    &cand,
+                    [&best_gm, &best_gm, &best_gm],
+                    &sets_m,
+                    cfg.target_score,
+                );
+                let fit = 0.60 * fitness(wr_h, m_h) + 0.40 * fitness(wr_m, m_m);
+                (k, fit, 0.60 * wr_h + 0.40 * wr_m)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut z_mean = vec![0.0f64; dim];
+        for (rank_i, &(k, _, _)) in ranked.iter().take(mu).enumerate() {
+            let wi = weights[rank_i];
+            for d in 0..dim {
+                z_mean[d] += wi * z_vecs[k][d];
+            }
+        }
+        for d in 0..dim {
+            mean[d] += sigma * diag_d[d] * z_mean[d];
+        }
+        mean = SearchWeights::from_vec(&mean).to_vec();
+
+        let coeff_ps = (c_sigma * (2.0 - c_sigma) * mu_eff).sqrt();
+        let mut ps_norm_sq = 0.0f64;
+        for d in 0..dim {
+            p_sigma[d] = (1.0 - c_sigma) * p_sigma[d] + coeff_ps * z_mean[d];
+            ps_norm_sq += p_sigma[d] * p_sigma[d];
+        }
+        sigma *= ((c_sigma / d_sigma) * (ps_norm_sq.sqrt() / chi_n - 1.0)).exp();
+        sigma = sigma.clamp(0.04, 0.50);
+
+        if gen_idx % 2 == 0 || gen_idx == cfg.iterations {
+            let cand_mean = GrandmasterBot::with_search_weights(
+                "gm-mean",
+                base_heuristic.clone(),
+                SearchWeights::from_vec(&mean),
+                PimcConfig::fast(),
+            );
+            let c_sets = generate_match_sets(
+                cfg.confirm_sets,
+                cfg.seed.wrapping_add((gen_idx as u64) * 65537 + 19),
+            );
+            let (wr_m, mg_m, se_m) = eval_bot_on_shared_deals(
+                &cand_mean,
+                [&best_gm, &best_gm, &best_gm],
+                &c_sets,
+                cfg.target_score,
+            );
+            let z_stat = if se_m > 1e-9 { (wr_m - 0.25) / se_m } else { 0.0 };
+            let accepted = z_stat >= 1.25 && wr_m > 0.255;
+            let elapsed = start.elapsed().as_secs_f64();
+            if accepted {
+                best_theta = mean.clone();
+                best_gm = GrandmasterBot::with_search_weights(
+                    "gm-champ",
+                    base_heuristic.clone(),
+                    SearchWeights::from_vec(&best_theta),
+                    PimcConfig::fast(),
+                );
+                save_search_checkpoint(&cfg.checkpoint_path, &best_theta);
+                accepts += 1;
+                println!(
+                    "[SEARCH-CMA G{:>2}/{}] σ={:.3} h2h={:.2}% (z={:+.2}, {:+.2}pts) ✓ ({:.1}s)",
+                    gen_idx,
+                    cfg.iterations,
+                    sigma,
+                    wr_m * 100.0,
+                    z_stat,
+                    mg_m,
+                    elapsed
+                );
+            } else {
+                println!(
+                    "[SEARCH-CMA G{:>2}/{}] σ={:.3} h2h={:.2}% (z={:+.2}, {:+.2}pts) · ({:.1}s)",
+                    gen_idx,
+                    cfg.iterations,
+                    sigma,
+                    wr_m * 100.0,
+                    z_stat,
+                    mg_m,
+                    elapsed
+                );
+            }
+            logs.push(TuneStepLog {
+                iter: gen_idx,
+                stage: "search-cma".to_string(),
+                win_rate_vs_base: 0.0,
+                win_rate_vs_prev: wr_m,
+                avg_pts_diff: mg_m,
+                accepted,
+                elapsed_secs: elapsed,
+            });
+        }
+    }
+    println!(
+        "[SEARCH-CMA] Done: {} accepts in {:.1}s",
+        accepts,
+        start.elapsed().as_secs_f64()
+    );
+    (SearchWeights::from_vec(&best_theta), logs)
+}
+
+/// Legacy 2-Stage Adaptive Pattern Search + Block-Wise `(1 + 16)` ES (retained for fine coordinate polishing).
 pub fn run_spsa_self_play(
     initial: HeuristicWeights,
     anchor: &dyn Bot,
@@ -152,7 +782,7 @@ pub fn run_spsa_self_play(
     let dim = scales.len();
 
     let init_bot = HeuristicBot::new("init-champ", initial.clone());
-    let gen2_bot = HeuristicBot::gen2();
+    let gen6_bot = HeuristicBot::gen6();
     let greedy_bot = GreedyBot;
 
     let mut best_theta = initial.to_vec();
@@ -161,72 +791,13 @@ pub fn run_spsa_self_play(
     let mut logs = Vec::new();
     let mut step_id = 0usize;
 
-    let val_sets = generate_match_sets(cfg.confirm_sets, cfg.seed ^ 0x1234_5678_9ABC_DEF0);
-    let (init_val_wr, init_val_m) =
-        eval_on_shared_deals(&best_bot, [anchor, anchor, anchor], &val_sets, cfg.target_score);
-
-    let league_val_sets = if cfg.league {
-        generate_match_sets((cfg.confirm_sets / 2).max(200), cfg.seed ^ 0xDEAD_BEEF_CAFE_BABEu64)
+    let sweep_factors: [f64; 3] = if cfg.fine {
+        [0.6, 0.3, 0.15]
     } else {
-        Vec::new()
-    };
-    let (init_league_wr, init_league_m) = if cfg.league {
-        eval_on_shared_deals(
-            &best_bot,
-            [&init_bot, &gen2_bot, &greedy_bot],
-            &league_val_sets,
-            cfg.target_score,
-        )
-    } else {
-        (0.0, 0.0)
-    };
-
-    println!(
-        "[TUNE] Initial vs anchor ({} dup): wr={:.2}% ({:+.2}) | league={} wr={:.2}% ({:+.2})",
-        cfg.confirm_sets * 4,
-        init_val_wr * 100.0,
-        init_val_m,
-        cfg.league,
-        init_league_wr * 100.0,
-        init_league_m
-    );
-    let mut best_val_wr = init_val_wr;
-    let mut best_league_wr = init_league_wr;
-
-    // Helper closure logic via inline macro-like helper function for dual validation gate
-    let check_guards = |cand_bot: &HeuristicBot,
-                        best_v_wr: f64,
-                        best_l_wr: f64|
-     -> (bool, f64, f64, f64) {
-        let (val_wr, val_m) =
-            eval_on_shared_deals(cand_bot, [anchor, anchor, anchor], &val_sets, cfg.target_score);
-        if val_wr < best_v_wr - 0.0025 {
-            return (false, val_wr, val_m, best_l_wr);
-        }
-        if cfg.league {
-            let (l_wr, _l_m) = eval_on_shared_deals(
-                cand_bot,
-                [&init_bot, &gen2_bot, &greedy_bot],
-                &league_val_sets,
-                cfg.target_score,
-            );
-            if l_wr < best_l_wr - 0.0030 {
-                return (false, val_wr, val_m, l_wr);
-            }
-            (true, val_wr, val_m, l_wr)
-        } else {
-            (true, val_wr, val_m, 0.0)
-        }
-    };
-
-    // === Stage 1: Multi-Scale Adaptive Step-Doubling Coordinate Pattern Search ===
-    let sweep_factors: [f64; 4] = if cfg.fine {
-        [1.0, 0.5, 0.25, 0.12]
-    } else {
-        [2.0, 1.0, 0.5, 0.25]
+        [1.5, 0.75, 0.35]
     };
     println!(
-        "\n[STAGE 1] Adaptive Step-Doubling Pattern Search ({} params x {:?}, {} eval / {} confirm matches)",
+        "\n[PATTERN] Fresh-Seed Coordinate Polish ({} params x {:?}, {} eval / {} confirm matches)",
         dim,
         sweep_factors,
         cfg.sets_per_eval * 4,
@@ -257,56 +828,72 @@ pub fn run_spsa_self_play(
             let bot_p = HeuristicBot::new("c+", HeuristicWeights::from_vec(&theta_p));
             let bot_m = HeuristicBot::new("c-", HeuristicWeights::from_vec(&theta_m));
 
-            let (wr_p, m_p) = eval_on_shared_deals(
+            let (wr_p, m_p, _) = eval_bot_on_shared_deals(
                 &bot_p,
                 [&best_bot, &best_bot, &best_bot],
                 &batch_sets,
                 cfg.target_score,
             );
-            let (wr_m, m_m) = eval_on_shared_deals(
+            let (wr_m, m_m, _) = eval_bot_on_shared_deals(
                 &bot_m,
                 [&best_bot, &best_bot, &best_bot],
                 &batch_sets,
                 cfg.target_score,
             );
 
-            let (cand_wr, cand_m, cand_dir, cand_theta) = if fitness(wr_p, m_p) >= fitness(wr_m, m_m) {
-                (wr_p, m_p, 1.0f64, theta_p)
-            } else {
-                (wr_m, m_m, -1.0f64, theta_m)
-            };
+            let (cand_wr, cand_m, cand_dir, cand_theta) =
+                if fitness(wr_p, m_p) >= fitness(wr_m, m_m) {
+                    (wr_p, m_p, 1.0f64, theta_p)
+                } else {
+                    (wr_m, m_m, -1.0f64, theta_m)
+                };
 
-            if (cand_wr > 0.2520 && cand_m > 0.03) || cand_wr > 0.2555 {
+            if cand_wr > 0.2540 || (cand_wr > 0.2520 && cand_m > 0.04) {
                 let cand_bot = HeuristicBot::new("cand", HeuristicWeights::from_vec(&cand_theta));
                 let confirm_sets = generate_match_sets(
                     cfg.confirm_sets,
                     cfg.seed.wrapping_add((step_id as u64) * 104729 + 13),
                 );
-                let (c_wr, c_m) = eval_on_shared_deals(
+                let (c_wr, c_m, c_se) = eval_bot_on_shared_deals(
                     &cand_bot,
                     [&best_bot, &best_bot, &best_bot],
                     &confirm_sets,
                     cfg.target_score,
                 );
+                let z = if c_se > 1e-9 { (c_wr - 0.25) / c_se } else { 0.0 };
 
-                if (c_wr > 0.2512 && c_m > 0.015) || c_wr > 0.2545 {
-                    let (ok, val_wr, _val_m, l_wr) =
-                        check_guards(&cand_bot, best_val_wr, best_league_wr);
+                if z >= 1.5 && c_wr > 0.2535 {
+                    // Fresh non-ratcheted league sanity check (must not tank vs anchor/Gen6)
+                    let ok = if cfg.league {
+                        let l_sets = generate_match_sets(
+                            (cfg.confirm_sets / 3).max(150),
+                            cfg.seed.wrapping_add((step_id as u64) * 7333 + 5),
+                        );
+                        let (l_cand, _, _) = eval_bot_on_shared_deals(
+                            &cand_bot,
+                            [&init_bot, &gen6_bot, &greedy_bot],
+                            &l_sets,
+                            cfg.target_score,
+                        );
+                        let (l_prev, _, _) = eval_bot_on_shared_deals(
+                            &best_bot,
+                            [&init_bot, &gen6_bot, &greedy_bot],
+                            &l_sets,
+                            cfg.target_score,
+                        );
+                        l_cand >= l_prev - 0.008
+                    } else {
+                        true
+                    };
                     if ok {
-                        best_theta = cand_theta;
+                        best_theta = HeuristicWeights::from_vec(&cand_theta).to_vec();
                         best_bot =
                             HeuristicBot::new("champ", HeuristicWeights::from_vec(&best_theta));
-                        if val_wr > best_val_wr {
-                            best_val_wr = val_wr;
-                        }
-                        if l_wr > best_league_wr {
-                            best_league_wr = l_wr;
-                        }
                         save_checkpoint(&cfg.checkpoint_path, &best_theta);
                         sweep_accepts += 1;
                         let elapsed = start.elapsed().as_secs_f64();
                         println!(
-                            "[PAT S{} {:>2}/{}] param[{:>2}] {}({:.2}) => h2h={:.2}% ({:+.2}) | val={:.2}% | lg={:.2}% ✓ ({:.1}s)",
+                            "[PAT S{} {:>2}/{}] param[{:>2}] {}({:.2}) => h2h={:.2}% (z={:+.2}, {:+.2}) ✓ ({:.1}s)",
                             s_idx + 1,
                             pos + 1,
                             dim,
@@ -314,218 +901,42 @@ pub fn run_spsa_self_play(
                             if cand_dir > 0.0 { "+" } else { "-" },
                             base_step,
                             c_wr * 100.0,
+                            z,
                             c_m,
-                            val_wr * 100.0,
-                            l_wr * 100.0,
                             elapsed
                         );
                         logs.push(TuneStepLog {
                             iter: step_id,
                             stage: format!("pattern-s{}", s_idx + 1),
-                            win_rate_vs_base: val_wr,
+                            win_rate_vs_base: 0.0,
                             win_rate_vs_prev: c_wr,
                             avg_pts_diff: c_m,
                             accepted: true,
                             elapsed_secs: elapsed,
                         });
-
-                        // Adaptive step-doubling: ride this winning gradient up to 3x!
-                        let mut ride_step = base_step * 1.5;
-                        for _ride in 0..3 {
-                            step_id += 1;
-                            let mut next_theta = best_theta.clone();
-                            next_theta[idx] += cand_dir * ride_step;
-                            let next_bot =
-                                HeuristicBot::new("ride", HeuristicWeights::from_vec(&next_theta));
-                            let ride_sets = generate_match_sets(
-                                cfg.confirm_sets,
-                                cfg.seed.wrapping_add((step_id as u64) * 65537 + 99),
-                            );
-                            let (r_wr, r_m) = eval_on_shared_deals(
-                                &next_bot,
-                                [&best_bot, &best_bot, &best_bot],
-                                &ride_sets,
-                                cfg.target_score,
-                            );
-                            if (r_wr > 0.2515 && r_m > 0.015) || r_wr > 0.255 {
-                                let (rok, rv_wr, _rv_m, rl_wr) =
-                                    check_guards(&next_bot, best_val_wr, best_league_wr);
-                                if rok {
-                                    best_theta = next_theta;
-                                    best_bot = HeuristicBot::new(
-                                        "champ",
-                                        HeuristicWeights::from_vec(&best_theta),
-                                    );
-                                    if rv_wr > best_val_wr {
-                                        best_val_wr = rv_wr;
-                                    }
-                                    if rl_wr > best_league_wr {
-                                        best_league_wr = rl_wr;
-                                    }
-                                    save_checkpoint(&cfg.checkpoint_path, &best_theta);
-                                    sweep_accepts += 1;
-                                    let el = start.elapsed().as_secs_f64();
-                                    println!(
-                                        "   ↳ [RIDE] param[{:>2}] {}({:.2}) => h2h={:.2}% ({:+.2}) | val={:.2}% | lg={:.2}% ✓ ({:.1}s)",
-                                        idx,
-                                        if cand_dir > 0.0 { "+" } else { "-" },
-                                        ride_step,
-                                        r_wr * 100.0,
-                                        r_m,
-                                        rv_wr * 100.0,
-                                        rl_wr * 100.0,
-                                        el
-                                    );
-                                    logs.push(TuneStepLog {
-                                        iter: step_id,
-                                        stage: format!("ride-s{}", s_idx + 1),
-                                        win_rate_vs_base: rv_wr,
-                                        win_rate_vs_prev: r_wr,
-                                        avg_pts_diff: r_m,
-                                        accepted: true,
-                                        elapsed_secs: el,
-                                    });
-                                    ride_step *= 1.5;
-                                    continue;
-                                }
-                            }
-                            break;
-                        }
                     }
                 }
             }
         }
         println!(
-            "[PAT S{}] Sweep complete: {} improvements accepted | val={:.2}% | league={:.2}% ({:.1}s)",
+            "[PAT S{}] Sweep complete: {} improvements accepted ({:.1}s)",
             s_idx + 1,
             sweep_accepts,
-            best_val_wr * 100.0,
-            best_league_wr * 100.0,
             start.elapsed().as_secs_f64()
         );
     }
 
-    // === Stage 2: Block-Wise (1 + 16) Evolution Strategy ===
-    let es_rounds = cfg.iterations;
-    let lambda = 16usize;
-    let blocks: [(&str, std::ops::Range<usize>); 8] = [
-        ("passing-spades", 0..10),
-        ("passing-all", 0..26),
-        ("moon", 21..29),
-        ("lead", 29..41),
-        ("follow", 41..53),
-        ("slough+endgame", 53..68),
-        ("gen5-new", 68..dim),
-        ("full", 0..dim),
-    ];
-    println!(
-        "\n[STAGE 2] Block-Wise (1+{}) Mixed-League Evolution Strategy ({} rounds)",
-        lambda, es_rounds
+    let final_sets = generate_match_sets(cfg.confirm_sets, cfg.seed ^ 0xBEEF_1234);
+    let (anc_wr, anc_m, _) = eval_bot_on_shared_deals(
+        &best_bot,
+        [anchor, anchor, anchor],
+        &final_sets,
+        cfg.target_score,
     );
-
-    let mut es_accepts = 0usize;
-    for r in 1..=es_rounds {
-        step_id += 1;
-        let (block_name, range) = blocks[(r - 1) % blocks.len()].clone();
-        let sigma = cfg.spsa_c * (1.0 - 0.65 * (r as f64 / es_rounds.max(1) as f64));
-        let batch_sets = generate_match_sets(
-            cfg.sets_per_eval,
-            cfg.seed.wrapping_add((step_id as u64) * 514229 + r as u64),
-        );
-
-        let mut best_off_fit = f64::NEG_INFINITY;
-        let mut best_off_wr = 0.0f64;
-        let mut best_off_m = 0.0f64;
-        let mut best_off_theta = best_theta.clone();
-
-        for _k in 0..lambda {
-            let mut cand = best_theta.clone();
-            let block_len = range.end - range.start;
-            let p_mut = if block_len <= 10 { 0.85 } else { 0.35 };
-            let mut touched = 0;
-            for i in range.clone() {
-                if rng.gen_bool(p_mut) {
-                    cand[i] += rand_normal(&mut rng) * scales[i] * sigma;
-                    touched += 1;
-                }
-            }
-            if touched == 0 {
-                let pick = rng.gen_range(range.clone());
-                cand[pick] += rand_normal(&mut rng) * scales[pick] * sigma;
-            }
-
-            let bot = HeuristicBot::new("es", HeuristicWeights::from_vec(&cand));
-            let (wr, m) = eval_on_shared_deals(
-                &bot,
-                [&best_bot, &best_bot, &best_bot],
-                &batch_sets,
-                cfg.target_score,
-            );
-            let f = fitness(wr, m);
-            if f > best_off_fit {
-                best_off_fit = f;
-                best_off_wr = wr;
-                best_off_m = m;
-                best_off_theta = cand;
-            }
-        }
-
-        if (best_off_wr > 0.2535 && best_off_m > 0.04) || best_off_wr > 0.257 {
-            let cand_bot = HeuristicBot::new("es-cand", HeuristicWeights::from_vec(&best_off_theta));
-            let confirm_sets = generate_match_sets(
-                cfg.confirm_sets,
-                cfg.seed.wrapping_add((step_id as u64) * 73856093 + 3),
-            );
-            let (c_wr, c_m) = eval_on_shared_deals(
-                &cand_bot,
-                [&best_bot, &best_bot, &best_bot],
-                &confirm_sets,
-                cfg.target_score,
-            );
-            if (c_wr > 0.2515 && c_m > 0.015) || c_wr > 0.255 {
-                let (ok, val_wr, _val_m, l_wr) =
-                    check_guards(&cand_bot, best_val_wr, best_league_wr);
-                if ok {
-                    best_theta = best_off_theta;
-                    best_bot = HeuristicBot::new("champ", HeuristicWeights::from_vec(&best_theta));
-                    if val_wr > best_val_wr {
-                        best_val_wr = val_wr;
-                    }
-                    if l_wr > best_league_wr {
-                        best_league_wr = l_wr;
-                    }
-                    save_checkpoint(&cfg.checkpoint_path, &best_theta);
-                    es_accepts += 1;
-                    let el = start.elapsed().as_secs_f64();
-                    println!(
-                        "[ES {:>2}/{}] block={:<14} => h2h={:.2}% ({:+.2}) | val={:.2}% | lg={:.2}% ACCEPTED ✓ ({:.1}s)",
-                        r,
-                        es_rounds,
-                        block_name,
-                        c_wr * 100.0,
-                        c_m,
-                        val_wr * 100.0,
-                        l_wr * 100.0,
-                        el
-                    );
-                    logs.push(TuneStepLog {
-                        iter: step_id,
-                        stage: format!("es-{}", block_name),
-                        win_rate_vs_base: val_wr,
-                        win_rate_vs_prev: c_wr,
-                        avg_pts_diff: c_m,
-                        accepted: true,
-                        elapsed_secs: el,
-                    });
-                }
-            }
-        }
-    }
     println!(
-        "[STAGE 2] ES complete: {} improvements accepted | final val={:.2}% | league={:.2}% ({:.1}s)",
-        es_accepts,
-        best_val_wr * 100.0,
-        best_league_wr * 100.0,
+        "[PATTERN] Final vs anchor: {:.2}% ({:+.2}) in {:.1}s",
+        anc_wr * 100.0,
+        anc_m,
         start.elapsed().as_secs_f64()
     );
 

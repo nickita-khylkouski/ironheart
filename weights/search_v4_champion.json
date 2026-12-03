@@ -1,0 +1,23 @@
+{
+  "pass_void_bonus": 0.6,
+  "pass_short_bonus": 0.24,
+  "pass_long_pen": 0.52,
+  "pass_qs_low_spades": 0.44,
+  "pass_ak_spade_no_qs_pen": 0.72,
+  "pass_high_offsuit_above_pen": 0.36,
+  "pass_low_moon_hearts_bonus": 0.304,
+  "duck_under_ak_pen": 3.77,
+  "led_low_spade_pen": 1.5225,
+  "played_ak_early_bonus": 1.0875,
+  "slough_no_qs_pen": 3.19,
+  "slough_no_ak_pen": 1.16,
+  "slough_higher_pen": 0.58,
+  "duck_gap_pen": 0.7975,
+  "overtake_below_pen": 1.595,
+  "free_shed_4th_ak_pen": 2.32,
+  "moon_top_h_bonus": 0.609,
+  "moon_qs_bonus": 0.7975,
+  "mh_steps": 32.0,
+  "prior_blend": 0.2,
+  "dd_uncertain_blend": 1.0
+}

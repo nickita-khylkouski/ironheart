@@ -1,103 +1,157 @@
 use crate::bots::heuristic::{HeuristicBot, HeuristicWeights, PlayMode};
 use crate::core::{
-    hand_outcome_utility, Bot, Card, CardSet, Deal, HandState, MoveEval, PassDirection, PassEval,
-    PlayerView, Suit,
+    hand_outcome_utility, score_hand, Bot, Card, CardSet, Deal, HandState, MoveEval,
+    PassDirection, PassEval, PlayerView, Rank, Suit, POINTS_BITS,
 };
 use crate::search::endgame::{
-    equivalent_representative, prune_equivalent_moves, EndgameSolver, EndgameState,
+    equivalent_representative, prune_equivalent_moves, with_thread_local_solver, EndgameState,
 };
-use crate::search::sampler::sample_worlds;
+use crate::search::sampler::{
+    deduplicate_worlds, sample_worlds_with_weights, SampledWorld, SearchWeights,
+};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Configuration for `GrandmasterBot v2` (Bayesian PIMC + Exact Double-Dummy Endgame Solver + Stratified MC-Passer).
+/// Configuration for `GrandmasterBot v4` (Exact Posterior MH-PIMC + CRN Paired Racing +
+/// Thread-Local Exact Double-Dummy Endgame Solver + Stratified Archetype MC-Passer).
 #[derive(Clone, Debug)]
 pub struct PimcConfig {
-    /// Base number of belief-weighted worlds sampled during early/midgame play.
+    /// Base number of posterior worlds sampled during early/midgame play.
     pub play_worlds: usize,
-    /// Number of belief-weighted worlds solved exactly in endgame.
+    /// Number of posterior worlds solved in the exact DD endgame.
     pub endgame_worlds: usize,
-    /// Switch to exact Double-Dummy Max^n solver when `trick_idx >= 13 - endgame_exact_tricks`.
-    pub endgame_exact_tricks: u8,
-    /// Node budget per world for the exact DD solver (inexact overflow falls back to HeuristicBot rollout!).
+    /// Switch to exact Double-Dummy Max^n solver when total unplayed cards `<= endgame_exact_cards`.
+    pub endgame_exact_cards: u8,
+    /// Node budget per world for the exact DD solver (overflow falls back cleanly to rollout).
     pub endgame_node_limit: u64,
-    /// Top-K stratified candidate passes evaluated by MC-Passer (0 = pure heuristic pass).
+    /// Top-K diverse archetype candidate passes evaluated by MC-Passer (<= 1 = pure heuristic pass).
     pub pass_top_k: usize,
-    /// Rollout worlds per pass stage in Sequential-Halving MC-Passer.
+    /// Total rollout worlds for finalists in 3-Stage CRN Racing MC-Passer.
     pub pass_worlds: usize,
-    /// Parallelize world evaluation across CPU cores (ideal for interactive `gm-deep` / `advise`).
+    /// Parallelize world evaluation across CPU cores (ideal for `gm-deep` / `advise`).
     pub parallel_worlds: bool,
 }
 
 impl PimcConfig {
-    /// Ultra-fast PIMC (~1-3ms/move) suitable for large tournament benchmarks.
+    /// Ultra-fast PIMC suitable for large tournament benchmarks & SearchWeights co-evolution.
     pub fn fast() -> Self {
         Self {
-            play_worlds: 16,
-            endgame_worlds: 16,
-            endgame_exact_tricks: 4,
-            endgame_node_limit: 90_000,
-            pass_top_k: 6,
-            pass_worlds: 16,
-            parallel_worlds: false,
-        }
-    }
-
-    /// Standard Grandmaster strength (~5-15ms/move) — crushes human experts.
-    pub fn standard() -> Self {
-        Self {
-            play_worlds: 48,
-            endgame_worlds: 40,
-            endgame_exact_tricks: 5,
-            endgame_node_limit: 250_000,
+            play_worlds: 20,
+            endgame_worlds: 20,
+            endgame_exact_cards: 20, // 5 tricks
+            endgame_node_limit: 120_000,
             pass_top_k: 8,
             pass_worlds: 40,
             parallel_worlds: false,
         }
     }
 
-    /// Deep Advisor / Tournament-Killer mode (multi-core parallel worlds + 6-trick exact DD endgame).
+    /// Standard Grandmaster strength — crushes human experts.
+    pub fn standard() -> Self {
+        Self {
+            play_worlds: 48,
+            endgame_worlds: 40,
+            endgame_exact_cards: 24, // 6 tricks
+            endgame_node_limit: 400_000,
+            pass_top_k: 10,
+            pass_worlds: 80,
+            parallel_worlds: false,
+        }
+    }
+
+    /// Deep Advisor / Tournament-Killer mode (multi-core parallel worlds + 7-trick exact DD endgame).
     pub fn deep() -> Self {
         Self {
             play_worlds: 112,
             endgame_worlds: 64,
-            endgame_exact_tricks: 6,
-            endgame_node_limit: 500_000,
+            endgame_exact_cards: 28, // 7 tricks
+            endgame_node_limit: 900_000,
             pass_top_k: 12,
-            pass_worlds: 64,
+            pass_worlds: 140,
             parallel_worlds: true,
         }
     }
 }
 
-/// Non-NN Grandmaster Hearts Engine (v2) combining:
-/// 1. Self-play-tuned `HeuristicBot` rollout policy (+ heterogeneous opponent model)
-/// 2. Constrained Bayesian belief sampling with O(52) play-history likelihoods & tempered ESS
-/// 3. Stratified 2-Stage Sequential-Halving MC-Passer (defensive vs moon-shot head-to-head on CRN)
-/// 4. Adaptive PIMC world allocation (more compute on Q♠ / Moon / Endgame cliffs)
-/// 5. Zero-wipe cross-world TT Exact Double-Dummy Max^n Endgame Solver with clean rollout fallback
+/// Non-NN Grandmaster Hearts Engine (v4) combining:
+/// 1. Exact Posterior Bitboard MH-Sampler with O(52) Bayesian clues & constraint propagation
+/// 2. Heterogeneous CRN-Safe Opponent Rollout Ensemble with direct `&HandState` rollouts,
+///    zero-point early exit, and 2-trick exact DD leaf cutoff
+/// 3. 3-Stage CRN Paired Racing (Successive Halving) at both PIMC play root and MC-Passer
+/// 4. Thread-local Exact Double-Dummy Max^n Endgame Solver with world deduplication,
+///    deep-endgame rollout pre-screening, and strategy-fusion rollout blending
+/// 5. Diverse-Archetype MC-Passer with exact 1/3 Stratified Q♠ placement
 pub struct GrandmasterBot {
     pub label: String,
     pub rollout_bot: HeuristicBot,
+    opp_bots: [HeuristicBot; 4],
+    pub search_weights: SearchWeights,
     pub cfg: PimcConfig,
     seed_counter: AtomicU64,
 }
 
 impl GrandmasterBot {
     pub fn new(label: impl Into<String>, weights: HeuristicWeights, cfg: PimcConfig) -> Self {
+        Self::with_search_weights(label, weights, SearchWeights::default(), cfg)
+    }
+
+    pub fn with_search_weights(
+        label: impl Into<String>,
+        weights: HeuristicWeights,
+        search_weights: SearchWeights,
+        cfg: PimcConfig,
+    ) -> Self {
+        let rollout_bot = HeuristicBot::new("rollout-primary", weights.clone());
+
+        // Heterogeneous CRN-safe opponent ensemble:
+        // [0] primary weights
+        // [1] sharp moon-defense specialist
+        // [2] Gen 6 Champion (diverse lead/void style)
+        // [3] aggressive-spade / cautious-moon variant
+        let mut w_sharp_def = weights.clone();
+        w_sharp_def.moon_stop_pts_trigger = 13.0;
+        w_sharp_def.moon_stop_early_hearts = 3.5;
+        w_sharp_def.moon_def_kill_bonus *= 1.15;
+
+        let mut w_aggro_spade = weights.clone();
+        w_aggro_spade.lead_bleed_spades_bonus *= 1.25;
+        w_aggro_spade.moon_shoot_threshold += 1.5;
+        w_aggro_spade.follow_void_behind_risk *= 1.15;
+
+        let opp_bots = [
+            HeuristicBot::new("opp-primary", weights),
+            HeuristicBot::new("opp-sharp-def", w_sharp_def),
+            HeuristicBot::new("opp-gen6", HeuristicWeights::gen6_champion()),
+            HeuristicBot::new("opp-aggro-spade", w_aggro_spade),
+        ];
+
         Self {
             label: label.into(),
-            rollout_bot: HeuristicBot::new("rollout-policy", weights),
+            rollout_bot,
+            opp_bots,
+            search_weights,
             cfg,
             seed_counter: AtomicU64::new(0x517CC1B727220A95),
         }
     }
 
+    #[inline]
     fn next_rng(&self, salt: u64) -> SmallRng {
         let c = self.seed_counter.fetch_add(1, Ordering::Relaxed);
         SmallRng::seed_from_u64(c.wrapping_mul(0x9E3779B97F4A7C15) ^ salt)
+    }
+
+    /// Deterministic CRN-safe policy selection: `my` uses primary weights; opponents rotate
+    /// across the 4-style ensemble keyed by `(world_idx + seat) & 3`.
+    #[inline(always)]
+    fn bot_for_seat(&self, seat: usize, my: usize, world_idx: usize) -> &HeuristicBot {
+        if seat == my {
+            &self.rollout_bot
+        } else {
+            &self.opp_bots[(world_idx + seat) & 3]
+        }
     }
 
     /// Build a determinized `HandState` from an imperfect-information `PlayerView` and sampled `hands`.
@@ -140,18 +194,103 @@ impl GrandmasterBot {
         }
     }
 
-    /// Roll out one candidate move from `base_state` to end of hand using `HeuristicBot`.
+    /// Minimal exact blocker set for root card-equivalence pruning:
+    /// all live cards in hands (`unseen | my_hand`), plus ONLY the current winning card
+    /// when following suit (dead cards & off-suit sloughs in the current trick never block equivalence).
     #[inline]
-    fn rollout_move(&self, base_state: &HandState, my: usize, card: Card) -> f64 {
+    fn root_equivalence_blockers(view: &PlayerView) -> CardSet {
+        let mut blockers = view.unseen_cards().union(view.hand);
+        if let Some(lead_suit) = view.lead_suit() {
+            if view.hand.has_suit(lead_suit) {
+                if let Some((_, best_rank, _)) = view.current_trick_status() {
+                    blockers.insert(Card::new(lead_suit, Rank::from_u8(best_rank)));
+                }
+            }
+        }
+        blockers
+    }
+
+    /// Roll out one candidate move from `base_state` to end of hand using direct `&HandState`
+    /// policies, zero-point early exit, and a 2-trick exact DD leaf cutoff at trick 11.
+    #[inline]
+    fn rollout_move(&self, base_state: &HandState, my: usize, card: Card, world_idx: usize) -> f64 {
         let mut st = *base_state;
         st.play_card(card);
         while !st.is_finished() {
+            if st.trick_len == 0 {
+                // Zero-point rollout exit: all 26 penalty points are already scored in `hand_points`!
+                if (st.played.0 & POINTS_BITS) == POINTS_BITS {
+                    break;
+                }
+                // 2-Trick Exact DD Leaf Cutoff (8 cards left): eliminates endgame rollout noise!
+                if st.trick_idx == 11 {
+                    let pv = st.view_for(my);
+                    let eg = EndgameState::from_determinized(&pv, st.hands);
+                    if let Some(vals) = with_thread_local_solver(3_000, |solver| {
+                        solver.solve_value_fast(&eg, 3_000)
+                    }) {
+                        return vals[my] as f64;
+                    }
+                }
+            }
             let p = st.current_player();
-            let pv = st.view_for(p);
-            let mv = self.rollout_bot.choose_play(&pv);
+            let mv = self
+                .bot_for_seat(p, my, world_idx)
+                .choose_play_from_state(&st, p);
             st.play_card(mv);
         }
         hand_outcome_utility(st.match_scores, st.hand_points, st.target_score)[my] as f64
+    }
+
+    /// Evaluate a subset of candidate moves across shared CRN worlds, returning per-move
+    /// per-world score vectors aligned with `worlds`.
+    fn rollout_moves_on_worlds(
+        &self,
+        view: &PlayerView,
+        worlds: &[SampledWorld],
+        active: &[usize],
+        moves: &[Card],
+        base_world_idx: usize,
+    ) -> Vec<Vec<f64>> {
+        let my = view.seat;
+        let k = active.len();
+        let nw = worlds.len();
+        if k == 0 || nw == 0 {
+            return vec![Vec::new(); k];
+        }
+
+        if self.cfg.parallel_worlds && nw >= 12 {
+            let per_world: Vec<Vec<f64>> = worlds
+                .par_iter()
+                .enumerate()
+                .map(|(local_idx, w)| {
+                    let base_state = Self::build_determinized_state(view, w.hands);
+                    let w_idx = base_world_idx + local_idx;
+                    let mut row = Vec::with_capacity(k);
+                    for &m_idx in active {
+                        row.push(self.rollout_move(&base_state, my, moves[m_idx], w_idx));
+                    }
+                    row
+                })
+                .collect();
+            let mut by_move = vec![Vec::with_capacity(nw); k];
+            for row in per_world {
+                for (slot, val) in row.into_iter().enumerate() {
+                    by_move[slot].push(val);
+                }
+            }
+            by_move
+        } else {
+            let mut by_move = vec![Vec::with_capacity(nw); k];
+            for (local_idx, w) in worlds.iter().enumerate() {
+                let base_state = Self::build_determinized_state(view, w.hands);
+                let w_idx = base_world_idx + local_idx;
+                for (slot, &m_idx) in active.iter().enumerate() {
+                    by_move[slot].push(self.rollout_move(&base_state, my, moves[m_idx], w_idx));
+                }
+            }
+            by_move
+        }
     }
 
     /// Adaptive world budget multiplier based on tactical leverage.
@@ -185,7 +324,8 @@ impl GrandmasterBot {
         }
     }
 
-    /// Evaluate every legal play via either Exact Endgame DD-PIMC (with rollout fallback) or Heuristic-Rollout PIMC.
+    /// Evaluate every legal play via Exact Endgame DD-PIMC (with world dedup, pre-screening,
+    /// strategy-fusion rollout blending & rollout fallback) or 3-Stage CRN Paired Racing PIMC.
     fn evaluate_plays(&self, view: &PlayerView) -> Vec<MoveEval> {
         let legal = view.legal_moves();
         if legal.len() == 1 {
@@ -197,151 +337,410 @@ impl GrandmasterBot {
             }];
         }
 
-        let my = view.seat;
-        let mode = self.rollout_bot.detect_mode(view);
-        let tricks_left = 13u8.saturating_sub(view.trick_idx);
-        let use_exact = tricks_left <= self.cfg.endgame_exact_tricks;
-
-        // Deduplicate equivalent cards at root!
-        let mut all_remaining = view.unseen_cards().union(view.hand);
-        for i in 0..(view.trick_len as usize) {
-            all_remaining.insert(view.trick_cards[i]);
-        }
-        let pruned = prune_equivalent_moves(legal, all_remaining);
-
-        // If all legal cards are equivalent, pick heuristic tie-break!
-        if pruned.len() == 1 {
+        // Zero-point root exit: all 26 penalty points are already scored!
+        if view.remaining_points_in_deck() == 0 {
             return self.rollout_bot.explain_play(view);
         }
+
+        let my = view.seat;
+        let mode = self.rollout_bot.detect_mode(view);
+
+        // Exact minimal equivalence blockers at root
+        let blockers = Self::root_equivalence_blockers(view);
+        let pruned = prune_equivalent_moves(legal, blockers);
+        if pruned.len() <= 1 {
+            return self.rollout_bot.explain_play(view);
+        }
+
+        let moves: Vec<Card> = pruned.iter().collect();
+        let num_moves = moves.len();
+
+        // Precompute heuristic scores for calibrated prior shrinkage & equivalent-card tiebreaks
+        let mut h_scores = [0.0f64; 52];
+        let mut h_tags = [""; 52];
+        let mut h_max = f64::NEG_INFINITY;
+        for c in legal.iter() {
+            let (hs, tag) = self.rollout_bot.score_play(view, c, mode);
+            h_scores[c.index()] = hs;
+            h_tags[c.index()] = tag;
+            if hs > h_max {
+                h_max = hs;
+            }
+        }
+
+        let cards_left = 52u8.saturating_sub(view.played.len() as u8);
+        let bonus_cards = if view.qs_played() && view.remaining_points_in_deck() <= 5 {
+            4u8
+        } else {
+            0u8
+        };
+        let exact_threshold = self.cfg.endgame_exact_cards.saturating_add(bonus_cards);
+        let use_exact = cards_left <= exact_threshold;
 
         let mut rng = self.next_rng(
             view.hand.bits() ^ view.played.bits() ^ ((view.trick_idx as u64) << 56),
         );
-        let num_worlds = if use_exact {
-            self.cfg.endgame_worlds
-        } else {
-            self.adaptive_world_count(view, mode, self.cfg.play_worlds)
-        };
-        let worlds = sample_worlds(view, num_worlds, &mut rng);
 
-        let mut rep_sum = [0.0f64; 52];
-        let mut total_w = 0.0f64;
-        let mut exact_worlds_count = 0usize;
+        let mut rep_ev = [0.0f64; 52];
+        let eff_worlds_used: f64;
+        let method_tag: String;
 
         if use_exact {
+            let raw_worlds = sample_worlds_with_weights(
+                view,
+                self.cfg.endgame_worlds,
+                &self.search_weights,
+                &mut rng,
+            );
+            let raw_count = raw_worlds.len();
+            let worlds = deduplicate_worlds(raw_worlds);
+            let uniq_count = worlds.len();
+            let weights: Vec<f64> = worlds.iter().map(|w| w.weight).collect();
+
+            // Pre-screen large move sets in deep endgames (6+ tricks, > 4 moves) via 12-world rollout
+            let mut active_indices: Vec<usize> = (0..num_moves).collect();
+            let mut screen_ev: Option<Vec<f64>> = None;
+            let mut screen_leader_idx = 0usize;
+
+            if cards_left >= 21 && num_moves > 4 {
+                let screen_n = worlds.len().min(12);
+                let screen_scores = self.rollout_moves_on_worlds(
+                    view,
+                    &worlds[..screen_n],
+                    &active_indices,
+                    &moves,
+                    0,
+                );
+                let means: Vec<f64> = screen_scores
+                    .iter()
+                    .map(|v| weighted_mean(v, &weights[..screen_n]))
+                    .collect();
+                let mut order: Vec<usize> = (0..num_moves).collect();
+                order.sort_by(|&a, &b| means[b].total_cmp(&means[a]));
+                let leader = order[0];
+                screen_leader_idx = leader;
+
+                let mut survivors = Vec::with_capacity(num_moves);
+                for (rank, &m_idx) in order.iter().enumerate() {
+                    if rank < 4 {
+                        survivors.push(m_idx);
+                    } else {
+                        let gap = means[leader] - means[m_idx];
+                        let se = paired_se(&screen_scores[leader], &screen_scores[m_idx], &weights[..screen_n]);
+                        if gap <= 3.0 * se.max(0.05) {
+                            survivors.push(m_idx);
+                        }
+                    }
+                }
+                active_indices = survivors;
+                screen_ev = Some(means);
+            }
+
+            let mut active_moves = CardSet::EMPTY;
+            for &m_idx in &active_indices {
+                active_moves.insert(moves[m_idx]);
+            }
+
+            // Mitigate omniscient-DD strategy fusion on uncertain 6+ trick Q♠ / ShootMoon states
+            let blend_rollout =
+                cards_left >= 21 && (view.qs_still_out() || mode == PlayMode::ShootMoon);
+            let dd_alpha = self.search_weights.dd_uncertain_blend.clamp(0.0, 1.0);
+
+            let solve_one_world = |w_idx: usize, w: &SampledWorld| -> ([f64; 52], f64, usize) {
+                let eg = EndgameState::from_determinized(view, w.hands);
+                // Important: drop thread-local solver borrow BEFORE any fallback/blend rollout_move!
+                let dd_res = with_thread_local_solver(self.cfg.endgame_node_limit, |solver| {
+                    solver.reset_nodes();
+                    solver.solve_root_for_moves(&eg, active_moves)
+                });
+
+                let mut local = [0.0f64; 52];
+                match dd_res {
+                    Some(dd_vals) => {
+                        if blend_rollout && dd_alpha < 0.999 {
+                            let base_state = Self::build_determinized_state(view, w.hands);
+                            for &m_idx in &active_indices {
+                                let c = moves[m_idx];
+                                let r_val = self.rollout_move(&base_state, my, c, w_idx);
+                                let blended =
+                                    dd_alpha * (dd_vals[c.index()] as f64) + (1.0 - dd_alpha) * r_val;
+                                local[c.index()] = blended * w.weight;
+                            }
+                        } else {
+                            for &m_idx in &active_indices {
+                                let c = moves[m_idx];
+                                local[c.index()] = (dd_vals[c.index()] as f64) * w.weight;
+                            }
+                        }
+                        (local, w.weight, 1usize)
+                    }
+                    None => {
+                        let base_state = Self::build_determinized_state(view, w.hands);
+                        for &m_idx in &active_indices {
+                            let c = moves[m_idx];
+                            local[c.index()] = self.rollout_move(&base_state, my, c, w_idx) * w.weight;
+                        }
+                        (local, w.weight, 0usize)
+                    }
+                }
+            };
+
+            let mut rep_sum = [0.0f64; 52];
+            let mut total_w = 0.0f64;
+            let mut exact_worlds_count = 0usize;
+
             if self.cfg.parallel_worlds && worlds.len() >= 8 {
                 let partial: Vec<([f64; 52], f64, usize)> = worlds
                     .par_iter()
-                    .map_init(
-                        || EndgameSolver::with_node_limit(self.cfg.endgame_node_limit),
-                        |solver, w| {
-                            solver.reset_nodes();
-                            let eg = EndgameState::from_determinized(view, w.hands);
-                            let (solved, is_exact) = solver.solve_root_checked(&eg);
-                            let mut local = [0.0f64; 52];
-                            if is_exact {
-                                for (c, util) in solved {
-                                    if pruned.contains(c) {
-                                        local[c.index()] = (util[my] as f64) * w.weight;
-                                    }
-                                }
-                                (local, w.weight, 1usize)
-                            } else {
-                                let base_state = Self::build_determinized_state(view, w.hands);
-                                for rep in pruned.iter() {
-                                    local[rep.index()] =
-                                        self.rollout_move(&base_state, my, rep) * w.weight;
-                                }
-                                (local, w.weight, 0usize)
-                            }
-                        },
-                    )
+                    .enumerate()
+                    .map(|(w_idx, w)| solve_one_world(w_idx, w))
                     .collect();
                 for (loc, ww, ex) in partial {
-                    for rep in pruned.iter() {
-                        rep_sum[rep.index()] += loc[rep.index()];
+                    for &m_idx in &active_indices {
+                        let idx = moves[m_idx].index();
+                        rep_sum[idx] += loc[idx];
                     }
                     total_w += ww;
                     exact_worlds_count += ex;
                 }
             } else {
-                // Single solver reused across ALL worlds with ZERO TT wipe!
-                let mut solver = EndgameSolver::with_node_limit(self.cfg.endgame_node_limit);
-                for w in &worlds {
-                    solver.reset_nodes();
-                    let eg = EndgameState::from_determinized(view, w.hands);
-                    let (solved, is_exact) = solver.solve_root_checked(&eg);
-                    if is_exact {
-                        for (c, util) in solved {
-                            if pruned.contains(c) {
-                                rep_sum[c.index()] += (util[my] as f64) * w.weight;
-                            }
-                        }
-                        exact_worlds_count += 1;
-                    } else {
-                        let base_state = Self::build_determinized_state(view, w.hands);
-                        for rep in pruned.iter() {
-                            rep_sum[rep.index()] +=
-                                self.rollout_move(&base_state, my, rep) * w.weight;
-                        }
+                for (w_idx, w) in worlds.iter().enumerate() {
+                    let (loc, ww, ex) = solve_one_world(w_idx, w);
+                    for &m_idx in &active_indices {
+                        let idx = moves[m_idx].index();
+                        rep_sum[idx] += loc[idx];
                     }
-                    total_w += w.weight;
+                    total_w += ww;
+                    exact_worlds_count += ex;
                 }
             }
-        } else if self.cfg.parallel_worlds && worlds.len() >= 12 {
-            let partial: Vec<([f64; 52], f64)> = worlds
-                .par_iter()
-                .map(|w| {
-                    let base_state = Self::build_determinized_state(view, w.hands);
-                    let mut local = [0.0f64; 52];
-                    for rep in pruned.iter() {
-                        local[rep.index()] =
-                            self.rollout_move(&base_state, my, rep) * w.weight;
-                    }
-                    (local, w.weight)
-                })
-                .collect();
-            for (loc, ww) in partial {
-                for rep in pruned.iter() {
-                    rep_sum[rep.index()] += loc[rep.index()];
+
+            let inv_w = if total_w > 0.0 { 1.0 / total_w } else { 1.0 };
+            let mut active_best_ev = f64::NEG_INFINITY;
+            for &m_idx in &active_indices {
+                let idx = moves[m_idx].index();
+                let ev = rep_sum[idx] * inv_w;
+                rep_ev[idx] = ev;
+                if ev > active_best_ev {
+                    active_best_ev = ev;
                 }
-                total_w += ww;
             }
+
+            // CRN-calibrate any pre-screened-out moves below the active moves
+            if let Some(ref s_ev) = screen_ev {
+                let leader_dd_ev = rep_ev[moves[screen_leader_idx].index()];
+                let leader_s_ev = s_ev[screen_leader_idx];
+                for m_idx in 0..num_moves {
+                    if !active_moves.contains(moves[m_idx]) {
+                        let diff = (s_ev[m_idx] - leader_s_ev).min(-1e-3);
+                        rep_ev[moves[m_idx].index()] = (leader_dd_ev + diff).min(active_best_ev - 1e-3);
+                    }
+                }
+            }
+
+            eff_worlds_used = (raw_count as f64).max(1.0);
+            method_tag = if blend_rollout {
+                format!(
+                    "DD-Blend ({}/{}u, {}w)",
+                    exact_worlds_count, uniq_count, raw_count
+                )
+            } else {
+                format!(
+                    "DD-Exact ({}/{}u, {}w)",
+                    exact_worlds_count, uniq_count, raw_count
+                )
+            };
         } else {
-            for w in &worlds {
-                let base_state = Self::build_determinized_state(view, w.hands);
-                for rep in pruned.iter() {
-                    rep_sum[rep.index()] +=
-                        self.rollout_move(&base_state, my, rep) * w.weight;
-                }
-                total_w += w.weight;
+            // 3-Stage CRN Paired Racing (Successive Halving) PIMC
+            let adaptive_worlds = self.adaptive_world_count(view, mode, self.cfg.play_worlds);
+            let total_rollout_budget = adaptive_worlds * num_moves.min(5);
+
+            let mut active: Vec<usize> = (0..num_moves).collect();
+            let mut world_scores: Vec<Vec<f64>> = vec![Vec::new(); num_moves];
+            let mut world_weights: Vec<f64> = Vec::new();
+            let mut spent_rollouts = 0usize;
+            let mut total_worlds_used = 0usize;
+
+            // --- Round 1: Screen all pruned moves on shared CRN worlds ---
+            let w1 = (adaptive_worlds / 3).max(8).min(adaptive_worlds);
+            let worlds1 = sample_worlds_with_weights(view, w1, &self.search_weights, &mut rng);
+            let n1 = worlds1.len();
+            let r1_scores = self.rollout_moves_on_worlds(view, &worlds1, &active, &moves, 0);
+            for (slot, &m_idx) in active.iter().enumerate() {
+                world_scores[m_idx].extend_from_slice(&r1_scores[slot]);
             }
+            for w in &worlds1 {
+                world_weights.push(w.weight);
+            }
+            spent_rollouts += active.len() * n1;
+            total_worlds_used += n1;
+
+            active.sort_by(|&a, &b| {
+                let ma = weighted_mean(&world_scores[a], &world_weights);
+                let mb = weighted_mean(&world_scores[b], &world_weights);
+                mb.total_cmp(&ma)
+                    .then_with(|| h_scores[moves[b].index()].total_cmp(&h_scores[moves[a].index()]))
+            });
+
+            let mut done = n1 <= 1 || active.len() <= 1;
+            if !done && total_worlds_used >= 8 {
+                let l = active[0];
+                let r = active[1];
+                let gap12 = weighted_mean(&world_scores[l], &world_weights)
+                    - weighted_mean(&world_scores[r], &world_weights);
+                let se12 = paired_se(&world_scores[l], &world_scores[r], &world_weights);
+                if gap12 > 0.35 && gap12 > 3.2 * se12.max(1e-6) {
+                    done = true;
+                }
+            }
+
+            // Prune Round 1 survivors (min 2, max ceil(M/2).min(4))
+            if !done && active.len() > 2 {
+                let l = active[0];
+                let mean_l = weighted_mean(&world_scores[l], &world_weights);
+                let max_keep = num_moves.div_ceil(2).clamp(2, 4);
+                let mut next_active = Vec::with_capacity(max_keep);
+                next_active.push(l);
+                for &m_idx in active.iter().skip(1) {
+                    if next_active.len() >= max_keep {
+                        break;
+                    }
+                    let gap = mean_l - weighted_mean(&world_scores[m_idx], &world_weights);
+                    let se = paired_se(&world_scores[l], &world_scores[m_idx], &world_weights);
+                    if next_active.len() < 2 || gap <= 2.2 * se.max(0.05) {
+                        next_active.push(m_idx);
+                    }
+                }
+                active = next_active;
+            }
+
+            // --- Round 2: Fresh CRN worlds on surviving contenders ---
+            if !done {
+                let rem_budget = total_rollout_budget.saturating_sub(spent_rollouts);
+                let w2_cap = (rem_budget / active.len().max(1)).max(8);
+                let w2 = (adaptive_worlds / 2).max(12).min(w2_cap);
+                let worlds2 = sample_worlds_with_weights(view, w2, &self.search_weights, &mut rng);
+                let n2 = worlds2.len();
+                let r2_scores = self.rollout_moves_on_worlds(
+                    view,
+                    &worlds2,
+                    &active,
+                    &moves,
+                    total_worlds_used,
+                );
+                for (slot, &m_idx) in active.iter().enumerate() {
+                    world_scores[m_idx].extend_from_slice(&r2_scores[slot]);
+                }
+                for w in &worlds2 {
+                    world_weights.push(w.weight);
+                }
+                spent_rollouts += active.len() * n2;
+                total_worlds_used += n2;
+
+                active.sort_by(|&a, &b| {
+                    let ma = weighted_mean(&world_scores[a], &world_weights);
+                    let mb = weighted_mean(&world_scores[b], &world_weights);
+                    mb.total_cmp(&ma).then_with(|| {
+                        h_scores[moves[b].index()].total_cmp(&h_scores[moves[a].index()])
+                    })
+                });
+
+                let l = active[0];
+                let r = active[1];
+                let gap12 = weighted_mean(&world_scores[l], &world_weights)
+                    - weighted_mean(&world_scores[r], &world_weights);
+                let se12 = paired_se(&world_scores[l], &world_scores[r], &world_weights);
+                if gap12 > 0.25 && gap12 > 2.8 * se12.max(1e-6) {
+                    done = true;
+                } else if active.len() > 2 {
+                    let mean_l = weighted_mean(&world_scores[l], &world_weights);
+                    let mut finalists = vec![active[0], active[1]];
+                    if active.len() >= 3 {
+                        let c3 = active[2];
+                        let gap13 = mean_l - weighted_mean(&world_scores[c3], &world_weights);
+                        let se13 = paired_se(&world_scores[l], &world_scores[c3], &world_weights);
+                        if gap13 <= 1.4 * se13.max(0.05) {
+                            finalists.push(c3);
+                        }
+                    }
+                    active = finalists;
+                }
+            }
+
+            // --- Round 3 (Finals): Focus remaining rollout budget on the 2-3 finalists ---
+            if !done {
+                let rem_budget = total_rollout_budget.saturating_sub(spent_rollouts);
+                let w3 = (rem_budget / active.len().max(1)).clamp(8, adaptive_worlds * 2);
+                let worlds3 = sample_worlds_with_weights(view, w3, &self.search_weights, &mut rng);
+                let n3 = worlds3.len();
+                let r3_scores = self.rollout_moves_on_worlds(
+                    view,
+                    &worlds3,
+                    &active,
+                    &moves,
+                    total_worlds_used,
+                );
+                for (slot, &m_idx) in active.iter().enumerate() {
+                    world_scores[m_idx].extend_from_slice(&r3_scores[slot]);
+                }
+                for w in &worlds3 {
+                    world_weights.push(w.weight);
+                }
+                total_worlds_used += n3;
+
+                active.sort_by(|&a, &b| {
+                    let ma = weighted_mean(&world_scores[a], &world_weights);
+                    let mb = weighted_mean(&world_scores[b], &world_weights);
+                    mb.total_cmp(&ma).then_with(|| {
+                        h_scores[moves[b].index()].total_cmp(&h_scores[moves[a].index()])
+                    })
+                });
+            }
+
+            // CRN drift-calibrated EVs: finalists keep exact cumulative EV; eliminated moves keep
+            // exact paired gap relative to the finalist leader on their shared worlds.
+            let leader = active[0];
+            let leader_final_ev = weighted_mean(&world_scores[leader], &world_weights);
+            for m_idx in 0..num_moves {
+                let nm = world_scores[m_idx].len();
+                let ev = if nm == total_worlds_used {
+                    weighted_mean(&world_scores[m_idx], &world_weights)
+                } else {
+                    let m_ev = weighted_mean(&world_scores[m_idx], &world_weights[..nm]);
+                    let l_ev_nm = weighted_mean(&world_scores[leader][..nm], &world_weights[..nm]);
+                    let paired_diff = (m_ev - l_ev_nm).min(-1e-3);
+                    leader_final_ev + paired_diff
+                };
+                rep_ev[moves[m_idx].index()] = ev;
+            }
+
+            eff_worlds_used = (total_worlds_used as f64).max(1.0);
+            method_tag = format!("PIMC-Race ({}w)", total_worlds_used);
         }
 
-        let inv_w = if total_w > 0.0 { 1.0 / total_w } else { 1.0 };
-        let method_tag = if use_exact {
-            format!("DD-Exact ({}/{}w)", exact_worlds_count, worlds.len())
-        } else {
-            format!("PIMC ({}w)", worlds.len())
-        };
+        // Calibrated heuristic prior shrinkage (prevents coin-flipping on identical-EV moves)
+        let prior_scale = self.search_weights.prior_blend / eff_worlds_used.sqrt();
 
         let mut evals = Vec::with_capacity(legal.len() as usize);
         for c in legal.iter() {
-            let rep = equivalent_representative(c, legal, all_remaining);
-            let ev = rep_sum[rep.index()] * inv_w;
-            let (h_score, h_tag) = self.rollout_bot.score_play(view, c, mode);
-            // Tiny heuristic tie-breaker (1e-4) distinguishes equivalent cards cleanly
+            let rep = equivalent_representative(c, legal, blockers);
+            let ev = rep_ev[rep.index()];
+            let hs = h_scores[c.index()];
+            let h_norm = ((hs - h_max) / 15.0).clamp(-3.0, 0.0);
+            let score = ev + prior_scale * h_norm + hs * 1e-5;
             evals.push(MoveEval {
                 card: c,
-                score: ev + h_score * 1e-4,
-                reason: format!("{} | EV={:.2} ({})", method_tag, ev, h_tag),
+                score,
+                reason: format!("{} | EV={:.2} ({})", method_tag, ev, h_tags[c.index()]),
             });
         }
-        evals.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+        evals.sort_by(|a, b| b.score.total_cmp(&a.score));
         evals
     }
 
-    /// Generate `count` Common-Random-Numbers pass worlds (opponent deals + precomputed opponent passes).
+    /// Generate `count` Common-Random-Numbers pass worlds with exact 1/3 Stratified Q♠ placement
+    /// (when we don't hold Q♠) and heterogeneous opponent passes (parallelized when enabled).
+    #[allow(clippy::too_many_arguments)]
     fn sample_pass_worlds(
         &self,
         seat: usize,
@@ -350,44 +749,111 @@ impl GrandmasterBot {
         match_scores: [u16; 4],
         target_score: u16,
         count: usize,
+        base_world_idx: usize,
         rng: &mut SmallRng,
     ) -> Vec<(Deal, [[Card; 3]; 4])> {
-        let remaining_deck: Vec<Card> = CardSet::FULL.difference(hand).iter().collect();
         let opps = [(seat + 1) & 3, (seat + 2) & 3, (seat + 3) & 3];
-        let mut world_deals = Vec::with_capacity(count);
-        let mut deck_buf = remaining_deck;
+        let we_have_qs = hand.has_qs();
 
-        for _ in 0..count {
-            for i in (1..39).rev() {
-                let j = rng.gen_range(0..=i);
-                deck_buf.swap(i, j);
-            }
-            let mut hands = [CardSet::EMPTY; 4];
-            hands[seat] = hand;
-            for (o_idx, &opp) in opps.iter().enumerate() {
-                let mut m = 0u64;
-                for c in 0..13 {
-                    m |= deck_buf[o_idx * 13 + c].bit();
+        // Build `count` stratified deals deterministically from `rng`
+        let mut deals = Vec::with_capacity(count);
+        if we_have_qs {
+            let mut deck_buf: Vec<Card> = CardSet::FULL.difference(hand).iter().collect();
+            for _ in 0..count {
+                for i in (1..deck_buf.len()).rev() {
+                    let j = rng.gen_range(0..=i);
+                    deck_buf.swap(i, j);
                 }
-                hands[opp] = CardSet(m);
+                let mut hands = [CardSet::EMPTY; 4];
+                hands[seat] = hand;
+                for (o_idx, &opp) in opps.iter().enumerate() {
+                    let mut m = 0u64;
+                    for c in 0..13 {
+                        m |= deck_buf[o_idx * 13 + c].bit();
+                    }
+                    hands[opp] = CardSet(m);
+                }
+                deals.push(Deal { hands });
             }
-            let deal = Deal { hands };
+        } else {
+            // Exact 1/3 stratification of Q♠ across opponents in randomized blocks of 3!
+            let mut other_38: Vec<Card> = CardSet::FULL
+                .difference(hand)
+                .without(Card::QUEEN_SPADES)
+                .iter()
+                .collect();
+            let mut block_perm = [0usize, 1, 2];
+            for k in 0..count {
+                let slot_in_block = (base_world_idx + k) % 3;
+                if k == 0 || slot_in_block == 0 {
+                    block_perm = [0, 1, 2];
+                    for i in (1..3).rev() {
+                        let j = rng.gen_range(0..=i);
+                        block_perm.swap(i, j);
+                    }
+                }
+                let qs_o_idx = block_perm[slot_in_block];
+
+                for i in (1..other_38.len()).rev() {
+                    let j = rng.gen_range(0..=i);
+                    other_38.swap(i, j);
+                }
+                let mut hands = [CardSet::EMPTY; 4];
+                hands[seat] = hand;
+                let mut cursor = 0usize;
+                for (o_idx, &opp) in opps.iter().enumerate() {
+                    let mut m = 0u64;
+                    let take = if o_idx == qs_o_idx {
+                        m |= Card::QUEEN_SPADES.bit();
+                        12
+                    } else {
+                        13
+                    };
+                    for _ in 0..take {
+                        m |= other_38[cursor].bit();
+                        cursor += 1;
+                    }
+                    hands[opp] = CardSet(m);
+                }
+                deals.push(Deal { hands });
+            }
+        }
+
+        // Compute opponent passes using the CRN-safe heterogeneous ensemble
+        let compute_opp_passes = |(k, deal): (usize, Deal)| -> (Deal, [[Card; 3]; 4]) {
+            let w_idx = base_world_idx + k;
             let mut opp_passes = [[Card::TWO_CLUBS; 3]; 4];
             for &opp in &opps {
-                opp_passes[opp] = self.rollout_bot.choose_pass(
+                opp_passes[opp] = self.opp_bots[(w_idx + opp) & 3].choose_pass(
                     opp,
-                    hands[opp],
+                    deal.hands[opp],
                     pass_dir,
                     match_scores,
                     target_score,
                 );
             }
-            world_deals.push((deal, opp_passes));
+            (deal, opp_passes)
+        };
+
+        if self.cfg.parallel_worlds && count >= 12 {
+            deals
+                .into_par_iter()
+                .enumerate()
+                .map(compute_opp_passes)
+                .collect()
+        } else {
+            deals
+                .into_iter()
+                .enumerate()
+                .map(compute_opp_passes)
+                .collect()
         }
-        world_deals
     }
 
-    /// Roll out one candidate pass across `world_deals`, returning `(util_sum, pts_sum)`.
+    /// Roll out one candidate pass across `world_deals` using direct `&HandState` rollouts,
+    /// zero-point early exit, and the CRN-safe heterogeneous opponent ensemble.
+    /// Returns per-world `(utility, scored_points)`.
+    #[allow(clippy::too_many_arguments)]
     fn eval_pass_on_worlds(
         &self,
         seat: usize,
@@ -396,225 +862,397 @@ impl GrandmasterBot {
         match_scores: [u16; 4],
         target_score: u16,
         world_deals: &[(Deal, [[Card; 3]; 4])],
-    ) -> (f64, f64) {
-        if self.cfg.parallel_worlds && world_deals.len() >= 16 {
+        base_world_idx: usize,
+    ) -> Vec<(f64, f64)> {
+        let eval_one = |(local_idx, (deal, opp_passes)): (usize, &(Deal, [[Card; 3]; 4]))| -> (f64, f64) {
+            let w_idx = base_world_idx + local_idx;
+            let mut passes = *opp_passes;
+            passes[seat] = triple;
+            let mut st = HandState::new(*deal, pass_dir, match_scores, target_score);
+            st.apply_passes(passes);
+            while !st.is_finished() {
+                if st.trick_len == 0 && (st.played.0 & POINTS_BITS) == POINTS_BITS {
+                    break;
+                }
+                let p = st.current_player();
+                let mv = self
+                    .bot_for_seat(p, seat, w_idx)
+                    .choose_play_from_state(&st, p);
+                st.play_card(mv);
+            }
+            let (scored, _) = score_hand(st.hand_points);
+            let u = hand_outcome_utility(match_scores, st.hand_points, target_score);
+            (u[seat] as f64, scored[seat] as f64)
+        };
+
+        if self.cfg.parallel_worlds && world_deals.len() >= 12 {
             world_deals
                 .par_iter()
-                .map(|(deal, opp_passes)| {
-                    let mut passes = *opp_passes;
-                    passes[seat] = triple;
-                    let mut st = HandState::new(*deal, pass_dir, match_scores, target_score);
-                    st.apply_passes(passes);
-                    while !st.is_finished() {
-                        let p = st.current_player();
-                        let pv = st.view_for(p);
-                        let mv = self.rollout_bot.choose_play(&pv);
-                        st.play_card(mv);
-                    }
-                    let (scored, _) = st.final_hand_scores();
-                    let u = hand_outcome_utility(match_scores, st.hand_points, target_score);
-                    (u[seat] as f64, scored[seat] as f64)
-                })
-                .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
+                .enumerate()
+                .map(eval_one)
+                .collect()
         } else {
-            let mut util_sum = 0.0f64;
-            let mut pts_sum = 0.0f64;
-            for (deal, opp_passes) in world_deals {
-                let mut passes = *opp_passes;
-                passes[seat] = triple;
-                let mut st = HandState::new(*deal, pass_dir, match_scores, target_score);
-                st.apply_passes(passes);
-                while !st.is_finished() {
-                    let p = st.current_player();
-                    let pv = st.view_for(p);
-                    let mv = self.rollout_bot.choose_play(&pv);
-                    st.play_card(mv);
-                }
-                let (scored, _) = st.final_hand_scores();
-                let u = hand_outcome_utility(match_scores, st.hand_points, target_score);
-                util_sum += u[seat] as f64;
-                pts_sum += scored[seat] as f64;
-            }
-            (util_sum, pts_sum)
+            world_deals
+                .iter()
+                .enumerate()
+                .map(eval_one)
+                .collect()
         }
     }
 
-    /// Evaluate a stratified shortlist (Top Defensive + Top Moon-Shot passes) via 2-Stage Sequential-Halving MC!
-    fn evaluate_passes(
+    /// Evaluate diverse archetype candidate passes (plus an optional `extra_cand` for teacher-regret
+    /// auditing) using Stratified Q♠ Placement and 3-Stage CRN Paired Racing across ALL tiers.
+    pub fn evaluate_pass_candidates(
         &self,
-        seat: usize,
         hand: CardSet,
         pass_dir: PassDirection,
         match_scores: [u16; 4],
+        seat: usize,
         target_score: u16,
+        extra_cand: Option<CardSet>,
     ) -> Vec<PassEval> {
-        if self.cfg.pass_top_k <= 1 || self.cfg.pass_worlds == 0 || pass_dir == PassDirection::Hold {
+        if self.cfg.pass_top_k <= 1 || self.cfg.pass_worlds == 0 || pass_dir == PassDirection::Hold
+        {
             return self
                 .rollout_bot
                 .explain_pass(seat, hand, pass_dir, match_scores, target_score);
         }
 
-        let mut cards = [Card::TWO_CLUBS; 13];
-        let mut n = 0usize;
-        for c in hand.iter() {
-            cards[n] = c;
-            n += 1;
-        }
+        // Build diverse archetype shortlist via HeuristicBot::score_pass_archetypes
+        let archetypes = self.rollout_bot.score_pass_archetypes(
+            hand,
+            pass_dir,
+            match_scores,
+            seat,
+            target_score,
+        );
 
-        // Score all 286 triples separately for defensive quality AND moon-shot quality!
-        let mut def_cands: Vec<([Card; 3], u64, f64)> = Vec::with_capacity(286);
-        let mut moon_cands: Vec<([Card; 3], u64, f64, f64)> = Vec::with_capacity(286);
-        for i in 0..11 {
-            let bi = cards[i].bit();
-            for j in (i + 1)..12 {
-                let bij = bi | cards[j].bit();
-                for k in (j + 1)..13 {
-                    let pass_mask = CardSet(bij | cards[k].bit());
-                    let kept = CardSet(hand.0 & !pass_mask.0);
-                    let (def_s, moon_s, moon_pot) = self.rollout_bot.evaluate_pass_components(
-                        seat,
-                        kept,
-                        pass_mask,
-                        pass_dir,
-                        match_scores,
-                        target_score,
-                    );
-                    let triple = [cards[i], cards[j], cards[k]];
-                    def_cands.push((triple, pass_mask.bits(), def_s));
-                    moon_cands.push((triple, pass_mask.bits(), moon_s, moon_pot));
-                }
-            }
-        }
-        def_cands.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
-        moon_cands.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
-
-        // Stratified shortlist: top defensive + top 2 moon-shot passes (when viable)
-        let my_s = match_scores[seat];
-        let min_s = *match_scores.iter().min().unwrap();
-        let max_s = *match_scores.iter().max().unwrap();
-        let protecting = my_s == min_s && max_s >= (target_score * 65 / 100);
-        let include_moon = !protecting && moon_cands[0].3 >= 10.5;
-        let moon_slots = if include_moon { 2 } else { 0 };
-        let def_slots = self.cfg.pass_top_k.saturating_sub(moon_slots).max(2);
-
-        let mut shortlist: Vec<([Card; 3], u64, f64, &'static str)> =
-            Vec::with_capacity(self.cfg.pass_top_k);
-
-        for &(triple, mask, score) in def_cands.iter().take(def_slots) {
-            shortlist.push((triple, mask, score, "def"));
-        }
-        if include_moon {
-            let mut added = 0usize;
-            for &(triple, mask, score, _) in &moon_cands {
-                if !shortlist.iter().any(|x| x.1 == mask) {
-                    shortlist.push((triple, mask, score, "moon"));
-                    added += 1;
-                    if added >= moon_slots {
-                        break;
-                    }
-                }
-            }
-        }
-        // Top up with next-best defensive pass if shortlist < pass_top_k
-        for &(triple, mask, score) in &def_cands {
+        let mut shortlist: Vec<([Card; 3], CardSet, f64, &'static str)> =
+            Vec::with_capacity(self.cfg.pass_top_k + 1);
+        for (mask, kind, h_score) in &archetypes {
             if shortlist.len() >= self.cfg.pass_top_k {
                 break;
             }
-            if !shortlist.iter().any(|x| x.1 == mask) {
-                shortlist.push((triple, mask, score, "def"));
+            if mask.len() == 3
+                && mask.difference(hand).is_empty()
+                && !shortlist.iter().any(|x| x.1 == *mask)
+            {
+                shortlist.push((cardset_to_triple(*mask), *mask, *h_score as f64, *kind));
             }
         }
 
+        // Include optional `extra_cand` (e.g. student's chosen pass during regret auditing)
+        if let Some(ec) = extra_cand {
+            if ec.len() == 3
+                && ec.difference(hand).is_empty()
+                && !shortlist.iter().any(|x| x.1 == ec)
+            {
+                let h_score = archetypes
+                    .iter()
+                    .find(|(m, _, _)| *m == ec)
+                    .map(|(_, _, s)| *s as f64)
+                    .unwrap_or_else(|| {
+                        shortlist
+                            .last()
+                            .map(|x| x.2 - 1.0)
+                            .unwrap_or(-10.0)
+                    });
+                shortlist.push((cardset_to_triple(ec), ec, h_score, "extra"));
+            }
+        }
+
+        if shortlist.is_empty() {
+            return self
+                .rollout_bot
+                .explain_pass(seat, hand, pass_dir, match_scores, target_score);
+        }
+
+        let num_cands = shortlist.len();
         let mut rng = self.next_rng(hand.bits() ^ ((seat as u64) << 60));
 
-        // 2-Stage Sequential Halving when budget allows (>= 28 worlds & >= 4 candidates)!
-        let use_halving = self.cfg.pass_worlds >= 28 && shortlist.len() >= 4;
-        let stage1_w = if use_halving {
-            (self.cfg.pass_worlds / 2).max(16)
-        } else {
-            self.cfg.pass_worlds
-        };
+        // 3-Stage CRN Paired Racing across ALL tiers (including gm-fast!)
+        let w1 = (self.cfg.pass_worlds / 5).max(8).min(self.cfg.pass_worlds);
+        let rem_after_1 = self.cfg.pass_worlds.saturating_sub(w1);
+        let w2 = (self.cfg.pass_worlds / 3).max(12).min(rem_after_1.max(1));
+        let w3 = self.cfg.pass_worlds.saturating_sub(w1 + w2);
 
+        let mut active: Vec<usize> = (0..num_cands).collect();
+        let mut u_vals: Vec<Vec<f64>> = vec![Vec::new(); num_cands];
+        let mut pts_sum = vec![0.0f64; num_cands];
+        let mut total_w = 0usize;
+
+        // --- Round 1: Screen all candidates on w1 stratified CRN worlds ---
         let s1_deals = self.sample_pass_worlds(
             seat,
             hand,
             pass_dir,
             match_scores,
             target_score,
-            stage1_w,
+            w1,
+            0,
             &mut rng,
         );
-
-        let mut staged: Vec<([Card; 3], f64, f64, f64, usize, &'static str)> =
-            Vec::with_capacity(shortlist.len());
-        for &(triple, _mask, h_score, kind) in &shortlist {
-            let (u_sum, p_sum) = self.eval_pass_on_worlds(
+        for &c_idx in &active {
+            let res = self.eval_pass_on_worlds(
                 seat,
-                triple,
+                shortlist[c_idx].0,
                 pass_dir,
                 match_scores,
                 target_score,
                 &s1_deals,
+                0,
             );
-            staged.push((triple, h_score, u_sum, p_sum, stage1_w, kind));
+            for (u, p) in res {
+                u_vals[c_idx].push(u);
+                pts_sum[c_idx] += p;
+            }
         }
+        total_w += w1;
 
-        staged.sort_by(|a, b| {
-            let ea = a.2 / a.4 as f64 + a.1 * 1e-4;
-            let eb = b.2 / b.4 as f64 + b.1 * 1e-4;
-            eb.partial_cmp(&ea).unwrap()
+        active.sort_by(|&a, &b| {
+            let ma = mean_unweighted(&u_vals[a]);
+            let mb = mean_unweighted(&u_vals[b]);
+            mb.total_cmp(&ma)
+                .then_with(|| shortlist[b].2.total_cmp(&shortlist[a].2))
         });
 
-        // Stage 2: Promote Top 3 finalists to fresh CRN worlds for ultra-low-variance decision!
-        if use_halving {
-            let finalists = staged.len().min(3);
-            let s2_w = self.cfg.pass_worlds;
+        let mut done = active.len() <= 1 || self.cfg.pass_worlds <= w1;
+        if !done && active.len() >= 2 {
+            let l = active[0];
+            let r = active[1];
+            let gap12 = mean_unweighted(&u_vals[l]) - mean_unweighted(&u_vals[r]);
+            let se12 = paired_se_unweighted(&u_vals[l], &u_vals[r]);
+            if gap12 > 0.45 && gap12 > 3.0 * se12.max(1e-6) {
+                done = true;
+            }
+        }
+
+        // Keep top 4-5 survivors after Round 1
+        if !done && active.len() > 4 {
+            let l = active[0];
+            let mean_l = mean_unweighted(&u_vals[l]);
+            let mut keep = 4usize.min(active.len());
+            if active.len() >= 5 {
+                let c5 = active[4];
+                let gap = mean_l - mean_unweighted(&u_vals[c5]);
+                let se = paired_se_unweighted(&u_vals[l], &u_vals[c5]);
+                if gap <= 2.0 * se.max(0.05) {
+                    keep = 5;
+                }
+            }
+            active.truncate(keep);
+        }
+
+        // --- Round 2: +w2 stratified CRN worlds on surviving top 4-5 ---
+        if !done {
             let s2_deals = self.sample_pass_worlds(
                 seat,
                 hand,
                 pass_dir,
                 match_scores,
                 target_score,
-                s2_w,
+                w2,
+                total_w,
                 &mut rng,
             );
-            for item in staged.iter_mut().take(finalists) {
-                let (u2, p2) = self.eval_pass_on_worlds(
+            for &c_idx in &active {
+                let res = self.eval_pass_on_worlds(
                     seat,
-                    item.0,
+                    shortlist[c_idx].0,
                     pass_dir,
                     match_scores,
                     target_score,
                     &s2_deals,
+                    total_w,
                 );
-                item.2 += u2;
-                item.3 += p2;
-                item.4 += s2_w;
+                for (u, p) in res {
+                    u_vals[c_idx].push(u);
+                    pts_sum[c_idx] += p;
+                }
             }
-            // Re-sort finalists to top!
-            staged[..finalists].sort_by(|a, b| {
-                let ea = a.2 / a.4 as f64 + a.1 * 1e-4;
-                let eb = b.2 / b.4 as f64 + b.1 * 1e-4;
-                eb.partial_cmp(&ea).unwrap()
+            total_w += w2;
+
+            active.sort_by(|&a, &b| {
+                let ma = mean_unweighted(&u_vals[a]);
+                let mb = mean_unweighted(&u_vals[b]);
+                mb.total_cmp(&ma)
+                    .then_with(|| shortlist[b].2.total_cmp(&shortlist[a].2))
+            });
+
+            if active.len() >= 2 {
+                let l = active[0];
+                let r = active[1];
+                let gap12 = mean_unweighted(&u_vals[l]) - mean_unweighted(&u_vals[r]);
+                let se12 = paired_se_unweighted(&u_vals[l], &u_vals[r]);
+                if gap12 > 0.30 && gap12 > 2.6 * se12.max(1e-6) {
+                    done = true;
+                } else {
+                    active.truncate(2);
+                }
+            }
+        }
+
+        // --- Round 3 (Finals): Remaining worlds on top 2 finalists ---
+        if !done && w3 > 0 && active.len() >= 2 {
+            let s3_deals = self.sample_pass_worlds(
+                seat,
+                hand,
+                pass_dir,
+                match_scores,
+                target_score,
+                w3,
+                total_w,
+                &mut rng,
+            );
+            for &c_idx in &active {
+                let res = self.eval_pass_on_worlds(
+                    seat,
+                    shortlist[c_idx].0,
+                    pass_dir,
+                    match_scores,
+                    target_score,
+                    &s3_deals,
+                    total_w,
+                );
+                for (u, p) in res {
+                    u_vals[c_idx].push(u);
+                    pts_sum[c_idx] += p;
+                }
+            }
+            total_w += w3;
+
+            active.sort_by(|&a, &b| {
+                let ma = mean_unweighted(&u_vals[a]);
+                let mb = mean_unweighted(&u_vals[b]);
+                mb.total_cmp(&ma)
+                    .then_with(|| shortlist[b].2.total_cmp(&shortlist[a].2))
             });
         }
 
-        staged
-            .into_iter()
-            .map(|(triple, h_score, u_sum, p_sum, w_cnt, kind)| {
-                let avg_u = u_sum / w_cnt as f64;
-                let avg_pts = p_sum / w_cnt as f64;
-                PassEval {
-                    cards: triple,
-                    score: avg_u + h_score * 1e-4,
-                    reason: format!(
-                        "MC-Pass [{}] ({}w): EV={:.2}, avg {:.2} pts/hand",
-                        kind, w_cnt, avg_u, avg_pts
-                    ),
-                }
-            })
-            .collect()
+        // CRN drift-calibrated PassEval list (finalists exact, eliminated keep exact paired gap)
+        let leader = active[0];
+        let leader_final_ev = mean_unweighted(&u_vals[leader]);
+        let mut evals: Vec<PassEval> = Vec::with_capacity(num_cands);
+
+        for c_idx in 0..num_cands {
+            let (triple, _mask, h_score, kind) = shortlist[c_idx];
+            let nc = u_vals[c_idx].len();
+            let raw_u = mean_unweighted(&u_vals[c_idx]);
+            let avg_pts = if nc > 0 {
+                pts_sum[c_idx] / nc as f64
+            } else {
+                0.0
+            };
+            let cal_u = if nc == total_w {
+                raw_u
+            } else {
+                let l_ev_nc = mean_unweighted(&u_vals[leader][..nc]);
+                let paired_diff = (raw_u - l_ev_nc).min(-1e-3);
+                leader_final_ev + paired_diff
+            };
+            evals.push(PassEval {
+                cards: triple,
+                score: cal_u + h_score * 1e-4,
+                reason: format!(
+                    "MC-Pass [{}] ({}w): EV={:.2}, avg {:.2} pts/hand",
+                    kind, nc, cal_u, avg_pts
+                ),
+            });
+        }
+
+        evals.sort_by(|a, b| b.score.total_cmp(&a.score));
+        evals
     }
+}
+
+#[inline]
+fn cardset_to_triple(cs: CardSet) -> [Card; 3] {
+    let mut out = [Card::TWO_CLUBS; 3];
+    let mut i = 0usize;
+    for c in cs.iter() {
+        if i < 3 {
+            out[i] = c;
+            i += 1;
+        }
+    }
+    out
+}
+
+#[inline]
+fn weighted_mean(vals: &[f64], weights: &[f64]) -> f64 {
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for (&v, &w) in vals.iter().zip(weights.iter()) {
+        num += v * w;
+        den += w;
+    }
+    if den > 0.0 {
+        num / den
+    } else {
+        0.0
+    }
+}
+
+/// Exact paired standard error of `mean(a - b)` across shared weighted CRN worlds.
+#[inline]
+fn paired_se(a: &[f64], b: &[f64], weights: &[f64]) -> f64 {
+    let n = a.len().min(b.len()).min(weights.len());
+    if n <= 1 {
+        return f64::INFINITY;
+    }
+    let mut w_sum = 0.0;
+    let mut w_sq = 0.0;
+    let mut diff_sum = 0.0;
+    for i in 0..n {
+        let w = weights[i];
+        w_sum += w;
+        w_sq += w * w;
+        diff_sum += w * (a[i] - b[i]);
+    }
+    if w_sum <= 0.0 || w_sq <= 0.0 {
+        return f64::INFINITY;
+    }
+    let n_eff = (w_sum * w_sum) / w_sq;
+    if n_eff <= 1.05 {
+        return f64::INFINITY;
+    }
+    let mean_d = diff_sum / w_sum;
+    let mut var_num = 0.0;
+    for i in 0..n {
+        let d = (a[i] - b[i]) - mean_d;
+        var_num += weights[i] * d * d;
+    }
+    let var_d = (var_num / w_sum) * (n_eff / (n_eff - 1.0));
+    (var_d / n_eff).max(0.0).sqrt()
+}
+
+#[inline]
+fn mean_unweighted(vals: &[f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.iter().sum::<f64>() / vals.len() as f64
+}
+
+#[inline]
+fn paired_se_unweighted(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    if n <= 1 {
+        return f64::INFINITY;
+    }
+    let nf = n as f64;
+    let mut sum = 0.0;
+    for i in 0..n {
+        sum += a[i] - b[i];
+    }
+    let mean = sum / nf;
+    let mut sq = 0.0;
+    for i in 0..n {
+        let d = (a[i] - b[i]) - mean;
+        sq += d * d;
+    }
+    let var = sq / (nf - 1.0);
+    (var / nf).max(0.0).sqrt()
 }
 
 impl Bot for GrandmasterBot {
@@ -630,7 +1268,8 @@ impl Bot for GrandmasterBot {
         match_scores: [u16; 4],
         target_score: u16,
     ) -> [Card; 3] {
-        self.evaluate_passes(seat, hand, pass_dir, match_scores, target_score)[0].cards
+        self.evaluate_pass_candidates(hand, pass_dir, match_scores, seat, target_score, None)[0]
+            .cards
     }
 
     fn choose_play(&self, view: &PlayerView) -> Card {
@@ -645,7 +1284,8 @@ impl Bot for GrandmasterBot {
         match_scores: [u16; 4],
         target_score: u16,
     ) -> Vec<PassEval> {
-        let mut res = self.evaluate_passes(seat, hand, pass_dir, match_scores, target_score);
+        let mut res =
+            self.evaluate_pass_candidates(hand, pass_dir, match_scores, seat, target_score, None);
         res.truncate(5);
         res
     }

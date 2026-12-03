@@ -190,6 +190,12 @@ impl HandState {
                     self.only_penalty_trick0[p] = true;
                 }
             }
+        } else if self.trick_idx >= 1 && !self.hearts_broken && card.suit() == Suit::Hearts {
+            // Exact CardGames.io rule: leading Hearts before Hearts are broken is only legal
+            // when the leader holds ONLY Hearts (void in Clubs, Diamonds, and Spades).
+            self.void_mask[p] |= (1u8 << (Suit::Clubs as u8))
+                | (1u8 << (Suit::Diamonds as u8))
+                | (1u8 << (Suit::Spades as u8));
         }
 
         // Exact CardGames.io rule: ONLY Hearts break hearts (Q♠ does NOT break hearts!)

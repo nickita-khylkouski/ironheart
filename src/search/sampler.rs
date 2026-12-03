@@ -1,31 +1,232 @@
 use crate::core::{Card, CardSet, PlayerView, Suit, POINTS_BITS};
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 
-/// A single belief-consistent determinization of all 4 hands with its Bayesian soft weight.
+/// Number of tunable parameters in [`SearchWeights`].
+pub const NUM_SEARCH_PARAMS: usize = 21;
+
+/// Tunable Bayesian belief likelihoods and PIMC / MH-sampler hyperparameters.
+/// Every parameter is positive-magnitude (penalties are subtracted in log-likelihood space)
+/// and directly optimizable via CMA-ES / self-play co-evolution.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchWeights {
+    // --- Pass-received Bayesian clues (0..7) ---
+    pub pass_void_bonus: f64,             // 0: Bonus if sender is void in suit of 2+ passed cards
+    pub pass_short_bonus: f64,            // 1: Bonus if sender has singleton in suit of 2+ passed cards
+    pub pass_long_pen: f64,               // 2: Penalty if sender still holds 4+ cards in suit of 2+ passed cards
+    pub pass_qs_low_spades: f64,          // 3: Bonus/pen scale for low spades when sender passed Q♠ / A♠ / K♠
+    pub pass_ak_spade_no_qs_pen: f64,     // 4: Penalty if sender passed A♠/K♠ without Q♠ yet still holds Q♠
+    pub pass_high_offsuit_above_pen: f64, // 5: Penalty per strictly higher card in ♣/♦ when sender passed J/Q/K
+    pub pass_low_moon_hearts_bonus: f64,  // 6: Bonus per high heart when sender sent a smooth low moon pass
+
+    // --- Play-history Bayesian clues (7..18) ---
+    pub duck_under_ak_pen: f64,           // 7: Penalty for holding Q♠ after ducking < Q♠ under A♠/K♠
+    pub led_low_spade_pen: f64,           // 8: Penalty for holding Q♠ after leading a low spade while Q♠ out
+    pub played_ak_early_bonus: f64,       // 9: Bonus for holding Q♠ after leading or playing A♠/K♠ early
+    pub slough_no_qs_pen: f64,            // 10: Penalty for holding Q♠ after sloughing non-penalty on trick >= 1
+    pub slough_no_ak_pen: f64,            // 11: Penalty for holding A♠/K♠ after sloughing non-penalty while Q♠ out
+    pub slough_higher_pen: f64,           // 12: Penalty per card strictly above a sloughed card in the same suit
+    pub duck_gap_pen: f64,                // 13: Penalty per card strictly between ducked rank and winning rank
+    pub overtake_below_pen: f64,          // 14: Penalty per card below winning rank after overtaking a point trick
+    pub free_shed_4th_ak_pen: f64,        // 15: Penalty for holding A♠/K♠ after ducking 4th-seat 0-pt spade trick
+    pub moon_top_h_bonus: f64,            // 16: Bonus per top heart (Q♥/K♥/A♥) held by live moon candidate
+    pub moon_qs_bonus: f64,               // 17: Bonus for Q♠ held by live moon candidate
+
+    // --- Sampler & PIMC hyperparameters (18..21) ---
+    pub mh_steps: f64,                    // 18: Metropolis-Hastings 2-card swap rejuvenation steps per world
+    pub prior_blend: f64,                 // 19: Calibrated heuristic prior shrinkage scale (divided by sqrt(N))
+    pub dd_uncertain_blend: f64,          // 20: Weight of DD vs rollout on uncertain 6+ trick Q♠/moon states
+}
+
+impl Default for SearchWeights {
+    fn default() -> Self {
+        Self::v4_champion()
+    }
+}
+
+impl SearchWeights {
+    /// Track-2 SearchWeights v4 Champion tuned across 48,000 duplicate `gm-fast` matches vs `Gen 7 Champion`
+    /// (47.30% / +172.1 Elo over Gen 7 Champion, -12.90 pts/match, Q♠ 0.243 vs 0.252).
+    pub fn v4_champion() -> Self {
+        Self {
+            pass_void_bonus: 0.60,
+            pass_short_bonus: 0.24,
+            pass_long_pen: 0.52,
+            pass_qs_low_spades: 0.44,
+            pass_ak_spade_no_qs_pen: 0.72,
+            pass_high_offsuit_above_pen: 0.36,
+            pass_low_moon_hearts_bonus: 0.304,
+
+            duck_under_ak_pen: 3.77,
+            led_low_spade_pen: 1.5225,
+            played_ak_early_bonus: 1.0875,
+            slough_no_qs_pen: 3.19,
+            slough_no_ak_pen: 1.16,
+            slough_higher_pen: 0.58,
+            duck_gap_pen: 0.7975,
+            overtake_below_pen: 1.595,
+            free_shed_4th_ak_pen: 2.32,
+            moon_top_h_bonus: 0.609,
+            moon_qs_bonus: 0.7975,
+
+            mh_steps: 32.0,
+            prior_blend: 0.20,
+            dd_uncertain_blend: 1.0,
+        }
+    }
+}
+
+impl SearchWeights {
+    pub const NUM_SEARCH_PARAMS: usize = NUM_SEARCH_PARAMS;
+
+    pub fn to_vec(&self) -> Vec<f64> {
+        vec![
+            self.pass_void_bonus,
+            self.pass_short_bonus,
+            self.pass_long_pen,
+            self.pass_qs_low_spades,
+            self.pass_ak_spade_no_qs_pen,
+            self.pass_high_offsuit_above_pen,
+            self.pass_low_moon_hearts_bonus,
+            self.duck_under_ak_pen,
+            self.led_low_spade_pen,
+            self.played_ak_early_bonus,
+            self.slough_no_qs_pen,
+            self.slough_no_ak_pen,
+            self.slough_higher_pen,
+            self.duck_gap_pen,
+            self.overtake_below_pen,
+            self.free_shed_4th_ak_pen,
+            self.moon_top_h_bonus,
+            self.moon_qs_bonus,
+            self.mh_steps,
+            self.prior_blend,
+            self.dd_uncertain_blend,
+        ]
+    }
+
+    pub fn from_vec(v: &[f64]) -> Self {
+        let d = Self::default();
+        let g = |i: usize, fallback: f64| v.get(i).copied().unwrap_or(fallback);
+        let mut s = Self {
+            pass_void_bonus: g(0, d.pass_void_bonus),
+            pass_short_bonus: g(1, d.pass_short_bonus),
+            pass_long_pen: g(2, d.pass_long_pen),
+            pass_qs_low_spades: g(3, d.pass_qs_low_spades),
+            pass_ak_spade_no_qs_pen: g(4, d.pass_ak_spade_no_qs_pen),
+            pass_high_offsuit_above_pen: g(5, d.pass_high_offsuit_above_pen),
+            pass_low_moon_hearts_bonus: g(6, d.pass_low_moon_hearts_bonus),
+            duck_under_ak_pen: g(7, d.duck_under_ak_pen),
+            led_low_spade_pen: g(8, d.led_low_spade_pen),
+            played_ak_early_bonus: g(9, d.played_ak_early_bonus),
+            slough_no_qs_pen: g(10, d.slough_no_qs_pen),
+            slough_no_ak_pen: g(11, d.slough_no_ak_pen),
+            slough_higher_pen: g(12, d.slough_higher_pen),
+            duck_gap_pen: g(13, d.duck_gap_pen),
+            overtake_below_pen: g(14, d.overtake_below_pen),
+            free_shed_4th_ak_pen: g(15, d.free_shed_4th_ak_pen),
+            moon_top_h_bonus: g(16, d.moon_top_h_bonus),
+            moon_qs_bonus: g(17, d.moon_qs_bonus),
+            mh_steps: g(18, d.mh_steps),
+            prior_blend: g(19, d.prior_blend),
+            dd_uncertain_blend: g(20, d.dd_uncertain_blend),
+        };
+        s.clamp_in_place();
+        s
+    }
+
+    pub fn clamp_in_place(&mut self) {
+        self.pass_void_bonus = self.pass_void_bonus.clamp(0.0, 3.0);
+        self.pass_short_bonus = self.pass_short_bonus.clamp(0.0, 2.0);
+        self.pass_long_pen = self.pass_long_pen.clamp(0.0, 3.0);
+        self.pass_qs_low_spades = self.pass_qs_low_spades.clamp(0.0, 2.5);
+        self.pass_ak_spade_no_qs_pen = self.pass_ak_spade_no_qs_pen.clamp(0.0, 3.5);
+        self.pass_high_offsuit_above_pen = self.pass_high_offsuit_above_pen.clamp(0.0, 2.5);
+        self.pass_low_moon_hearts_bonus = self.pass_low_moon_hearts_bonus.clamp(0.0, 2.0);
+
+        self.duck_under_ak_pen = self.duck_under_ak_pen.clamp(0.0, 5.0);
+        self.led_low_spade_pen = self.led_low_spade_pen.clamp(0.0, 3.5);
+        self.played_ak_early_bonus = self.played_ak_early_bonus.clamp(0.0, 3.0);
+        self.slough_no_qs_pen = self.slough_no_qs_pen.clamp(0.0, 5.0);
+        self.slough_no_ak_pen = self.slough_no_ak_pen.clamp(0.0, 3.5);
+        self.slough_higher_pen = self.slough_higher_pen.clamp(0.0, 2.5);
+        self.duck_gap_pen = self.duck_gap_pen.clamp(0.0, 2.5);
+        self.overtake_below_pen = self.overtake_below_pen.clamp(0.0, 3.5);
+        self.free_shed_4th_ak_pen = self.free_shed_4th_ak_pen.clamp(0.0, 4.0);
+        self.moon_top_h_bonus = self.moon_top_h_bonus.clamp(0.0, 2.0);
+        self.moon_qs_bonus = self.moon_qs_bonus.clamp(0.0, 2.5);
+
+        self.mh_steps = self.mh_steps.clamp(0.0, 48.0);
+        self.prior_blend = self.prior_blend.clamp(0.0, 0.25);
+        self.dd_uncertain_blend = self.dd_uncertain_blend.clamp(0.25, 1.0);
+    }
+
+    pub fn param_scales() -> Vec<f64> {
+        vec![
+            0.30, // 0: pass_void_bonus
+            0.15, // 1: pass_short_bonus
+            0.30, // 2: pass_long_pen
+            0.25, // 3: pass_qs_low_spades
+            0.35, // 4: pass_ak_spade_no_qs_pen
+            0.20, // 5: pass_high_offsuit_above_pen
+            0.18, // 6: pass_low_moon_hearts_bonus
+            0.60, // 7: duck_under_ak_pen
+            0.35, // 8: led_low_spade_pen
+            0.30, // 9: played_ak_early_bonus
+            0.55, // 10: slough_no_qs_pen
+            0.35, // 11: slough_no_ak_pen
+            0.20, // 12: slough_higher_pen
+            0.25, // 13: duck_gap_pen
+            0.35, // 14: overtake_below_pen
+            0.45, // 15: free_shed_4th_ak_pen
+            0.20, // 16: moon_top_h_bonus
+            0.25, // 17: moon_qs_bonus
+            6.0,  // 18: mh_steps
+            0.02, // 19: prior_blend
+            0.10, // 20: dd_uncertain_blend
+        ]
+    }
+}
+
+/// A single belief-consistent determinization of all 4 hands with its posterior weight.
 #[derive(Copy, Clone, Debug)]
 pub struct SampledWorld {
     pub hands: [CardSet; 4],
     pub weight: f64,
 }
 
-/// Fast constrained belief sampler for imperfect-information Hearts.
-///
-/// Enforces 100% of HARD constraints:
-/// 1. Exact hand for `view.seat`
-/// 2. Exact remaining hand sizes for all 3 opponents
-/// 3. Exact remaining passed cards locked into `view.passed_to`
-/// 4. Observed suit voids (`view.void_mask`)
-/// 5. Trick-0 only-penalty-card constraint (`view.only_penalty_trick0`)
-///
-/// Applies Bayesian SOFT constraint weighting:
-/// - Received pass clues (if sender passed us 2-3 cards of a suit, boost weight if sender is void/short in that suit;
-///   if sender passed us Q♠/A♠/K♠, boost weight if sender has few spades; if sender passed 3 low cards, boost weight on high cards).
-/// - Play-signal clues (if opponent led spades early while Q♠ out, mild boost on holding < Q♠).
+/// Type alias for callers referring to weighted determinized worlds.
+pub type WeightedWorld = SampledWorld;
+
+/// Exact posterior bitboard sampler using default [`SearchWeights`].
 pub fn sample_worlds<R: Rng + ?Sized>(
     view: &PlayerView,
     num_worlds: usize,
     rng: &mut R,
 ) -> Vec<SampledWorld> {
+    sample_worlds_with_weights(view, num_worlds, &SearchWeights::default(), rng)
+}
+
+/// Exact posterior bitboard belief sampler for imperfect-information Hearts.
+///
+/// Enforces 100% of HARD constraints:
+/// 1. Exact hand for `view.seat`
+/// 2. Exact remaining hand sizes for all 3 opponents
+/// 3. Exact remaining passed cards locked into `view.passed_to`
+/// 4. Observed suit voids (`view.void_mask`, including leading Hearts before broken)
+/// 5. Trick-0 only-penalty-card constraint (`view.only_penalty_trick0`)
+///
+/// Uses fixed-point constraint propagation + randomized backtracking fallback to eliminate
+/// dead ends in tight endgames, followed by `sw.mh_steps` Bitboard Metropolis-Hastings
+/// 2-card swap rejuvenation steps toward the exact Bayesian posterior (100% ESS, `weight = 1.0`).
+pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
+    view: &PlayerView,
+    num_worlds: usize,
+    sw: &SearchWeights,
+    rng: &mut R,
+) -> Vec<SampledWorld> {
+    let target_worlds = num_worlds.max(1);
     let my = view.seat;
     let opps: [usize; 3] = [(my + 1) & 3, (my + 2) & 3, (my + 3) & 3];
 
@@ -43,74 +244,172 @@ pub fn sample_worlds<R: Rng + ?Sized>(
         }
     }
 
-    let pool = CardSet::FULL.difference(locked_mask);
+    let mut rem_pool = CardSet::FULL.difference(locked_mask);
     let mut need = [0u8; 3];
     for (idx, &opp) in opps.iter().enumerate() {
         need[idx] = view.hand_sizes[opp].saturating_sub(base_hands[opp].len() as u8);
     }
 
-    // Build array of unknown cards with their allowed opponent bitmask (3 bits: bit 0..3 -> opps[0..3])
-    let mut unknown_cards = [(Card::TWO_CLUBS, 0u8); 39];
-    let mut n_unk = 0usize;
-    for c in pool.iter() {
-        let mut allowed = 0u8;
-        let suit = c.suit();
-        for (idx, &opp) in opps.iter().enumerate() {
-            if need[idx] == 0 {
-                continue;
-            }
-            if view.is_void(opp, suit) {
-                continue;
-            }
-            if view.only_penalty_trick0[opp] && (c.bit() & POINTS_BITS) == 0 {
-                continue;
-            }
-            allowed |= 1u8 << idx;
+    // Build per-opponent 64-bit allowed bitboards over `rem_pool`
+    let mut allowed = [0u64; 3];
+    for (idx, &opp) in opps.iter().enumerate() {
+        if need[idx] == 0 {
+            continue;
         }
-        // Fallback in case inconsistent external advisor input left 0 allowed
-        if allowed == 0 {
+        let mut mask = rem_pool.0;
+        for suit in Suit::ALL {
+            if view.is_void(opp, suit) {
+                mask &= !suit.mask_bits();
+            }
+        }
+        if view.only_penalty_trick0[opp] {
+            mask &= POINTS_BITS;
+        }
+        allowed[idx] = mask;
+    }
+
+    // Guard against corrupted manual advisor input leaving some card with 0 allowed opponents
+    let any_allowed = allowed[0] | allowed[1] | allowed[2];
+    let uncovered = rem_pool.0 & !any_allowed;
+    if uncovered != 0 {
+        for idx in 0..3 {
+            if need[idx] > 0 {
+                allowed[idx] |= uncovered;
+            }
+        }
+    }
+
+    // Fixed-point constraint propagation: lock all mathematically forced cards once!
+    loop {
+        let mut changed = false;
+
+        // Clear allowed masks for opponents who need 0 cards
+        for idx in 0..3 {
+            if need[idx] == 0 && allowed[idx] != 0 {
+                allowed[idx] = 0;
+                changed = true;
+            }
+        }
+
+        // Rule A: Opponent's remaining need equals their count of allowed cards -> assign ALL!
+        for idx in 0..3 {
+            let a_bits = allowed[idx] & rem_pool.0;
+            let cnt = a_bits.count_ones() as u8;
+            if need[idx] > 0 && cnt > 0 && cnt == need[idx] {
+                base_hands[opps[idx]].0 |= a_bits;
+                rem_pool.0 &= !a_bits;
+                need[idx] = 0;
+                allowed[0] &= !a_bits;
+                allowed[1] &= !a_bits;
+                allowed[2] &= !a_bits;
+                allowed[idx] = 0;
+                changed = true;
+            }
+        }
+
+        // Rule B: Card with only 1 allowed opponent -> assign immediately!
+        let only0 = allowed[0] & !allowed[1] & !allowed[2] & rem_pool.0;
+        let only1 = allowed[1] & !allowed[0] & !allowed[2] & rem_pool.0;
+        let only2 = allowed[2] & !allowed[0] & !allowed[1] & rem_pool.0;
+        let singles = [only0, only1, only2];
+        for idx in 0..3 {
+            let mut bits = singles[idx];
+            while bits != 0 && need[idx] > 0 {
+                let c_idx = bits.trailing_zeros() as u8;
+                let bit = 1u64 << c_idx;
+                bits &= bits - 1;
+                base_hands[opps[idx]].0 |= bit;
+                rem_pool.0 &= !bit;
+                need[idx] -= 1;
+                allowed[0] &= !bit;
+                allowed[1] &= !bit;
+                allowed[2] &= !bit;
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    // Fast path: all remaining opponent cards are 100% uniquely determined!
+    if rem_pool.is_empty() {
+        return vec![SampledWorld {
+            hands: base_hands,
+            weight: 1.0,
+        }];
+    }
+
+    // Build compact free-card list (cards with 2 or 3 allowed opponents)
+    let mut free_cards = [(Card::TWO_CLUBS, 0u8); 39];
+    let mut n_free = 0usize;
+    for c in rem_pool.iter() {
+        let bit = c.bit();
+        let mut mask = 0u8;
+        for idx in 0..3 {
+            if need[idx] > 0 && (allowed[idx] & bit) != 0 {
+                mask |= 1u8 << idx;
+            }
+        }
+        if mask == 0 {
             for idx in 0..3 {
                 if need[idx] > 0 {
-                    allowed |= 1u8 << idx;
+                    mask |= 1u8 << idx;
                 }
             }
         }
-        unknown_cards[n_unk] = (c, allowed);
-        n_unk += 1;
+        free_cards[n_free] = (c, mask);
+        n_free += 1;
     }
 
-    // Sort cards by most constrained first (1 allowed -> 2 allowed -> 3 allowed)
-    unknown_cards[..n_unk].sort_unstable_by_key(|&(_, mask)| mask.count_ones());
+    // Sort by constraint tightness (1-allowed -> 2-allowed -> 3-allowed)
+    free_cards[..n_free].sort_unstable_by_key(|&(_, m)| m.count_ones());
 
-    let mut worlds = Vec::with_capacity(num_worlds);
-    let max_attempts = num_worlds * 12 + 32;
-    let mut attempts = 0usize;
-
-    // Partition boundaries for shuffling within equal constraint classes
     let mut c1_end = 0;
-    while c1_end < n_unk && unknown_cards[c1_end].1.count_ones() == 1 {
+    while c1_end < n_free && free_cards[c1_end].1.count_ones() == 1 {
         c1_end += 1;
     }
     let mut c2_end = c1_end;
-    while c2_end < n_unk && unknown_cards[c2_end].1.count_ones() == 2 {
+    while c2_end < n_free && free_cards[c2_end].1.count_ones() == 2 {
         c2_end += 1;
     }
 
-    let clues = PlayClues::extract(view);
+    // Exact locked masks after constraint propagation (used to compute `unlocked` for MH swaps)
+    let locked_by_opp = [
+        base_hands[opps[0]].0,
+        base_hands[opps[1]].0,
+        base_hands[opps[2]].0,
+    ];
+    let free_allowed = [
+        allowed[0] & rem_pool.0,
+        allowed[1] & rem_pool.0,
+        allowed[2] & rem_pool.0,
+    ];
 
-    while worlds.len() < num_worlds && attempts < max_attempts {
+    let clues = PlayClues::extract(view);
+    let mh_steps = sw.mh_steps.round().max(0.0) as usize;
+    let effective_mh = if n_free <= 1 {
+        0
+    } else {
+        mh_steps.min(n_free * 3)
+    };
+
+    let mut worlds = Vec::with_capacity(target_worlds);
+    let max_attempts = target_worlds * 8 + 24;
+    let mut attempts = 0usize;
+
+    while worlds.len() < target_worlds && attempts < max_attempts {
         attempts += 1;
-        // Shuffle within each constraint tier (2-allowed and 3-allowed)
-        shuffle_slice(&mut unknown_cards[c1_end..c2_end], rng);
-        shuffle_slice(&mut unknown_cards[c2_end..n_unk], rng);
+        shuffle_slice(&mut free_cards[c1_end..c2_end], rng);
+        shuffle_slice(&mut free_cards[c2_end..n_free], rng);
 
         let mut hands = base_hands;
         let mut rem_need = need;
         let mut ok = true;
 
-        for i in 0..n_unk {
-            let (card, mask) = unknown_cards[i];
-            // Pick among allowed opponents that still need cards, weighted by remaining need!
+        for i in 0..n_free {
+            let (card, mask) = free_cards[i];
             let mut choices = [0usize; 3];
             let mut weights = [0u32; 3];
             let mut total_w = 0u32;
@@ -147,139 +446,505 @@ pub fn sample_worlds<R: Rng + ?Sized>(
         }
 
         if ok {
-            let weight = compute_soft_weight(view, &hands, &clues);
-            worlds.push(SampledWorld { hands, weight });
+            let world = rejuvenate_world(
+                view,
+                hands,
+                &opps,
+                &locked_by_opp,
+                &free_allowed,
+                &clues,
+                sw,
+                effective_mh,
+                rng,
+            );
+            worlds.push(world);
         }
     }
 
-    // Emergency fallback (if extremely tight void constraints needed exact backtracking)
+    // Randomized backtracking fallback if tight void constraints caused sequential dead ends
+    let mut bt_tries = 0usize;
+    let max_bt_tries = target_worlds.saturating_sub(worlds.len()) * 2 + 4;
+    while worlds.len() < target_worlds && bt_tries < max_bt_tries {
+        bt_tries += 1;
+        shuffle_slice(&mut free_cards[c1_end..c2_end], rng);
+        shuffle_slice(&mut free_cards[c2_end..n_free], rng);
+
+        let mut hands = base_hands;
+        let mut rem_need = need;
+        let mut budget = 4096usize;
+        if backtrack_assign_rand(
+            &free_cards[..n_free],
+            0,
+            &opps,
+            &mut hands,
+            &mut rem_need,
+            &mut budget,
+            rng,
+        ) {
+            let world = rejuvenate_world(
+                view,
+                hands,
+                &opps,
+                &locked_by_opp,
+                &free_allowed,
+                &clues,
+                sw,
+                effective_mh,
+                rng,
+            );
+            worlds.push(world);
+        } else if !worlds.is_empty() {
+            break;
+        }
+    }
+
+    // Ultimate unconstrained safety fallback (only reachable on inconsistent external advisor input)
     if worlds.is_empty() {
         let mut hands = base_hands;
         let mut rem_need = need;
-        if backtrack_assign(&unknown_cards[..n_unk], 0, &opps, &mut hands, &mut rem_need) {
-            let weight = compute_soft_weight(view, &hands, &clues);
-            worlds.push(SampledWorld { hands, weight });
-        } else {
-            // Unconstrained fallback (only possible on corrupted manual input)
-            let mut hands = base_hands;
-            let mut rem_need = need;
-            for i in 0..n_unk {
-                let (card, _) = unknown_cards[i];
-                for idx in 0..3 {
-                    if rem_need[idx] > 0 {
-                        hands[opps[idx]].insert(card);
-                        rem_need[idx] -= 1;
-                        break;
-                    }
+        for &(card, _) in &free_cards[..n_free] {
+            for idx in 0..3 {
+                if rem_need[idx] > 0 {
+                    hands[opps[idx]].insert(card);
+                    rem_need[idx] -= 1;
+                    break;
                 }
             }
-            worlds.push(SampledWorld { hands, weight: 1.0 });
         }
+        worlds.push(SampledWorld { hands, weight: 1.0 });
     }
 
     worlds
 }
 
-/// Precomputed O(52) Bayesian play-history clues extracted ONCE per `sample_worlds` call.
+/// Bitboard Metropolis-Hastings 2-card swap rejuvenation toward the exact Bayesian posterior.
+/// Preserves all hard constraints (hand sizes, locked passed cards, forced cards, suit voids,
+/// and trick-0 penalty constraints) at every swap in O(1) bitboard operations.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rejuvenate_world<R: Rng + ?Sized>(
+    view: &PlayerView,
+    mut hands: [CardSet; 4],
+    opps: &[usize; 3],
+    locked_by_opp: &[u64; 3],
+    allowed: &[u64; 3],
+    clues: &PlayClues,
+    sw: &SearchWeights,
+    steps: usize,
+    rng: &mut R,
+) -> SampledWorld {
+    let mut log_p_cur = compute_log_likelihood(view, &hands, clues, sw);
+    if steps == 0 {
+        return SampledWorld {
+            hands,
+            weight: log_p_cur.clamp(-1.5, 1.5).exp(),
+        };
+    }
+
+    let mut unlocked = [
+        hands[opps[0]].0 & !locked_by_opp[0],
+        hands[opps[1]].0 & !locked_by_opp[1],
+        hands[opps[2]].0 & !locked_by_opp[2],
+    ];
+
+    const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+
+    for _ in 0..steps {
+        let (a, b) = PAIRS[rng.gen_range(0..3usize)];
+        let cand_a = unlocked[a] & allowed[b];
+        let cand_b = unlocked[b] & allowed[a];
+        let na = cand_a.count_ones();
+        let nb = cand_b.count_ones();
+        if na == 0 || nb == 0 {
+            continue;
+        }
+
+        let c1_idx = nth_bit(cand_a, rng.gen_range(0..na));
+        let c2_idx = nth_bit(cand_b, rng.gen_range(0..nb));
+        let b1 = 1u64 << c1_idx;
+        let b2 = 1u64 << c2_idx;
+
+        let new_ua = (unlocked[a] ^ b1) | b2;
+        let new_ub = (unlocked[b] ^ b2) | b1;
+
+        // Exact reverse proposal cardinality ratio (na * nb) / (na_new * nb_new) in O(1)
+        let na_new = (new_ua & allowed[b]).count_ones();
+        let nb_new = (new_ub & allowed[a]).count_ones();
+        if na_new == 0 || nb_new == 0 {
+            continue;
+        }
+
+        let mut cand_hands = hands;
+        cand_hands[opps[a]] = CardSet(locked_by_opp[a] | new_ua);
+        cand_hands[opps[b]] = CardSet(locked_by_opp[b] | new_ub);
+
+        let log_p_new = compute_log_likelihood(view, &cand_hands, clues, sw);
+        let q_log_ratio = if na_new == na && nb_new == nb {
+            0.0
+        } else {
+            ((na as f64) * (nb as f64) / ((na_new as f64) * (nb_new as f64))).ln()
+        };
+        let log_alpha = (log_p_new - log_p_cur) + q_log_ratio;
+
+        if log_alpha >= 0.0 || rng.r#gen::<f64>() < log_alpha.exp() {
+            hands = cand_hands;
+            unlocked[a] = new_ua;
+            unlocked[b] = new_ub;
+            log_p_cur = log_p_new;
+        }
+    }
+
+    // Rejuvenated worlds are approximate exact-posterior draws -> uniform weight = 1.0 (100% ESS!)
+    SampledWorld { hands, weight: 1.0 }
+}
+
+/// Sort sampled worlds by `(hands[0], hands[1], hands[2])` and merge identical worlds by summing weights.
+/// Dramatic speedup in late endgames where void constraints collapse the state space.
+pub fn deduplicate_worlds(mut worlds: Vec<SampledWorld>) -> Vec<SampledWorld> {
+    if worlds.len() <= 1 {
+        return worlds;
+    }
+    worlds.sort_unstable_by_key(|w| (w.hands[0].0, w.hands[1].0, w.hands[2].0));
+    let mut out: Vec<SampledWorld> = Vec::with_capacity(worlds.len());
+    for w in worlds {
+        if let Some(last) = out.last_mut() {
+            if last.hands == w.hands {
+                last.weight += w.weight;
+                continue;
+            }
+        }
+        out.push(w);
+    }
+    out
+}
+
+#[inline(always)]
+fn nth_bit(mut mask: u64, mut n: u32) -> u8 {
+    while n > 0 {
+        mask &= mask - 1;
+        n -= 1;
+    }
+    mask.trailing_zeros() as u8
+}
+
+/// Precomputed O(52) Bayesian play-history & pass clues extracted ONCE per `sample_worlds` call.
 struct PlayClues {
     /// Opponent led a spade < Q♠ while Q♠ was still unseen -> unlikely to hold Q♠.
     led_low_spade_qs_out: [bool; 4],
-    /// Opponent followed a spade < Q♠ onto a trick already headed by K♠ or A♠ -> almost certainly does NOT hold Q♠!
+    /// Opponent followed a spade < Q♠ onto a trick already headed by K♠ or A♠ -> almost certainly does NOT hold Q♠.
     ducked_under_ak_spade: [bool; 4],
-    /// Opponent played A♠ or K♠ in 2nd/3rd seat before Q♠ appeared -> likely holds Q♠ or no lower spades.
+    /// Opponent led A♠/K♠ or played A♠/K♠ in 2nd/3rd seat when NO A♠/K♠ was already on table and !qs_seen.
     played_ak_spade_early: [bool; 4],
-    /// Opponent sloughed a non-point card of `suit` (stores `rank + 1`, 0 = none).
-    /// Holding strictly higher cards of that suit afterward is less likely.
-    sloughed_non_point_rank: [[u8; 4]; 4],
-    /// Live moon candidate (opponent with >= 5 pts and sole scorer).
+    /// Opponent sloughed a non-point Club/Diamond on trick >= 1 while Q♠ unseen (not live moon, not bust-guard).
+    sloughed_non_penalty_qs_out: [bool; 4],
+    /// Opponent sloughed a Heart on trick >= 1 while Q♠ unseen (not live moon, not bust-guard).
+    sloughed_heart_qs_out: [bool; 4],
+    /// Opponent sloughed a non-point Spade on trick >= 1 while Q♠ unseen (not live moon, not bust-guard).
+    sloughed_low_spade_qs_out: [bool; 4],
+    /// Opponent ducked in 4th seat on a clean 0-point Spade trick while Q♠ unseen -> unlikely to hold A♠/K♠.
+    ducked_4th_clean_spade_qs_out: [bool; 4],
+    /// Cards strictly higher than a sloughed card in `[opp][suit]` (includes Hearts!).
+    no_above_mask: [[u16; 4]; 4],
+    /// Highest-duck gap mask `[opp][suit]`: ranks strictly between ducked rank and winning rank.
+    duck_gap_mask: [[u16; 4]; 4],
+    /// Forced-overtake floor `[opp][suit]`: ranks strictly below winning rank after overtaking a point trick.
+    no_below_mask: [[u16; 4]; 4],
+    /// Live moon candidate (strictly filtered so a Q♠ victim with 0 hearts is NOT falsely flagged).
     live_moon_cand: Option<usize>,
+    /// True iff `received_from` sent a smooth low moon-tell pass (no penalty, no A♠/K♠, sum_rank <= 15).
+    sender_low_moon_pass: bool,
 }
 
 impl PlayClues {
     fn extract(view: &PlayerView) -> Self {
+        let sender_low_moon_pass = view.received_from.is_some()
+            && view.received.len() == 3
+            && (view.received.0 & POINTS_BITS) == 0
+            && !view.received.contains(Card::ACE_SPADES)
+            && !view.received.contains(Card::KING_SPADES)
+            && view.received.iter().map(|c| c.rank_u8() as u32).sum::<u32>() <= 15;
+
+        // Compute exact hearts & Q♠ taken per seat from completed trick history
+        let mut total_hearts = [0u8; 4];
+        let mut total_qs = [false; 4];
+        for t in 0..(view.history_len as usize) {
+            let tr = &view.history[t];
+            let w = tr.winner as usize;
+            for &card in &tr.cards {
+                if card.is_queen_spades() {
+                    total_qs[w] = true;
+                } else if card.is_heart() {
+                    total_hearts[w] += 1;
+                }
+            }
+        }
+        // Handle synthetic advisor states where hand_points was populated without trick history
+        if view.history_len == 0 {
+            let qs_gone = view.qs_played();
+            for s in 0..4usize {
+                let pts = view.hand_points[s];
+                if pts >= 13 && qs_gone {
+                    total_qs[s] = true;
+                    total_hearts[s] = pts - 13;
+                } else {
+                    total_hearts[s] = pts;
+                }
+            }
+        }
+
+        let live_moon_cand = view.live_moon_candidate().filter(|&s| {
+            if s == view.seat {
+                return false;
+            }
+            let pts = view.hand_points[s];
+            let h = total_hearts[s];
+            let q = total_qs[s];
+            let low_pass_tell = sender_low_moon_pass && view.received_from == Some(s);
+            h >= 4 || (q && h >= 2) || (low_pass_tell && pts >= 2)
+        });
+
         let mut c = Self {
             led_low_spade_qs_out: [false; 4],
             ducked_under_ak_spade: [false; 4],
             played_ak_spade_early: [false; 4],
-            sloughed_non_point_rank: [[0u8; 4]; 4],
-            live_moon_cand: view.live_moon_candidate().filter(|&s| s != view.seat && view.hand_points[s] >= 5),
+            sloughed_non_penalty_qs_out: [false; 4],
+            sloughed_heart_qs_out: [false; 4],
+            sloughed_low_spade_qs_out: [false; 4],
+            ducked_4th_clean_spade_qs_out: [false; 4],
+            no_above_mask: [[0u16; 4]; 4],
+            duck_gap_mask: [[0u16; 4]; 4],
+            no_below_mask: [[0u16; 4]; 4],
+            live_moon_cand,
+            sender_low_moon_pass,
         };
 
+        let min_match_score = *view.match_scores.iter().min().unwrap_or(&0);
         let mut qs_seen = false;
+        let mut run_pts = [0u8; 4];
+        let mut run_hearts = [0u8; 4];
+        let mut run_qs = [false; 4];
+
         for t in 0..(view.history_len as usize) {
             let tr = &view.history[t];
-            let leader = tr.leader as usize;
-            let lead_suit = tr.cards[0].suit();
-
-            if lead_suit == Suit::Spades && !qs_seen {
-                let lead_card = tr.cards[0];
-                if lead_card.rank_u8() < 10 {
-                    c.led_low_spade_qs_out[leader] = true;
-                }
-            }
-
-            let mut ak_spade_on_table = false;
-            for offset in 0..4usize {
-                let seat = (leader + offset) & 3;
-                let card = tr.cards[offset];
+            c.process_trick(
+                view,
+                t as u8,
+                tr.leader as usize,
+                &tr.cards,
+                min_match_score,
+                &run_pts,
+                &run_hearts,
+                &run_qs,
+                &mut qs_seen,
+            );
+            let w = tr.winner as usize;
+            run_pts[w] = run_pts[w].saturating_add(tr.points);
+            for &card in &tr.cards {
                 if card.is_queen_spades() {
-                    qs_seen = true;
-                }
-                if lead_suit == Suit::Spades && card.suit() == Suit::Spades {
-                    if !qs_seen && ak_spade_on_table && card.rank_u8() < 10 {
-                        c.ducked_under_ak_spade[seat] = true;
-                    }
-                    if card.rank_u8() >= 11 {
-                        if !qs_seen && (offset == 1 || offset == 2) {
-                            c.played_ak_spade_early[seat] = true;
-                        }
-                        ak_spade_on_table = true;
-                    }
-                } else if offset > 0 && card.suit() != lead_suit && !card.is_penalty() {
-                    let s_idx = card.suit() as usize;
-                    let r1 = card.rank_u8() + 1;
-                    if r1 > c.sloughed_non_point_rank[seat][s_idx] {
-                        c.sloughed_non_point_rank[seat][s_idx] = r1;
-                    }
+                    run_qs[w] = true;
+                } else if card.is_heart() {
+                    run_hearts[w] = run_hearts[w].saturating_add(1);
                 }
             }
         }
 
         // Also inspect cards already played in the CURRENT in-progress trick!
         if view.trick_len > 0 {
-            let leader = view.trick_leader;
-            let lead_suit = view.trick_cards[0].suit();
-            if lead_suit == Suit::Spades && !qs_seen && view.trick_cards[0].rank_u8() < 10 {
-                c.led_low_spade_qs_out[leader] = true;
-            }
-            let mut ak_spade_on_table = false;
-            for offset in 0..(view.trick_len as usize) {
-                let seat = (leader + offset) & 3;
-                let card = view.trick_cards[offset];
-                if card.is_queen_spades() {
-                    qs_seen = true;
-                }
-                if lead_suit == Suit::Spades && card.suit() == Suit::Spades {
-                    if !qs_seen && ak_spade_on_table && card.rank_u8() < 10 {
-                        c.ducked_under_ak_spade[seat] = true;
-                    }
-                    if card.rank_u8() >= 11 {
-                        if !qs_seen && (offset == 1 || offset == 2) {
-                            c.played_ak_spade_early[seat] = true;
-                        }
-                        ak_spade_on_table = true;
-                    }
-                } else if offset > 0 && card.suit() != lead_suit && !card.is_penalty() {
-                    let s_idx = card.suit() as usize;
-                    let r1 = card.rank_u8() + 1;
-                    if r1 > c.sloughed_non_point_rank[seat][s_idx] {
-                        c.sloughed_non_point_rank[seat][s_idx] = r1;
-                    }
-                }
-            }
+            let len = (view.trick_len as usize).min(4);
+            c.process_trick(
+                view,
+                view.trick_idx,
+                view.trick_leader,
+                &view.trick_cards[..len],
+                min_match_score,
+                &run_pts,
+                &run_hearts,
+                &run_qs,
+                &mut qs_seen,
+            );
         }
 
         c
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_trick(
+        &mut self,
+        view: &PlayerView,
+        trick_idx: u8,
+        leader: usize,
+        cards: &[Card],
+        min_match_score: u16,
+        run_pts: &[u8; 4],
+        run_hearts: &[u8; 4],
+        run_qs: &[bool; 4],
+        qs_seen: &mut bool,
+    ) {
+        if cards.is_empty() {
+            return;
+        }
+        let lead_card = cards[0];
+        let lead_suit = lead_card.suit();
+
+        // Determine if there is an active sole scorer before this trick
+        let mut sole_scorer: Option<usize> = None;
+        let mut scorers = 0u8;
+        for s in 0..4usize {
+            if run_pts[s] > 0 {
+                scorers += 1;
+                sole_scorer = Some(s);
+            }
+        }
+        let active_sole = if scorers == 1 { sole_scorer } else { None };
+
+        let is_live_moon_seat = |seat: usize| -> bool {
+            if self.live_moon_cand == Some(seat) {
+                return true;
+            }
+            if active_sole == Some(seat) {
+                let low_tell = self.sender_low_moon_pass && view.received_from == Some(seat);
+                run_hearts[seat] >= 4
+                    || (run_qs[seat] && run_hearts[seat] >= 2)
+                    || (low_tell && run_pts[seat] >= 2)
+            } else {
+                false
+            }
+        };
+
+        let is_stop_moon_for = |seat: usize| -> bool {
+            if let Some(m) = self.live_moon_cand {
+                if m != seat {
+                    return true;
+                }
+            }
+            if let Some(m) = active_sole {
+                if m != seat && (run_pts[m] >= 12 || run_hearts[m] >= 5) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut best_rank = lead_card.rank_u8();
+        let mut best_seat = leader;
+        let mut trick_pts = lead_card.points();
+        let mut qs_on_trick = lead_card.is_queen_spades();
+        let mut ak_spade_on_table = false;
+
+        // Offset 0: Lead clues
+        if lead_suit == Suit::Spades && !*qs_seen {
+            let r0 = lead_card.rank_u8();
+            if r0 < 10 {
+                self.led_low_spade_qs_out[leader] = true;
+            } else if r0 >= 11 {
+                // Leading A♠ or K♠ while Q♠ is still unseen!
+                self.played_ak_spade_early[leader] = true;
+                ak_spade_on_table = true;
+            }
+        }
+        if lead_card.is_queen_spades() {
+            *qs_seen = true;
+        }
+
+        // Offsets 1..cards.len()
+        for (offset, &card) in cards.iter().enumerate().skip(1) {
+            let seat = (leader + offset) & 3;
+            let r = card.rank_u8();
+            let s_idx = card.suit_idx();
+            let qs_was_unseen = !*qs_seen && !card.is_queen_spades();
+            let seat_moon = is_live_moon_seat(seat);
+            let seat_stop_moon = is_stop_moon_for(seat);
+
+            if card.suit() == lead_suit {
+                // Following suit
+                if lead_suit == Suit::Spades {
+                    if qs_was_unseen && ak_spade_on_table && r < 10 {
+                        self.ducked_under_ak_spade[seat] = true;
+                    }
+                    if r >= 11 {
+                        // Bug fix: ONLY flag played_ak_spade_early if NO A♠/K♠ was already on table!
+                        // Dumping K♠ under an already-played A♠ is a safe dump, NOT a Q♠ clue.
+                        if qs_was_unseen && !ak_spade_on_table && (offset == 1 || offset == 2) {
+                            self.played_ak_spade_early[seat] = true;
+                        }
+                        ak_spade_on_table = true;
+                    }
+                    // 4th-seat clean spade duck while Q♠ still out -> unlikely to hold A♠ or K♠!
+                    if offset == 3 && qs_was_unseen && trick_pts == 0 && r < best_rank {
+                        self.ducked_4th_clean_spade_qs_out[seat] = true;
+                    }
+                }
+
+                // Highest-duck gap mask: followed with r < best_rank -> unlikely to hold (r, best_rank)
+                if r < best_rank && !seat_moon && r + 1 < best_rank {
+                    let mut gap = ((1u16 << best_rank) - 1) & !((1u16 << (r + 1)) - 1);
+                    if lead_suit == Suit::Spades && best_rank > 10 {
+                        // Exclude Q♠ bit 10 (handled by dedicated ducked_under_ak_spade rule)
+                        gap &= !(1u16 << 10);
+                    }
+                    self.duck_gap_mask[seat][s_idx] |= gap;
+                }
+
+                // Forced-overtake floor: overtook a point trick -> unlikely to hold ranks < best_rank
+                if r > best_rank
+                    && (trick_pts > 0
+                        || lead_suit == Suit::Hearts
+                        || qs_on_trick
+                        || card.is_queen_spades())
+                    && !seat_moon
+                    && !seat_stop_moon
+                    && best_rank > 0
+                {
+                    let below = (1u16 << best_rank) - 1;
+                    self.no_below_mask[seat][s_idx] |= below;
+                }
+
+                if r > best_rank {
+                    best_rank = r;
+                    best_seat = seat;
+                }
+            } else {
+                // Sloughing off-suit!
+                // Bust-guard: if seat is NOT in 1st place and dumping Q♠ on `best_seat` would end the match,
+                // seat may rationally hold Q♠ back.
+                let bust_guard = view.match_scores[seat] > min_match_score
+                    && view.match_scores[best_seat] + (run_pts[best_seat] as u16) + 13
+                        >= view.target_score;
+
+                if !card.is_penalty() {
+                    // Non-point slough: players shed higher ranks before lower ranks in the same suit
+                    if !seat_moon && r < 12 {
+                        let mut above = 0x1FFFu16 & !((1u16 << (r + 1)) - 1);
+                        if card.suit() == Suit::Spades {
+                            above &= !((1u16 << 10) | (1u16 << 11) | (1u16 << 12));
+                        }
+                        self.no_above_mask[seat][s_idx] |= above;
+                    }
+                    if trick_idx >= 1 && qs_was_unseen && !seat_moon && !bust_guard {
+                        if card.suit() == Suit::Spades {
+                            self.sloughed_low_spade_qs_out[seat] = true;
+                        } else {
+                            self.sloughed_non_penalty_qs_out[seat] = true;
+                        }
+                    }
+                } else if card.is_heart() && trick_idx >= 1 {
+                    // Heart slough: unlikely to hold strictly higher hearts (unless keeping moon stopper)
+                    if !seat_moon && !seat_stop_moon && r < 12 {
+                        let above = 0x1FFFu16 & !((1u16 << (r + 1)) - 1);
+                        self.no_above_mask[seat][Suit::Hearts as usize] |= above;
+                    }
+                    if qs_was_unseen && !seat_moon && !bust_guard {
+                        self.sloughed_heart_qs_out[seat] = true;
+                    }
+                }
+            }
+
+            trick_pts = trick_pts.saturating_add(card.points());
+            if card.is_queen_spades() {
+                qs_on_trick = true;
+                *qs_seen = true;
+            }
+        }
     }
 }
 
@@ -295,22 +960,47 @@ fn shuffle_slice<T, R: Rng + ?Sized>(slice: &mut [T], rng: &mut R) {
     }
 }
 
-fn backtrack_assign(
+/// Randomized backtracking assignment with node budget to solve tight void endgames cleanly.
+fn backtrack_assign_rand<R: Rng + ?Sized>(
     cards: &[(Card, u8)],
     pos: usize,
     opps: &[usize; 3],
     hands: &mut [CardSet; 4],
     rem_need: &mut [u8; 3],
+    budget: &mut usize,
+    rng: &mut R,
 ) -> bool {
     if pos == cards.len() {
         return true;
     }
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+
     let (card, mask) = cards[pos];
-    for idx in 0..3 {
+    let mut order = [0usize, 1, 2];
+    let r = rng.gen_range(0..6usize);
+    match r {
+        1 => order.swap(0, 1),
+        2 => order.swap(0, 2),
+        3 => order.swap(1, 2),
+        4 => {
+            order.swap(0, 1);
+            order.swap(1, 2);
+        }
+        5 => {
+            order.swap(0, 2);
+            order.swap(1, 2);
+        }
+        _ => {}
+    }
+
+    for &idx in &order {
         if ((mask >> idx) & 1) != 0 && rem_need[idx] > 0 {
             hands[opps[idx]].insert(card);
             rem_need[idx] -= 1;
-            if backtrack_assign(cards, pos + 1, opps, hands, rem_need) {
+            if backtrack_assign_rand(cards, pos + 1, opps, hands, rem_need, budget, rng) {
                 return true;
             }
             rem_need[idx] += 1;
@@ -320,47 +1010,92 @@ fn backtrack_assign(
     false
 }
 
-/// Tempered Bayesian soft-constraint weighting based on received pass clues + O(52) play history.
-/// Clamped to `[-1.5, +1.5]` (weight ratio <= 20x) to prevent Effective Sample Size collapse!
+/// Full Bayesian log-likelihood of a candidate hand assignment under received-pass inversion
+/// and O(52) play-history inference. Bounded to `[-6.0, +4.0]` for crisp MH posterior mixing.
 #[inline]
-fn compute_soft_weight(view: &PlayerView, hands: &[CardSet; 4], clues: &PlayClues) -> f64 {
-    let mut log_w = 0.0f64;
+fn compute_log_likelihood(
+    view: &PlayerView,
+    hands: &[CardSet; 4],
+    clues: &PlayClues,
+    sw: &SearchWeights,
+) -> f64 {
+    let mut log_p = 0.0f64;
 
-    // 1. Received-pass structural clues
+    // 1. Received-pass full Bayesian inversion
     if let Some(sender) = view.received_from {
         if !view.received.is_empty() {
             let sender_full = hands[sender].union(view.played_by[sender]);
 
-            // Clue 1: Sender passed us 2+ cards of a non-heart suit -> likely void or short in that suit!
+            // 1a. Sender passed 2+ cards of a non-heart suit -> likely void or short in that suit
             for suit in [Suit::Clubs, Suit::Diamonds, Suit::Spades] {
                 let rec_len = view.received.suit_len(suit);
                 if rec_len >= 2 {
                     let s_len = sender_full.suit_len(suit);
                     if s_len == 0 {
-                        log_w += 0.65 * (rec_len as f64 - 1.0);
+                        log_p += sw.pass_void_bonus * (rec_len as f64 - 1.0);
                     } else if s_len == 1 {
-                        log_w += 0.25;
+                        log_p += sw.pass_short_bonus;
                     } else if s_len >= 4 {
-                        log_w -= 0.5;
+                        log_p -= sw.pass_long_pen;
                     }
                 }
             }
 
-            // Clue 2: Sender passed us Q♠ -> unlikely they have 4+ low spades!
-            if view.received.has_qs() {
-                let low_spades = (sender_full.suit_bits(Suit::Spades) & ((1u16 << 10) - 1)).count_ones();
-                if low_spades <= 2 {
-                    log_w += 0.35;
-                } else if low_spades >= 4 {
-                    log_w -= 0.6;
+            // 1b. Sender passed 2+ Hearts -> boost sender holding <= 1 heart
+            let rec_hearts = view.received.suit_len(Suit::Hearts);
+            if rec_hearts >= 2 {
+                let s_h = sender_full.suit_len(Suit::Hearts);
+                if s_h == 0 {
+                    log_p += sw.pass_void_bonus * 0.85;
+                } else if s_h == 1 {
+                    log_p += sw.pass_short_bonus;
+                } else if s_h >= 4 {
+                    log_p -= sw.pass_long_pen * 0.65;
                 }
             }
 
-            // Clue 3: Sender passed us 3 low cards (all rank <= 5) -> possible Moon Shooter!
-            let all_low = view.received.iter().all(|c| c.rank_u8() <= 5);
-            if all_low {
+            // 1c. Sender passed Q♠ -> boost <= 2 low spades, penalize >= 4 low spades
+            let low_spades = (sender_full.suit_bits(Suit::Spades) & ((1u16 << 10) - 1)).count_ones();
+            if view.received.has_qs() {
+                if low_spades <= 2 {
+                    log_p += sw.pass_qs_low_spades;
+                } else if low_spades >= 4 {
+                    log_p -= sw.pass_qs_low_spades * 1.25;
+                }
+            } else if view.received.contains(Card::ACE_SPADES)
+                || view.received.contains(Card::KING_SPADES)
+            {
+                // 1d. Sender passed A♠/K♠ WITHOUT Q♠ -> unlikely they kept Q♠, likely short in low spades
+                if sender_full.has_qs() {
+                    log_p -= sw.pass_ak_spade_no_qs_pen;
+                }
+                if low_spades <= 2 {
+                    log_p += sw.pass_qs_low_spades * 0.75;
+                } else if low_spades >= 4 {
+                    log_p -= sw.pass_qs_low_spades * 1.10;
+                }
+            }
+
+            // 1e. Sender passed high off-suit (J/Q/K/A of ♣/♦) -> penalize strictly higher unseen cards
+            for suit in [Suit::Clubs, Suit::Diamonds] {
+                if let Some(hi_c) = view.received.highest_in_suit(suit) {
+                    let r = hi_c.rank_u8();
+                    if (9..12).contains(&r) {
+                        let higher = hands[sender].count_above(suit, r);
+                        if higher > 0 {
+                            log_p -= sw.pass_high_offsuit_above_pen * (higher as f64);
+                        }
+                    }
+                }
+            }
+
+            // 1f. Smooth moon-pass tell (3 low non-penalty non-AK♠ cards, sum_rank <= 15)
+            if clues.sender_low_moon_pass {
                 let high_hearts = (sender_full.suit_bits(Suit::Hearts) >> 9).count_ones(); // J♥..A♥
-                log_w += (high_hearts as f64) * 0.30;
+                log_p += (high_hearts as f64) * sw.pass_low_moon_hearts_bonus;
+                if sender_full.has_qs() {
+                    log_p += sw.pass_low_moon_hearts_bonus * 0.75;
+                }
             }
         }
     }
@@ -372,45 +1107,101 @@ fn compute_soft_weight(view: &PlayerView, hands: &[CardSet; 4], clues: &PlayClue
             continue;
         }
         let h = hands[opp];
+        let has_qs = h.has_qs();
 
-        if qs_out && h.has_qs() {
-            if clues.ducked_under_ak_spade[opp] {
-                // Nobody ducks Q♠ under A♠/K♠ unless shooting the moon!
-                if clues.live_moon_cand != Some(opp) {
-                    log_w -= 1.35;
+        if qs_out {
+            if has_qs {
+                if clues.ducked_under_ak_spade[opp] && clues.live_moon_cand != Some(opp) {
+                    log_p -= sw.duck_under_ak_pen;
+                }
+                if clues.led_low_spade_qs_out[opp] {
+                    log_p -= sw.led_low_spade_pen;
+                }
+                if clues.played_ak_spade_early[opp] {
+                    log_p += sw.played_ak_early_bonus;
                 }
             }
-            if clues.led_low_spade_qs_out[opp] {
-                log_w -= 0.75;
+
+            // Negative inference from sloughs while Q♠ is unseen
+            if clues.sloughed_low_spade_qs_out[opp] {
+                if has_qs {
+                    log_p -= sw.slough_no_qs_pen * 1.10;
+                }
+                if h.contains(Card::ACE_SPADES) {
+                    log_p -= sw.slough_no_ak_pen * 1.75;
+                }
+                if h.contains(Card::KING_SPADES) {
+                    log_p -= sw.slough_no_ak_pen * 1.75;
+                }
+            } else if clues.sloughed_non_penalty_qs_out[opp] {
+                if has_qs {
+                    log_p -= sw.slough_no_qs_pen;
+                }
+                if h.contains(Card::ACE_SPADES) {
+                    log_p -= sw.slough_no_ak_pen;
+                }
+                if h.contains(Card::KING_SPADES) {
+                    log_p -= sw.slough_no_ak_pen;
+                }
+                let high_hearts = (h.suit_bits(Suit::Hearts) >> 9).count_ones();
+                if high_hearts > 0 {
+                    log_p -= sw.slough_higher_pen * 0.65 * (high_hearts as f64);
+                }
+            } else if clues.sloughed_heart_qs_out[opp] && has_qs {
+                log_p -= sw.slough_no_qs_pen * 0.90;
             }
-            if clues.played_ak_spade_early[opp] {
-                log_w += 0.45;
+
+            // 4th-seat clean spade duck while Q♠ out -> unlikely to hold A♠ or K♠
+            if clues.ducked_4th_clean_spade_qs_out[opp] {
+                if h.contains(Card::ACE_SPADES) {
+                    log_p -= sw.free_shed_4th_ak_pen;
+                }
+                if h.contains(Card::KING_SPADES) {
+                    log_p -= sw.free_shed_4th_ak_pen;
+                }
             }
         }
 
-        // Slough inference: players shed high cards of a suit before lower cards
-        for suit in [Suit::Clubs, Suit::Diamonds, Suit::Spades] {
-            let sl_r1 = clues.sloughed_non_point_rank[opp][suit as usize];
-            if sl_r1 > 0 {
-                let sl_rank = sl_r1 - 1;
-                let higher_left = h.count_above(suit, sl_rank);
-                if higher_left > 0 {
-                    // Don't penalize holding Q♠ or A♠/K♠ if those have special rules, just mild penalty
-                    log_w -= 0.20 * (higher_left as f64);
+        // Bitboard rank-ordering likelihoods across all 4 suits (O(4) popcounts!)
+        for s_idx in 0..4usize {
+            let suit = Suit::from_u8(s_idx as u8);
+            let sbits = h.suit_bits(suit);
+            if sbits == 0 {
+                continue;
+            }
+            let na = clues.no_above_mask[opp][s_idx];
+            if na != 0 {
+                let cnt = (sbits & na).count_ones();
+                if cnt > 0 {
+                    log_p -= sw.slough_higher_pen * (cnt as f64);
+                }
+            }
+            let dg = clues.duck_gap_mask[opp][s_idx];
+            if dg != 0 {
+                let cnt = (sbits & dg).count_ones();
+                if cnt > 0 {
+                    log_p -= sw.duck_gap_pen * (cnt as f64);
+                }
+            }
+            let nb = clues.no_below_mask[opp][s_idx];
+            if nb != 0 {
+                let cnt = (sbits & nb).count_ones();
+                if cnt > 0 {
+                    log_p -= sw.overtake_below_pen * (cnt as f64);
                 }
             }
         }
     }
 
-    // 3. Live moon-shooter posterior: boost worlds where the candidate actually holds top hearts / Q♠
+    // 3. Live moon-shooter posterior: boost worlds where the candidate holds top hearts / Q♠
     if let Some(cand) = clues.live_moon_cand {
         let h = hands[cand];
         let top_h = (h.suit_bits(Suit::Hearts) >> 10).count_ones(); // Q♥, K♥, A♥
-        log_w += (top_h as f64) * 0.28;
+        log_p += (top_h as f64) * sw.moon_top_h_bonus;
         if h.has_qs() {
-            log_w += 0.30;
+            log_p += sw.moon_qs_bonus;
         }
     }
 
-    log_w.clamp(-1.5, 1.5).exp()
+    log_p.clamp(-6.0, 4.0)
 }

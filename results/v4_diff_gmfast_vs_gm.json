@@ -1,0 +1,209 @@
+{
+  "student_name": "gm-fast",
+  "teacher_name": "gm",
+  "opponents_name": "heuristic-gen7",
+  "num_matches": 80,
+  "total_decisions": 9495,
+  "total_disagreements": 2405,
+  "overall_agreement_rate": 0.7467087941021591,
+  "total_regret_per_match": 46.783871996418505,
+  "endgame_regret_per_match": 17.30104766987601,
+  "buckets": [
+    {
+      "bucket": "Pass-Left",
+      "decisions": 242,
+      "disagreements": 173,
+      "agreement_rate": 0.2851239669421488,
+      "total_regret": 370.44566114367257,
+      "mean_regret": 1.5307671948085644
+    },
+    {
+      "bucket": "Pass-Right",
+      "decisions": 224,
+      "disagreements": 162,
+      "agreement_rate": 0.2767857142857143,
+      "total_regret": 356.4515209710513,
+      "mean_regret": 1.591301432906479
+    },
+    {
+      "bucket": "Pass-Across",
+      "decisions": 205,
+      "disagreements": 140,
+      "agreement_rate": 0.31707317073170727,
+      "total_regret": 374.5255966283435,
+      "mean_regret": 1.8269541298943586
+    },
+    {
+      "bucket": "Lead-Early",
+      "decisions": 1112,
+      "disagreements": 558,
+      "agreement_rate": 0.4982014388489209,
+      "total_regret": 932.9850699532861,
+      "mean_regret": 0.8390153506774156
+    },
+    {
+      "bucket": "Lead-Late",
+      "decisions": 1179,
+      "disagreements": 197,
+      "agreement_rate": 0.8329092451229856,
+      "total_regret": 230.61507674404962,
+      "mean_regret": 0.19560227035118713
+    },
+    {
+      "bucket": "Follow-2nd3rd",
+      "decisions": 2682,
+      "disagreements": 601,
+      "agreement_rate": 0.7759134973900075,
+      "total_regret": 773.3307013126138,
+      "mean_regret": 0.28834105194355475
+    },
+    {
+      "bucket": "Follow-4th",
+      "decisions": 1288,
+      "disagreements": 242,
+      "agreement_rate": 0.812111801242236,
+      "total_regret": 358.8547489977843,
+      "mean_regret": 0.278613935557286
+    },
+    {
+      "bucket": "Slough",
+      "decisions": 2563,
+      "disagreements": 332,
+      "agreement_rate": 0.870464299648849,
+      "total_regret": 345.5013839626795,
+      "mean_regret": 0.13480350525270365
+    }
+  ],
+  "top_regrets": [
+    {
+      "match_idx": 68,
+      "hand_idx": 10,
+      "bucket": "Pass-Across",
+      "trick_idx": 0,
+      "pre_scores": [
+        38,
+        41,
+        89,
+        92
+      ],
+      "hand_pts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "hand": "K♣ 7♣ 2♣  |  9♦ 8♦ 7♦  |  K♠ 9♠ 5♠  |  A♥ K♥ 8♥ 4♥",
+      "trick": "Pass Across",
+      "student_choice": "K♠  |  A♥ K♥",
+      "teacher_choice": "K♣  |  K♠  |  K♥",
+      "teacher_reason": "MC-Pass [def] (80w): EV=52.84, avg 9.30 pts/hand",
+      "student_ev": 25.843716,
+      "teacher_ev": 52.83717,
+      "regret": 26.993456
+    },
+    {
+      "match_idx": 26,
+      "hand_idx": 10,
+      "bucket": "Lead-Early",
+      "trick_idx": 5,
+      "pre_scores": [
+        65,
+        50,
+        70,
+        75
+      ],
+      "hand_pts": [
+        3,
+        0,
+        0,
+        0
+      ],
+      "hand": "T♦ 5♦  |  Q♠ 5♠ 3♠  |  K♥ Q♥ 5♥",
+      "trick": "",
+      "student_choice": "5♦",
+      "teacher_choice": "Q♠",
+      "teacher_reason": "PIMC-Race (40w) | EV=47.97 (avoid-lead-qs)",
+      "student_ev": 21.253542,
+      "teacher_ev": 47.871475,
+      "regret": 26.617931
+    },
+    {
+      "match_idx": 43,
+      "hand_idx": 14,
+      "bucket": "Pass-Across",
+      "trick_idx": 0,
+      "pre_scores": [
+        90,
+        98,
+        78,
+        98
+      ],
+      "hand_pts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "hand": "K♣ 6♣ 4♣  |  J♦  |  A♠ Q♠ T♠ 6♠ 3♠ 2♠  |  Q♥ 8♥ 7♥",
+      "trick": "Pass Across",
+      "student_choice": "K♣  |  J♦  |  Q♥",
+      "teacher_choice": "K♣  |  Q♠  |  Q♥",
+      "teacher_reason": "MC-Pass [def] (80w): EV=38.92, avg 5.95 pts/hand",
+      "student_ev": 15.10378,
+      "teacher_ev": 38.91811,
+      "regret": 23.81433
+    },
+    {
+      "match_idx": 77,
+      "hand_idx": 8,
+      "bucket": "Pass-Left",
+      "trick_idx": 0,
+      "pre_scores": [
+        31,
+        90,
+        51,
+        36
+      ],
+      "hand_pts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "hand": "6♣  |  A♦ K♦ T♦ 9♦ 6♦  |  8♠ 6♠ 5♠  |  Q♥ 8♥ 7♥ 4♥",
+      "trick": "Pass Left",
+      "student_choice": "A♦  |  Q♥ 8♥",
+      "teacher_choice": "A♦ K♦  |  Q♥",
+      "teacher_reason": "MC-Pass [endgame] (80w): EV=68.05, avg 5.91 pts/hand",
+      "student_ev": 44.562534,
+      "teacher_ev": 68.05294,
+      "regret": 23.490404
+    },
+    {
+      "match_idx": 69,
+      "hand_idx": 8,
+      "bucket": "Pass-Left",
+      "trick_idx": 0,
+      "pre_scores": [
+        60,
+        43,
+        34,
+        71
+      ],
+      "hand_pts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "hand": "A♣ Q♣  |  Q♦ 5♦ 4♦  |  K♠ Q♠ 9♠ 7♠ 4♠  |  A♥ Q♥ T♥",
+      "trick": "Pass Left",
+      "student_choice": "Q♣  |  A♥ Q♥",
+      "teacher_choice": "Q♣  |  5♦ 4♦",
+      "teacher_reason": "MC-Pass [moon] (80w): EV=23.33, avg 8.41 pts/hand",
+      "student_ev": 1.8011659,
+      "teacher_ev": 23.336021,
+      "regret": 21.534855
+    }
+  ]
+}
