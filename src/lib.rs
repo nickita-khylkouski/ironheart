@@ -5,6 +5,7 @@ pub mod bots;
 #[cfg(feature = "native")]
 pub mod cli;
 pub mod core;
+pub mod dataset;
 pub mod search;
 #[cfg(feature = "native")]
 pub mod tuner;

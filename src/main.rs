@@ -213,6 +213,32 @@ enum Commands {
         weights: Option<PathBuf>,
     },
 
+    /// Generate Wave 2 IHDS training shards with unbiased equal-world teacher labels
+    GenData {
+        #[arg(long)]
+        kind: String,
+        #[arg(long, default_value_t = 0)]
+        generation: u32,
+        #[arg(long, default_value_t = 0)]
+        first_game: u64,
+        #[arg(long, default_value_t = 1)]
+        games: u64,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long, default_value = "wave1")]
+        teacher: String,
+        #[arg(long, default_value = "cardgames100")]
+        rules: String,
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        worlds: Option<usize>,
+        #[arg(long, default_value_t = 1.0)]
+        sample_rate: f64,
+    },
+
     /// Run optional local HTTP server for multi-core native Chrome extension acceleration
     Serve {
         /// Localhost TCP port (default 7878)
@@ -607,6 +633,45 @@ fn main() {
                 (hands * 13) as f64 / dt / 1e6,
                 total_pts as f64 / hands as f64
             );
+        }
+
+        Commands::GenData {
+            kind,
+            generation,
+            first_game,
+            games,
+            seed,
+            teacher,
+            rules,
+            workers,
+            out,
+            worlds,
+            sample_rate,
+        } => {
+            let kind = ironheart::dataset::GenKind::parse(&kind)
+                .unwrap_or_else(|| panic!("unknown --kind '{kind}' (belief|value|play|pass)"));
+            let rules_cfg = ironheart::dataset::RulesConfig::parse(&rules)
+                .unwrap_or_else(|| panic!("unknown --rules '{rules}' (cardgames100|playok75)"));
+            let cfg = ironheart::dataset::GenConfig {
+                kind,
+                generation,
+                first_game,
+                games,
+                run_seed: seed,
+                teacher: teacher.clone(),
+                rules: rules_cfg,
+                workers: workers.max(1),
+                out_dir: out.clone(),
+                worlds_override: worlds,
+                sample_rate,
+            };
+            let summary = ironheart::dataset::run_gen_data(&cfg)
+                .unwrap_or_else(|e| panic!("gen-data failed: {e}"));
+            println!("gen-data kind={} generation={} records={}", kind.as_str(), generation, summary.records);
+            println!("wall_clock={:.3}s records_per_sec={:.3} cpu_hours={:.6}", summary.elapsed_secs, summary.records_per_sec, summary.cpu_hours);
+            for p in &summary.shards {
+                println!("shard={}", p.display());
+            }
         }
 
         Commands::Serve { port } => {
