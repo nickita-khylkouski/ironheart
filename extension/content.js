@@ -204,7 +204,7 @@
     const plusScores = [me, ...opps.map((s) => s + 26)];
     const isPairwise = objective === "playok_pairwise";
     const terminal = (s) => Math.max(...s) >= target &&
-      (isPairwise || s.filter(v => v === Math.min(...s)).length === 1);
+      (isPlayOk || isPairwise || s.filter(v => v === Math.min(...s)).length === 1);
     const minusTerm = terminal(minusScores);
     const plusTerm = terminal(plusScores);
     const payFn = isPairwise ? pairwisePayoff : wtaPayoff;
@@ -231,10 +231,12 @@
   }
 
   function queryMoonChoiceWasm(scores, target, objective) {
-    const key = `${scores.join(",")}@${target}:${objective}`;
+    const key = `${activeHandLog?.record_id}:${scores.join(",")}@${target}:${objective}`;
     if (moonChoiceCache.has(key) || moonChoicePending.has(key)) return;
     if (!chrome.runtime || !chrome.runtime.sendMessage) return;
     moonChoicePending.add(key);
+    const requestId = crypto.randomUUID();
+    activeHandLog?.request_ids.push(requestId);
     try {
       chrome.runtime.sendMessage(
         {
@@ -242,9 +244,12 @@
           engine: settings.engine,
           nativeUrl: settings.nativeUrl,
           payload: {
+            request_id: requestId,
+            hand_record_id: activeHandLog?.record_id,
             match_scores: scores,
             target_score: target,
             objective,
+            allow_moon_minus_26: isPlayOk || objective === "playok_pairwise",
             shooter: 0,
           },
         },
@@ -267,6 +272,8 @@
             moonChoiceCache.set(key, {
               choice: choiceVal,
               source: "dp",
+              request_id: requestId,
+              engine_build: resp.engine_build || null,
               backend: resp.backend || settings.engine,
               native_fallback_reason: resp.native_fallback_reason || null,
               minus_26_utility: resp.minus_26_utility || null,
@@ -291,7 +298,7 @@
   function getOptimalMoonDecision(scores, targetScore, objective) {
     const obj = objective || "winner_take_all";
     const target = targetScore || 75;
-    const key = `${scores.join(",")}@${target}:${obj}`;
+    const key = `${activeHandLog?.record_id}:${scores.join(",")}@${target}:${obj}`;
     if (moonChoiceCache.has(key)) {
       return moonChoiceCache.get(key);
     }
@@ -776,6 +783,8 @@
       return;
     }
     activeHandLog.moon_choices.push({
+      request_id: decision?.request_id || null,
+      engine_build: decision?.engine_build || null,
       ts: Date.now(),
       match_scores: Array.isArray(state.match_scores) ? state.match_scores.slice() : null,
       target_score: state.target_score || (state.site === "playok" ? 75 : 100),
@@ -1060,12 +1069,12 @@
     const hasTricks = Array.isArray(activeHandLog.completed_tricks) && activeHandLog.completed_tricks.length > 0;
     const hasErrors = Array.isArray(activeHandLog.errors) && activeHandLog.errors.length > 0;
     const hasDecisions = Array.isArray(activeHandLog.decisions) && activeHandLog.decisions.length > 0;
-    if (!hasTricks && !hasErrors && !hasDecisions) return;
-    if (activeHandLog.id === lastLoggedHandId) return;
+    if (!hasTricks && !hasErrors && !hasDecisions && !activeHandLog.request_ids.length) return;
+    if (activeHandLog.record_id === lastLoggedHandId) return;
 
     clearTrick13FlushTimer();
     activeHandLog.flushed = true;
-    lastLoggedHandId = activeHandLog.id;
+    lastLoggedHandId = activeHandLog.record_id;
     activeHandLog.ts_end = Date.now();
     activeHandLog.flush_reason = reason;
     const pendingSettlement = activeHandLog.site === "playok" && activeHandLog.completed_tricks.length === 13 &&
@@ -1157,7 +1166,8 @@
     const hid = makeHandId(state);
     if (!activeHandLog || activeHandLog.id !== hid) {
       // op=88 can seat us before the deal and the score attributes arrive.
-      if (!state.hand?.length && !state.completed_tricks?.length && !state.current_trick) return;
+      if (state.phase !== "moon_choice" && !state.hand?.length &&
+          !state.completed_tricks?.length && !state.current_trick) return;
       if (activeHandLog && !activeHandLog.flushed) {
         const sameTable = state.site !== "playok" || (state.tableId === activeHandLog.tableId &&
           state.tableEpoch === activeHandLog.table_epoch);
@@ -1167,6 +1177,8 @@
       clearTrick13FlushTimer();
       activeHandLog = {
         id: hid,
+        record_id: crypto.randomUUID(),
+        request_ids: [],
         site: state.site || (isPlayOk ? "playok" : "cardgames"),
         tableId: state.tableId || null,
         my_seat: state.mySeat ?? null,
@@ -1273,6 +1285,8 @@
       : null;
 
     activeHandLog.decisions.push({
+      request_id: payload.request_id,
+      engine_build: resp.engine_build || null,
       ts: Date.now(),
       ok: Boolean(resp.ok),
       mode: payload.mode,
@@ -1334,6 +1348,7 @@
     if (!Array.isArray(activeHandLog.errors)) activeHandLog.errors = [];
     activeHandLog.errors.push({
       ts: Date.now(),
+      request_id: payload?.request_id || null,
       kind: errKind,
       error: errMsg,
       mode: payload ? payload.mode : state ? state.phase : null,
@@ -1648,6 +1663,8 @@
     }
 
     const payload = {
+      request_id: crypto.randomUUID(),
+      hand_record_id: activeHandLog?.record_id,
       bot: settings.bot,
       mode: state.phase,
       match_scores: state.match_scores,
@@ -1677,6 +1694,7 @@
       return;
     }
 
+    activeHandLog?.request_ids.push(payload.request_id);
     let evalSettled = false;
     evalWatchdogTimer = setTimeout(() => {
       if (evalSettled || mySeq !== evalSeq) return;

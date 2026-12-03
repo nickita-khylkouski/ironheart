@@ -135,7 +135,7 @@ fn default_bot_tier() -> String {
 }
 fn api_table_rules(name: &str, target: u16) -> (MatchObjective, u16, bool) {
     let profile = name.trim().to_ascii_lowercase();
-    let playok = matches!(profile.as_str(), "playok" | "playok75" | "playok75_wta" | "playok75_pairwise");
+    let playok = matches!(profile.as_str(), "playok" | "playok75" | "playok75_wta" | "playok_shared_first" | "playok75_pairwise");
     let target = match (target, playok) {
         (0, true) => 75,
         (0, false) => DEFAULT_TARGET_SCORE,
@@ -143,6 +143,14 @@ fn api_table_rules(name: &str, target: u16) -> (MatchObjective, u16, bool) {
     };
     (parse_objective(&profile), target, playok)
 }
+// Older PlayOK clients send the WTA objective and identify their table via the queen rule.
+fn effective_wta(objective: MatchObjective, queen_breaks: bool) -> MatchObjective {
+    match objective {
+        MatchObjective::WinnerTakeAll if queen_breaks => MatchObjective::PlayOkSharedFirst,
+        other => other,
+    }
+}
+
 fn default_pass_dir() -> String {
     "hold".to_string()
 }
@@ -162,6 +170,8 @@ pub struct MoonChoiceRequest {
     pub seat: Option<usize>,
     #[serde(default)]
     pub allow_moon_minus_26: Option<bool>,
+    #[serde(default)]
+    pub qs_breaks_hearts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -410,7 +420,7 @@ pub(crate) fn production_gm(
     if cfg!(feature = "native")
         && !cfg!(target_arch = "wasm32")
         && matches!(label, "gm" | "gm-ultra")
-        && objective == MatchObjective::WinnerTakeAll
+        && objective != MatchObjective::PlayOkPairwise
         && minus
         && qs_breaks_hearts
     {
@@ -459,6 +469,8 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
 
     let moon_request = matches!(mode.as_str(), "moon_choice" | "moon");
     let allow_moon_minus_26 = req.allow_moon_minus_26.unwrap_or(moon_request || playok);
+    let qs_breaks_hearts = req.qs_breaks_hearts.unwrap_or(allow_moon_minus_26);
+    let objective = effective_wta(objective, qs_breaks_hearts);
     if moon_request {
         let shooter = req.shooter & 3;
         let (minus_u, plus_u) = moon_choice_utilities(req.match_scores, shooter, target, objective);
@@ -500,7 +512,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         &bot_name,
         objective,
         allow_moon_minus_26,
-        req.qs_breaks_hearts.unwrap_or(allow_moon_minus_26),
+        qs_breaks_hearts,
     );
 
     if mode == "pass" {
@@ -528,7 +540,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             target_score: target,
             objective,
             allow_moon_minus_26,
-            qs_breaks_hearts: req.qs_breaks_hearts.unwrap_or(allow_moon_minus_26),
+            qs_breaks_hearts,
         });
         if ranked.is_empty() {
             return EvalResponse::err(mode, bot_name, "No pass candidates returned");
@@ -613,7 +625,6 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
     let mut only_penalty_trick0 = [false; 4];
     let mut hand_sizes = [13u8; 4];
     let mut hearts_broken = false;
-    let qs_breaks_hearts = req.qs_breaks_hearts.unwrap_or(allow_moon_minus_26);
     let mut hand_points = [0u8; 4];
     let mut history = [CompletedTrick::default(); 13];
     let mut history_len = 0u8;
@@ -876,9 +887,11 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
 /// Evaluate an optimal PlayOK moon choice (`-26` vs `+26`) from a JSON request.
 pub fn evaluate_moon_choice(req: &MoonChoiceRequest) -> MoonChoiceResponse {
     let (objective, target, _) = api_table_rules(&req.objective, req.target_score);
+    let minus = req.allow_moon_minus_26.unwrap_or(true);
+    let objective = effective_wta(objective, req.qs_breaks_hearts.unwrap_or(minus));
     let shooter = req.seat.unwrap_or(req.shooter) & 3;
     let (minus_u, plus_u) = moon_choice_utilities(req.match_scores, shooter, target, objective);
-    let choice = if req.allow_moon_minus_26.unwrap_or(true) {
+    let choice = if minus {
         choose_moon_option(req.match_scores, shooter, target, objective)
     } else {
         1
@@ -1067,8 +1080,8 @@ mod tests {
 
     #[test]
     fn named_playok_table_defaults_to_75_wta_and_both_rules() {
-        assert_eq!(api_table_rules("playok", 0), (MatchObjective::WinnerTakeAll, 75, true));
-        assert_eq!(api_table_rules("playok75", 100), (MatchObjective::WinnerTakeAll, 100, true));
+        assert_eq!(api_table_rules("playok", 0), (MatchObjective::PlayOkSharedFirst, 75, true));
+        assert_eq!(api_table_rules("playok75", 100), (MatchObjective::PlayOkSharedFirst, 100, true));
         let req = serde_json::json!({"mode":"play", "bot":"gen7", "objective":"playok",
             "hand":["QH","2H","5C","4C","9D","7D","JS","5S","3S","8H","3H","TC"],
             "completed_tricks":[{"leader":1,"cards":["2C","KC","QS","AC"]}]});

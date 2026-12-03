@@ -103,7 +103,7 @@ pub fn u01(
 pub(crate) fn normalize(u: f32, objective: MatchObjective) -> f32 {
     let max = match objective {
         MatchObjective::PlayOkPairwise => 50.,
-        MatchObjective::WinnerTakeAll => 100.,
+        MatchObjective::WinnerTakeAll | MatchObjective::PlayOkSharedFirst => 100.,
     };
     (u / max).clamp(0., 1.)
 }

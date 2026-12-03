@@ -46,6 +46,7 @@ impl ModelRules {
     /// Match the live objective to its checkpoint profile.
     pub const fn from_match(objective: MatchObjective, minus: bool) -> Self {
         match objective {
+            MatchObjective::PlayOkSharedFirst => Self::PlayOk75Wta,
             MatchObjective::WinnerTakeAll if minus => Self::PlayOk75Wta,
             MatchObjective::WinnerTakeAll => Self::CardGamesIo100,
             MatchObjective::PlayOkPairwise => Self::PlayOk75Pairwise,
@@ -59,7 +60,8 @@ impl ModelRules {
     }
     pub const fn objective(self) -> MatchObjective {
         match self {
-            Self::CardGamesIo100 | Self::PlayOk75Wta => MatchObjective::WinnerTakeAll,
+            Self::PlayOk75Wta => MatchObjective::PlayOkSharedFirst,
+            Self::CardGamesIo100 => MatchObjective::WinnerTakeAll,
             Self::PlayOk75Pairwise => MatchObjective::PlayOkPairwise,
         }
     }

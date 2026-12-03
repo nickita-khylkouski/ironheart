@@ -468,10 +468,10 @@ def value_head_expected_u01_gpu(
     function of the four final point totals, so the expectation has no closed form: we use
     stratified Monte-Carlo over `n_samples` draws of `(class, w, q, k, d)` and map every
     realised outcome back through the exact LUT. The class draw is stratified (the dominant
-    variance term), so the estimator error decays as `O(1/n_samples^2)`; it is unbiased.
+    variance term). Residual heart draws still contribute Monte Carlo variance.
 
-    Moon-realising outcomes are *not* renormalised away (as the NLL's month-exclusion term
-    does) — a realised shoot-the-moon is a legitimate outcome with an exact LUT value.
+    The normal branch conditions away moon outcomes. The four explicit moon classes
+    use the corresponding shooter and the same settlement table as terminal labels.
 
     Args:
         val_logits: `[N, 149]` value logits from `PlayNetGPU.forward_gpu`.

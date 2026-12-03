@@ -1,5 +1,4 @@
 """V7 component-isolated, duplicate WTA matches against fixed opponents."""
-import math
 
 import torch
 
@@ -15,14 +14,27 @@ from gpu_search import GumbelSearchConfig, gumbel_root_search_gpu, index_state
 
 
 def paired_result(candidate_wins, control_wins):
-    better = int((candidate_wins & ~control_wins).sum())
-    worse = int((control_wins & ~candidate_wins).sum())
-    discordant = better + worse
-    # One-sided exact McNemar/sign test, conditioned on discordant duplicate matches.
-    p = sum(math.comb(discordant, k) for k in range(better, discordant + 1)) / (1 << discordant)
-    return dict(pairs=candidate_wins.numel(), better=better, worse=worse, p=p,
-                delta_win_rate=(better - worse) / candidate_wins.numel(),
-                passed=better > worse and p < 0.025)
+    # Every possible four-seat share is an integer multiple of 1/12.
+    delta = ((candidate_wins.float() - control_wins.float()) * 12).round().long().tolist()
+    weights = [abs(d) for d in delta if d]
+    observed_positive = sum(d for d in delta if d > 0)
+    # Exact within-pair arm swaps under exchangeability. dp[j] counts assignments
+    # with positive differences totaling j twelfths. Binary outcomes reduce to McNemar.
+    dp = [1]
+    for weight in weights:
+        old = dp
+        dp = old + [0] * weight
+        for j, count in enumerate(old):
+            dp[j + weight] += count
+    p = sum(dp[observed_positive:]) / (1 << len(weights))
+    diff = sum(delta) / (12 * len(delta))
+    return dict(pairs=len(delta), better=sum(d > 0 for d in delta), worse=sum(d < 0 for d in delta),
+                p=p, delta_win_rate=diff, passed=diff > 0 and p < 0.025)
+
+
+def playok_settlement(scores, targets):
+    lowest = scores == scores.amin(dim=1, keepdim=True)
+    return (targets > 0) & (scores.amax(1) >= targets), lowest.float() / lowest.sum(dim=1, keepdim=True)
 
 
 @torch.no_grad()
@@ -96,7 +108,7 @@ def duplicate_winners(head, candidate, anchor, incumbent, utility, choose_passes
             step_gpu(state, action)
         after = utility.next_match_scores(scores, state.hand_points, targets, 3)
         scores = torch.where(done[:, None], scores, after)
-        lowest = scores.amin(1, keepdim=True)
-        done |= (scores.amax(1) >= targets) & ((scores == lowest).sum(1) == 1)
+        ended, shares = playok_settlement(scores, targets)
+        done |= ended
         hand += 1
-    return (scores.argmin(1) == 0).reshape(n, games)
+    return shares[:, 0].reshape(n, games)

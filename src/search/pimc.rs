@@ -44,7 +44,7 @@ fn eval_neural_value_utility(net: &PlayPolicyValueNet, view: &PlayerView, my: us
     });
     let scale = match view.objective {
         MatchObjective::PlayOkPairwise => 50.0,
-        MatchObjective::WinnerTakeAll => 100.0,
+        MatchObjective::WinnerTakeAll | MatchObjective::PlayOkSharedFirst => 100.0,
     };
     (v_u01 as f64) * scale
 }

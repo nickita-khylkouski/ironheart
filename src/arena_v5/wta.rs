@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Instant};
 
-const WTA: MatchObjective = MatchObjective::WinnerTakeAll;
+const WTA: MatchObjective = MatchObjective::PlayOkSharedFirst;
 
 #[derive(Args)]
 pub struct WtaArgs {
@@ -29,7 +29,7 @@ pub struct WtaArgs {
     #[arg(long)]
     dd_blend: Option<f64>,
     /// Compare two independent baseline executions.
-    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","pass_k"])]
+    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","pass_k","candidate_play","candidate_pass","candidate_belief"])]
     aa: bool,
     /// Evaluate the compact terminal LUT and current-trick queen bounds.
     #[arg(long)]
@@ -40,11 +40,20 @@ pub struct WtaArgs {
     /// Candidate MC pass shortlist size. Omit for the production value.
     #[arg(long)]
     pass_k: Option<usize>,
+    /// Optional candidate play model (.ihbn) to benchmark against --models under identical production GM settings.
+    #[arg(long)]
+    candidate_play: Option<PathBuf>,
+    /// Optional candidate pass model (.ihbn) to benchmark against --models under identical production GM settings.
+    #[arg(long)]
+    candidate_pass: Option<PathBuf>,
+    /// Optional candidate belief model (.ihbn) to benchmark against --models under identical production GM settings.
+    #[arg(long)]
+    candidate_belief: Option<PathBuf>,
 }
 
 #[derive(Default)]
 struct Stats {
-    wins: usize,
+    wins: f64,
     hands: usize,
     conceded: usize,
     queens: usize,
@@ -81,7 +90,7 @@ impl Stats {
         json!({
             "wins": self.wins,
             "matches": matches,
-            "p_first": self.wins as f64 / matches as f64,
+            "p_first": self.wins / matches as f64,
             "hands": self.hands,
             "conceded_moons_per_100": self.conceded as f64 * scale,
             "qs_takes_per_100": self.queens as f64 * scale,
@@ -157,7 +166,7 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
             scores = std::array::from_fn(|s| scores[s].saturating_add(delta[s] as i16));
         }
         if match_is_terminal(scores, target, WTA) {
-            stats.wins = usize::from(scores[0] == *scores.iter().min().unwrap());
+            stats.wins = crate::core::rules::first_place_shares(scores)[0];
             return stats;
         }
     }
@@ -166,8 +175,8 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
 
 // Preserve infinite odds and distinguish an unidentified ratio (both arms
 // always win or both always lose) from a measured zero Elo difference.
-fn elo(a: usize, b: usize, n: usize) -> f64 {
-    let odds_ratio = (a as f64 * (n - b) as f64) / (b as f64 * (n - a) as f64);
+fn elo(a: f64, b: f64, n: usize) -> f64 {
+    let odds_ratio = (a * (n as f64 - b)) / (b * (n as f64 - a));
     400. * odds_ratio.log10()
 }
 
@@ -183,20 +192,20 @@ fn extended_number(x: f64) -> Value {
     }
 }
 
-fn paired(pairs: &[[usize; 2]]) -> Value {
+fn paired(pairs: &[[f64; 2]]) -> Value {
     let n = 4 * pairs.len();
-    let sums = pairs.iter().fold([0, 0], |[a, b], p| [a + p[0], b + p[1]]);
+    let sums = pairs.iter().fold([0., 0.], |[a, b], p| [a + p[0], b + p[1]]);
     let mut rng = SmallRng::seed_from_u64(0x17ba7);
     let mut dp = Vec::with_capacity(BOOTSTRAPS);
     let mut de = Vec::with_capacity(BOOTSTRAPS);
     for _ in 0..BOOTSTRAPS {
-        let mut s = [0, 0];
+        let mut s = [0., 0.];
         for _ in pairs {
             let p = pairs[rng.gen_range(0..pairs.len())];
             s[0] += p[0];
             s[1] += p[1];
         }
-        dp.push((s[0] as f64 - s[1] as f64) / n as f64);
+        dp.push((s[0] - s[1]) / n as f64);
         let odds = elo(s[0], s[1], n);
         if !odds.is_nan() {
             de.push(odds);
@@ -213,7 +222,7 @@ fn paired(pairs: &[[usize; 2]]) -> Value {
         .checked_sub(undefined)
         .map_or(f64::NEG_INFINITY, |i| de[i]);
     let upper = de.get(hi).copied().unwrap_or(f64::INFINITY);
-    json!({"delta_p":(sums[0] as f64-sums[1] as f64)/n as f64,
+    json!({"delta_p":(sums[0]-sums[1])/n as f64,
         "delta_p_ci95":[dp[lo],dp[hi]],"delta_elo":extended_number(elo(sums[0],sums[1],n)),
         "delta_elo_ci95":[extended_number(lower),extended_number(upper)],
         "undefined_elo_resamples":undefined,"bootstrap_replicates":BOOTSTRAPS})
@@ -227,27 +236,48 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         return Err("expected target 75/100, DD blend in [0,1], pass K in [2,286]".into());
     }
     let ids = family_indices(args.first_family, args.families)?;
-    let model = |name: &str| {
-        let path = args.models.join(format!("{name}.ihbn"));
-        std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
-    };
-    let load = |name: &str, loader: fn(&[u8]) -> Result<String, String>| {
-        let bytes = model(name)?;
+    let load_path = |path: &std::path::Path, loader: fn(&[u8]) -> Result<String, String>| {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         loader(&bytes)?;
         Ok::<_, String>(format!("{:08x}", crate::ml::ihbn::crc32_ieee(&bytes)))
     };
+    let belief_crc = load_path(&args.models.join("belief.ihbn"), load_belief_model)?;
+    let pass_crc = load_path(&args.models.join("pass.ihbn"), load_pass_model)?;
+    let play_crc = load_path(&args.models.join("play.ihbn"), load_play_model)?;
     let checkpoints = json!({
-        "belief":load("belief",load_belief_model)?,
-        "pass":load("pass",load_pass_model)?,
-        "play":load("play",load_play_model)?,
+        "belief": belief_crc,
+        "pass": pass_crc,
+        "play": play_crc,
     });
     let baseline = || Arm {
         engine: production_gm(&args.tier, WTA, true, true),
         moon: choose_moon_option,
     };
+    let has_candidate_models = args.candidate_play.is_some()
+        || args.candidate_pass.is_some()
+        || args.candidate_belief.is_some();
     let mut control = baseline();
-    control.engine.dd_lut = false;
-    control.engine.dd_budget_ms = None;
+    if !has_candidate_models {
+        control.engine.dd_lut = false;
+        control.engine.dd_budget_ms = None;
+    }
+    let cand_belief_crc = match &args.candidate_belief {
+        Some(p) => load_path(p, load_belief_model)?,
+        None => belief_crc.clone(),
+    };
+    let cand_pass_crc = match &args.candidate_pass {
+        Some(p) => load_path(p, load_pass_model)?,
+        None => pass_crc.clone(),
+    };
+    let cand_play_crc = match &args.candidate_play {
+        Some(p) => load_path(p, load_play_model)?,
+        None => play_crc.clone(),
+    };
+    let candidate_checkpoints = json!({
+        "belief": cand_belief_crc,
+        "pass": cand_pass_crc,
+        "play": cand_play_crc,
+    });
     let mut candidate = baseline();
     let custom = args.dd_lut
         || args.dd_budget_ms.is_some()
@@ -295,7 +325,7 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     let mut totals = [Stats::default(), Stats::default()];
     for (i, rotation) in results.into_iter().enumerate() {
         if i % 4 == 0 {
-            pairs.push([0, 0]);
+            pairs.push([0., 0.]);
         }
         for (a, row) in rotation.into_iter().enumerate() {
             pairs.last_mut().unwrap()[a] += row.wins;
@@ -307,11 +337,12 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         "tier": args.tier,
         "target": args.target,
         "checkpoint_crc32": checkpoints,
+        "candidate_checkpoint_crc32": candidate_checkpoints,
         "objective": "winner_take_all",
         "qs_breaks_hearts": true,
         "allow_moon_minus_26": true,
-        "tie_at_target": "play_until_unique_low_score",
-        "control_configuration": "80e5dac",
+        "tie_at_target": "share_first",
+        "control_configuration": if has_candidate_models { "production" } else { "80e5dac" },
         "defenders": "three control-tier copies",
         "family_wins_order": ["candidate", "control"],
         "pool": args.pool,
@@ -336,17 +367,20 @@ mod tests {
 
     #[test]
     fn paired_bootstrap_keeps_families_intact() {
-        let report = paired(&[[1, 2]; 4]);
+        let fractional = paired(&[[0.5, 1.5]; 4]);
+        assert_eq!(fractional["delta_p"], -0.25);
+        assert_eq!(fractional["delta_elo"], elo(0.5, 1.5, 4));
+        let report = paired(&[[1., 2.]; 4]);
         assert_eq!(report["delta_p_ci95"], json!([-0.25, -0.25]));
         assert_eq!(
             report["delta_elo_ci95"],
-            json!([elo(1, 2, 4), elo(1, 2, 4)])
+            json!([elo(1., 2., 4), elo(1., 2., 4)])
         );
     }
 
     #[test]
     fn all_loss_bootstrap_reports_unidentified_odds() {
-        let report = paired(&[[0, 0]]);
+        let report = paired(&[[0., 0.]]);
         assert!(report["delta_elo"].is_null());
         assert_eq!(report["delta_p"], 0.);
         assert_eq!(report["delta_elo_ci95"], json!(["-inf", "+inf"]));

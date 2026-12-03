@@ -298,7 +298,7 @@ impl SearchCtx<'_> {
             | ((match_scores[1] as u16 as u64) << 16)
             | ((match_scores[2] as u16 as u64) << 32)
             | ((match_scores[3] as u16 as u64) << 48);
-        let rule_bits = ((qs_breaks_hearts as u64) << 18)
+        let rule_bits = ((qs_breaks_hearts as u64) << 19)
             | ((objective as u64) << 17)
             | ((allow_moon_minus_26 as u64) << 16);
         let scores_hash = mix64(
@@ -3136,11 +3136,13 @@ mod tests {
     fn terminal_lut_matches_all_physical_outcomes() {
         for (scores, target) in [
             ([0; 4], 75),
+            ([38, 56, 43, 71], 75),
             ([-24, 32, 78, 32], 75),
             ([96, 3, 22, 55], 100),
         ] {
             for obj in [
                 MatchObjective::WinnerTakeAll,
+                MatchObjective::PlayOkSharedFirst,
                 MatchObjective::PlayOkPairwise,
             ] {
                 for minus in [false, true] {

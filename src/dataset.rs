@@ -146,7 +146,7 @@ impl RulesConfig {
             "playok75" | "playok75_wta" => Some(RulesConfig {
                 id: RULES_PLAYOK75,
                 target: 75,
-                objective: MatchObjective::WinnerTakeAll,
+                objective: MatchObjective::PlayOkSharedFirst,
                 allow_moon_minus_26: true,
                 utility_range: 100.0,
             }),
@@ -1445,7 +1445,7 @@ mod tests {
     fn dataset_profile_ids_separate_wta_from_archived_pairwise() {
         let live = RulesConfig::parse("playok75").unwrap();
         let previous = RulesConfig::parse("playok75_pairwise").unwrap();
-        assert_eq!((live.id, live.objective, live.allow_moon_minus_26), (3, MatchObjective::WinnerTakeAll, true));
+        assert_eq!((live.id, live.objective, live.allow_moon_minus_26), (3, MatchObjective::PlayOkSharedFirst, true));
         assert_eq!((previous.id, previous.objective), (2, MatchObjective::PlayOkPairwise));
         assert_ne!(teacher_digest("gm", 1, live.id), teacher_digest("gm", 1, previous.id));
     }

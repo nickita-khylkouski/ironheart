@@ -26,8 +26,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import obs as obs_mod
 import ihbn as ihbn_mod  # noqa: E402
-from gpu_belief_dp import exact_dp_belief_loss_gpu, sinkhorn_belief_loss_gpu  # noqa: E402
+from gpu_belief_dp import exact_dp_belief_loss_gpu, exact_ply_nll, sinkhorn_belief_loss_gpu  # noqa: E402
 from gpu_env import (  # noqa: E402
     ORACLE_DIM,
     QS_INDEX,
@@ -39,6 +40,8 @@ from gpu_env import (  # noqa: E402
     encode_play_obs_gpu,
     encode_rollout_step_gpu,
     heuristic_pass_gpu,
+    human_meta_pass_gpu,
+    outcome_context_gpu,
     heuristic_play_gpu,
     legal_mask_gpu,
     precompute_oracle_hand_baselines,
@@ -58,6 +61,7 @@ from gpu_search import (  # noqa: E402
     GumbelSearchConfig,
     playout_cap_subset_search_gpu,
     policy_distill_kl,
+    value_head_expected_u01_gpu,
 )
 from gpu_match_arena import duplicate_winners, paired_result
 from gpu_utility import GPUUtilityTable  # noqa: E402
@@ -70,8 +74,15 @@ class TrainConfig:
     mixed_targets: bool = True
     v5_anchor_path: str = ""
     v6_anchor_path: str = ""
+    v7_anchor_path: str = ""
+    league_champ_frac: float = 0.
+    league_human_frac: float = 0.
+    value_event_coef: float = 0.
+    pass_shrinkage: bool = False
+    belief_gate_rows: int = 0
     gate_every: int = 100
     gate_games: int = 512
+    value_gate_margin: float = 0.0002  # Absolute MSE units on settled [0,1] hand utility.
     target_score: int = 75
     iters: int = 600
     batch_games: int = 8192           # concurrent 52-card hands per rollout
@@ -249,6 +260,14 @@ def choose_passes_net(
     return chosen
 
 
+def _learner_policy(net, dense, sparse, tactical):
+    return net(dense, sparse, tactical, policy_only=True)[0]
+
+
+def _play_update(net, dense, sparse, tactical, freeze_trunk):
+    return net(dense, sparse, tactical, return_aux=True, freeze_trunk=freeze_trunk)
+
+
 @torch.no_grad()
 def collect_selfplay_rollout(
     play_exec: nn.Module,
@@ -265,6 +284,8 @@ def collect_selfplay_rollout(
     oracle_eager: OracleCriticGPU | None = None,
     belief_eager: BeliefNetGPU | None = None,
     step_core=_step_core,
+    policy_forward=_learner_policy,
+    champ_pass=None,
 ) -> dict[str, torch.Tensor]:
     """Run `cfg.batch_games` full 52-card Hearts hands on GPU with:
     - Stratified contiguous league cohorts (only runs hist/heuristic on their slices!)
@@ -284,6 +305,27 @@ def collect_selfplay_rollout(
         pass_exec, pre_hands, pass_dir, match_scores, cfg.target_score, cfg.rules_id,
         explore_eps=0.15, amp_dtype=amp_dtype,
     )
+    n_self = round(B * cfg.league_self_frac)
+    hist_start = n_self
+    hist_end = min(B, n_self + round(B * cfg.league_hist_frac))
+    n_hist = hist_end - hist_start
+    hist_slice = slice(hist_start, hist_end)
+    champ_end = min(B, hist_end + round(B * cfg.league_champ_frac))
+    champ_slice = slice(hist_end, champ_end)
+    human_start = max(champ_end, B - round(B * cfg.league_human_frac))
+    human_slice = slice(human_start, B)
+    learner_seat = torch.randint(0, 4, (B,), device=device)
+    is_self_game = b_idx < n_self
+    if champ_end > hist_end and champ_pass is not None:
+        passes = choose_passes_net(champ_pass, pre_hands[champ_slice], pass_dir[champ_slice],
+                                   match_scores[champ_slice], cfg.target_score,
+                                   getattr(champ_pass, "ihbn_rules_id", cfg.rules_id), explore_eps=0)
+        hero = learner_seat[champ_slice, None] == tb.arange4
+        chosen_passes[champ_slice] = torch.where(hero[:, :, None], chosen_passes[champ_slice], passes)
+    if human_start < B:
+        hero = learner_seat[human_slice, None] == tb.arange4
+        chosen_passes[human_slice] = torch.where(hero[:, :, None], chosen_passes[human_slice],
+                                                  human_meta_pass_gpu(pre_hands[human_slice]))
     state = apply_passes_gpu(
         pre_hands, pass_dir, chosen_passes, match_scores,
         rules_id=cfg.rules_id, target_score=cfg.target_score,
@@ -292,24 +334,6 @@ def collect_selfplay_rollout(
     precomputed_u = precompute_oracle_hand_baselines(
         state.match_scores, util_table, target_score=cfg.target_score, rules_id=cfg.rules_id
     )
-
-    # Stratified contiguous league slices (static shapes per slice, 3 full trunks -> 2.2 eq!):
-    # [0 : n_self]           -> all 4 seats learner (self-play)
-    # [n_self : n_self+n_h]  -> 1 learner seat vs 3 historical snapshot seats
-    # [n_self+n_h : B]       -> 1 learner seat vs 3 ShootMoon/StopMoon heuristic exploiter seats
-    n_self = int(round(B * cfg.league_self_frac))
-    n_hist = int(round(B * cfg.league_hist_frac))
-    n_self = max(0, min(B, n_self))
-    n_hist = max(0, min(B - n_self, n_hist))
-    hist_start = n_self
-    hist_end = n_self + n_hist
-    heur_start = hist_end
-    hist_slice = slice(hist_start, hist_end)
-    heur_slice = slice(heur_start, B)
-
-    learner_seat = torch.randint(0, 4, (B,), device=device, dtype=torch.long)
-    is_self_game = b_idx < n_self
-    is_hist_game = (b_idx >= hist_start) & (b_idx < hist_end)
 
     # Compact GPU trajectory buffers [52, B, ...] (tac_bits is 12x smaller than fp16 tactical!)
     buf_dense = torch.empty((52, B, 208), device=device, dtype=torch.uint8)
@@ -372,10 +396,10 @@ def collect_selfplay_rollout(
             precomputed_u=precomputed_u,
         )
 
-        reg_rid = getattr(_unwrap_mod(reg_exec), "ihbn_rules_id", None) if use_reg else None
+        reg_rid = getattr(_unwrap_mod(reg_exec), "ihbn_rules_id", None)
         with ac_ctx:
-            pol_cur, _ = play_exec(dense_208, sparse_106, tactical_24, policy_only=True)
-            if use_reg:
+            pol_cur = policy_forward(play_exec, dense_208, sparse_106, tactical_24)
+            if use_reg or champ_end > hist_end:
                 sparse_reg = sparse_for_rules_id(sparse_106, reg_rid, state.rules_id)
                 pol_reg = reg_exec(dense_208, sparse_reg, tactical_24, policy_only=True)[0]
             else:
@@ -398,11 +422,15 @@ def collect_selfplay_rollout(
             act_h, _, _ = _sample_categorical_gumbel(pol_h, legal[hist_slice], temp=1.0)
             action[hist_slice] = torch.where(is_learner[hist_slice], act_cur[hist_slice], act_h)
 
-        # Run ShootMoon/StopMoon heuristic exploiter ONLY on its contiguous 15% slice!
-        if heur_start < B:
-            heur_view = state.batch_view(heur_slice)
-            act_he = heuristic_play_gpu(heur_view, legal[heur_slice], exploiter_mode=True)
-            action[heur_slice] = torch.where(is_learner[heur_slice], act_cur[heur_slice], act_he)
+        if champ_end > hist_end:
+            champ_action = pol_reg[champ_slice].masked_fill(~legal[champ_slice], -torch.inf).argmax(1)
+            action[champ_slice] = torch.where(is_learner[champ_slice], act_cur[champ_slice], champ_action)
+
+        for start, stop, human in ((champ_end, human_start, False), (human_start, B, True)):
+            if stop > start:
+                sl = slice(start, stop)
+                other = heuristic_play_gpu(state.batch_view(sl), legal[sl], human_meta=human)
+                action[sl] = torch.where(is_learner[sl], act_cur[sl], other)
 
         # Optional KataGo Playout Cap Randomization + Gumbel MuZero root search (uses eager nets!)
         if run_search and step > 0 and step < 48:
@@ -552,6 +580,7 @@ def train_play_and_belief_step(
     device: torch.device,
     amp_dtype=None,
     policy_active: bool = True,
+    update_forward=_play_update,
 ) -> dict[str, float]:
     """Run anchored PPO + ExIt + Value NLL + KataGo Aux + Oracle Critic + Sinkhorn Belief."""
     N = rollout["action"].shape[0]
@@ -576,6 +605,10 @@ def train_play_and_belief_step(
     # Accumulate all scalar metrics on device -> ONE sync at the end!
     acc_pol = torch.zeros((), device=device, dtype=torch.float32)
     acc_val = torch.zeros((), device=device, dtype=torch.float32)
+    moon_nll_sum = torch.zeros((), device=device)
+    moon_count = torch.zeros((), device=device)
+    normal_nll_sum = torch.zeros((), device=device)
+    acc_events = torch.zeros((), device=device)
     acc_aux = torch.zeros((), device=device, dtype=torch.float32)
     acc_ent = torch.zeros((), device=device, dtype=torch.float32)
     acc_orc = torch.zeros((), device=device, dtype=torch.float32)
@@ -614,7 +647,7 @@ def train_play_and_belief_step(
             # ---- 1. PlayNet (Anchored PPO + ExIt + 149-dim Value NLL + KataGo Aux) ----
             opt_play.zero_grad(set_to_none=True)
             with ac_ctx_fn():
-                pol_logits, val_logits, aux = play_exec(dense, sparse, tactical, return_aux=True, freeze_trunk=not policy_active)
+                pol_logits, val_logits, aux = update_forward(play_exec, dense, sparse, tactical, not policy_active)
 
             log_probs = _masked_log_softmax(pol_logits, legal, temp=t_explore)
             probs = log_probs.exp().masked_fill(~legal, 0.0)
@@ -639,7 +672,7 @@ def train_play_and_belief_step(
             else:
                 exit_kl = pol_logits.sum() * 0.0
 
-            val_loss = value_loss_fn(
+            value_result = value_loss_fn(
                 val_logits,
                 h=rollout["ctx_h"][idx].float(),
                 table_hearts=rollout["ctx_th"][idx].float(),
@@ -648,12 +681,24 @@ def train_play_and_belief_step(
                 queen_bundled=rollout["ctx_qb"][idx],
                 target_hearts=hearts_rel,
                 target_queen=queen_rel,
-            ).mean()
+                return_event_brier=bool(cfg.value_event_coef),
+            )
+            if cfg.value_event_coef:
+                nll, event_brier = value_result
+                val_loss = nll.mean() + cfg.value_event_coef * event_brier.mean()
+                acc_events += event_brier.detach().mean()
+            else:
+                nll = value_result
+                val_loss = nll.mean()
 
             aux_own_loss = belief_constrained_loss_gpu(aux["ownership"].reshape(-1, 156), owner, dom_mask)
             aux_pts_loss = F.smooth_l1_loss(aux["points"].float(), pts_rel / 26.0)
             aux_qs_loss = F.cross_entropy(aux["qs"].float(), queen_rel)
             is_moon = (pts_rel == 26.0).any(dim=1)
+            if cfg.value_event_coef:
+                moon_nll_sum += (nll.detach() * is_moon).sum()
+                normal_nll_sum += (nll.detach() * ~is_moon).sum()
+                moon_count += is_moon.sum()
             moon_cls = torch.where(is_moon, pts_rel.argmax(dim=1) + 1, torch.zeros_like(queen_rel))
             aux_moon_loss = F.cross_entropy(aux["moon"].float(), moon_cls)
             aux_loss = aux_own_loss + aux_pts_loss + 0.5 * aux_qs_loss + 0.5 * aux_moon_loss
@@ -706,7 +751,7 @@ def train_play_and_belief_step(
 
             acc_kl += kl.detach()
             acc_pol += pol_loss.detach()
-            acc_val += val_loss.detach()
+            acc_val += nll.detach().mean()
             acc_aux += aux_loss.detach()
             acc_ent += entropy.detach()
             acc_orc += orc_loss.detach()
@@ -725,6 +770,9 @@ def train_play_and_belief_step(
             acc_bel / n_bel,
             acc_exit / n_st,
             acc_kl / n_st,
+            acc_events / n_st,
+            moon_nll_sum / moon_count.clamp_min(1),
+            normal_nll_sum / (N * cfg.ppo_epochs - moon_count).clamp_min(1),
         ]
     ).cpu().tolist()
     return {
@@ -736,6 +784,8 @@ def train_play_and_belief_step(
         "bel": vec[5],
         "exit": vec[6],
         "anchor_kl": vec[7],
+        **({"val_event_brier": vec[8], "val_nll_moon": vec[9], "val_nll_normal": vec[10]}
+           if cfg.value_event_coef else {}),
     }
 
 
@@ -747,6 +797,8 @@ def train_pass_dmc_step(
     cfg: TrainConfig,
     device: torch.device,
     amp_dtype=None,
+    policy_forward=_learner_policy,
+    diagnostics: dict | None = None,
 ) -> float:
     """DouZero-style GPU-Batched Counterfactual Pass DMC with Common Random Numbers (CRN).
 
@@ -799,6 +851,12 @@ def train_pass_dmc_step(
             explore_eps=0.05, amp_dtype=amp_dtype, seats=(1, 2, 3),
         )
 
+        # Reserve entire deals for human opponents so all K actions see identical opposition.
+        human_world_start = (P - round(P * cfg.league_human_frac)) * W
+        if human_world_start < P * W:
+            human_passes = human_meta_pass_gpu(pre_hands[human_world_start:])
+            opp_passes[human_world_start:, 1:] = human_passes[:, 1:]
+
         PK = P * W * K
         exp_hands = pre_hands.repeat_interleave(K, dim=0)
         exp_dir = world_dir.repeat_interleave(K, dim=0)
@@ -824,16 +882,31 @@ def train_pass_dmc_step(
                     state, legal_mask=legal, tactical_dtype=amp_dtype if amp_dtype is not None else torch.float32
                 )
                 with ac_ctx:
-                    pol, _ = play_exec(d208, s106, tac24, policy_only=True)
+                    pol = policy_forward(play_exec, d208, s106, tac24)
                 # Shared CRN Exp(1) noise across all K candidates of each deal!
                 crn_exp = torch.empty((P * W, 52), device=device, dtype=torch.float32).exponential_().repeat_interleave(K, dim=0)
                 act, _, _ = _sample_categorical_gumbel(pol, legal, temp=0.35, exp_noise=crn_exp)
+                if human_world_start < P * W:
+                    sl = slice(human_world_start * K, PK)
+                    human_action = heuristic_play_gpu(state.batch_view(sl), legal[sl], human_meta=True)
+                    act[sl] = torch.where(state.current_actor[sl] == 0, act[sl], human_action)
             step_gpu(state, act)
 
         u_end = util_table.u01_hand_outcome(
             state.match_scores, state.hand_points, target_score=cfg.target_score, rules_id=cfg.rules_id
         )
-        cand_u = u_end[:, 0].view(P, W, K).mean(dim=1)
+        world_u = u_end[:, 0].view(P, W, K)
+        paired = world_u - world_u.mean(dim=2, keepdim=True)
+        effect = paired.mean(dim=1)
+        if cfg.pass_shrinkage and W > 1:
+            noise = paired.var(dim=1).mean(1, keepdim=True) / W
+            power = effect.square().mean(1, keepdim=True)
+            shrink = (1 - noise / power.clamp_min(1e-12)).clamp(0, 1)
+            if diagnostics is not None:
+                dispersion = (effect.amax(1) - effect.amin(1)).mean()
+                scale, spread = torch.stack((shrink.mean(), dispersion)).tolist()
+                diagnostics.update(pass_shrink_mean=scale, pass_raw_u_range=spread)
+            effect *= shrink
 
     opt_pass.zero_grad(set_to_none=True)
     ctx_train = (
@@ -842,14 +915,15 @@ def train_pass_dmc_step(
         else torch.enable_grad()
     )
     with ctx_train:
-        all_scores = pass_exec(hand_52, glob_54, hc13, pass_dir)
+        # One gradient call per DMC update. Keep the compiled PassNet inference-only.
+        all_scores = _unwrap_mod(pass_exec)(hand_52, glob_54, hc13, pass_dir)
     cand_logits = all_scores.float().gather(1, cand_tri)
 
     # V5 starts from ranking logits. A deal-wide utility offset cannot change
     # the pass, and dividing the pretrained logits by the target temperature
     # magnifies gradients by 1/T. Fit utility differences in native logit units.
     temp = cfg.pass_temp
-    diff = (cand_u - cand_u.mean(1, keepdim=True)) / temp
+    diff = effect / temp
     pred = cand_logits - cand_logits.mean(1, keepdim=True)
     loss = F.smooth_l1_loss(pred, diff)
     loss += cfg.pass_kl_coef * F.kl_div(pred.log_softmax(1), diff.softmax(1), reduction="batchmean")
@@ -857,6 +931,87 @@ def train_pass_dmc_step(
     nn.utils.clip_grad_norm_(pass_exec.parameters(), 1.0)
     opt_pass.step()
     return float(loss.item())
+
+
+@torch.no_grad()
+def initialize_rules_row(weight, base, source_rules, target_rules):
+    if source_rules == 2 and target_rules == 3:
+        row = base + obs_mod.GLOBAL_OFFSETS[50]
+        weight[row].copy_(weight[row + 2])
+
+
+@torch.no_grad()
+def fixed_value_positions(anchor, utility, games, target, device, seed):
+    """One position per independent hand. Only the frozen production opponents act."""
+    gen = torch.Generator(device=device).manual_seed(seed)
+    hands, dirs, scores = deal_hands_gpu(games, device, rules_id=3, target_score=target, generator=gen)
+    passes = choose_passes_net(anchor["pass"], hands, dirs, scores, target,
+                               anchor["pass"].ihbn_rules_id, explore_eps=0)
+    state = apply_passes_gpu(hands, dirs, passes, scores, rules_id=3, target_score=target)
+    positions = []
+    plies = (8, 24, 32, 40)  # Half the observations lie in the Rust value-leaf window.
+    for ply in range(52):
+        legal = legal_mask_gpu(state)
+        if ply == 0 or ply >= 48:
+            action = legal.long().argmax(1)
+        else:
+            dense, sparse, tactical, _ = encode_play_obs_gpu(state, legal_mask=legal)
+            if ply in plies and plies.index(ply) < games:
+                rows = slice(plies.index(ply), None, len(plies))
+                view = state.batch_view(rows)
+                positions.append((dense[rows], sparse[rows], tactical[rows], outcome_context_gpu(view),
+                                  view.match_scores, view.current_actor.clone(), rows))
+            native = sparse_for_rules_id(sparse, anchor["play"].ihbn_rules_id, 3)
+            logits = anchor["play"](dense, native, tactical, policy_only=True)[0]
+            action = logits.masked_fill(~legal, -torch.inf).argmax(1)
+        step_gpu(state, action)
+    settled = utility.u01_hand_outcome(scores, state.hand_points, target, 3)
+    return [(d, s, t, ctx, ms, seat, settled[rows].gather(1, seat[:, None]).flatten())
+            for d, s, t, ctx, ms, seat, rows in positions]
+
+
+@torch.no_grad()
+def fixed_value_brier(net, positions, utility, target, seed):
+    generator = torch.Generator(device=positions[0][0].device).manual_seed(seed)
+    errors = []
+    for dense, sparse, tac, ctx, scores, seat, truth in positions:
+        native = sparse_for_rules_id(sparse, net.ihbn_rules_id, 3)
+        value = net(dense, native, tac)[1]
+        estimate = value_head_expected_u01_gpu(value, ctx, scores, utility, viewer=seat,
+            n_samples=256, target_score=target, rules_id=3, generator=generator)
+        errors.append((estimate - truth).square())
+    return torch.cat(errors).mean().item()
+
+
+@torch.no_grad()
+def export_drift(learner, exported, positions):
+    """Compare original trainable weights in FP32 against the actual IHBN payload."""
+    master = copy.deepcopy(learner).eval()
+    master.qat = False
+    precision = torch.get_float32_matmul_precision()
+    policy_errors, value_errors, flips = [], [], []
+    try:
+        torch.set_float32_matmul_precision("highest")
+        for dense, sparse, tac, *_ in positions:
+            fp, fv = master(dense, sparse, tac)
+            ip, iv = exported(dense, sparse, tac)
+            legal = dense[:, 156:208].bool()
+            policy_errors.append((fp - ip).abs()[legal])
+            value_errors.append((fv - iv).abs().flatten())
+            actions_differ = fp.masked_fill(~legal, -torch.inf).argmax(1) != ip.masked_fill(~legal, -torch.inf).argmax(1)
+            flips.append(actions_differ[legal.sum(1) > 1])
+    finally:
+        torch.set_float32_matmul_precision(precision)
+    choices = torch.cat(flips)
+    return dict(legal_policy_mae=torch.cat(policy_errors).mean().item(),
+                value_logit_mae=torch.cat(value_errors).mean().item(),
+                argmax_flips=int(choices.sum()), nonforced=choices.numel())
+
+
+def value_gate_result(candidate, control, margin):
+    return dict(candidate_brier=candidate if math.isfinite(candidate) else None,
+                control_brier=control if math.isfinite(control) else None, margin=margin,
+                passed=math.isfinite(candidate) and math.isfinite(control) and candidate <= control + margin)
 
 
 @torch.no_grad()
@@ -872,6 +1027,7 @@ def evaluate_gpu_arena(
     device: torch.device,
     amp_dtype=None,
     seed: int = 12345,
+    calibration_net: PlayNetGPU | None = None,
 ) -> dict[str, float]:
     """Single-hand training diagnostic: seat-0 candidate vs seats 1..3 opponent (and swapped!).
 
@@ -905,6 +1061,7 @@ def evaluate_gpu_arena(
     tac_dtype = amp_dtype if amp_dtype is not None else torch.float32
     opp_play_rid = getattr(_unwrap_mod(opp_play), "ihbn_rules_id", None) if opp_play is not None else None
 
+    calibration = {}
     def run_half(cand_is_seat0: bool):
         passes = p_opp.clone() if cand_is_seat0 else p_cand.clone()
         passes[:, 0, :] = p_cand[:, 0, :] if cand_is_seat0 else p_opp[:, 0, :]
@@ -912,6 +1069,8 @@ def evaluate_gpu_arena(
         state = apply_passes_gpu(
             pre_hands, pass_dir, passes, match_scores, rules_id=rules_id, target_score=target_score
         )
+        predictions = []
+        viewers = []
         for step in range(52):
             legal = legal_mask_gpu(state)
             if step == 0 or step >= 48:
@@ -920,7 +1079,20 @@ def evaluate_gpu_arena(
                 actor = state.current_actor
                 d208, s106, tac24, _ = encode_play_obs_gpu(state, legal_mask=legal, tactical_dtype=tac_dtype)
                 with ac_ctx:
-                    pol_c, _ = cand_play(d208, s106, tac24, policy_only=True)
+                    cand_sparse = sparse_for_rules_id(s106, getattr(_unwrap_mod(cand_play), "ihbn_rules_id", None), rules_id)
+                    pol_c, _ = cand_play(d208, cand_sparse, tac24, policy_only=True)
+                if calibration_net is not None and cand_is_seat0 and step in (5, 21, 37):
+                    # One held-out position per deal, split over early/mid/late play.
+                    sl = slice((step - 5) // 16, None, 3)
+                    if sl.start < n_games:
+                        view = state.batch_view(sl)
+                        cal_sparse = sparse_for_rules_id(s106[sl], calibration_net.ihbn_rules_id, rules_id)
+                        value = calibration_net(d208[sl], cal_sparse, tac24[sl])[1]
+                        predictions.append(value_head_expected_u01_gpu(
+                            value, outcome_context_gpu(view), view.match_scores, util_table,
+                            viewer=view.current_actor, n_samples=64, target_score=target_score,
+                            rules_id=rules_id, generator=gen))
+                        viewers.append((sl, view.current_actor.clone()))
                 act_c = pol_c.float().masked_fill(~legal, -1e9).argmax(dim=1)
                 if opp_play is not None:
                     s106_o = sparse_for_rules_id(s106, opp_play_rid, rules_id)
@@ -934,6 +1106,20 @@ def evaluate_gpu_arena(
             step_gpu(state, act)
 
         u = util_table.u01_hand_outcome(state.match_scores, state.hand_points, target_score=target_score, rules_id=rules_id)
+        if predictions:
+            truth = torch.cat([u[sl].gather(1, seat[:, None]).flatten() for sl, seat in viewers])
+            error = torch.cat(predictions) - truth
+            after = util_table.next_match_scores(state.match_scores, state.hand_points, target_score, rules_id)
+            unique_low = (after == after.amin(1, keepdim=True)).sum(1) == 1
+            ended = after.amax(1) >= target_score
+            if rules_id == 1:
+                ended &= unique_low
+            terminal = torch.cat([ended[sl] for sl, _ in viewers])
+            calibration["val_terminal_n"] = int(terminal.sum())
+            if calibration["val_terminal_n"]:
+                calibration["val_terminal_brier"] = error[terminal].square().mean().item()
+            calibration.update(val_u01_brier=error.square().mean().item(),
+                               val_mae=error.abs().mean().item(), val_eval_n=truth.numel())
         qs_seat0 = (state.queen_captor == 0).float().mean().item()
         moon_shot0 = (state.hand_points[:, 0] == 26).float().mean().item()
         moon_suffer0 = (state.hand_points[:, 1:] == 26).any(dim=1).float().mean().item()
@@ -947,6 +1133,7 @@ def evaluate_gpu_arena(
     p_win = min(0.99, max(0.01, 0.5 + delta_u))
     elo_hand = 400.0 * math.log10(p_win / (1.0 - p_win))
     return {
+        **calibration,
         "u_cand": float(u_c0_vec.mean().item()),
         "u_opp": float(u_o0_vec.mean().item()),
         "delta_u": delta_u,
@@ -959,19 +1146,29 @@ def evaluate_gpu_arena(
     }
 
 
+def _belief_gate_indices(rollout, batch_games):
+    # Flatten [trick, ply within trick, deal] in the trajectory's storage order.
+    learner = rollout["is_learner"].view(13, 4 * batch_games)
+    trick, offset = learner[[8, 10]].nonzero(as_tuple=True)
+    return (8 + 2 * trick) * 4 * batch_games + offset
+
+
 @torch.no_grad()
 def evaluate_belief_exact_dp(
     belief_net: BeliefNetGPU,
     rollout: dict[str, torch.Tensor],
     n_rows: int = 256,
     device: torch.device | None = None,
+    eligible_rows: torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Evaluate BeliefNet against the exact Rust-matching capacity-constrained Gibbs DP."""
-    N = rollout["owner"].shape[0]
+    N = rollout["owner"].shape[0] if eligible_rows is None else len(eligible_rows)
     k = min(n_rows, N)
     if k <= 0:
         return {}
     idx = torch.linspace(0, N - 1, steps=k, device=rollout["owner"].device).long()
+    if eligible_rows is not None:
+        idx = eligible_rows[idx]
     dense = rollout["dense"][idx].float()
     sparse = rollout["sparse"][idx].long()
     owner = rollout["owner"][idx]
@@ -1032,7 +1229,7 @@ def save_training_checkpoint(
     device: torch.device,
 ) -> None:
     payload = {
-        "format_version": 3,
+        "format_version": 4 if cfg.rules_id == 3 else 3,
         "anchor_hashes": anchor_hashes,
         "champions": {head: file.read_bytes() for head in ("play", "pass", "belief")
                       if (file := path.parent / f"{head}_best.ihbn").is_file()},
@@ -1084,6 +1281,13 @@ def run_training(
     device_str: str = "auto",
     commit_fn: Callable[[], None] | None = None,
 ) -> dict:
+    if cfg.gate_every and cfg.rules_id == 3 and (
+        cfg.eval_games < 1 or not math.isfinite(cfg.value_gate_margin) or cfg.value_gate_margin < 0
+    ):
+        raise ValueError("the play promotion gate needs positive eval_games and a finite nonnegative margin")
+    fractions = (cfg.league_self_frac, cfg.league_hist_frac, cfg.league_champ_frac, cfg.league_human_frac)
+    if min(fractions) < 0 or sum(fractions) > 1 + 1e-9:
+        raise ValueError("league fractions must be nonnegative and sum to at most one")
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
     device = _select_device(device_str)
@@ -1139,6 +1343,7 @@ def run_training(
     belief_net = BeliefNetGPU().to(device)
 
     warm_started_play = False
+    play_rid = pass_rid = None
     v6_raw = Path(cfg.v6_anchor_path).read_bytes() if cfg.v6_anchor_path else None
     if cfg.gate_every and cfg.rules_id == 3:
         wdir = Path(cfg.warm_start_dir)
@@ -1149,10 +1354,11 @@ def run_training(
             v6_raw = (wdir / "play.ihbn").read_bytes()
     if cfg.warm_start_dir:
         wdir = Path(cfg.warm_start_dir)
-        if (wdir / "play.ihbn").exists():
+        if v6_raw is None and (wdir / "play.ihbn").exists():
             ok, reason = play_net.can_load_ihbn(wdir / "play.ihbn", allow_wider=True)
             if ok:
                 play_net.load_from_ihbn(wdir / "play.ihbn", allow_wider=True, widen_mode=cfg.widen_mode)
+                play_rid = ihbn_mod.read_ihbn((wdir / "play.ihbn").read_bytes())["rules_id"]
                 warm_started_play = True
                 print(
                     f"[gpu_train] warm-started PlayNet ({cfg.arch}: {play_net.bag_d}->{play_net.h1_dim}->{play_net.h2_dim}) "
@@ -1162,30 +1368,38 @@ def run_training(
             else:
                 print(f"[gpu_train] PlayNet ({cfg.arch}) starting from scratch ({reason})", flush=True)
         if (wdir / "pass.ihbn").exists():
-            pass_net.load_from_ihbn(wdir / "pass.ihbn")
+            pass_raw = (wdir / "pass.ihbn").read_bytes()
+            pass_net.load_from_ihbn(pass_raw)
+            pass_rid = ihbn_mod.read_ihbn(pass_raw)["rules_id"]
+            initialize_rules_row(pass_net.bag.weight, 52, pass_rid, cfg.rules_id)
             print(f"[gpu_train] warm-started PassNet from {wdir / 'pass.ihbn'}", flush=True)
         if (wdir / "belief.ihbn").exists():
-            belief_net.load_from_ihbn(wdir / "belief.ihbn")
+            belief_raw = (wdir / "belief.ihbn").read_bytes()
+            belief_net.load_from_ihbn(belief_raw)
+            initialize_rules_row(belief_net.emb.weight, obs_mod.GLOBAL_BASE,
+                                 ihbn_mod.read_ihbn(belief_raw)["rules_id"], cfg.rules_id)
             print(f"[gpu_train] warm-started BeliefNet from {wdir / 'belief.ihbn'}", flush=True)
 
+    v7_raw = Path(cfg.v7_anchor_path).read_bytes() if cfg.v7_anchor_path else None
+    if v7_raw is not None:
+        header = ihbn_mod.read_ihbn(v7_raw)
+        if (header["rules_id"], header["model_kind"], header["arch_id"]) != (
+            3, ihbn_mod.MODEL_KIND_PLAY, ihbn_mod.ARCH_ID_PLAY_V3
+        ) or cfg.arch != "v3" or cfg.rules_id != 3:
+            raise ValueError("v7 gate opponent must be a WTA rules-3 PlayNet v3")
     if v6_raw is not None:
-        print(f"[gpu_train] initializing PlayNet from frozen v6 {hashlib.sha256(v6_raw).hexdigest()[:12]}", flush=True)
-        play_net.load_from_ihbn(v6_raw)
+        print(f"[gpu_train] starting PlayNet from {hashlib.sha256(v6_raw).hexdigest()[:12]}", flush=True)
+        play_net.load_from_ihbn(v6_raw, widen_mode=cfg.widen_mode)
+        play_rid = ihbn_mod.read_ihbn(v6_raw)["rules_id"]
         warm_started_play = True
+    initialize_rules_row(play_net.bag.weight, obs_mod.GLOBAL_BASE, play_rid, cfg.rules_id)
     base_play = copy.deepcopy(play_net).eval()
     base_pass = copy.deepcopy(pass_net).eval()
     reg_net = copy.deepcopy(play_net).eval()
     hist_net = copy.deepcopy(play_net).eval()
-    if v6_raw is not None:
-        v6_rid = int(ihbn_mod.read_ihbn(v6_raw)["rules_id"])
-        base_play.ihbn_rules_id = v6_rid
-        reg_net.ihbn_rules_id = v6_rid
-    elif cfg.warm_start_dir and (Path(cfg.warm_start_dir) / "play.ihbn").exists():
-        play_rid = int(ihbn_mod.read_ihbn((Path(cfg.warm_start_dir) / "play.ihbn").read_bytes())["rules_id"])
-        base_play.ihbn_rules_id = play_rid
-        reg_net.ihbn_rules_id = play_rid
-    if cfg.warm_start_dir and (Path(cfg.warm_start_dir) / "pass.ihbn").exists():
-        base_pass.ihbn_rules_id = int(ihbn_mod.read_ihbn((Path(cfg.warm_start_dir) / "pass.ihbn").read_bytes())["rules_id"])
+    base_play.ihbn_rules_id = reg_net.ihbn_rules_id = play_rid
+    if pass_rid is not None:
+        base_pass.ihbn_rules_id = pass_rid
     for m in (base_play, base_pass, reg_net, hist_net):
         for p in m.parameters():
             p.requires_grad_(False)
@@ -1204,15 +1418,19 @@ def run_training(
     )
 
     v5_raw = None
-    anchor_hashes = {}
+    anchor_hashes = {"v7": hashlib.sha256(v7_raw).hexdigest()} if v7_raw is not None else {}
     if cfg.rules_id == 3 and cfg.gate_every:
         v5_raw = Path(cfg.v5_anchor_path).read_bytes() if cfg.v5_anchor_path else historical_v5_bytes()
         anchor_bytes = {"v6": v6_raw, "v5": v5_raw}
+        if v7_raw is not None:
+            anchor_bytes = {"v7": v7_raw, **anchor_bytes}
         shipped = (wdir / "play.ihbn").read_bytes()
         if shipped not in anchor_bytes.values():
             anchor_bytes["shipped"] = shipped
         fixed_parts = {head: (wdir / f"{head}.ihbn").read_bytes() for head in ("pass", "belief")}
         anchor_hashes = {k: hashlib.sha256(v).hexdigest() for k, v in (anchor_bytes | fixed_parts).items()}
+        shared_table = Path(__file__).resolve().parent.parent / "src/core/utility_table_shared_first.bin"
+        anchor_hashes["shared_first_lut"] = hashlib.sha256(shared_table.read_bytes()).hexdigest()
 
     # Automatic checkpoint resume BEFORE torch.compile()
     start_iter = 1
@@ -1228,13 +1446,15 @@ def run_training(
     if resume_path is not None:
         print(f"[gpu_train] resuming from {resume_path}...", flush=True)
         ckpt = torch.load(resume_path, map_location=device, weights_only=False)
-        if ckpt.get("format_version") != 3 or ckpt["config"]["rules_id"] != cfg.rules_id:
+        if ckpt.get("format_version") != (4 if cfg.rules_id == 3 else 3) or ckpt["config"]["rules_id"] != cfg.rules_id:
             raise ValueError("checkpoint training version or scoring rules mismatch")
         if ckpt.get("anchor_hashes") != anchor_hashes:
             raise ValueError("checkpoint frozen anchors differ from this run")
         for key in ("seed", "target_score", "mixed_targets", "gate_every", "gate_games"):
             if ckpt["config"][key] != getattr(cfg, key):
                 raise ValueError(f"checkpoint {key} differs from this run")
+        if cfg.rules_id == 3 and any(ckpt["config"][key] != getattr(cfg, key) for key in ("eval_games", "value_gate_margin")):
+            raise ValueError("checkpoint fixed value gate differs from this run")
         if ckpt.get("arch") != cfg.arch:
             raise ValueError(f"checkpoint arch {ckpt.get('arch')} != requested {cfg.arch}")
         play_net.load_state_dict(ckpt["models"]["play"])
@@ -1312,18 +1532,30 @@ def run_training(
         fixed_nets = {head: frozen_ihbn(raw, device) for head, raw in fixed_parts.items()}
         anchors = {name: {**fixed_nets, "play": frozen_ihbn(raw, device)} for name, raw in anchor_bytes.items()}
         reg_exec = anchors["v6"]["play"]
-        hist_net.load_from_ihbn(v5_raw)
-        frozen_history.append({k: v.detach().cpu().clone() for k, v in hist_net.state_dict().items()})
+        if v7_raw is None:
+            hist_net.load_from_ihbn(v5_raw)
+            initialize_rules_row(hist_net.bag.weight, obs_mod.GLOBAL_BASE,
+                                 ihbn_mod.read_ihbn(v5_raw)["rules_id"], cfg.rules_id)
+            frozen_history.append({k: v.detach().cpu().clone() for k, v in hist_net.state_dict().items()})
+        else:
+            base_play, base_pass = reg_exec, fixed_nets["pass"]
+    value_positions = None
+    reference_brier = None
     step_core = _step_core
+    policy_forward = _learner_policy
+    update_forward = _play_update
     if cfg.compile_models and device.type == "cuda":
         step_core = torch.compile(_step_core, fullgraph=True, dynamic=False)
         print("[gpu_train] compiling models with torch.compile (Inductor)...", flush=True)
-        play_exec = torch.compile(play_net)
+        # Dynamo budgets variants per Python code object. Keep learner inference
+        # and autograd on independent entry points across the QAT transition.
+        policy_forward = torch.compile(_learner_policy, dynamic=True, fullgraph=True)
+        update_forward = torch.compile(_play_update, dynamic=False, fullgraph=True)
         reg_exec = torch.compile(reg_exec)
         hist_exec = torch.compile(hist_net)
         oracle_exec = torch.compile(oracle_net)
         belief_exec = torch.compile(belief_net)
-        pass_exec = torch.compile(pass_net)
+        pass_exec = torch.compile(pass_net, dynamic=True)
 
     total_iters = 4 if cfg.profile_only else cfg.iters
     qat_start = max(1, math.ceil(cfg.iters * (1.0 - cfg.qat_frac)))
@@ -1355,7 +1587,7 @@ def run_training(
                 and cfg.qat_frac > 0
                 and elapsed_min >= cfg.max_wall_minutes * (1.0 - cfg.qat_frac)
             )
-            if not cfg.profile_only and cfg.qat_frac > 0 and (it >= qat_start or qat_wall_due) and not play_net.qat:
+            if (not cfg.profile_only or cfg.qat_frac == 1) and cfg.qat_frac > 0 and (it >= qat_start or qat_wall_due) and not play_net.qat:
                 _enable_qat_all((play_net, reg_net, hist_net, pass_net, belief_net))
                 print(
                     f"[gpu_train] iter {it} ({elapsed_min:.1f}m): enabling Factorized Integer-TF32 QAT across all nets!",
@@ -1363,7 +1595,7 @@ def run_training(
                 )
 
             # Rotate historical opponent from multi-generation snapshot pool
-            opponents = frozen_history if it % 3 else hist_pool
+            opponents = frozen_history if it % 3 and v7_raw is None else hist_pool
             if opponents:
                 snap = opponents[(it - 1) % len(opponents)]
                 hist_net.load_state_dict({k: v.to(device) for k, v in snap.items()})
@@ -1387,7 +1619,8 @@ def run_training(
             rollout = collect_selfplay_rollout(
                 play_exec, reg_exec, hist_exec, oracle_exec, pass_exec,
                 util_table, batch_cfg, device, amp_dtype=amp_dtype,
-                step_core=step_core, belief_eager=belief_net, run_search=do_search, play_eager=play_net, oracle_eager=oracle_net,
+                champ_pass=fixed_nets["pass"] if v5_raw is not None else base_pass,
+                policy_forward=policy_forward, step_core=step_core, belief_eager=belief_net, run_search=do_search, play_eager=play_net, oracle_eager=oracle_net,
             )
             _cuda_sync(device)
             t_rollout = time.time() - t_it
@@ -1403,31 +1636,58 @@ def run_training(
                 else {}
             )
 
+            if cfg.belief_gate_rows and run_eval:
+                gate_stats = evaluate_belief_exact_dp(
+                    belief_net, rollout, cfg.belief_eval_rows,
+                    eligible_rows=_belief_gate_indices(rollout, cfg.batch_games))
+                bel_dp_stats.update({key.replace("bel_", "bel_gate_"): value for key, value in gate_stats.items()})
+
             t_tr0 = time.time()
             losses = train_play_and_belief_step(
                 play_exec, oracle_exec, belief_exec, value_loss_fn,
                 opt_play, opt_oracle, opt_belief, rollout, cfg, device,
-                amp_dtype=amp_dtype, policy_active=policy_active,
+                amp_dtype=amp_dtype, policy_active=policy_active, update_forward=update_forward,
             )
             if cfg.exact_belief_every > 0 and it % cfg.exact_belief_every == 0:
-                # The exact Gibbs NLL has gradient marginal(owner) - one_hot(truth).
-                # Reuse the DP evaluator without retaining its backward lattice graph.
-                rows = torch.randint(rollout["owner"].shape[0], (32,), device=device)
-                logits = belief_net(rollout["dense"][rows].float(), rollout["sparse"][rows].long()).view(-1, 52, 3)
-                owner = rollout["owner"][rows].long()
-                with torch.no_grad():
-                    _, info = exact_dp_belief_loss_gpu(logits.detach(), owner, rollout["dom_mask"][rows])
-                    marg = info["marginals"]
-                    free = marg.sum(2) > 0
-                    truth = F.one_hot(owner.clamp_min(0), 3)
-                    grad = (marg - truth) * free[:, :, None] / free.sum().clamp_min(1)
                 opt_belief.zero_grad(set_to_none=True)
-                logits.backward(grad)
+                if cfg.belief_gate_rows:
+                    rng = np.random.default_rng([cfg.seed, it, 781])
+                    gates = (32, 33, 34, 35, 40, 41, 42, 43)
+                    terms = []
+                    for ply, count, decision_only in (
+                        (int(rng.integers(52)), 32, False),
+                        (int(rng.choice(gates)), cfg.belief_gate_rows, True),
+                    ):
+                        deals = torch.arange(cfg.batch_games, device=device)
+                        pool = ply * cfg.batch_games + deals
+                        if decision_only:
+                            pool = pool[rollout["is_learner"][pool]]
+                        if len(pool):
+                            rows = pool[torch.randint(len(pool), (count,), device=device)]
+                            logits = belief_net(rollout["dense"][rows].float(), rollout["sparse"][rows].long())
+                            terms.append(exact_ply_nll(logits, rollout["owner"][rows], rollout["dom_mask"][rows], ply))
+                    loss = torch.cat(terms).mean()
+                    loss.backward()
+                    losses["bel_exact_train_nll"] = float(loss.detach())
+                else:
+                    rows = torch.randint(rollout["owner"].shape[0], (32,), device=device)
+                    logits = belief_net(rollout["dense"][rows].float(), rollout["sparse"][rows].long()).view(-1, 52, 3)
+                    owner = rollout["owner"][rows].long()
+                    with torch.no_grad():
+                        _, info = exact_dp_belief_loss_gpu(logits.detach(), owner, rollout["dom_mask"][rows])
+                        marg = info["marginals"]
+                        free = marg.sum(2) > 0
+                        truth = F.one_hot(owner.clamp_min(0), 3)
+                        grad = (marg - truth) * free[:, :, None] / free.sum().clamp_min(1)
+                    logits.backward(grad)
+                    losses["bel_exact_train_nll"] = info["per_card_nll"]
                 nn.utils.clip_grad_norm_(belief_net.parameters(), 1.)
                 opt_belief.step()
-                losses["bel_exact_train_nll"] = info["per_card_nll"]
             if policy_active:
                 sched_play.step()
+            if do_search:
+                losses["search_rows"] = int(rollout["has_search"].sum())
+                losses["search_eligible_rows"] = int(rollout["is_learner"].view(52, -1)[1:48].sum())
             moon_rate = rollout["moon_rate"]
             del rollout
             _cuda_sync(device)
@@ -1446,7 +1706,8 @@ def run_training(
             if run_pass:
                 t_p0 = time.time()
                 pass_loss = train_pass_dmc_step(
-                    pass_exec, play_exec, util_table, opt_pass, batch_cfg, device, amp_dtype=amp_dtype
+                    pass_exec, play_exec, util_table, opt_pass, batch_cfg, device, amp_dtype=amp_dtype,
+                    policy_forward=policy_forward, diagnostics=losses,
                 )
                 _cuda_sync(device)
                 t_pass = time.time() - t_p0
@@ -1461,6 +1722,7 @@ def run_training(
                     play_exec, pass_exec, base_play, base_pass, util_table,
                     n_games=cfg.eval_games, target_score=cfg.target_score, rules_id=cfg.rules_id,
                     device=device, amp_dtype=amp_dtype, seed=s_base,
+                    calibration_net=frozen_ihbn(play_net.export_ihbn(cfg.rules_id), device),
                 )
                 ev_heur = evaluate_gpu_arena(
                     play_exec, pass_exec, None, None, util_table,
@@ -1500,6 +1762,9 @@ def run_training(
             if pass_loss is not None:
                 rec["pass_loss"] = round(pass_loss, 5)
             if ev_base is not None:
+                for key in list(ev_base):
+                    if key.startswith("val_"):
+                        rec[key] = ev_base.pop(key)
                 rec["vs_base"] = ev_base
                 rec["vs_heur"] = ev_heur
 
@@ -1512,7 +1777,25 @@ def run_training(
                 best_path = out_dir / f"{head}_best.ihbn"
                 incumbent = frozen_ihbn(best_path.read_bytes(), device) if best_path.exists() else None
                 evidence = {}
+                value_checks = {}
+                if head == "play":
+                    value_seed = cfg.seed + 290003
+                    if value_positions is None:
+                        value_positions = fixed_value_positions(anchors["v6"], util_table, cfg.eval_games,
+                                                                cfg.target_score, device, value_seed)
+                        reference_brier = fixed_value_brier(anchors["v6"]["play"], value_positions,
+                                                            util_table, cfg.target_score, value_seed + 1)
+                    def brier(net):
+                        return fixed_value_brier(net, value_positions, util_table, cfg.target_score, value_seed + 1)
+                    evidence["export_drift"] = export_drift(play_net, candidate, value_positions)
+                    measured = brier(candidate)
+                    value_checks["v6"] = value_gate_result(measured, reference_brier, cfg.value_gate_margin)
+                    if incumbent is not None:
+                        value_checks["incumbent"] = value_gate_result(measured, brier(incumbent), cfg.value_gate_margin)
+                    evidence["fixed_value"] = dict(seed=value_seed, deals=cfg.eval_games, checks=value_checks)
                 for name, anchor in anchors.items():
+                    if not all(check["passed"] for check in value_checks.values()):
+                        break
                     wins = duplicate_winners(head, candidate, anchor, incumbent, util_table,
                         choose_passes_net, games=cfg.gate_games, seed=cfg.seed + 100000 + it,
                         device=device, primary=cfg.target_score, mixed=cfg.mixed_targets)

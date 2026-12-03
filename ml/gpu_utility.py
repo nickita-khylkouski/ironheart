@@ -3,6 +3,7 @@
 Mirrors `src/core/utility.rs` (`match_scores_utility_for`, `hand_outcome_utility_with_rules`,
 `u01_hand_outcome`) to < 1e-5 across all score vectors, including:
 - Exact PlayOK75 pairwise terminal payoffs (`[50, 33.333, 16.667, 0]` untied, exact tie-splits)
+- PlayOK shared-first continuation table and fractional terminal payoffs (rules ID 3)
 - Exact CardGames.io 100 winner-take-all terminal payoffs (unique lowest wins)
 - Exact PlayOK optimal Shoot-the-Moon branch selection (`-26` from shooter vs `+26` to opponents),
   supporting both raw `[26, 0, 0, 0]` and already-scored `[0, 26, 26, 26]` vectors, with i16 saturation
@@ -97,6 +98,7 @@ class GPUUtilityTable(nn.Module):
         wta = _decode_table_bytes(core_dir / "utility_table.bin")
         pw = _decode_table_bytes(core_dir / "utility_table_pairwise.bin")
         self.register_buffer("table_wta", torch.from_numpy(wta))  # [17920, 4]
+        self.register_buffer("table_shared", torch.from_numpy(_decode_table_bytes(core_dir / "utility_table_shared_first.bin")))
         self.register_buffer("table_pw", torch.from_numpy(pw))    # [17920, 4]
 
         for name, axis, sz in (
@@ -178,7 +180,7 @@ class GPUUtilityTable(nn.Module):
         i3 = i2 + st2
         i4 = i3 + st3
 
-        table = self.table_pw if rules_id == 2 else self.table_wta
+        table = {1: self.table_wta, 2: self.table_pw, 3: self.table_shared}[rules_id]
         p = (
             (1.0 - f0).unsqueeze(1) * table[i0]
             + (f0 - f1).unsqueeze(1) * table[i1]
@@ -216,6 +218,13 @@ class GPUUtilityTable(nn.Module):
                 v1 = torch.where(term, c * (2.0 + 0.5 * e01 - 0.5 * (e12 + e13)), v1)
                 v2 = torch.where(term, c * (1.0 + 0.5 * (e02 + e12) - 0.5 * e23), v2)
                 v3 = torch.where(term, c * (0.5 * (e03 + e13 + e23)), v3)
+        elif rules_id == 3:
+            term = (target_score > 0) & (s3 >= target_score)
+            share = 100.0 / (1.0 + e01 + e02 + e03)
+            v0 = torch.where(term, share, v0)
+            v1 = torch.where(term, share * e01, v1)
+            v2 = torch.where(term, share * e02, v2)
+            v3 = torch.where(term, share * e03, v3)
         else:
             term = (s3 >= target_score) & (s0 < s1)
             v0 = torch.where(term, 100.0, v0)

@@ -227,11 +227,12 @@ enum Commands {
         weights: Option<PathBuf>,
         #[arg(long, default_value_t = 400_000)]
         hands: usize,
-        #[arg(long, default_value = "src/core/utility_table.bin")]
-        out: PathBuf,
+        /// Output table (defaults to the table for the chosen objective).
+        #[arg(long)]
+        out: Option<PathBuf>,
         #[arg(long, default_value_t = 20260707)]
         seed: u64,
-        /// Objective: winner_take_all | playok_pairwise
+        /// Objective: winner_take_all | playok_shared_first | playok_pairwise
         #[arg(long, default_value = "winner_take_all")]
         objective: String,
     },
@@ -757,10 +758,13 @@ fn main() {
                 moon_rate * 100.0
             );
             let t1 = Instant::now();
-            let bytes = calibrate_utility_table_with_objective(
-                &outcomes,
-                MatchObjective::parse(&objective),
-            );
+            let objective = MatchObjective::parse(&objective);
+            let bytes = calibrate_utility_table_with_objective(&outcomes, objective);
+            let out = out.unwrap_or_else(|| PathBuf::from(match objective {
+                MatchObjective::WinnerTakeAll => "src/core/utility_table.bin",
+                MatchObjective::PlayOkPairwise => "src/core/utility_table_pairwise.bin",
+                MatchObjective::PlayOkSharedFirst => "src/core/utility_table_shared_first.bin",
+            }));
             if let Some(parent) = out.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = fs::create_dir_all(parent);

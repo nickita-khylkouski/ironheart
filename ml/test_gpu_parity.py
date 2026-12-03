@@ -97,16 +97,13 @@ def test_utility_parity():
 
 
 def test_playok_wta():
-    # Golden values emitted by Rust hand_outcome_utility_with_rules(..., WinnerTakeAll, true).
+    # Golden values emitted by Rust hand_outcome_utility_with_rules(..., PlayOkSharedFirst, true).
     scores = torch.tensor([[55,50,50,50], [60,10,20,52], [-7,16,35,14], [0,0,72,90]])
     points = torch.tensor([[26,0,0,0], [0,26,26,26], [2,0,13,11], [0,0,13,13]])
     gold = {
-        75: [[100,0,0,0], [7.272765,64.24815,27.125856,1.2754248],
-             [76.392784,15.992239,1.0300924,6.4929843], [49.95,49.95,.00952381,.008130081]],
-        100: [[73.987946,8.645077,8.645077,8.645077], [11.668777,54.868553,30.113995,3.2708666],
-              [66.05453,20.151905,2.5903616,11.111301], [49.95,49.95,.00952381,.008130081]],
-        150: [[52.3258,15.86579,15.86579,15.86579], [16.060526,46.534702,30.532827,6.794133],
-              [55.492794,23.40319,5.505097,15.507009], [49.560913,49.560913,.55241996,.24341047]],
+        75: [[100.0, 0.0, 0.0, 0.0], [7.198399, 64.32937, 27.149055, 1.2453738], [76.48834, 15.941605, 1.008555, 6.469598], [50.0, 50.0, 0.0, 0.0]],
+        100: [[74.21637, 8.568935, 8.568935, 8.568935], [11.622583, 54.940033, 30.123842, 3.2357397], [66.13525, 20.132109, 2.5640924, 11.076656], [50.0, 50.0, 0.0, 0.0]],
+        150: [[52.40743, 15.838582, 15.838582, 15.838582], [16.039003, 46.575718, 30.539988, 6.7674837], [55.54533, 23.395197, 5.4818735, 15.485689], [49.56472, 49.56472, 0.5478514, 0.24036476]],
     }
     util = GPUUtilityTable()
     for target, expected in gold.items():
@@ -148,6 +145,8 @@ def test_env_and_obs_parity(rules_id=2, target=75):
 
     # Check 6-regime match score sampler covers negative scores for PlayOK75
     s_many = sample_match_scores_gpu(2048, dev, target_score=target, rules_id=rules_id)
+    if rules_id == 3:
+        assert (s_many < target).all()
     assert (s_many < 0).any(), "Expected PlayOK75 match score sampler to include negative (-26..-1) scores!"
     assert (s_many == 0).all(dim=1).any(), "Expected opening [0,0,0,0] regime!"
     assert (s_many >= 68).any(), "Expected high-pressure endgame regime!"

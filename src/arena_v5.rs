@@ -44,7 +44,8 @@ impl Rules {
     fn objective(self) -> MatchObjective {
         match self {
             Self::PlayOk75Pairwise => MatchObjective::PlayOkPairwise,
-            Self::PlayOk75Wta | Self::CardGames100Wta => MatchObjective::WinnerTakeAll,
+            Self::PlayOk75Wta => MatchObjective::PlayOkSharedFirst,
+            Self::CardGames100Wta => MatchObjective::WinnerTakeAll,
         }
     }
     fn minus(self) -> bool {

@@ -36,6 +36,13 @@ pub const UTILITY_TABLE_BYTES: usize = TOTAL_CELLS * 6;
 
 static UTILITY_TABLE: &[u8; UTILITY_TABLE_BYTES] = include_bytes!("utility_table.bin");
 
+/// PlayOK WTA continuation table, calibrated with the same cell encoding as classic.
+/// Reproduce with `calibrate-utility --bot gen7 --hands 500000 --seed 20260707
+/// --objective playok_shared_first --out src/core/utility_table_shared_first.bin`.
+/// GPU rules ID 3 uses these bytes, with exact 100/k terminal credit outside the LUT.
+static UTILITY_TABLE_SHARED_FIRST: &[u8; UTILITY_TABLE_BYTES] =
+    include_bytes!("utility_table_shared_first.bin");
+
 /// PlayOK pairwise DP table, same geometry/quantization as `UTILITY_TABLE`
 /// (107,520 bytes), calibrated with pairwise terminal payoffs.
 static UTILITY_TABLE_PAIRWISE: &[u8; UTILITY_TABLE_BYTES] =
@@ -203,6 +210,11 @@ fn lookup_utility_with_table(
                 return u;
             }
         }
+        MatchObjective::PlayOkSharedFirst => {
+            if match_is_terminal(scores, target_score, objective) {
+                return super::rules::first_place_shares(scores).map(|v| (100. * v) as f32);
+            }
+        }
         MatchObjective::PlayOkPairwise => {
             if match_is_terminal(scores, target_score, objective) {
                 return pairwise_payoff(scores);
@@ -336,6 +348,7 @@ pub fn match_scores_utility_for(
 ) -> [f32; 4] {
     let table: &[u8] = match objective {
         MatchObjective::WinnerTakeAll => UTILITY_TABLE.as_slice(),
+        MatchObjective::PlayOkSharedFirst => UTILITY_TABLE_SHARED_FIRST.as_slice(),
         MatchObjective::PlayOkPairwise => UTILITY_TABLE_PAIRWISE.as_slice(),
     };
     lookup_utility_with_table(table, scores, target_score, objective)
@@ -902,7 +915,7 @@ pub fn calibrate_utility_table_with_objective(
 
     let mut next_plane = vec![[0.0f64; 4]; ND2 * ND3];
     for _iter in 0..200 {
-        if objective == MatchObjective::PlayOkPairwise {
+        if objective != MatchObjective::WinnerTakeAll {
             break; // No sudden-death plane to iterate under PlayOK.
         }
         let mut max_diff = 0.0f64;
@@ -916,10 +929,7 @@ pub fn calibrate_utility_table_with_objective(
 
                 for &(x, w) in &all_outcomes {
                     let (ns, ord) = sort4_i32([x[0], x[1], c_base + x[2], d_base + x[3]]);
-                    if objective == MatchObjective::PlayOkPairwise {
-                        let pay = pairwise_fractions_sorted(ns);
-                        for k in 0..4 { acc[ord[k]] += w * pay[k]; }
-                    } else if ns[0] < ns[1] {
+                    if ns[0] < ns[1] {
                         acc[ord[0]] += w;
                     } else {
                         let np = interp_2d_dp(&v0, &d2_lut, &d3_lut, ns[2] - ns[1], ns[3] - ns[2]);
@@ -974,6 +984,15 @@ pub fn calibrate_utility_table_with_objective(
         w: f64,
     }
 
+    let settled_fractions = |scores: [i32; 4], zero_plane: &[[f64; 4]]| match objective {
+        MatchObjective::PlayOkSharedFirst => super::rules::first_place_shares(scores),
+        MatchObjective::PlayOkPairwise => pairwise_fractions_sorted(scores),
+        MatchObjective::WinnerTakeAll if scores[0] < scores[1] => [1., 0., 0., 0.],
+        MatchObjective::WinnerTakeAll => interp_2d_dp(
+            zero_plane, &d2_lut, &d3_lut, scores[2] - scores[1], scores[3] - scores[2],
+        ),
+    };
+
     for r in 1..=100usize {
         let d_val = 100 - r as i32;
         let mut vr = v[r - 1].clone();
@@ -991,18 +1010,9 @@ pub fn calibrate_utility_table_with_objective(
                 let (ns, ord) =
                     sort4_i32([a_val + x[0], b_val + x[1], c_val + x[2], d_val + x[3]]);
                 if ns[3] >= 100 {
-                    if objective == MatchObjective::PlayOkPairwise {
-                        let pay = pairwise_fractions_sorted(ns);
-                        for k in 0..4 { acc[ord[k]] += w * pay[k]; }
-                    } else if ns[0] < ns[1] {
-                        acc[ord[0]] += w;
-                    } else {
-                        let np =
-                            interp_2d_dp(&v[0], &d2_lut, &d3_lut, ns[2] - ns[1], ns[3] - ns[2]);
-                        acc[ord[0]] += w * np[0];
-                        acc[ord[1]] += w * np[1];
-                        acc[ord[2]] += w * np[2];
-                        acc[ord[3]] += w * np[3];
+                    let pay = settled_fractions(ns, &v[0]);
+                    for k in 0..4 {
+                        acc[ord[k]] += w * pay[k];
                     }
                 } else {
                     let nr = (100 - ns[3]) as usize;
@@ -1027,18 +1037,9 @@ pub fn calibrate_utility_table_with_objective(
             for &(x, w) in &outcomes_x3_zero {
                 let (ns, ord) = sort4_i32([a_val + x[0], b_val + x[1], c_val + x[2], d_val]);
                 if ns[3] >= 100 {
-                    if objective == MatchObjective::PlayOkPairwise {
-                        let pay = pairwise_fractions_sorted(ns);
-                        for k in 0..4 { acc[ord[k]] += w * pay[k]; }
-                    } else if ns[0] < ns[1] {
-                        acc[ord[0]] += w;
-                    } else {
-                        let np =
-                            interp_2d_dp(&v[0], &d2_lut, &d3_lut, ns[2] - ns[1], ns[3] - ns[2]);
-                        acc[ord[0]] += w * np[0];
-                        acc[ord[1]] += w * np[1];
-                        acc[ord[2]] += w * np[2];
-                        acc[ord[3]] += w * np[3];
+                    let pay = settled_fractions(ns, &v[0]);
+                    for k in 0..4 {
+                        acc[ord[k]] += w * pay[k];
                     }
                 } else {
                     let nr = (100 - ns[3]) as usize;
@@ -1141,6 +1142,24 @@ mod tests {
                 "cell {cell} probability sum exceeded 65535: {p0}+{p1}+{p2}"
             );
         }
+    }
+
+    #[test]
+    fn playok_shared_first_settles_exactly_on_target() {
+        let obj = MatchObjective::PlayOkSharedFirst;
+        for (board, shares) in [
+            ([43, 60, 43, 88], [50., 0., 50., 0.]),
+            ([-2, -2, 75, -2], [100./3., 100./3., 0., 100./3.]),
+            ([75; 4], [25.; 4]),
+            ([74, 75, 73, 74], [0., 0., 100., 0.]),
+        ] {
+            assert!(match_is_terminal(board, 75, obj));
+            assert_eq!(match_scores_utility_for(board, 75, obj), shares);
+        }
+        assert!(!match_is_terminal([0, 0, 30, 74], 75, obj));
+        assert!(!match_is_terminal([43, 60, 43, 88], 75, MatchObjective::WinnerTakeAll));
+        let (_, plus) = moon_choice_utilities([43, 34, 17, 62], 0, 75, obj);
+        assert_eq!(plus, [50., 0., 50., 0.]);
     }
 
     #[test]

@@ -313,8 +313,8 @@ def sample_match_scores_gpu(
     - 14% razor-thin PlayOK75 tie-break / 1..9-pt scrambles (e.g. `[68, 69, 71, 74]`, exact ties)
     - 10% extreme asymmetric leader/deficit states (`[69, 10, 18, 24]` or `[4, 54, 63, 72]`)
     -  8% rules-specific critical regime:
-        * PlayOK75 (`rules_id == 2`): negative post-`-26`-moon scores `[-26..-1]` (trains `hi_byte=127`!)
-        * CardGames100 (`rules_id != 2`): live sudden-death tied-lowest states (`max >= target`)
+        * PlayOK75 (`rules_id in (2, 3)`): negative post-`-26`-moon scores `[-26..-1]` (trains `hi_byte=127`!)
+        * CardGames100 (`rules_id == 1`): live sudden-death tied-lowest states (`max >= target`)
     """
     B = batch_size
     T = int(target_score)
@@ -359,7 +359,7 @@ def sample_match_scores_gpu(
         other_val = torch.randint(0, max(2, T - 5), (B, 4), device=device, generator=generator, dtype=torch.int32)
         s_negative = torch.where(solo_mask, neg_val, other_val)
         s_special = s_negative
-    if rules_id != 2:
+    else:
         sd_min = torch.randint(max(1, T - 10), T + 15, (B, 1), device=device, generator=generator, dtype=torch.int32)
         sd_hi = torch.randint(0, 20, (B, 4), device=device, generator=generator, dtype=torch.int32)
         s_special = sd_min + sd_hi
@@ -370,8 +370,6 @@ def sample_match_scores_gpu(
         s_special.scatter_(1, s0, sd_min)
         s_special.scatter_(1, s1, sd_min)
         s_special.scatter_(1, s2, sd_min.clamp_min(T))
-        if rules_id == 3:
-            s_special = torch.where((u > 0.96)[:, None], s_negative, s_special)
 
     scores = torch.where(
         (u < 0.18).unsqueeze(1),
@@ -1270,10 +1268,26 @@ def encode_rollout_step_gpu(
     return legal, dense_208, sparse_106, tactical_24, oracle_x, octx, owner_lbl, dom_mask
 
 
+def human_meta_pass_gpu(hands: torch.Tensor) -> torch.Tensor:
+    """A PlayOK stress opponent. Score only each passer's private rack."""
+    tb = _EnvTables.get(hands.device)
+    rank = tb.rank_of_card.float()
+    score = rank + 2.5 * tb.is_heart.float()
+    score = score + 2 * ((rank < 7) & tb.is_heart)
+    score = score + 2 * ((rank >= 7) & (rank <= 9) & tb.is_heart)
+    score = score + 3 * ((tb.suit_of_card == 2) & (rank >= 10))
+    score = score + 4 * (tb.is_heart & (rank == 11)) - 2 * (tb.is_heart & (rank == 10))
+    score = score - 9 * (tb.is_heart & (rank == 12))
+    # Variation in marginal choices, shared across counterfactual candidates.
+    noise = torch.rand(hands.shape, device=hands.device) * 15
+    return (score + noise).masked_fill(~hands, -torch.inf).topk(3, dim=-1).indices
+
+
 def heuristic_play_gpu(
     state: GPUHeartsState,
     legal_mask: torch.Tensor,
     exploiter_mode: bool = True,
+    human_meta: bool = False,
 ) -> torch.Tensor:
     """Fast GPU-vectorized Expert Card-Counting, Anti-Moon Defender & ShootMoon Exploiter Bot.
 
@@ -1326,6 +1340,11 @@ def heuristic_play_gpu(
         & (my_boss_cnt >= 4)
         & (my_non_boss_cnt <= 4)
     )
+    if human_meta:
+        received_queen = state.in_cards[b_idx, my, QS_INDEX]
+        struct_moon |= (my_boss_cnt >= 2) & (my_top_h >= 1) & (
+            received_queen | ((my_top_h >= 2) & (my_suit_cnt[:, 3] >= 4))
+        )
     my_moon = my_viable & (locked_moon | struct_moon)
     rank_13 = tb.rank_f_13[None, None, :]
 

@@ -1,6 +1,6 @@
 """Launch from the repository root with `uvx --from modal modal run ml/modal_h100.py`.
 
-Add `--smoke` for the five-minute preset. Both presets checkpoint to distinct
+Use `--v8` for the production v6 warm start and shared-first gate. Add `--smoke` for the five-minute preset. Both presets checkpoint to distinct
 run directories on the ironheart-v7-gpu volume and resume from their latest checkpoint.
 """
 from __future__ import annotations
@@ -55,6 +55,10 @@ _base_image = (
         ],
     )
     .add_local_file(
+        str(REPO_ROOT / "src" / "core" / "utility_table_shared_first.bin"),
+        remote_path="/app/src/core/utility_table_shared_first.bin",
+    )
+    .add_local_file(
         str(REPO_ROOT / "src" / "core" / "utility_table.bin"),
         remote_path="/app/src/core/utility_table.bin",
     )
@@ -74,10 +78,14 @@ image = (
     else _base_image
 )
 
+v7_play_best = REPO_ROOT / "models_v7/play_best.ihbn"
+if v7_play_best.is_file():
+    image = image.add_local_file(str(v7_play_best), remote_path="/app/models_v7/play_best.ihbn")
+
 
 def _preflight_check(warm_start: bool) -> None:
     """Fail-fast verification of mounted `/app` assets before allocating GPU buffers."""
-    for fname in ("utility_table.bin", "utility_table_pairwise.bin"):
+    for fname in ("utility_table.bin", "utility_table_pairwise.bin", "utility_table_shared_first.bin"):
         p = Path("/app/src/core") / fname
         if not p.is_file() or p.stat().st_size != 107_520:
             raise RuntimeError(
@@ -105,6 +113,11 @@ def _preflight_check(warm_start: bool) -> None:
 )
 def train_h100(
     v5_anchor: bytes,
+    v6_anchor: bytes = b"",
+    v8: bool = False,
+    qat_frac: float = .25,
+    human_frac: float = 0.12,
+    pass_worlds: int = 4,
     run_name: str = "v7_playok_wta",
     arch: str = "v3",
     iters: int = 3000,
@@ -160,6 +173,24 @@ def train_h100(
     v5_path = Path("/tmp/ironheart-v5.ihbn")
     v5_path.write_bytes(v5_anchor)
 
+    shipped = Path("/app/models/play.ihbn")
+    v6_path = shipped
+    v7_path = None
+    if v8:
+        if not warm_start or not 0 <= human_frac <= .20:
+            raise ValueError("v8 needs a warm start and human_frac between 0 and .20")
+        if Path(run_name).name != run_name or not run_name.startswith("v8_"):
+            raise ValueError("use a separate v8_ run directory")
+        if hashlib.sha256(v6_anchor).hexdigest() != "654196632d0d3a44c1b50311ce961fbf5c2cf003cac277170c650d835f33e7b7":
+            raise ValueError("incorrect v6 anchor bytes")
+        v6_path = Path("/tmp/ironheart-v6.ihbn")
+        v6_path.write_bytes(v6_anchor)
+        v7_path = Path("/app/models_v7/play_best.ihbn")
+        if not v7_path.is_file():
+            v7_path = Path("/vol/runs/v7_playok_wta_clean/play_best.ihbn")
+        if hashlib.sha256(v7_path.read_bytes()).hexdigest() != "83bd80aece3f25d668cad43ef43bad18c73e382e0b07fd36e5b01ecf74d4c1b5":
+            raise ValueError("incorrect iteration-800 v7 gate opponent")
+        print(f"[modal_h100] v7 policy gate opponent {v7_path}", flush=True)
     props = torch.cuda.get_device_properties(0)
     print(
         f"[modal_h100] GPU={torch.cuda.get_device_name(0)} "
@@ -177,10 +208,20 @@ def train_h100(
         arch=arch,
         rules_id=3,
         v5_anchor_path=str(v5_path),
-        v6_anchor_path="/app/models/play.ihbn",
+        v6_anchor_path=str(v6_path),
+        v7_anchor_path=str(v7_path) if v8 else "",
+        league_self_frac=.55 if v8 else .65,
+        league_hist_frac=.15 if v8 else .20,
+        league_champ_frac=.10 if v8 else 0.,
+        league_human_frac=human_frac if v8 else 0.,
+        value_coef=.14 if v8 else .08,
+        value_event_coef=.75 if v8 else 0.,
+        belief_gate_rows=32 if v8 else 0,
+        pass_shrinkage=v8,
+        pass_worlds=pass_worlds,
         gate_every=gate_every, gate_games=gate_games,
-        qat_frac=.25,
-        exact_belief_every=2 if iters <= 3 else 8,
+        qat_frac=qat_frac,
+        exact_belief_every=2 if iters <= 3 else (4 if v8 else 8),
         target_score=75,
         iters=iters,
         batch_games=batch_games,
@@ -222,7 +263,11 @@ def train_h100(
 @app.local_entrypoint()
 def main(
     smoke: bool = False,
-    run_name: str = "v7_playok_wta",
+    v8: bool = False,
+    qat_frac: float = -1.,
+    human_frac: float = .12,
+    pass_worlds: int = -1,
+    run_name: str = "",
     arch: str = "v3",
     iters: int = 3000,
     batch_games: int = 8192,
@@ -234,15 +279,15 @@ def main(
     lr_pass: float = 1e-4,
     rnad_eta: float = 0.03,
     oracle_warmup_iters: int = 5,
-    search_every: int = 4,
+    search_every: int = -1,
     p_search: float = 0.035,
-    search_worlds: int = 2,
+    search_worlds: int = -1,
     search_horizon: int = 4,
     search_coef: float = 0.15,
     use_sinkhorn_belief: bool = True,
     belief_eval_rows: int = 256,
-    pass_every: int = 5,
-    pass_deals: int = 128,
+    pass_every: int = -1,
+    pass_deals: int = -1,
     pass_candidates: int = 16,
     eval_every: int = 25,
     eval_games: int = 2048,
@@ -259,6 +304,19 @@ def main(
     gate_games: int = 512,
     seed: int = 42,
 ):
+    run_name = run_name or ("v8_shared_first_v6" if v8 else "v7_playok_wta")
+    if qat_frac == -1:
+        qat_frac = 1. if v8 else .25
+    if search_every == -1:
+        search_every = 8 if v8 else 4
+    if search_worlds == -1:
+        search_worlds = 4 if v8 else 2
+    if pass_deals == -1:
+        pass_deals = 64 if v8 else 128
+    if pass_every == -1:
+        pass_every = 2 if v8 else 5
+    if pass_worlds == -1:
+        pass_worlds = 8 if v8 else 4
     if not warm_start:
         raise ValueError("v7 requires the frozen play, pass and belief anchors")
     if smoke:
@@ -269,7 +327,9 @@ def main(
         pass_deals, pass_candidates, eval_games, belief_eval_rows, gate_games = 16, 4, 64, 16, 12
         compile_models = False
     v5 = subprocess.check_output(["git", "show", "713050afc4ad806d1177add36783202b5571a9b2:models/play.ihbn"], cwd=REPO_ROOT)
+    v6 = subprocess.check_output(["git", "show", "c27e89dbe51bb315e306e11e0e60e7ed7d67df4d:models/play.ihbn"], cwd=REPO_ROOT) if v8 else b""
     res = train_h100.remote(
+        v8=v8, qat_frac=qat_frac, v6_anchor=v6, human_frac=human_frac, pass_worlds=pass_worlds,
         v5_anchor=v5, gate_every=gate_every, gate_games=gate_games,
         run_name=run_name,
         arch=arch,

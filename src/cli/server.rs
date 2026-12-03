@@ -63,6 +63,14 @@ fn write_log_hand(dir: &Path, raw_body: &str) -> std::io::Result<u64> {
     Ok(count)
 }
 
+// Fingerprint the actual executable once, including uncommitted builds.
+fn native_build() -> &'static str {
+    static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| std::env::current_exe().and_then(std::fs::read)
+        .map(|bytes| format!("native-crc32-{:08x}", crate::ml::crc32_ieee(&bytes)))
+        .unwrap_or_else(|_| "native-unknown".to_owned()))
+}
+
 fn format_eval_trace_line(req_json: &str, resp_json: &str, latency_ms: u64) -> String {
     let req_val: serde_json::Value =
         serde_json::from_str(req_json).unwrap_or(serde_json::Value::Null);
@@ -134,6 +142,9 @@ fn format_eval_trace_line(req_json: &str, resp_json: &str, latency_ms: u64) -> S
         serde_json::from_str(&loaded_models_json()).unwrap_or(serde_json::Value::Null);
 
     serde_json::json!({
+        "request_id": req_val.get("request_id"),
+        "hand_record_id": req_val.get("hand_record_id"),
+        "engine_build": native_build(),
         "ts_ms": now_unix_ms(),
         "latency_ms": latency_ms,
         "models": models_val,
@@ -221,6 +232,7 @@ fn health_json() -> String {
 pub fn run_local_server(port: u16) {
     // Hot-load trained neural models (env vars / models/*.ihbn) before
     // serving, so every `GrandmasterBot` built by `crate::api` uses them.
+    native_build();
     auto_load_neural_models();
     let log_dir = resolve_log_dir();
     let addr = format!("127.0.0.1:{}", port);
@@ -346,7 +358,10 @@ fn handle_client(mut stream: TcpStream) {
         }
         let body_str = String::from_utf8_lossy(&buf);
         let t0 = Instant::now();
-        let resp_json = evaluate_json(&body_str);
+        let mut response: serde_json::Value = serde_json::from_str(&evaluate_json(&body_str))
+            .expect("engine serializes a JSON response");
+        response["engine_build"] = native_build().into();
+        let resp_json = response.to_string();
         let latency_ms = t0.elapsed().as_millis() as u64;
         let log_dir = resolve_log_dir();
         append_eval_trace(&log_dir, &body_str, &resp_json, latency_ms);
@@ -470,7 +485,7 @@ mod tests {
             now_unix_ms()
         );
         let dir = std::env::temp_dir().join(unique);
-        let req = r#"{"bot":"gen7","mode":"pass","pass_dir":"hold","match_scores":[0,0,0,0],"target_score":75,"hand":["2C","3C","4C","5C","6C","7C","8C","9C","TC","JC","QC","KC","AC"]}"#;
+        let req = r#"{"request_id":"test-request","hand_record_id":"test-hand","bot":"gen7","mode":"pass","pass_dir":"hold","match_scores":[0,0,0,0],"target_score":75,"hand":["2C","3C","4C","5C","6C","7C","8C","9C","TC","JC","QC","KC","AC"]}"#;
         let resp = evaluate_json(req);
         append_eval_trace(&dir, req, &resp, 42);
 
@@ -479,6 +494,9 @@ mod tests {
         let line = content.lines().next().expect("one trace line");
         let v: serde_json::Value =
             serde_json::from_str(line).expect("eval trace must be valid JSON");
+        assert_eq!(v["request_id"], "test-request");
+        assert_eq!(v["hand_record_id"], "test-hand");
+        assert_eq!(v["engine_build"], native_build());
         assert_eq!(v["latency_ms"], 42);
         assert_eq!(v["request"]["mode"], "pass");
         assert_eq!(v["request"]["pass_dir"], "hold");

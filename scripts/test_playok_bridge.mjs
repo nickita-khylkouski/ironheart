@@ -8,7 +8,7 @@ import vm from "node:vm";
 const bridgePath = path.resolve("extension/playok_bridge.js");
 const bridgeSrc = fs.readFileSync(bridgePath, "utf8");
 
-function createHarness() {
+function createHarness(storageMap = new Map()) {
   let now = 1_700_000_000_000;
   let nextTimerId = 1;
   const timers = new Map();
@@ -16,7 +16,6 @@ function createHarness() {
   const postedStates = [];
   const postedEvents = [];
   const windowListeners = new Map();
-  const storageMap = new Map();
   let reloadCount = 0;
   let hrefAssigned = null;
 
@@ -735,7 +734,7 @@ function contentHarness() {
     runtime: { id: "test", sendMessage(msg, respond) { calls.push({ msg, respond }); } },
   };
   vm.runInNewContext(fs.readFileSync("extension/content.js", "utf8"), {
-    window, chrome, console, document: { getElementById: () => null },
+    window, chrome, crypto: globalThis.crypto, console, document: { getElementById: () => null },
     setTimeout(fn, ms) { timers.set(++timerId, { fn, ms }); return timerId; },
     clearTimeout(id) { timers.delete(id); },
   });
@@ -777,7 +776,7 @@ const playState = {
   let listener;
   const sandbox = {
     chrome: { runtime: { getURL: p => p, onMessage: { addListener(fn) { listener = fn; } } } },
-    WebAssembly, TextEncoder, TextDecoder, AbortController, clearTimeout, performance,
+    crypto: globalThis.crypto, WebAssembly, TextEncoder, TextDecoder, AbortController, clearTimeout, performance,
     setTimeout(fn, ms) { return setTimeout(fn, ms === 6000 ? 5 : ms); },
     console: { ...console, info() {}, log() {} },
     async fetch(url, options) {
@@ -806,6 +805,11 @@ const playState = {
     assert.equal(r.ok, true);
     assert.equal(r.choice, expected);
   }
+  const b9 = await send({type:"IRONHEART_MOON_CHOICE", engine:"wasm", payload:{
+    match_scores:[43,34,17,62], target_score:75, objective:"playok75_wta", shooter:0,
+  }});
+  assert.deepEqual(Array.from(b9.plus_26_utility), [50,0,50,0]);
+  assert.match(b9.engine_build, /^wasm-sha256-[0-9a-f]{64}$/);
   const timedOut = await send({ type: "IRONHEART_MOON_CHOICE", engine: "native", nativeUrl: "http://mock-timeout",
     payload: { match_scores: [10, 60, 55, 52], target_score: 75, objective: "winner_take_all" } });
   assert.equal(timedOut.choice, 1);
@@ -896,5 +900,111 @@ const playState = {
   assert.equal(clicks.includes("pass"), false);
   console.log("PASS Test 18: shared CardGames HUD uses UI legality and never submits a different selected triple");
 }
-console.log("\nALL 18 PLAYOK EXTENSION SIMULATION TESTS PASSED!");
+{
+  const shared = new Map();
+  const h = createHarness(shared);
+  const tid = 32;
+  const scoreRow = [1, 1, 34, 27, 40, 56]; // four absolute seat scores
+  const prompt = [14, 0, 0, 0, 7, 1, 0, 1, 129, 1, 1]; // follow diamonds
+  function identify(send, target = 75) {
+    seat(send, tid);
+    send({i:[89, tid, target], s:["nop"]});
+  }
+  function withScores(tlv, scores = scoreRow, active = 0) {
+    return {i:[90, tid, tlv.length + 2, active, 8, ...tlv, ...scores]};
+  }
+  const raw = encodeCardRaw;
+  const before = [raw(2,2), ...Array.from({length:12}, (_,i) => raw(i+2,1))];
+  const received = [raw(8,0), raw(9,0), raw(10,0)];
+  const post = before.slice(0,10).concat(received);
+  const later = post.slice(1);
+  identify(h.serverSend);
+  h.serverSend(withScores([...rack(before), 14,0,4,0,6,1,0,1,3,0])); // across
+  h.serverSend(withScores(rack(before.slice(0,10))));
+  const passed = createHarness(new Map(shared));
+  identify(passed.serverSend);
+  const onlyTwoClubs = [14,0,0,0,7,1,0,1,385,1,raw(2,2)];
+  passed.serverSend(withScores([...rack(post), ...onlyTwoClubs]));
+  assert.equal(passed.latestState.pass_dir, "across");
+  assert.deepEqual(Array.from(passed.latestState.received), ["8H","9H","TH"]);
+  h.serverSend(withScores([...rack(post), ...turn]));
+  const first = [raw(2,2), 128+raw(3,2), 256+raw(4,2), 384+raw(5,2)];
+  h.serverSend(withScores([...rack(later), 11,4,...first], scoreRow, 3));
+  const lead = 384+raw(14,1);
+  h.serverSend(withScores([11,1,lead,...prompt]));
+  const original = h.latestState;
+  assert.equal(original.history_complete, true);
+  assert.equal(original.pass_dir, "across");
+  assert.equal(original.passed_out.length, 3);
+  const snapshot = new Map(shared);
+  assert.ok(snapshot.has("ironheart.playok.active-hand.v1"));
+  function assertRestored(st) {
+    assert.equal(st.history_complete, true);
+    for (const key of ["tableEpoch","handSerial","pass_dir","received","passed_out","completed_tricks","current_trick","legal_moves"]) {
+      assert.deepEqual(JSON.parse(JSON.stringify(st[key])), JSON.parse(JSON.stringify(original[key])), key);
+    }
+  }
+  // Reconnect after an already recorded lead, including the repeated public card.
+  h.socket.emit("close", {});
+  h.advance(2000);
+  const newSocket = h.reconnect();
+  identify(newSocket);
+  newSocket(withScores([...rack(later), 11,1,lead,...prompt]));
+  assertRestored(h.latestState);
+  // A new page can receive the score, option and turn in separate frames.
+  const reload = createHarness(new Map(snapshot));
+  reload.advance(7000);
+  seat(reload.serverSend, tid);
+  reload.serverSend(frame(tid, [...rack(later),11,1,lead,...prompt]));
+  assert.equal(reload.latestState.history_complete, false);
+  reload.serverSend(withScores([]));
+  reload.serverSend({i:[89, tid, 75],s:["nop"]});
+  assertRestored(reload.latestState);
+  // Storage can be disabled. The socket can still recover from this page's memory.
+  const denied = {has() { throw new Error("storage disabled"); }, set() { throw new Error("storage disabled"); }};
+  const memory = createHarness(denied);
+  identify(memory.serverSend);
+  memory.serverSend(withScores([...rack(before), 14,0,4,0,6,1,0,1,3,0]));
+  memory.serverSend(withScores([...rack(post), ...turn]));
+  memory.serverSend(withScores([...rack(later),11,4,...first], scoreRow, 3));
+  memory.serverSend(withScores([11,1,lead,...prompt]));
+  memory.socket.emit("close", {});
+  const reconnect = memory.reconnect();
+  identify(reconnect);
+  reconnect(withScores([...rack(later),11,1,lead,...prompt]));
+  assertRestored(memory.latestState);
+  // A different board, target, deal, contradictory suit mask or owner fails closed.
+  for (const [cards, scores, target, mask, publicLead] of [
+    [later, [1,1,35,27,40,56],75,prompt,lead],
+    [later, scoreRow,100,prompt,lead],
+    [[raw(14,3),...later.slice(1)],scoreRow,75,prompt,lead],
+    [later,scoreRow,75,turn,lead],
+    [later,scoreRow,75,prompt,lead-128],
+  ]) {
+    const other = createHarness(new Map(snapshot));
+    identify(other.serverSend, target);
+    other.serverSend(withScores([...rack(cards),11,1,publicLead,...mask], scores));
+    assert.equal(other.latestState.history_complete, false);
+    assert.equal(other.latestState.passed_out.length, 0);
+    assert.equal(other.latestState.completed_tricks.length, 0);
+  }
+  console.log("PASS Test 19: duplicate frames, refreshed seat/board/target and site mask verify cached history and across pass");
+}
+{
+  const h = contentHarness();
+  h.state(playState);
+  const first = h.calls.at(-1);
+  h.state({...playState, legal_moves:["3C"]});
+  const second = h.calls.at(-1);
+  second.respond({ok:true, mode:"play", best_card:"3C", backend:"native", engine_build:"native-test", move_candidates:[]});
+  h.state({...playState, phase:"lobby"});
+  const hand = h.calls.find(c => c.msg.type === "IRONHEART_LOG_HAND").msg.payload;
+  assert.notEqual(first.msg.payload.request_id, second.msg.payload.request_id);
+  assert.deepEqual(Array.from(hand.request_ids), [first.msg.payload.request_id, second.msg.payload.request_id]);
+  assert.equal(hand.record_id, first.msg.payload.hand_record_id);
+  assert.equal(hand.decisions[0].request_id, second.msg.payload.request_id);
+  assert.equal(hand.decisions[0].engine_build, "native-test");
+  console.log("PASS Test 20: superseded and completed evals join to the exact hand record");
+}
+console.log("\nALL 20 PLAYOK EXTENSION SIMULATION TESTS PASSED!");
 

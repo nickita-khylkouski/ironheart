@@ -14,6 +14,8 @@ pub enum MatchObjective {
     #[default]
     WinnerTakeAll,
     PlayOkPairwise,
+    /// PlayOK WTA shares first when the lowest scores tie at settlement.
+    PlayOkSharedFirst,
 }
 
 impl MatchObjective {
@@ -21,7 +23,7 @@ impl MatchObjective {
     #[inline(always)]
     pub fn as_str(self) -> &'static str {
         match self {
-            MatchObjective::WinnerTakeAll => "winner_take_all",
+            MatchObjective::WinnerTakeAll | MatchObjective::PlayOkSharedFirst => "winner_take_all",
             MatchObjective::PlayOkPairwise => "playok_pairwise",
         }
     }
@@ -31,6 +33,7 @@ impl MatchObjective {
     #[inline(always)]
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "playok" | "playok75" | "playok75_wta" | "playok_shared_first" => Self::PlayOkSharedFirst,
             "playok_pairwise" | "playok75_pairwise" | "pairwise" => MatchObjective::PlayOkPairwise,
             _ => MatchObjective::WinnerTakeAll,
         }
@@ -172,6 +175,13 @@ pub fn pairwise_payoff(scores: [i16; 4]) -> [f32; 4] {
     out
 }
 
+/// Fraction of first place awarded to each seat on a settled WTA board.
+pub fn first_place_shares<T: Ord + Copy>(scores: [T; 4]) -> [f64; 4] {
+    let min = *scores.iter().min().unwrap();
+    let share = 1.0 / scores.iter().filter(|&&s| s == min).count() as f64;
+    scores.map(|s| if s == min { share } else { 0.0 })
+}
+
 /// Whether the match is terminal under `objective` (PlayOK: anyone at target,
 /// even tied-lowest; WinnerTakeAll: anyone at target *and* a unique lowest).
 #[inline(always)]
@@ -181,7 +191,7 @@ pub fn match_is_terminal(
     objective: MatchObjective,
 ) -> bool {
     match objective {
-        MatchObjective::PlayOkPairwise => {
+        MatchObjective::PlayOkPairwise | MatchObjective::PlayOkSharedFirst => {
             let target = target_score as i32;
             target > 0 && scores.iter().any(|&s| s as i32 >= target)
         }
@@ -192,7 +202,7 @@ pub fn match_is_terminal(
 /// Simulated scores saturate at i16::MAX. A larger target could never end a match.
 pub(crate) fn assert_reachable_target(target: u16, objective: MatchObjective) {
     assert!(target <= i16::MAX as u16, "target must fit signed match scores");
-    assert!(target > 0 || objective == MatchObjective::WinnerTakeAll, "pairwise matches need a positive target");
+    assert!(target > 0 || objective == MatchObjective::WinnerTakeAll, "PlayOK matches need a positive target");
 }
 
 /// CardGames.io match termination:

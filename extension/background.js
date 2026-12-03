@@ -1,5 +1,6 @@
 // IronHeart v4 MV3 Service Worker — hosts embedded Rust WASM engine + optional native bridge.
 
+let wasmBuild = null;
 let wasmInstancePromise = null;
 let wasmLoadedModels = { belief: false, play: false, pass: false };
 let nativeLoadedModels = null;
@@ -105,6 +106,8 @@ async function getWasm() {
         throw new Error(`Failed to fetch ironheart.wasm (${resp.status})`);
       }
       const bytes = await resp.arrayBuffer();
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      wasmBuild = "wasm-sha256-" + Array.from(digest, b => b.toString(16).padStart(2, "0")).join("");
       const { instance } = await WebAssembly.instantiate(bytes, {});
       await loadNeuralModels(instance.exports).catch((err) =>
         console.warn(`[IronHeart] Neural model loading failed: ${err && err.message ? err.message : err}`),
@@ -136,6 +139,7 @@ async function evalViaWasm(payload) {
     const parsed = JSON.parse(outStr);
     parsed.elapsed_ms = Math.round(performance.now() - t0);
     parsed.backend = "wasm";
+    parsed.engine_build = wasmBuild;
     if (!parsed.loaded_models) {
       parsed.loaded_models = { ...wasmLoadedModels };
     }
@@ -166,6 +170,7 @@ async function evalMoonViaWasm(payload) {
     const parsed = JSON.parse(outStr);
     parsed.elapsed_ms = Math.round(performance.now() - t0);
     parsed.backend = "wasm";
+    parsed.engine_build = wasmBuild;
     return parsed;
   } finally {
     exports.ironheart_free(inPtr, encoded.length);

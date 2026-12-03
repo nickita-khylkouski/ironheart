@@ -326,6 +326,25 @@ def _dp_forward(
     return torch.stack(fwd, dim=1)  # [Bb,N+1,A+1,C+1]
 
 
+def exact_ply_nll(logits, owner, domains, ply):
+    """Exact Gibbs NLL per free card for each decision at a common hand ply.
+
+    Including singleton cards in both the partition and the truth score cancels
+    their logits. One lattice covers every deal despite different voids/passes.
+    """
+    hand_size = 13 - ply // 4
+    unseen = 52 - ply - hand_size
+    cards = owner.ge(0).long().topk(unseen, dim=1).indices
+    labels = owner.long().gather(1, cards)
+    allowed = _allowed_from_dom(domains.gather(1, cards))
+    weights = _as_52_3(logits).gather(1, cards[:, :, None].expand(-1, -1, 3))
+    table = _dp_forward(weights, allowed, hand_size, hand_size, hand_size)
+    rows = torch.arange(len(owner), device=owner.device)
+    log_z = table[rows, -1, (labels == 0).sum(1), (labels == 1).sum(1)]
+    truth = weights.gather(2, labels[:, :, None]).sum((1, 2))
+    return (log_z - truth) / (allowed.sum(2) > 1).sum(1).clamp_min(1)
+
+
 @torch.no_grad()
 def sample_gibbs_owners(logits, allowed, caps, max_hand, worlds, generator=None):
     """Forward-filter/backward-sample using the exact capacity-constrained Gibbs law.

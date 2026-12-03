@@ -194,23 +194,12 @@ pub(crate) struct ArenaMatch {
 impl ArenaMatch {
     /// Divide first-place credit equally among tied leaders.
     fn first_place_credit(&self) -> f64 {
-        let challenger = self.final_scores[0];
-        if self.final_scores[1..]
-            .iter()
-            .any(|&score| score < challenger)
-        {
-            return 0.0;
-        }
-        1.0 / self
-            .final_scores
-            .iter()
-            .filter(|&&s| s == challenger)
-            .count() as f64
+        crate::core::rules::first_place_shares(self.final_scores)[0]
     }
 
     pub(crate) fn objective_share(&self, objective: MatchObjective) -> f64 {
         match objective {
-            MatchObjective::WinnerTakeAll => self.first_place_credit(),
+            MatchObjective::WinnerTakeAll | MatchObjective::PlayOkSharedFirst => self.first_place_credit(),
             MatchObjective::PlayOkPairwise => self.pairwise_score() / 100.0,
         }
     }
@@ -378,7 +367,7 @@ fn run_one_set(
         // PlayOK uses the same continued stream if a match outlasts the 24 deals.
         // Retain the historical rotation seeds for classic benchmarks.
         let mut rng_match = match rules.objective {
-            MatchObjective::PlayOkPairwise => rng.clone(),
+            MatchObjective::PlayOkPairwise | MatchObjective::PlayOkSharedFirst => rng.clone(),
             MatchObjective::WinnerTakeAll if rules.allow_moon_minus_26 => rng.clone(),
             MatchObjective::WinnerTakeAll => SmallRng::seed_from_u64(
                 seed ^ ((set_idx * MATCHES_PER_SET + rotation) as u64)

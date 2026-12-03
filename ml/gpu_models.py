@@ -707,7 +707,9 @@ class ValueLossGPU(nn.Module):
         queen_bundled: torch.Tensor,
         target_hearts: torch.Tensor,
         target_queen: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        return_event_brier: bool = False,
+    ):
         with torch.amp.autocast(device_type=value_logits.device.type, enabled=False):
             vl = value_logits.float()
             B = vl.shape[0]
@@ -787,6 +789,16 @@ class ValueLossGPU(nn.Module):
             logp = torch.where(is_moon, moon_logp, normal_logp)
             det = (R_int == 0) & (done | queen_bundled) & (allowed_wq.reshape(B, 16).sum(dim=1) == 1)
             logp = torch.where(det, torch.zeros_like(logp), logp)
+            if return_event_brier:
+                # Marginalize the SAME constrained mixture used in the NLL.
+                p_cls = log_p_cls.exp()
+                cells = comp.reshape(B, 144).masked_fill(~comp_allowed_safe, -1e9)
+                p_q_normal = cells.softmax(1).view(B, 4, 4, 9).sum((1, 3))
+                p_q = p_cls[:, 1:] + p_cls[:, :1] * p_q_normal
+                moon_class = torch.where(is_moon, tq + 1, 0)
+                err_moon = (p_cls - F.one_hot(moon_class, 5)).square().sum(1)
+                err_q = (p_q - F.one_hot(tq, 4)).square().sum(1)
+                return -logp, err_moon + err_q
             return -logp
 
 

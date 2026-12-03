@@ -469,6 +469,7 @@
       isUnrated,
       isJackMinus10,
       targetScore,
+      targetKnown: Boolean(tm),
       timeMin,
       avgRating: 1200,
     };
@@ -485,6 +486,10 @@
     const t = tables.get(entry.tableId);
     if (t) {
       t.isUnrated = entry.isUnrated || t.isUnrated;
+      if (entry.targetKnown) {
+        t.targetKnown = true;
+        t.targetScore = entry.targetScore;
+      }
       t.lobbyFilled = entry.filledCount;
       t.lobbyOpenSeats = entry.openSeats.slice();
       t.players = entry.players.slice();
@@ -492,6 +497,157 @@
       t.tableDesc = entry.desc;
     }
     return entry;
+  }
+
+  // Only public tricks and this seat's rack are saved. A fresh server prompt,
+  // board, and reconstructed post-pass rack must agree before reuse.
+  const HAND_KEY = "ironheart.playok.active-hand.v1";
+  let cachedHand = null;
+  try { cachedHand = JSON.parse(window.sessionStorage.getItem(HAND_KEY)); } catch {}
+
+  function storeHand(value) {
+    cachedHand = value;
+    try {
+      if (value) window.sessionStorage.setItem(HAND_KEY, JSON.stringify(value));
+      else window.sessionStorage.removeItem(HAND_KEY);
+    } catch {} // Socket reconnect still works with the in-memory copy.
+  }
+
+  function forgetHand(t) {
+    if (cachedHand?.tableId === t.tableId) storeHand(null);
+    t.recovery = null;
+  }
+
+  function sameRack(a, b) {
+    return a.length === b.length && new Set(a).size === a.length && a.every(c => b.includes(c));
+  }
+
+  function publicPrefix(t) {
+    if (t.historyLost) return null;
+    const seen = new Map();
+    let leader = null;
+    const own = [];
+    let broken = false;
+    function add(seat, card) {
+      if (!/^[2-9TJQKA][CDHS]$/.test(card) || seen.has(card) || (!seen.size && card !== "2C")) return false;
+      seen.set(card, seat);
+      if (seat === 0) own.push(card);
+      if (card[1] === "H" || card === "QS") broken = true;
+      return true;
+    }
+    for (const tr of t.completedTricks) {
+      if (!Number.isInteger(tr.leader) || tr.leader < 0 || tr.leader > 3 ||
+          (leader !== null && tr.leader !== leader) || tr.cards.length !== 4 ||
+          !tr.cards.every((c, i) => add((tr.leader + i) & 3, c))) return null;
+      leader = resolveTrickWinner(tr.leader, tr.cards);
+    }
+    if (leader !== null && leader !== t.expectedLeader) return null;
+    for (let i = 0; i < t.currentTrickMap.size; i++) {
+      const seat = (t.expectedLeader + i) & 3;
+      if (t.expectedLeader === null || !add(seat, t.currentTrickMap.get(seat))) return null;
+    }
+    if (t.currentTrickMap.size > 3 || t.myHandCodes.some(c => seen.has(c))) return null;
+    const rack = own.concat(t.myHandCodes);
+    if (rack.length !== 13 || new Set(rack).size !== 13) return null;
+    return { seen, rack, broken };
+  }
+
+  function prefixLegal(t, broken) {
+    const hand = t.myHandCodes;
+    if (t.currentTrickMap.size) {
+      const suit = t.currentTrickMap.get(t.expectedLeader)[1];
+      const follow = hand.filter(c => c[1] === suit);
+      if (follow.length) return follow;
+      if (!t.completedTricks.length) {
+        const safe = hand.filter(c => c !== "QS" && c[1] !== "H");
+        if (safe.length) return safe;
+      }
+    } else {
+      if (!t.completedTricks.length) return hand.includes("2C") ? ["2C"] : [];
+      if (!broken && hand.some(c => c[1] !== "H")) return hand.filter(c => c[1] !== "H");
+    }
+    return hand;
+  }
+
+  function checkpointHand(t) {
+    if (t.recovery || t.mySeat < 0 || !(t.ja & 1) || t.gameOutcome !== 8 ||
+        !t.targetKnown || t.scoreMask !== 15 || !t.myHandCodes.length || t.fb === 1) return;
+    const prompt = t.fb === 0 ? parseWRules(t.W, t.mySeat).reqCount : 0;
+    const passing = !t.seenPlayedCodes.size && prompt === 3 && t.prePassHand?.length === 13 &&
+      !t.passedOut.length && [10,13].includes(t.myHandCodes.length) &&
+      t.myHandCodes.every(c => t.prePassHand.includes(c));
+    if (!passing && !t.seenPlayedCodes.size && prompt !== 1) return;
+    const prefix = passing ? null : publicPrefix(t);
+    if (!passing && !prefix) return;
+    t.startScores ??= t.scores.slice();
+    if (!t.startScores.every((s, i) => s === t.scores[i])) {
+      forgetHand(t);
+      return;
+    }
+    storeHand({
+      savedAt: Date.now(), tableId: t.tableId, tableEpoch: t.epoch, handSerial: t.handSerial, mySeat: t.mySeat,
+      username: myUsername, room: currentRoomName, targetScore: t.targetScore, startScores: t.startScores,
+      prePassRack: passing ? t.prePassHand : null,
+      keptRack: passing && t.myHandCodes.length === 10 ? t.myHandCodes.slice() : null,
+      postPassRack: prefix?.rack, passDir: t.passDir, passedOut: t.passedOut.slice(), received: t.received.slice(),
+      completedTricks: t.completedTricks.slice(), currentTrick: [...t.currentTrickMap], leader: t.expectedLeader,
+    });
+  }
+
+  function recoverHand(t) {
+    const saved = t.recovery;
+    if (saved && Date.now() - saved.savedAt > 20 * 60_000) { forgetHand(t); return; }
+    if (!saved || !(t.ja & 1) || !t.myHandCodes.length || !t.targetKnown || t.scoreMask !== 15 ||
+        t.activeSeat !== t.mySeat || t.fb !== 0 || t.gameOutcome !== 8) return;
+    const {reqCount, legalCodes} = computeLegalCodesFromW(t.myHandRaw, t.W, t.mySeat);
+    if (!reqCount) return;
+    if ((saved.room && !currentRoomName) || (saved.username && !myUsername)) return;
+    forgetHand(t);
+    if (reqCount !== 1 || !legalCodes.length || saved.mySeat !== t.mySeat ||
+        saved.targetScore !== t.targetScore || saved.username !== myUsername || saved.room !== currentRoomName ||
+        !Array.isArray(saved.startScores) || saved.startScores.length !== 4 ||
+        !saved.startScores.every((s, i) => s === t.scores[i]) || !PASS_CYCLE.includes(saved.passDir)) return;
+    // Work on a detached prefix. Discard a partial trick if even one intervening
+    // card is missing or the server assigns a previously seen card to a new seat.
+    try {
+      const copy = {...t, historyLost: false, expectedLeader: saved.leader,
+        completedTricks: saved.completedTricks.slice(), currentTrickMap: new Map(saved.currentTrick)};
+      const owners = new Map();
+      for (const tr of copy.completedTricks) tr.cards.forEach((c,i) => owners.set(c, (tr.leader+i)&3));
+      for (const [s,c] of copy.currentTrickMap) owners.set(c,s);
+      copy.seenPlayedCodes = new Set(owners.keys());
+      const lastTrick = copy.completedTricks.at(-1)?.cards || [];
+      const anchors = new Set([...lastTrick, ...copy.currentTrickMap.values()]);
+      const witnessed = new Set();
+      for (const frame of t.recoveryFrames) {
+        for (const {seat, code} of decodeObCards(t, frame)) {
+          if (owners.has(code) && owners.get(code) !== seat) return;
+          if (anchors.has(code)) witnessed.add(code);
+          owners.set(code, seat);
+        }
+        ingestTableTrickCards(copy, frame);
+      }
+      if (t.myHandCodes.length < 5 && witnessed.size < 2) return;
+      const prefix = publicPrefix(copy);
+      if (!prefix ||
+          ((copy.expectedLeader + copy.currentTrickMap.size) & 3) !== 0 ||
+          !sameRack(prefixLegal(copy, prefix.broken), legalCodes)) return;
+      let {passedOut, received} = saved;
+      if (saved.prePassRack) {
+        passedOut = saved.prePassRack.filter(c => !prefix.rack.includes(c));
+        received = prefix.rack.filter(c => !saved.prePassRack.includes(c));
+        if (passedOut.length !== 3 || received.length !== 3 ||
+            (saved.keptRack && !saved.keptRack.every(c => prefix.rack.includes(c)))) return;
+      } else if (!sameRack(prefix.rack, saved.postPassRack)) return;
+      if (![0,3].includes(passedOut.length) || received.length !== passedOut.length ||
+          passedOut.some(c => prefix.rack.includes(c)) || !received.every(c => prefix.rack.includes(c))) return;
+
+      Object.assign(t, {epoch: saved.tableEpoch, handSerial: saved.handSerial,
+        completedTricks: copy.completedTricks, currentTrickMap: copy.currentTrickMap,
+        expectedLeader: copy.expectedLeader, seenPlayedCodes: copy.seenPlayedCodes, historyLost: false,
+        passDir: saved.passDir, passedOut, received, startScores: saved.startScores,
+        lastPassDir: saved.passDir, lastPassHandSerial: saved.handSerial});
+    } catch {} // A damaged or obsolete entry cannot replace current observations.
   }
 
   function getOrCreateTable(tableId) {
@@ -516,6 +672,10 @@
         tableDesc: lt ? lt.desc : "",
         scores: [0, 0, 0, 0],
         handSerial: 0,
+        scoreMask: 0,
+        targetKnown: Boolean(lt?.targetKnown),
+        recovery: cachedHand?.tableId === tableId ? cachedHand : null,
+        recoveryFrames: [],
         historyLost: false,
         passDir: "hold",
         lastPassDir: null,
@@ -555,6 +715,7 @@
 
   function resetHandState(t) {
     t.handSerial += 1;
+    t.startScores = null;
     t.historyLost = false;
     t.fb = -1;
     t.W = [];
@@ -885,6 +1046,7 @@
       if (createdByUsTableId === tid) createdByUsTableId = null;
       if (currentOpenTableId === tid) currentOpenTableId = null;
       if (activeTableId === tid) activeTableId = null;
+      if (cachedHand?.tableId === tid) storeHand(null);
       tables.delete(tid);
       publishState(false);
       return;
@@ -908,6 +1070,8 @@
         recentLeaveAttempts.delete(tableId);
         if (!prevInGame) {
           if (t.wasInGame) {
+            forgetHand(t);
+            t.scoreMask = 0;
             resetHandState(t);
             t.prevHandLen = 0;
             t.myHandRaw = [];
@@ -936,6 +1100,7 @@
         t.startClickedAt = 0;
         t.leaveAttemptedAt = 0;
       } else if (prevInGame && !nowInGame) {
+        forgetHand(t);
         // Match just ended!
         t.matchEndedAt = Date.now();
         t.joinedAt = t.matchEndedAt;
@@ -946,11 +1111,13 @@
         activeTableId = tableId;
         currentOpenTableId = tableId;
       } else if (activeTableId === tableId && prevSeat >= 0) {
+        forgetHand(t);
         resetHandState(t);
         t.myHandRaw = [];
         t.myHandCodes = [];
       }
       if (prevSeat !== t.mySeat && t.mySeat >= 0) {
+        if (prevSeat >= 0) forgetHand(t);
         resetHandState(t);
         t.prevHandLen = 0;
         t.myHandRaw = [];
@@ -989,6 +1156,7 @@
         const val = parseInt(b[d + 2], 10);
         if (key === "nop" && val > 0) {
           t.targetScore = val;
+          t.targetKnown = true;
         } else if (key === "jr") {
           t.jackMinus10 = val !== 0;
         } else if (key === "gtype") {
@@ -1143,6 +1311,7 @@
             const val = b[rowStart + d];
             if (attrId === 1) {
               t.scores[seatIdx] = val;
+              t.scoreMask |= 1 << seatIdx;
             }
           }
           rowStart += numAttrs;
@@ -1188,6 +1357,7 @@
           (t.prevHandLen > 0 && t.prevHandLen < 13));
 
       if (isNewDeal) {
+        forgetHand(t);
         if (obCards && obCards.length > 0) {
           const decodedOb = decodeObCards(t, obCards);
           const obHas2C = decodedOb.some((x) => x.code === "2C");
@@ -1235,6 +1405,7 @@
           if (t.mySeat >= 0 && t.completedTricks.length === 0) {
             const { reqCount } = parseWRules(t.W, t.mySeat);
             if (reqCount === 3) {
+              forgetHand(t);
               const inferred = inferPassDirFromPc(t);
               if (inferred) {
                 t.passDir = inferred;
@@ -1265,6 +1436,10 @@
       }
 
       if (obCards && obCards.length > 0) {
+        if (t.recovery) {
+          if (t.recoveryFrames.length < 52) t.recoveryFrames.push(obCards);
+          else forgetHand(t);
+        }
         ingestTableTrickCards(t, obCards);
       }
 
@@ -1283,6 +1458,12 @@
           t.passedOut = out;
           t.received = inc;
         }
+      }
+
+      if (t.gameOutcome !== 8 || t.completedTricks.length === 13) forgetHand(t);
+      else {
+        recoverHand(t);
+        checkpointHand(t);
       }
 
       if (t.trickSweepUntil > Date.now()) {
@@ -1839,6 +2020,10 @@
     const openStdCount = countOpenStandardRatedTables();
     const wsConnected = Boolean(activeWs && activeWs.readyState === WebSocket.OPEN);
     const t = selectActiveTable();
+    if (t?.recovery && wsConnected) {
+      recoverHand(t);
+      checkpointHand(t);
+    }
     if (!t || t.mySeat < 0) {
       return {
         site: "playok",
@@ -1973,7 +2158,7 @@
       tableId: t.tableId,
       tableEpoch: t.epoch,
       actionKey: JSON.stringify([t.tableId, t.epoch, t.handSerial, phase, t.myHandCodes, t.completedTricks.length, currentTrick, legalMoves, matchScores]),
-      history_complete: !t.historyLost && t.myHandCodes.length + t.completedTricks.length === 13 &&
+      history_complete: !t.recovery && !t.historyLost && t.myHandCodes.length + t.completedTricks.length === 13 &&
         (!firstCard || firstCard === "2C") && ourTurnInHistory,
       mySeat: t.mySeat,
       phase,

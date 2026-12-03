@@ -167,7 +167,7 @@ fn evaluate(
                 SmallRng::seed_from_u64((set_idx as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ 0xCAFE);
             for rot in 0..4 {
                 let out = match rules.objective {
-                    MatchObjective::PlayOkPairwise => rules.play_match(bots, deals, rot, &mut rng.clone()),
+                    MatchObjective::PlayOkPairwise | MatchObjective::PlayOkSharedFirst => rules.play_match(bots, deals, rot, &mut rng.clone()),
                     MatchObjective::WinnerTakeAll if !rules.allow_moon_minus_26 => rules.play_match(bots, deals, rot, &mut rng),
                     MatchObjective::WinnerTakeAll => rules.play_match(bots, deals, rot, &mut rng.clone()),
                 };
@@ -705,7 +705,7 @@ pub fn run_cma_es_search_weights(
         let g_seed = cfg
             .seed
             .wrapping_add((gen_idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
-        let mixed = cfg.league && cfg.objective == MatchObjective::WinnerTakeAll;
+        let mixed = cfg.league && cfg.objective != MatchObjective::PlayOkPairwise;
         let (n_h, n_m) = if mixed {
             (
                 ((cfg.sets_per_eval as f64) * 0.6).round().max(12.0) as usize,
@@ -1196,7 +1196,7 @@ pub fn run_spsa_self_play(
                 };
 
             if cand_wr > 0.2540
-                || (cfg.objective == MatchObjective::WinnerTakeAll
+                || (cfg.objective != MatchObjective::PlayOkPairwise
                     && !cfg.allow_moon_minus_26
                     && cand_wr > 0.2520
                     && cand_m > 0.04)

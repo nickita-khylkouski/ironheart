@@ -1,7 +1,7 @@
 use crate::core::belief::{CompletedTrick, PlayerView};
 use crate::core::card::{Card, CardSet, PassDirection, Suit, TWO_CLUBS_BIT};
 use crate::core::rules::{
-    MatchObjective, legal_moves, match_is_terminal, match_winner, pairwise_payoff, resolve_trick,
+    MatchObjective, legal_moves, match_is_terminal, resolve_trick,
 };
 use rand::Rng;
 
@@ -321,11 +321,18 @@ pub struct HandOutcome {
 #[derive(Clone, Debug)]
 pub struct MatchOutcome {
     pub final_scores: [i16; 4],
+    /// Lowest-index first-place seat. Use first_place_shares for WTA statistics.
     pub winner: usize,
     pub hands_played: usize,
     pub moons_shot: [u32; 4],
     pub qs_taken: [u32; 4],
     pub total_hand_points: [i32; 4],
+}
+
+impl MatchOutcome {
+    pub fn first_place_shares(&self) -> [f64; 4] {
+        super::rules::first_place_shares(self.final_scores)
+    }
 }
 
 /// Candidate play evaluation for advisor/explain mode.
@@ -577,19 +584,7 @@ pub fn play_match_with_objective<R: Rng + ?Sized>(
         hand_idx += 1;
 
         if match_is_terminal(scores, target_score, objective) {
-            let winner = match objective {
-                MatchObjective::WinnerTakeAll => match_winner(scores, target_score).unwrap_or(0),
-                MatchObjective::PlayOkPairwise => {
-                    let pay = pairwise_payoff(scores);
-                    let mut best = 0usize;
-                    for s in 1..4 {
-                        if pay[s] > pay[best] {
-                            best = s;
-                        }
-                    }
-                    best
-                }
-            };
+            let winner = (0..4).min_by_key(|&seat| scores[seat]).unwrap();
             return MatchOutcome {
                 final_scores: scores,
                 winner,
