@@ -40,8 +40,8 @@ def quantize_channel(values: np.ndarray):
     """Per-channel quantization: s=max(abs)/127, q=round_ties_even(W/s) in
     [-127,127]; all-zero channel uses s=1. Returns (q int8, s float32)."""
     v = np.asarray(values, dtype=np.float32).ravel()
-    max_abs = float(np.max(np.abs(v))) if v.size else 0.0
-    s = 1.0 if max_abs == 0.0 else max_abs / 127.0
+    max_abs = np.max(np.abs(v)) if v.size else np.float32(0)
+    s = np.float32(1) if max_abs == 0 else max_abs / np.float32(127)
     q = np.clip(round_ties_even(v / s), -127, 127).astype(np.int8)
     return q, np.float32(s)
 
@@ -54,9 +54,9 @@ def quantize_weights(W: np.ndarray, per: str = "row"):
     if per not in ("row", "col"):
         raise ValueError(per)
     axis = 1 if per == "row" else 0
-    max_abs = np.max(np.abs(W), axis=axis, keepdims=True).astype(np.float64)
-    s = np.where(max_abs == 0.0, 1.0, max_abs / 127.0)
-    q = np.clip(np.rint(W.astype(np.float64) / s), -127, 127).astype(np.int8)
+    max_abs = np.max(np.abs(W), axis=axis, keepdims=True)
+    s = np.where(max_abs == 0, np.float32(1), max_abs / np.float32(127))
+    q = np.clip(np.rint(W / s), -127, 127).astype(np.int8)
     return q, s.ravel().astype(np.float32)
 
 

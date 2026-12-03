@@ -1110,6 +1110,12 @@ mod tests {
     }
 
     #[test]
+    fn quantization_uses_float32_at_half_bin_boundary() {
+        let (q, _) = quantize_channel(&[0.8079408, 0.2067565]);
+        assert_eq!(q, vec![127, 32]);
+    }
+
+    #[test]
     fn crc_known_vector() {
         // IEEE CRC-32 of "123456789" is 0xCBF43926.
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
