@@ -218,8 +218,10 @@ pub fn sample_worlds<R: Rng + ?Sized>(
 /// 5. Trick-0 only-penalty-card constraint (`view.only_penalty_trick0`)
 ///
 /// Uses fixed-point constraint propagation + randomized backtracking fallback to eliminate
-/// dead ends in tight endgames, followed by `sw.mh_steps` Bitboard Metropolis-Hastings
-/// 2-card swap rejuvenation steps toward the exact Bayesian posterior (100% ESS, `weight = 1.0`).
+/// dead ends in tight endgames, followed by ergodic multi-chain Metropolis-Hastings
+/// (4 chains, burn-in `max(64, 2 * mh_steps)`, thinning `max(12, mh_steps / 2)`,
+/// 82% 2-card swaps + 18% 3-cycle rotations, exact unclamped delta-LL) toward the
+/// exact Bayesian posterior (`weight = 1.0` for MH worlds).
 pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
     view: &PlayerView,
     num_worlds: usize,
@@ -395,6 +397,30 @@ pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
         mh_steps.min(n_free * 3)
     };
 
+    // Ergodic multi-chain fast path (used whenever MH is enabled): 4 chains
+    // with burn-in + thinning. Falls through to the per-world paths below
+    // when MH is disabled (effective_mh == 0) or no chain could start.
+    if effective_mh > 0 {
+        if let Some(worlds) = sample_worlds_multichain(
+            view,
+            target_worlds,
+            sw,
+            rng,
+            base_hands,
+            need,
+            &opps,
+            &locked_by_opp,
+            &free_allowed,
+            &clues,
+            effective_mh,
+            &mut free_cards[..n_free],
+            c1_end,
+            c2_end,
+        ) {
+            return worlds;
+        }
+    }
+
     let mut worlds = Vec::with_capacity(target_worlds);
     let max_attempts = target_worlds * 8 + 24;
     let mut attempts = 0usize;
@@ -517,14 +543,235 @@ pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
     worlds
 }
 
-/// Bitboard Metropolis-Hastings 2-card swap rejuvenation toward the exact Bayesian posterior.
-/// Preserves all hard constraints (hand sizes, locked passed cards, forced cards, suit voids,
-/// and trick-0 penalty constraints) at every swap in O(1) bitboard operations.
-#[inline]
+/// One ergodic Metropolis-Hastings chain over feasible opponent deals.
+///
+/// State is the full 4-hand deal plus, per opponent, the unlocked (non-forced)
+/// cards and the cached per-opponent log-likelihood. A proposal only touches
+/// the 2 opponents in a swap (or all 3 in a 3-cycle), so the exact
+/// log-likelihood delta is the change in just those opponents'
+/// [`per_opp_log_likelihood`] contributions -- a fast local recompute that is
+/// algebraically identical to a full [`compute_log_likelihood_unclamped`]
+/// difference (the remaining opponents and any constant pass term cancel).
+struct MhChain {
+    hands: [CardSet; 4],
+    unlocked: [u64; 3],
+    per_opp: [f64; 3],
+    log_p: f64,
+}
+
+impl MhChain {
+    fn new(
+        view: &PlayerView,
+        hands: [CardSet; 4],
+        opps: &[usize; 3],
+        locked_by_opp: &[u64; 3],
+        clues: &PlayClues,
+        sw: &SearchWeights,
+    ) -> Self {
+        let unlocked = [
+            hands[opps[0]].0 & !locked_by_opp[0],
+            hands[opps[1]].0 & !locked_by_opp[1],
+            hands[opps[2]].0 & !locked_by_opp[2],
+        ];
+        let mut per_opp = [0.0f64; 3];
+        for idx in 0..3 {
+            per_opp[idx] = per_opp_log_likelihood(view, opps[idx], hands[opps[idx]], clues, sw);
+        }
+        let log_p = per_opp[0] + per_opp[1] + per_opp[2];
+        Self {
+            hands,
+            unlocked,
+            per_opp,
+            log_p,
+        }
+    }
+
+    fn run_steps<R: Rng + ?Sized>(
+        &mut self,
+        steps: usize,
+        view: &PlayerView,
+        opps: &[usize; 3],
+        locked_by_opp: &[u64; 3],
+        allowed: &[u64; 3],
+        clues: &PlayClues,
+        sw: &SearchWeights,
+        rng: &mut R,
+    ) {
+        for _ in 0..steps {
+            self.step(view, opps, locked_by_opp, allowed, clues, sw, rng);
+        }
+    }
+
+    /// One MH proposal: 82% 2-card swap, 18% 3-cycle rotation. The 3-cycle
+    /// share is deliberately in the 15-20% band so the chain stays ergodic
+    /// when disjoint suit voids make every 2-card swap infeasible.
+    #[allow(clippy::too_many_arguments)]
+    fn step<R: Rng + ?Sized>(
+        &mut self,
+        view: &PlayerView,
+        opps: &[usize; 3],
+        locked_by_opp: &[u64; 3],
+        allowed: &[u64; 3],
+        clues: &PlayClues,
+        sw: &SearchWeights,
+        rng: &mut R,
+    ) {
+        if rng.gen_range(0..100u32) < 18 {
+            self.step_cycle(view, opps, locked_by_opp, allowed, clues, sw, rng);
+        } else {
+            self.step_swap(view, opps, locked_by_opp, allowed, clues, sw, rng);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_swap<R: Rng + ?Sized>(
+        &mut self,
+        view: &PlayerView,
+        opps: &[usize; 3],
+        locked_by_opp: &[u64; 3],
+        allowed: &[u64; 3],
+        clues: &PlayClues,
+        sw: &SearchWeights,
+        rng: &mut R,
+    ) {
+        const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+        let (a, b) = PAIRS[rng.gen_range(0..3usize)];
+        let cand_a = self.unlocked[a] & allowed[b];
+        let cand_b = self.unlocked[b] & allowed[a];
+        let na = cand_a.count_ones();
+        let nb = cand_b.count_ones();
+        if na == 0 || nb == 0 {
+            return;
+        }
+        let b1 = 1u64 << nth_bit(cand_a, rng.gen_range(0..na));
+        let b2 = 1u64 << nth_bit(cand_b, rng.gen_range(0..nb));
+        let new_ua = (self.unlocked[a] ^ b1) | b2;
+        let new_ub = (self.unlocked[b] ^ b2) | b1;
+        // Exact reverse proposal cardinality ratio (na * nb) / (na_new * nb_new).
+        let na_new = (new_ua & allowed[b]).count_ones();
+        let nb_new = (new_ub & allowed[a]).count_ones();
+        if na_new == 0 || nb_new == 0 {
+            return;
+        }
+        // Fast local delta-LL: only opponents a and b change.
+        let new_ha = locked_by_opp[a] | new_ua;
+        let new_hb = locked_by_opp[b] | new_ub;
+        let new_ll_a = per_opp_log_likelihood(view, opps[a], CardSet(new_ha), clues, sw);
+        let new_ll_b = per_opp_log_likelihood(view, opps[b], CardSet(new_hb), clues, sw);
+        let delta = (new_ll_a + new_ll_b) - (self.per_opp[a] + self.per_opp[b]);
+        let q_log_ratio = if na_new == na && nb_new == nb {
+            0.0
+        } else {
+            ((na as f64) * (nb as f64) / ((na_new as f64) * (nb_new as f64))).ln()
+        };
+        let log_alpha = delta + q_log_ratio;
+        // Only exp() of a non-positive number is ever taken here; a very
+        // negative value underflows to 0.0 (rejection), never overflows.
+        if log_alpha >= 0.0 || rng.r#gen::<f64>() < log_alpha.exp() {
+            self.hands[opps[a]] = CardSet(new_ha);
+            self.hands[opps[b]] = CardSet(new_hb);
+            self.unlocked[a] = new_ua;
+            self.unlocked[b] = new_ub;
+            self.per_opp[a] = new_ll_a;
+            self.per_opp[b] = new_ll_b;
+            self.log_p += delta;
+        }
+    }
+
+    /// 3-cycle rotation: the cards held by the three opponents are rotated
+    /// one step along the cycle (in either direction). Each card is picked
+    /// uniformly from the cards unlocked at its source opponent that are
+    /// allowed at its destination; the reverse move picks the same three
+    /// cards in the opposite direction, giving the exact proposal ratio
+    /// (n0*n1*n2) / (n0'*n1'*n2') from the reverse candidate counts. A
+    /// 2-card swap cannot move a state in which every pairwise exchange is
+    /// void-forbidden, but a 3-cycle can, so this restores ergodicity under
+    /// disjoint voids.
+    #[allow(clippy::too_many_arguments)]
+    fn step_cycle<R: Rng + ?Sized>(
+        &mut self,
+        view: &PlayerView,
+        opps: &[usize; 3],
+        locked_by_opp: &[u64; 3],
+        allowed: &[u64; 3],
+        clues: &PlayClues,
+        sw: &SearchWeights,
+        rng: &mut R,
+    ) {
+        // dest[idx] = opponent index the card currently at idx moves to.
+        let forward = rng.gen_bool(0.5);
+        let dest: [usize; 3] = if forward { [2, 0, 1] } else { [1, 2, 0] };
+        let dest_rev: [usize; 3] = if forward { [1, 2, 0] } else { [2, 0, 1] };
+        let mut bits = [0u64; 3];
+        let mut ns = [0u32; 3];
+        for idx in 0..3 {
+            let cand = self.unlocked[idx] & allowed[dest[idx]];
+            let n = cand.count_ones();
+            if n == 0 {
+                return;
+            }
+            ns[idx] = n;
+            bits[idx] = 1u64 << nth_bit(cand, rng.gen_range(0..n));
+        }
+        let mut new_unlocked = self.unlocked;
+        for idx in 0..3 {
+            new_unlocked[idx] ^= bits[idx];
+        }
+        for idx in 0..3 {
+            new_unlocked[dest[idx]] |= bits[idx];
+        }
+        // Reverse candidate counts in the proposed state (same 3 cards,
+        // opposite rotation). Each picked card was feasible at its source,
+        // so each reverse candidate set is non-empty; guard regardless.
+        let mut ns_rev = [0u32; 3];
+        for idx in 0..3 {
+            let n = (new_unlocked[idx] & allowed[dest_rev[idx]]).count_ones();
+            if n == 0 {
+                return;
+            }
+            ns_rev[idx] = n;
+        }
+        // Fast local delta-LL: all three opponents change.
+        let mut new_ll = [0.0f64; 3];
+        let mut new_hands_bits = [0u64; 3];
+        for idx in 0..3 {
+            new_hands_bits[idx] = locked_by_opp[idx] | new_unlocked[idx];
+            new_ll[idx] =
+                per_opp_log_likelihood(view, opps[idx], CardSet(new_hands_bits[idx]), clues, sw);
+        }
+        let delta = (new_ll[0] + new_ll[1] + new_ll[2])
+            - (self.per_opp[0] + self.per_opp[1] + self.per_opp[2]);
+        let q_log_ratio = ((ns[0] as f64) * (ns[1] as f64) * (ns[2] as f64)
+            / ((ns_rev[0] as f64) * (ns_rev[1] as f64) * (ns_rev[2] as f64)))
+            .ln();
+        let log_alpha = delta + q_log_ratio;
+        if log_alpha >= 0.0 || rng.r#gen::<f64>() < log_alpha.exp() {
+            for idx in 0..3 {
+                self.hands[opps[idx]] = CardSet(new_hands_bits[idx]);
+                self.unlocked[idx] = new_unlocked[idx];
+                self.per_opp[idx] = new_ll[idx];
+            }
+            self.log_p += delta;
+        }
+    }
+
+    fn to_world(&self) -> SampledWorld {
+        // Chain states are (thinned) approximate exact-posterior draws.
+        SampledWorld {
+            hands: self.hands,
+            weight: 1.0,
+        }
+    }
+}
+
+/// Bitboard Metropolis-Hastings rejuvenation toward the exact Bayesian
+/// posterior, using the ergodic [`MhChain`] (2-card swaps plus 18%
+/// 3-cycle rotations) with fast local delta-LL. Single-chain entry point
+/// retained for the per-world fallback paths.
 #[allow(clippy::too_many_arguments)]
 fn rejuvenate_world<R: Rng + ?Sized>(
     view: &PlayerView,
-    mut hands: [CardSet; 4],
+    hands: [CardSet; 4],
     opps: &[usize; 3],
     locked_by_opp: &[u64; 3],
     allowed: &[u64; 3],
@@ -533,69 +780,198 @@ fn rejuvenate_world<R: Rng + ?Sized>(
     steps: usize,
     rng: &mut R,
 ) -> SampledWorld {
-    let mut log_p_cur = compute_log_likelihood(view, &hands, clues, sw);
     if steps == 0 {
+        let log_p = compute_log_likelihood(view, &hands, clues, sw);
+        // The only place exp(log_p) itself is taken. `SearchWeights` values
+        // from production paths are clamped to finite ranges
+        // (`clamp_in_place` / `from_vec`), so |log_p| is O(10^1), far below
+        // the f64 exp overflow point (~709); the clamp below is only an
+        // exp-saturation guard, not a posterior plateau.
         return SampledWorld {
             hands,
-            weight: log_p_cur.clamp(-1.5, 1.5).exp(),
+            weight: log_p.clamp(-700.0, 700.0).exp(),
         };
     }
+    let mut chain = MhChain::new(view, hands, opps, locked_by_opp, clues, sw);
+    chain.run_steps(steps, view, opps, locked_by_opp, allowed, clues, sw, rng);
+    chain.to_world()
+}
 
-    let mut unlocked = [
-        hands[opps[0]].0 & !locked_by_opp[0],
-        hands[opps[1]].0 & !locked_by_opp[1],
-        hands[opps[2]].0 & !locked_by_opp[2],
-    ];
-
-    const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
-
-    for _ in 0..steps {
-        let (a, b) = PAIRS[rng.gen_range(0..3usize)];
-        let cand_a = unlocked[a] & allowed[b];
-        let cand_b = unlocked[b] & allowed[a];
-        let na = cand_a.count_ones();
-        let nb = cand_b.count_ones();
-        if na == 0 || nb == 0 {
-            continue;
+/// One randomized sequential feasible assignment of the free cards, or
+/// `None` on a dead end (tight void constraints).
+#[allow(clippy::too_many_arguments)]
+fn try_sequential_assignment<R: Rng + ?Sized>(
+    free_cards: &mut [(Card, u8)],
+    c1_end: usize,
+    c2_end: usize,
+    base_hands: [CardSet; 4],
+    need: [u8; 3],
+    opps: &[usize; 3],
+    rng: &mut R,
+) -> Option<[CardSet; 4]> {
+    shuffle_slice(&mut free_cards[c1_end..c2_end], rng);
+    shuffle_slice(&mut free_cards[c2_end..], rng);
+    let mut hands = base_hands;
+    let mut rem_need = need;
+    for i in 0..free_cards.len() {
+        let (card, mask) = free_cards[i];
+        let mut choices = [0usize; 3];
+        let mut weights = [0u32; 3];
+        let mut total_w = 0u32;
+        let mut m = 0usize;
+        for idx in 0..3 {
+            if ((mask >> idx) & 1) != 0 && rem_need[idx] > 0 {
+                choices[m] = idx;
+                weights[m] = rem_need[idx] as u32;
+                total_w += weights[m];
+                m += 1;
+            }
         }
-
-        let c1_idx = nth_bit(cand_a, rng.gen_range(0..na));
-        let c2_idx = nth_bit(cand_b, rng.gen_range(0..nb));
-        let b1 = 1u64 << c1_idx;
-        let b2 = 1u64 << c2_idx;
-
-        let new_ua = (unlocked[a] ^ b1) | b2;
-        let new_ub = (unlocked[b] ^ b2) | b1;
-
-        // Exact reverse proposal cardinality ratio (na * nb) / (na_new * nb_new) in O(1)
-        let na_new = (new_ua & allowed[b]).count_ones();
-        let nb_new = (new_ub & allowed[a]).count_ones();
-        if na_new == 0 || nb_new == 0 {
-            continue;
+        if m == 0 {
+            return None;
         }
-
-        let mut cand_hands = hands;
-        cand_hands[opps[a]] = CardSet(locked_by_opp[a] | new_ua);
-        cand_hands[opps[b]] = CardSet(locked_by_opp[b] | new_ub);
-
-        let log_p_new = compute_log_likelihood(view, &cand_hands, clues, sw);
-        let q_log_ratio = if na_new == na && nb_new == nb {
-            0.0
+        let pick_idx = if m == 1 {
+            choices[0]
         } else {
-            ((na as f64) * (nb as f64) / ((na_new as f64) * (nb_new as f64))).ln()
+            let mut r = rng.gen_range(0..total_w);
+            let mut chosen = choices[0];
+            for j in 0..m {
+                if r < weights[j] {
+                    chosen = choices[j];
+                    break;
+                }
+                r -= weights[j];
+            }
+            chosen
         };
-        let log_alpha = (log_p_new - log_p_cur) + q_log_ratio;
+        hands[opps[pick_idx]].insert(card);
+        rem_need[pick_idx] -= 1;
+    }
+    Some(hands)
+}
 
-        if log_alpha >= 0.0 || rng.r#gen::<f64>() < log_alpha.exp() {
-            hands = cand_hands;
-            unlocked[a] = new_ua;
-            unlocked[b] = new_ub;
-            log_p_cur = log_p_new;
+/// One randomized backtracking feasible assignment, or `None` if the node
+/// budget is exhausted without finding one.
+#[allow(clippy::too_many_arguments)]
+fn try_backtrack_assignment<R: Rng + ?Sized>(
+    free_cards: &mut [(Card, u8)],
+    c1_end: usize,
+    c2_end: usize,
+    base_hands: [CardSet; 4],
+    need: [u8; 3],
+    opps: &[usize; 3],
+    rng: &mut R,
+) -> Option<[CardSet; 4]> {
+    shuffle_slice(&mut free_cards[c1_end..c2_end], rng);
+    shuffle_slice(&mut free_cards[c2_end..], rng);
+    let mut hands = base_hands;
+    let mut rem_need = need;
+    let mut budget = 4096usize;
+    if backtrack_assign_rand(
+        free_cards,
+        0,
+        opps,
+        &mut hands,
+        &mut rem_need,
+        &mut budget,
+        rng,
+    ) {
+        Some(hands)
+    } else {
+        None
+    }
+}
+
+/// Ergodic multi-chain sampler: 4 independent chains, each initialized from
+/// a constraint-propagated randomized assignment, burned in for
+/// `max(64, 2 * effective_mh)` MH steps, then thinned every
+/// `max(12, effective_mh / 2)` steps, round-robin across chains until
+/// `target_worlds` worlds are produced. Total MH work is
+/// `4 * burn_in + target_worlds * thin` steps instead of
+/// `target_worlds * effective_mh` independent short chains, so latency for
+/// `num_worlds <= 240` stays at or below the old per-world scheme while
+/// each emitted world comes from a far longer, better-mixed chain.
+/// Returns `None` if no feasible initial assignment could be built at all,
+/// so the caller can fall back to the per-world paths.
+#[allow(clippy::too_many_arguments)]
+fn sample_worlds_multichain<R: Rng + ?Sized>(
+    view: &PlayerView,
+    target_worlds: usize,
+    sw: &SearchWeights,
+    rng: &mut R,
+    base_hands: [CardSet; 4],
+    need: [u8; 3],
+    opps: &[usize; 3],
+    locked_by_opp: &[u64; 3],
+    free_allowed: &[u64; 3],
+    clues: &PlayClues,
+    effective_mh: usize,
+    free_cards: &mut [(Card, u8)],
+    c1_end: usize,
+    c2_end: usize,
+) -> Option<Vec<SampledWorld>> {
+    const NUM_CHAINS: usize = 4;
+    let burn_in = (2 * effective_mh).max(64);
+    let thin = (effective_mh / 2).max(12);
+    let mut chains: Vec<MhChain> = Vec::with_capacity(NUM_CHAINS);
+    for _ in 0..NUM_CHAINS {
+        let mut initial = None;
+        for _ in 0..16 {
+            initial =
+                try_sequential_assignment(free_cards, c1_end, c2_end, base_hands, need, opps, rng);
+            if initial.is_some() {
+                break;
+            }
+        }
+        if initial.is_none() {
+            for _ in 0..4 {
+                initial = try_backtrack_assignment(
+                    free_cards, c1_end, c2_end, base_hands, need, opps, rng,
+                );
+                if initial.is_some() {
+                    break;
+                }
+            }
+        }
+        match initial {
+            Some(hands) => chains.push(MhChain::new(view, hands, opps, locked_by_opp, clues, sw)),
+            None => break,
         }
     }
-
-    // Rejuvenated worlds are approximate exact-posterior draws -> uniform weight = 1.0 (100% ESS!)
-    SampledWorld { hands, weight: 1.0 }
+    if chains.is_empty() {
+        return None;
+    }
+    for chain in &mut chains {
+        chain.run_steps(
+            burn_in,
+            view,
+            opps,
+            locked_by_opp,
+            free_allowed,
+            clues,
+            sw,
+            rng,
+        );
+    }
+    let mut worlds = Vec::with_capacity(target_worlds);
+    let mut idx = 0usize;
+    while worlds.len() < target_worlds {
+        let n_chains = chains.len();
+        let chain = &mut chains[idx % n_chains];
+        chain.run_steps(
+            thin,
+            view,
+            opps,
+            locked_by_opp,
+            free_allowed,
+            clues,
+            sw,
+            rng,
+        );
+        worlds.push(chain.to_world());
+        idx += 1;
+    }
+    Some(worlds)
 }
 
 /// Sort sampled worlds by `(hands[0], hands[1], hands[2])` and merge identical worlds by summing weights.
@@ -662,7 +1038,12 @@ impl PlayClues {
             && (view.received.0 & POINTS_BITS) == 0
             && !view.received.contains(Card::ACE_SPADES)
             && !view.received.contains(Card::KING_SPADES)
-            && view.received.iter().map(|c| c.rank_u8() as u32).sum::<u32>() <= 15;
+            && view
+                .received
+                .iter()
+                .map(|c| c.rank_u8() as u32)
+                .sum::<u32>()
+                <= 15;
 
         // Compute exact hearts & Q♠ taken per seat from completed trick history
         let mut total_hearts = [0u8; 4];
@@ -876,7 +1257,9 @@ impl PlayClues {
                 }
 
                 // Highest-duck gap mask: followed with r < best_rank -> unlikely to hold (r, best_rank)
-                if r < best_rank && !seat_moon && r + 1 < best_rank {
+                // Exclude seat_stop_moon: defenders deliberately duck low hearts under the shooter's
+                // A♥ to keep K♥/Q♥ stoppers, so a low duck there says nothing about K♥/Q♥.
+                if r < best_rank && !seat_moon && !seat_stop_moon && r + 1 < best_rank {
                     let mut gap = ((1u16 << best_rank) - 1) & !((1u16 << (r + 1)) - 1);
                     if lead_suit == Suit::Spades && best_rank > 10 {
                         // Exclude Q♠ bit 10 (handled by dedicated ducked_under_ak_spade rule)
@@ -1010,8 +1393,17 @@ fn backtrack_assign_rand<R: Rng + ?Sized>(
     false
 }
 
-/// Full Bayesian log-likelihood of a candidate hand assignment under received-pass inversion
-/// and O(52) play-history inference. Bounded to `[-6.0, +4.0]` for crisp MH posterior mixing.
+/// Full Bayesian log-likelihood of a candidate hand assignment under
+/// received-pass inversion and O(52) play-history inference.
+///
+/// This is the UNCLAMPED log-likelihood: it is deliberately not bounded to
+/// any range. The previous clamp to [-6.0, +4.0] created a flat plateau
+/// inside Metropolis-Hastings -- every deal violating several clues
+/// (log_p of -12 to -22) collapsed to -6.0, so `log_p_new - log_p_cur`
+/// was exactly 0.0 and bad swaps were accepted with probability 1.0.
+/// MH acceptance only ever exponentiates a non-positive `log_alpha`
+/// (guarded by `log_alpha >= 0.0 ||`), where underflow to 0 is a correct
+/// rejection; see [`rejuvenate_world`] for the one exp(log_p) weight path.
 #[inline]
 fn compute_log_likelihood(
     view: &PlayerView,
@@ -1019,189 +1411,719 @@ fn compute_log_likelihood(
     clues: &PlayClues,
     sw: &SearchWeights,
 ) -> f64 {
+    compute_log_likelihood_unclamped(view, hands, clues, sw)
+}
+
+/// Unclamped full log-likelihood; see [`compute_log_likelihood`].
+#[inline]
+fn compute_log_likelihood_unclamped(
+    view: &PlayerView,
+    hands: &[CardSet; 4],
+    clues: &PlayClues,
+    sw: &SearchWeights,
+) -> f64 {
     let mut log_p = 0.0f64;
-
-    // 1. Received-pass full Bayesian inversion
+    // Received-pass terms for a sender who is our own seat are a constant
+    // (our hand is fixed across every candidate deal); include them so this
+    // stays exactly the full likelihood. In practice `received_from` is an
+    // opponent, in which case the term is inside `per_opp_log_likelihood`.
     if let Some(sender) = view.received_from {
-        if !view.received.is_empty() {
-            let sender_full = hands[sender].union(view.played_by[sender]);
-
-            // 1a. Sender passed 2+ cards of a non-heart suit -> likely void or short in that suit
-            for suit in [Suit::Clubs, Suit::Diamonds, Suit::Spades] {
-                let rec_len = view.received.suit_len(suit);
-                if rec_len >= 2 {
-                    let s_len = sender_full.suit_len(suit);
-                    if s_len == 0 {
-                        log_p += sw.pass_void_bonus * (rec_len as f64 - 1.0);
-                    } else if s_len == 1 {
-                        log_p += sw.pass_short_bonus;
-                    } else if s_len >= 4 {
-                        log_p -= sw.pass_long_pen;
-                    }
-                }
-            }
-
-            // 1b. Sender passed 2+ Hearts -> boost sender holding <= 1 heart
-            let rec_hearts = view.received.suit_len(Suit::Hearts);
-            if rec_hearts >= 2 {
-                let s_h = sender_full.suit_len(Suit::Hearts);
-                if s_h == 0 {
-                    log_p += sw.pass_void_bonus * 0.85;
-                } else if s_h == 1 {
-                    log_p += sw.pass_short_bonus;
-                } else if s_h >= 4 {
-                    log_p -= sw.pass_long_pen * 0.65;
-                }
-            }
-
-            // 1c. Sender passed Q♠ -> boost <= 2 low spades, penalize >= 4 low spades
-            let low_spades = (sender_full.suit_bits(Suit::Spades) & ((1u16 << 10) - 1)).count_ones();
-            if view.received.has_qs() {
-                if low_spades <= 2 {
-                    log_p += sw.pass_qs_low_spades;
-                } else if low_spades >= 4 {
-                    log_p -= sw.pass_qs_low_spades * 1.25;
-                }
-            } else if view.received.contains(Card::ACE_SPADES)
-                || view.received.contains(Card::KING_SPADES)
-            {
-                // 1d. Sender passed A♠/K♠ WITHOUT Q♠ -> unlikely they kept Q♠, likely short in low spades
-                if sender_full.has_qs() {
-                    log_p -= sw.pass_ak_spade_no_qs_pen;
-                }
-                if low_spades <= 2 {
-                    log_p += sw.pass_qs_low_spades * 0.75;
-                } else if low_spades >= 4 {
-                    log_p -= sw.pass_qs_low_spades * 1.10;
-                }
-            }
-
-            // 1e. Sender passed high off-suit (J/Q/K/A of ♣/♦) -> penalize strictly higher unseen cards
-            for suit in [Suit::Clubs, Suit::Diamonds] {
-                if let Some(hi_c) = view.received.highest_in_suit(suit) {
-                    let r = hi_c.rank_u8();
-                    if (9..12).contains(&r) {
-                        let higher = hands[sender].count_above(suit, r);
-                        if higher > 0 {
-                            log_p -= sw.pass_high_offsuit_above_pen * (higher as f64);
-                        }
-                    }
-                }
-            }
-
-            // 1f. Smooth moon-pass tell (3 low non-penalty non-AK♠ cards, sum_rank <= 15)
-            if clues.sender_low_moon_pass {
-                let high_hearts = (sender_full.suit_bits(Suit::Hearts) >> 9).count_ones(); // J♥..A♥
-                log_p += (high_hearts as f64) * sw.pass_low_moon_hearts_bonus;
-                if sender_full.has_qs() {
-                    log_p += sw.pass_low_moon_hearts_bonus * 0.75;
-                }
-            }
+        if sender == view.seat && !view.received.is_empty() {
+            log_p += pass_log_likelihood(view, sender, hands[sender], clues, sw);
         }
     }
-
-    // 2. O(52) Play-history Bayesian likelihoods
-    let qs_out = view.qs_still_out();
     for opp in 0..4usize {
         if opp == view.seat {
             continue;
         }
-        let h = hands[opp];
-        let has_qs = h.has_qs();
-
-        if qs_out {
-            if has_qs {
-                if clues.ducked_under_ak_spade[opp] && clues.live_moon_cand != Some(opp) {
-                    log_p -= sw.duck_under_ak_pen;
-                }
-                if clues.led_low_spade_qs_out[opp] {
-                    log_p -= sw.led_low_spade_pen;
-                }
-                if clues.played_ak_spade_early[opp] {
-                    log_p += sw.played_ak_early_bonus;
-                }
-            }
-
-            // Negative inference from sloughs while Q♠ is unseen
-            if clues.sloughed_low_spade_qs_out[opp] {
-                if has_qs {
-                    log_p -= sw.slough_no_qs_pen * 1.10;
-                }
-                if h.contains(Card::ACE_SPADES) {
-                    log_p -= sw.slough_no_ak_pen * 1.75;
-                }
-                if h.contains(Card::KING_SPADES) {
-                    log_p -= sw.slough_no_ak_pen * 1.75;
-                }
-            } else if clues.sloughed_non_penalty_qs_out[opp] {
-                if has_qs {
-                    log_p -= sw.slough_no_qs_pen;
-                }
-                if h.contains(Card::ACE_SPADES) {
-                    log_p -= sw.slough_no_ak_pen;
-                }
-                if h.contains(Card::KING_SPADES) {
-                    log_p -= sw.slough_no_ak_pen;
-                }
-                let high_hearts = (h.suit_bits(Suit::Hearts) >> 9).count_ones();
-                if high_hearts > 0 {
-                    log_p -= sw.slough_higher_pen * 0.65 * (high_hearts as f64);
-                }
-            } else if clues.sloughed_heart_qs_out[opp] && has_qs {
-                log_p -= sw.slough_no_qs_pen * 0.90;
-            }
-
-            // 4th-seat clean spade duck while Q♠ out -> unlikely to hold A♠ or K♠
-            if clues.ducked_4th_clean_spade_qs_out[opp] {
-                if h.contains(Card::ACE_SPADES) {
-                    log_p -= sw.free_shed_4th_ak_pen;
-                }
-                if h.contains(Card::KING_SPADES) {
-                    log_p -= sw.free_shed_4th_ak_pen;
-                }
-            }
-        }
-
-        // Bitboard rank-ordering likelihoods across all 4 suits (O(4) popcounts!)
-        for s_idx in 0..4usize {
-            let suit = Suit::from_u8(s_idx as u8);
-            let sbits = h.suit_bits(suit);
-            if sbits == 0 {
-                continue;
-            }
-            let na = clues.no_above_mask[opp][s_idx];
-            if na != 0 {
-                let cnt = (sbits & na).count_ones();
-                if cnt > 0 {
-                    log_p -= sw.slough_higher_pen * (cnt as f64);
-                }
-            }
-            let dg = clues.duck_gap_mask[opp][s_idx];
-            if dg != 0 {
-                let cnt = (sbits & dg).count_ones();
-                if cnt > 0 {
-                    log_p -= sw.duck_gap_pen * (cnt as f64);
-                }
-            }
-            let nb = clues.no_below_mask[opp][s_idx];
-            if nb != 0 {
-                let cnt = (sbits & nb).count_ones();
-                if cnt > 0 {
-                    log_p -= sw.overtake_below_pen * (cnt as f64);
-                }
-            }
-        }
+        log_p += per_opp_log_likelihood(view, opp, hands[opp], clues, sw);
     }
+    log_p
+}
 
-    // 3. Live moon-shooter posterior: boost worlds where the candidate holds top hearts / Q♠
-    if let Some(cand) = clues.live_moon_cand {
-        let h = hands[cand];
-        let top_h = (h.suit_bits(Suit::Hearts) >> 10).count_ones(); // Q♥, K♥, A♥
+/// Log-likelihood contribution of a single opponent's hand: received-pass
+/// inversion (if they sent us cards), play-history clues, and the live
+/// moon-shooter term. Summing this over the opponents is exactly
+/// [`compute_log_likelihood_unclamped`], which is what makes the local
+/// delta-LL in [`MhChain`] exact.
+#[inline]
+fn per_opp_log_likelihood(
+    view: &PlayerView,
+    opp: usize,
+    hand: CardSet,
+    clues: &PlayClues,
+    sw: &SearchWeights,
+) -> f64 {
+    let mut log_p = 0.0f64;
+    if view.received_from == Some(opp) && !view.received.is_empty() {
+        log_p += pass_log_likelihood(view, opp, hand, clues, sw);
+    }
+    log_p += play_log_likelihood(view, opp, hand, clues, sw);
+    // Live moon-shooter posterior: boost worlds where the candidate holds
+    // top hearts / Q♠.
+    if clues.live_moon_cand == Some(opp) {
+        let top_h = (hand.suit_bits(Suit::Hearts) >> 10).count_ones(); // Q♥, K♥, A♥
         log_p += (top_h as f64) * sw.moon_top_h_bonus;
-        if h.has_qs() {
+        if hand.has_qs() {
             log_p += sw.moon_qs_bonus;
         }
     }
+    log_p
+}
 
-    log_p.clamp(-6.0, 4.0)
+/// Received-pass full Bayesian inversion for one sender. `sender_hand` is
+/// the sender's candidate remaining hand; the sender's full hand also
+/// includes the cards they already played (`view.played_by[sender]`).
+fn pass_log_likelihood(
+    view: &PlayerView,
+    sender: usize,
+    sender_hand: CardSet,
+    clues: &PlayClues,
+    sw: &SearchWeights,
+) -> f64 {
+    let mut log_p = 0.0f64;
+    let sender_full = sender_hand.union(view.played_by[sender]);
+
+    // 1a. Sender passed 2+ cards of a non-heart suit -> likely void or short in that suit
+    for suit in [Suit::Clubs, Suit::Diamonds, Suit::Spades] {
+        let rec_len = view.received.suit_len(suit);
+        if rec_len >= 2 {
+            let s_len = sender_full.suit_len(suit);
+            if s_len == 0 {
+                log_p += sw.pass_void_bonus * (rec_len as f64 - 1.0);
+            } else if s_len == 1 {
+                log_p += sw.pass_short_bonus;
+            } else if s_len >= 4 {
+                log_p -= sw.pass_long_pen;
+            }
+        }
+    }
+
+    // 1a2. Singleton high pass (rec_len == 1, e.g. a bare A♦ or K♣): a
+    // sender who passes a lone J/Q/K/A of a suit is also likely void or
+    // short in that suit, at half the 2+-card strength. Low singleton
+    // passes (e.g. 2♣) carry no such signal. Hearts use the same 0.85
+    // scaling as the 2+-heart rule below.
+    for suit in Suit::ALL {
+        if view.received.suit_len(suit) == 1 {
+            if let Some(hi_c) = view.received.highest_in_suit(suit) {
+                if hi_c.rank_u8() >= 9 {
+                    let scale = if suit == Suit::Hearts { 0.85 } else { 1.0 };
+                    let s_len = sender_full.suit_len(suit);
+                    if s_len == 0 {
+                        log_p += sw.pass_void_bonus * scale * 0.5;
+                    } else if s_len == 1 {
+                        log_p += sw.pass_short_bonus * scale * 0.5;
+                    } else if s_len >= 4 {
+                        log_p -= sw.pass_long_pen * scale * 0.5;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1b. Sender passed 2+ Hearts -> boost sender holding <= 1 heart
+    let rec_hearts = view.received.suit_len(Suit::Hearts);
+    if rec_hearts >= 2 {
+        let s_h = sender_full.suit_len(Suit::Hearts);
+        if s_h == 0 {
+            log_p += sw.pass_void_bonus * 0.85;
+        } else if s_h == 1 {
+            log_p += sw.pass_short_bonus;
+        } else if s_h >= 4 {
+            log_p -= sw.pass_long_pen * 0.65;
+        }
+    }
+
+    // 1c. Sender passed Q♠ -> boost <= 2 low spades, penalize >= 4 low spades
+    let low_spades = (sender_full.suit_bits(Suit::Spades) & ((1u16 << 10) - 1)).count_ones();
+    if view.received.has_qs() {
+        if low_spades <= 2 {
+            log_p += sw.pass_qs_low_spades;
+        } else if low_spades >= 4 {
+            log_p -= sw.pass_qs_low_spades * 1.25;
+        }
+    } else if view.received.contains(Card::ACE_SPADES) || view.received.contains(Card::KING_SPADES)
+    {
+        // 1d. Sender passed A♠/K♠ WITHOUT Q♠ -> unlikely they kept Q♠, likely short in low spades
+        if sender_full.has_qs() {
+            log_p -= sw.pass_ak_spade_no_qs_pen;
+        }
+        if low_spades <= 2 {
+            log_p += sw.pass_qs_low_spades * 0.75;
+        } else if low_spades >= 4 {
+            log_p -= sw.pass_qs_low_spades * 1.10;
+        }
+    }
+
+    // 1e. Sender passed high off-suit (J/Q/K/A of ♣/♦/♥) -> penalize
+    // strictly higher unseen cards the sender still holds. Hearts are
+    // included: passing a high heart while keeping a higher heart is the
+    // same inverted signal as in clubs/diamonds. (Spades stay excluded:
+    // Q♠/A♠/K♠ passes are handled by 1c/1d.) Rank A needs no special
+    // handling -- nothing is strictly above it, so its penalty is 0.
+    for suit in [Suit::Clubs, Suit::Diamonds, Suit::Hearts] {
+        if let Some(hi_c) = view.received.highest_in_suit(suit) {
+            let r = hi_c.rank_u8();
+            if (9..=12).contains(&r) {
+                let higher = sender_hand.count_above(suit, r);
+                if higher > 0 {
+                    log_p -= sw.pass_high_offsuit_above_pen * (higher as f64);
+                }
+            }
+        }
+    }
+
+    // 1f. Smooth moon-pass tell (3 low non-penalty non-AK♠ cards, sum_rank <= 15)
+    if clues.sender_low_moon_pass {
+        let high_hearts = (sender_full.suit_bits(Suit::Hearts) >> 9).count_ones(); // J♥..A♥
+        log_p += (high_hearts as f64) * sw.pass_low_moon_hearts_bonus;
+        if sender_full.has_qs() {
+            log_p += sw.pass_low_moon_hearts_bonus * 0.75;
+        }
+    }
+    log_p
+}
+
+/// O(52) play-history Bayesian likelihoods for a single opponent's hand.
+fn play_log_likelihood(
+    view: &PlayerView,
+    opp: usize,
+    h: CardSet,
+    clues: &PlayClues,
+    sw: &SearchWeights,
+) -> f64 {
+    let mut log_p = 0.0f64;
+    let has_qs = h.has_qs();
+    let qs_out = view.qs_still_out();
+
+    if qs_out {
+        if has_qs {
+            if clues.ducked_under_ak_spade[opp] && clues.live_moon_cand != Some(opp) {
+                log_p -= sw.duck_under_ak_pen;
+            }
+            if clues.led_low_spade_qs_out[opp] {
+                log_p -= sw.led_low_spade_pen;
+            }
+            if clues.played_ak_spade_early[opp] {
+                log_p += sw.played_ak_early_bonus;
+            }
+        }
+
+        // Negative inference from sloughs while Q♠ is unseen
+        if clues.sloughed_low_spade_qs_out[opp] {
+            if has_qs {
+                log_p -= sw.slough_no_qs_pen * 1.10;
+            }
+            if h.contains(Card::ACE_SPADES) {
+                log_p -= sw.slough_no_ak_pen * 1.75;
+            }
+            if h.contains(Card::KING_SPADES) {
+                log_p -= sw.slough_no_ak_pen * 1.75;
+            }
+        } else if clues.sloughed_non_penalty_qs_out[opp] {
+            if has_qs {
+                log_p -= sw.slough_no_qs_pen;
+            }
+            if h.contains(Card::ACE_SPADES) {
+                log_p -= sw.slough_no_ak_pen;
+            }
+            if h.contains(Card::KING_SPADES) {
+                log_p -= sw.slough_no_ak_pen;
+            }
+            let high_hearts = (h.suit_bits(Suit::Hearts) >> 9).count_ones();
+            if high_hearts > 0 {
+                log_p -= sw.slough_higher_pen * 0.65 * (high_hearts as f64);
+            }
+        } else if clues.sloughed_heart_qs_out[opp] && has_qs {
+            log_p -= sw.slough_no_qs_pen * 0.90;
+        }
+
+        // 4th-seat clean spade duck while Q♠ out -> unlikely to hold A♠ or K♠
+        if clues.ducked_4th_clean_spade_qs_out[opp] {
+            if h.contains(Card::ACE_SPADES) {
+                log_p -= sw.free_shed_4th_ak_pen;
+            }
+            if h.contains(Card::KING_SPADES) {
+                log_p -= sw.free_shed_4th_ak_pen;
+            }
+        }
+    }
+
+    // Bitboard rank-ordering likelihoods across all 4 suits (O(4) popcounts!)
+    for s_idx in 0..4usize {
+        let suit = Suit::from_u8(s_idx as u8);
+        let sbits = h.suit_bits(suit);
+        if sbits == 0 {
+            continue;
+        }
+        let na = clues.no_above_mask[opp][s_idx];
+        if na != 0 {
+            let cnt = (sbits & na).count_ones();
+            if cnt > 0 {
+                log_p -= sw.slough_higher_pen * (cnt as f64);
+            }
+        }
+        let dg = clues.duck_gap_mask[opp][s_idx];
+        if dg != 0 {
+            let cnt = (sbits & dg).count_ones();
+            if cnt > 0 {
+                log_p -= sw.duck_gap_pen * (cnt as f64);
+            }
+        }
+        let nb = clues.no_below_mask[opp][s_idx];
+        if nb != 0 {
+            let cnt = (sbits & nb).count_ones();
+            if cnt > 0 {
+                log_p -= sw.overtake_below_pen * (cnt as f64);
+            }
+        }
+    }
+    log_p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{CompletedTrick, PassDirection, Rank};
+    use rand::SeedableRng;
+    use rand::rngs::SmallRng;
+    use std::time::Instant;
+
+    /// Fixed unseen pool for the exact-enumeration tests: Q♠ and A♠ plus
+    /// two clubs and two diamonds (6 cards, 2 per opponent).
+    fn pool_cards() -> [Card; 6] {
+        [
+            Card::QUEEN_SPADES,
+            Card::ACE_SPADES,
+            Card::new(Suit::Clubs, Rank::Six),
+            Card::new(Suit::Clubs, Rank::Nine),
+            Card::new(Suit::Diamonds, Rank::Six),
+            Card::new(Suit::Diamonds, Rank::Nine),
+        ]
+    }
+
+    /// Small late-endgame view: 2 cards each, disjoint voids (seat 1 void
+    /// diamonds, seat 2 void clubs, seat 3 void hearts), and two completed
+    /// tricks carrying play clues:
+    /// - trick 0: seat 1 leads K♠, seats 2/3 duck low spades under it
+    ///   (ducked-under-AK + duck-gap clues, Q♠ still unseen);
+    /// - trick 1: seat 3 sloughs a non-point diamond while Q♠ is unseen
+    ///   (slough clues + no-above mask for higher diamonds).
+    fn exact_view() -> PlayerView {
+        let hand = CardSet::EMPTY
+            .with(Card::new(Suit::Hearts, Rank::Two))
+            .with(Card::new(Suit::Hearts, Rank::Three));
+        let mut pool = CardSet::EMPTY;
+        for c in pool_cards() {
+            pool.insert(c);
+        }
+        let played = CardSet::FULL.difference(hand.union(pool));
+        let mut history = [CompletedTrick {
+            leader: 0,
+            winner: 0,
+            points: 0,
+            cards: [Card::TWO_CLUBS; 4],
+        }; 13];
+        history[0] = CompletedTrick {
+            leader: 1,
+            winner: 1,
+            points: 0,
+            cards: [
+                Card::KING_SPADES,
+                Card::new(Suit::Spades, Rank::Three),
+                Card::new(Suit::Spades, Rank::Four),
+                Card::new(Suit::Spades, Rank::Two),
+            ],
+        };
+        history[1] = CompletedTrick {
+            leader: 2,
+            winner: 1,
+            points: 0,
+            cards: [
+                Card::new(Suit::Clubs, Rank::Two),
+                Card::new(Suit::Diamonds, Rank::Three),
+                Card::new(Suit::Clubs, Rank::Three),
+                Card::new(Suit::Clubs, Rank::Four),
+            ],
+        };
+        PlayerView {
+            seat: 0,
+            hand,
+            initial_hand: hand,
+            pass_dir: PassDirection::Hold,
+            passed_out: CardSet::EMPTY,
+            passed_to: None,
+            received: CardSet::EMPTY,
+            received_from: None,
+            played,
+            played_by: [CardSet::EMPTY; 4],
+            void_mask: [
+                0,
+                1 << (Suit::Diamonds as u8),
+                1 << (Suit::Clubs as u8),
+                1 << (Suit::Hearts as u8),
+            ],
+            hand_sizes: [2, 2, 2, 2],
+            only_penalty_trick0: [false; 4],
+            trick_idx: 2,
+            trick_leader: 0,
+            trick_cards: [Card::TWO_CLUBS; 4],
+            trick_len: 0,
+            hearts_broken: false,
+            hand_points: [0; 4],
+            match_scores: [0; 4],
+            target_score: 100,
+            history,
+            history_len: 2,
+        }
+    }
+
+    /// Per-opponent allowed masks over the pool, replicating the sampler's
+    /// hard-constraint construction (voids only; no trick-0 restriction).
+    fn allowed_for(view: &PlayerView, pool: &[Card; 6]) -> [u64; 3] {
+        let opps = [1usize, 2, 3];
+        let mut allowed = [0u64; 3];
+        for (idx, &opp) in opps.iter().enumerate() {
+            let mut mask = 0u64;
+            for &c in pool {
+                let mut ok = true;
+                for suit in Suit::ALL {
+                    if c.suit() == suit && view.is_void(opp, suit) {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    mask |= c.bit();
+                }
+            }
+            allowed[idx] = mask;
+        }
+        allowed
+    }
+
+    #[test]
+    fn log_likelihood_is_unclamped_below_old_plateau() {
+        let view = exact_view();
+        let clues = PlayClues::extract(&view);
+        let mut sw = SearchWeights::default();
+        // Amplify clue weights so a multiply-violating deal lands far below
+        // the old -6.0 clamp.
+        sw.duck_under_ak_pen = 5.0;
+        sw.slough_no_qs_pen = 5.0;
+        sw.slough_higher_pen = 5.0;
+        sw.duck_gap_pen = 5.0;
+
+        // Worst deal: seat 2 (ducked under K♠) holds Q♠, seat 3 (sloughed
+        // 3♦) holds 9♦ above the sloughed card.
+        let mut worst = [CardSet::EMPTY; 4];
+        worst[0] = view.hand;
+        worst[1] = CardSet::EMPTY
+            .with(Card::ACE_SPADES)
+            .with(Card::new(Suit::Clubs, Rank::Six));
+        worst[2] = CardSet::EMPTY
+            .with(Card::QUEEN_SPADES)
+            .with(Card::new(Suit::Diamonds, Rank::Six));
+        worst[3] = CardSet::EMPTY
+            .with(Card::new(Suit::Diamonds, Rank::Nine))
+            .with(Card::new(Suit::Clubs, Rank::Nine));
+
+        let mut best = worst;
+        best[2] = CardSet::EMPTY
+            .with(Card::ACE_SPADES)
+            .with(Card::new(Suit::Diamonds, Rank::Six));
+        best[1] = CardSet::EMPTY
+            .with(Card::QUEEN_SPADES)
+            .with(Card::new(Suit::Clubs, Rank::Six));
+
+        let ll_worst = compute_log_likelihood_unclamped(&view, &worst, &clues, &sw);
+        let ll_best = compute_log_likelihood_unclamped(&view, &best, &clues, &sw);
+        assert!(
+            ll_worst < -6.0,
+            "unclamped LL should reach below the old -6.0 plateau, got {ll_worst}"
+        );
+        assert!(
+            (ll_best - ll_worst).abs() > 1.0,
+            "LL difference between violating and clean deals must not collapse to 0 (best={ll_best}, worst={ll_worst})"
+        );
+        // The kept name is the same unclamped function.
+        assert_eq!(compute_log_likelihood(&view, &worst, &clues, &sw), ll_worst);
+        // The per-opponent decomposition used for delta-LL sums exactly to
+        // the full unclamped LL.
+        let mut sum = 0.0;
+        for opp in 1..4usize {
+            sum += per_opp_log_likelihood(&view, opp, worst[opp], &clues, &sw);
+        }
+        assert!(
+            (sum - ll_worst).abs() < 1e-12,
+            "per-opponent sum {sum} must equal full LL {ll_worst}"
+        );
+    }
+
+    #[test]
+    fn exact_enumeration_matches_mh_posterior() {
+        let view = exact_view();
+        let pool = pool_cards();
+        let allowed = allowed_for(&view, &pool);
+        let clues = PlayClues::extract(&view);
+        let sw = SearchWeights::default();
+
+        // --- Exact ground truth: enumerate every feasible deal. ---
+        let mut deals: Vec<([CardSet; 4], f64)> = Vec::new();
+        for i in 0..6 {
+            for j in (i + 1)..6 {
+                let a = [pool[i], pool[j]];
+                if a.iter().any(|c| (allowed[0] & c.bit()) == 0) {
+                    continue;
+                }
+                let rem1: Vec<Card> = pool
+                    .iter()
+                    .copied()
+                    .filter(|c| *c != a[0] && *c != a[1])
+                    .collect();
+                for k in 0..4 {
+                    for l in (k + 1)..4 {
+                        let b = [rem1[k], rem1[l]];
+                        if b.iter().any(|c| (allowed[1] & c.bit()) == 0) {
+                            continue;
+                        }
+                        let mut c_cards = rem1.clone();
+                        c_cards.remove(l);
+                        c_cards.remove(k);
+                        if c_cards.iter().any(|c| (allowed[2] & c.bit()) == 0) {
+                            continue;
+                        }
+                        let mut hands = [CardSet::EMPTY; 4];
+                        hands[0] = view.hand;
+                        for c in a {
+                            hands[1].insert(c);
+                        }
+                        for c in b {
+                            hands[2].insert(c);
+                        }
+                        for c in c_cards {
+                            hands[3].insert(c);
+                        }
+                        let ll = compute_log_likelihood_unclamped(&view, &hands, &clues, &sw);
+                        deals.push((hands, ll));
+                    }
+                }
+            }
+        }
+        assert!(
+            deals.len() >= 8,
+            "expected >=8 feasible deals, got {}",
+            deals.len()
+        );
+        let max_ll = deals
+            .iter()
+            .map(|(_, ll)| *ll)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let total_w: f64 = deals.iter().map(|(_, ll)| (ll - max_ll).exp()).sum();
+        // Exact marginals: ownership[opp][card], and Q♠ holder probabilities.
+        let mut exact_card = [[0.0f64; 6]; 3];
+        let mut exact_qs = [0.0f64; 3];
+        for (hands, ll) in &deals {
+            let w = (ll - max_ll).exp() / total_w;
+            for idx in 0..3 {
+                let opp = 1 + idx;
+                if hands[opp].has_qs() {
+                    exact_qs[idx] += w;
+                }
+                for (ci, &c) in pool.iter().enumerate() {
+                    if hands[opp].contains(c) {
+                        exact_card[idx][ci] += w;
+                    }
+                }
+            }
+        }
+
+        // --- Empirical MH posterior from the public sampler. ---
+        let start = Instant::now();
+        let mut rng = SmallRng::seed_from_u64(4242);
+        let worlds = sample_worlds_with_weights(&view, 6000, &sw, &mut rng);
+        let elapsed = start.elapsed();
+        let start240 = Instant::now();
+        let mut rng240 = SmallRng::seed_from_u64(7);
+        let worlds240 = sample_worlds_with_weights(&view, 240, &sw, &mut rng240);
+        let elapsed240 = start240.elapsed();
+        eprintln!(
+            "sampler latency: 6000 worlds in {elapsed:?}, 240 worlds in {elapsed240:?} ({} exact deals)",
+            deals.len()
+        );
+        assert_eq!(worlds.len(), 6000);
+        assert_eq!(worlds240.len(), 240);
+        assert!(
+            elapsed240.as_secs() < 5,
+            "240-world latency regressed: {elapsed240:?}"
+        );
+
+        // Hard constraints on every emitted world.
+        for w in &worlds {
+            assert_eq!(w.hands[0], view.hand);
+            for idx in 0..3 {
+                let opp = 1 + idx;
+                assert_eq!(w.hands[opp].len(), 2, "hand size for seat {opp}");
+                for c in w.hands[opp].iter() {
+                    assert!(
+                        (allowed[idx] & c.bit()) != 0,
+                        "card {c} in void-forbidden hand of seat {opp}"
+                    );
+                }
+            }
+        }
+
+        let total_emp: f64 = worlds.iter().map(|w| w.weight).sum();
+        let mut emp_card = [[0.0f64; 6]; 3];
+        let mut emp_qs = [0.0f64; 3];
+        for w in &worlds {
+            let p = w.weight / total_emp;
+            for idx in 0..3 {
+                let opp = 1 + idx;
+                if w.hands[opp].has_qs() {
+                    emp_qs[idx] += p;
+                }
+                for (ci, &c) in pool.iter().enumerate() {
+                    if w.hands[opp].contains(c) {
+                        emp_card[idx][ci] += p;
+                    }
+                }
+            }
+        }
+
+        // Tight total-variation / L1 agreement with exact exp(LL) truth.
+        let qs_tv = 0.5
+            * (0..3)
+                .map(|idx| (emp_qs[idx] - exact_qs[idx]).abs())
+                .sum::<f64>();
+        let mut card_l1 = 0.0;
+        let mut card_max = 0.0f64;
+        for idx in 0..3 {
+            for ci in 0..6 {
+                let d = (emp_card[idx][ci] - exact_card[idx][ci]).abs();
+                card_l1 += d;
+                card_max = card_max.max(d);
+            }
+        }
+        eprintln!(
+            "exact-vs-MH: Qs TV={qs_tv:.4} exact_qs={exact_qs:?} emp_qs={emp_qs:?} card L1={card_l1:.4} max card err={card_max:.4}"
+        );
+        assert!(
+            qs_tv < 0.08,
+            "Q♠ placement TV {qs_tv} too large (exact {exact_qs:?} vs emp {emp_qs:?})"
+        );
+        assert!(
+            card_l1 < 0.75 && card_max < 0.08,
+            "per-card marginal L1 {card_l1} / max {card_max} too large"
+        );
+    }
+
+    #[test]
+    fn three_cycle_is_ergodic_where_pair_swaps_are_frozen() {
+        // Disjoint voids: opp0 void clubs, opp1 void diamonds, opp2 void
+        // spades. State (Q♠, 2♣, 2♦) has NO feasible 2-card swap: each
+        // pairwise exchange sends a card into a void suit. The 3-cycle
+        // (Q♠->opp1, 2♣->opp2, 2♦->opp0) is feasible, so only a chain with
+        // 3-cycle proposals can leave this state.
+        let hand = CardSet::EMPTY
+            .with(Card::new(Suit::Hearts, Rank::Two))
+            .with(Card::new(Suit::Hearts, Rank::Three));
+        let view = PlayerView {
+            seat: 0,
+            hand,
+            initial_hand: hand,
+            pass_dir: PassDirection::Hold,
+            passed_out: CardSet::EMPTY,
+            passed_to: None,
+            received: CardSet::EMPTY,
+            received_from: None,
+            played: CardSet::EMPTY,
+            played_by: [CardSet::EMPTY; 4],
+            void_mask: [
+                0,
+                1 << (Suit::Clubs as u8),
+                1 << (Suit::Diamonds as u8),
+                1 << (Suit::Spades as u8),
+            ],
+            hand_sizes: [2, 1, 1, 1],
+            only_penalty_trick0: [false; 4],
+            trick_idx: 2,
+            trick_leader: 0,
+            trick_cards: [Card::TWO_CLUBS; 4],
+            trick_len: 0,
+            hearts_broken: false,
+            hand_points: [0; 4],
+            match_scores: [0; 4],
+            target_score: 100,
+            history: [CompletedTrick {
+                leader: 0,
+                winner: 0,
+                points: 0,
+                cards: [Card::TWO_CLUBS; 4],
+            }; 13],
+            history_len: 0,
+        };
+        let opps = [1usize, 2, 3];
+        let qs = Card::QUEEN_SPADES;
+        let c2 = Card::new(Suit::Clubs, Rank::Two);
+        let d2 = Card::new(Suit::Diamonds, Rank::Two);
+        let mut allowed = [0u64; 3];
+        for idx in 0..3 {
+            let mut mask = (qs.bit() | c2.bit() | d2.bit())
+                & !(CardSet::FULL
+                    .suit_mask([Suit::Clubs, Suit::Diamonds, Suit::Spades][idx])
+                    .0);
+            // The line above removes the whole suit; intersect back to the
+            // three pool cards actually allowed for this opponent.
+            mask &= qs.bit() | c2.bit() | d2.bit();
+            allowed[idx] = mask;
+        }
+        // Sanity: every pairwise swap candidate set is empty in this state.
+        let unlocked0 = [qs.bit(), c2.bit(), d2.bit()];
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            assert!(
+                (unlocked0[a] & allowed[b]) == 0 || (unlocked0[b] & allowed[a]) == 0,
+                "pair ({a},{b}) should be swap-frozen"
+            );
+        }
+
+        let mut hands = [CardSet::EMPTY; 4];
+        hands[0] = hand;
+        hands[1] = CardSet::from_card(qs);
+        hands[2] = CardSet::from_card(c2);
+        hands[3] = CardSet::from_card(d2);
+        let rotated = {
+            let mut r = hands;
+            r[1] = CardSet::from_card(d2);
+            r[2] = CardSet::from_card(qs);
+            r[3] = CardSet::from_card(c2);
+            r
+        };
+
+        let clues = PlayClues::extract(&view);
+        let sw = SearchWeights::from_vec(&[0.0; 21]);
+        let locked = [0u64; 3];
+        let mut chain = MhChain::new(&view, hands, &opps, &locked, &clues, &sw);
+        let mut rng = SmallRng::seed_from_u64(99);
+        let mut seen_original = 0usize;
+        let mut seen_rotated = 0usize;
+        for _ in 0..600 {
+            chain.step(&view, &opps, &locked, &allowed, &clues, &sw, &mut rng);
+            if chain.hands == hands {
+                seen_original += 1;
+            } else if chain.hands == rotated {
+                seen_rotated += 1;
+            } else {
+                panic!("chain left the feasible 2-state set: {:?}", chain.hands);
+            }
+        }
+        assert!(
+            seen_rotated > 0,
+            "3-cycle proposals never moved the pair-swap-frozen state"
+        );
+        assert!(
+            seen_original > 0,
+            "chain never returned to the original state (not ergodic)"
+        );
+    }
 }
