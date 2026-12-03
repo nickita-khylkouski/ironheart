@@ -160,19 +160,32 @@ def run_worker_job(
     upload_url: str,
     token: str,
     subdir: str,
+    binary: str = "./target/release/ironheart",
+    belief_model: str | None = None,
+    play_model: str | None = None,
+    pass_model: str | None = None,
 ) -> Dict[str, object]:
     import base64
     t0 = time.time()
     worlds_flag = f"--worlds {worlds}" if worlds is not None else ""
+    model_flags = []
+    if belief_model:
+        model_flags.append(f"--belief-model {shlex.quote(belief_model)}")
+    if play_model:
+        model_flags.append(f"--play-model {shlex.quote(play_model)}")
+    if pass_model:
+        model_flags.append(f"--pass-model {shlex.quote(pass_model)}")
+    model_str = " ".join(model_flags)
     script = f"""set -euo pipefail
 cd /home/user/ironheart
 OUT="/tmp/shards_{kind}_{idx}"
 rm -rf "$OUT" && mkdir -p "$OUT"
-./target/release/ironheart gen-data \\
+{shlex.quote(binary)} gen-data \\
   --kind {kind} --generation {generation} \\
   --first-game {first_game} --games {games} \\
   --seed {seed} --teacher {teacher} --rules {rules} \\
   --workers {workers_per_box} {worlds_flag} --sample-rate {sample_rate} \\
+  {model_str} \\
   --out "$OUT"
 for f in "$OUT"/*.bin; do
   [ -f "$f" ] || continue
@@ -216,6 +229,10 @@ def main() -> None:
     ap.add_argument("--rules", default="playok75")
     ap.add_argument("--worlds", type=int, default=None)
     ap.add_argument("--sample-rate", type=float, default=1.0)
+    ap.add_argument("--binary", default="./target/release/ironheart", help="Binary path on worker boxes")
+    ap.add_argument("--belief-model", default=None, help="Path to belief .ihbn on worker boxes")
+    ap.add_argument("--play-model", default=None, help="Path to play .ihbn on worker boxes")
+    ap.add_argument("--pass-model", default=None, help="Path to pass .ihbn on worker boxes")
     ap.add_argument("--dest-dir", default="/home/user/ironheart/ml/data/gen0_playok75", help="Base dir on master box")
     ap.add_argument("--port", type=int, default=9090)
     ap.add_argument("--keep-workers", action="store_true", help="Do not delete worker boxes after completion")
@@ -285,6 +302,10 @@ def main() -> None:
                         upload_url,
                         token,
                         kind,
+                        args.binary,
+                        args.belief_model,
+                        args.play_model,
+                        args.pass_model,
                     ): bid
                     for (i, bid, fg, g) in slices
                 }
