@@ -494,7 +494,8 @@ def exact_marginals(logits, allowed, caps):
     f = x.new_full((B, A + 1, C + 1), -torch.inf)
     f[:, 0, 0] = 0.0
     fwd.append(f)
-    edge = HoistedMasks(caps, x.device).edge
+    hoisted = HoistedMasks(caps, x.device)
+    edge = hoisted.edge
     for t in range(N):
         prev = torch.stack((
             F.pad(f, (0, 0, 1, 0))[:, :-1, :],
@@ -503,7 +504,7 @@ def exact_marginals(logits, allowed, caps):
         ), -1)
         z = (prev + x[:, t, None, None, :]).masked_fill(
             ~(edge & allowed[:, t, None, None, :]), -torch.inf)
-        live = torch.isfinite(z).any(-1)
+        live = torch.isfinite(z).any(-1) & hoisted.step_live[t]
         safe = torch.where(live[..., None], z, 0.0)
         f = torch.where(live, torch.logsumexp(safe, -1), -torch.inf)
         fwd.append(f)
@@ -517,7 +518,6 @@ def exact_marginals(logits, allowed, caps):
         # H[t,a,b] = LSE_j ( l[t,j] + H[t+1, a+dj0, b+dj1] )
         cand = []
         for j in range(3):
-            da, db = (1 if j == 0 else 0), (1 if j == 1 else 0)
             shifted = torch.full_like(h, -torch.inf)
             if j == 0:
                 shifted[:, :-1, :] = h[:, 1:, :]
@@ -532,16 +532,12 @@ def exact_marginals(logits, allowed, caps):
         live = torch.isfinite(stacked).any(-1)
         safe = torch.where(live[..., None], stacked, 0.0)
         h = torch.where(live, torch.logsumexp(safe, -1), -torch.inf)
-        # Mask states whose k is out of range implicitly: they stay -inf via
-        # the final-state anchoring + caps (states with k<0 unreachable have
-        # fwd -inf and contribute 0 to marginals below).
         bwd[t] = h
     marg = torch.zeros(B, N, 3, device=x.device)
     for t in range(N):
         ft = fwd[t]
         hn = bwd[t + 1]
         for j in range(3):
-            da, db = (1 if j == 0 else 0), (1 if j == 1 else 0)
             shifted = torch.full_like(hn, -torch.inf)
             if j == 0:
                 shifted[:, :-1, :] = hn[:, 1:, :]
@@ -550,6 +546,7 @@ def exact_marginals(logits, allowed, caps):
             else:
                 shifted = hn
             w = ft + x[:, t, j][:, None, None] + shifted - logz[:, None, None]
+            w = w.masked_fill(~allowed[:, t, j][:, None, None], -torch.inf)
             w = torch.where(torch.isfinite(w), w, torch.full_like(w, -torch.inf))
             marg[:, t, j] = torch.exp(w).masked_fill(
                 ~torch.isfinite(w), 0.0).sum(dim=(1, 2))

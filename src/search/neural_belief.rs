@@ -132,7 +132,13 @@ impl PreparedBelief {
         model: &IhbnModel,
         rules: crate::ml::obs::RulesId,
     ) -> Result<Self, InconsistentObservation> {
-        let obs = crate::ml::obs::CanonicalObs::from_player_view(view, rules, true, true);
+        let hold = view.pass_dir == crate::core::PassDirection::Hold;
+        let obs = crate::ml::obs::CanonicalObs::from_player_view(
+            view,
+            rules,
+            hold || view.passed_out.len() == 3,
+            hold || view.received.len() == 3,
+        );
         let mut indices = Vec::new();
         sparse_indices_play(&obs, &mut indices);
         let logits_vec = model

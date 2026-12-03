@@ -250,6 +250,15 @@ impl GrandmasterBot {
         self.pass_net = net;
     }
 
+    /// Prepare the exact-DP neural belief table once for `view` (when a belief
+    /// net is attached and the observation is consistent). Reusing this across
+    /// PIMC racing rounds avoids running the neural forward pass + DP 3x per move.
+    pub fn prepare_belief_for_view(&self, view: &PlayerView) -> Option<PreparedBelief> {
+        let net = self.belief_net.as_ref()?;
+        let rules = rules_id_from_view(view);
+        PreparedBelief::prepare_with_model(view, net, rules).ok()
+    }
+
     /// Sample posterior worlds for `view`: neural exact-DP sampler when a
     /// belief net is attached, falling back to the Wave 1 MH sampler only
     /// if the neural preparation reports `InconsistentObservation`.
@@ -259,14 +268,25 @@ impl GrandmasterBot {
         count: usize,
         rng: &mut SmallRng,
     ) -> Vec<SampledWorld> {
-        if let Some(net) = &self.belief_net {
-            let rules = rules_id_from_view(view);
-            if let Ok(prepared) = PreparedBelief::prepare_with_model(view, net, rules) {
-                return prepared.sample_worlds(count, rng);
-            }
-            // InconsistentObservation (or infeasible DP): clean Wave 1 fallback.
+        if let Some(prepared) = self.prepare_belief_for_view(view) {
+            return prepared.sample_worlds(count, rng);
         }
         sample_worlds_with_weights(view, count, &self.search_weights, rng)
+    }
+
+    #[inline]
+    fn sample_worlds_with_prepared(
+        &self,
+        prepared: Option<&PreparedBelief>,
+        view: &PlayerView,
+        count: usize,
+        rng: &mut SmallRng,
+    ) -> Vec<SampledWorld> {
+        if let Some(p) = prepared {
+            p.sample_worlds(count, rng)
+        } else {
+            sample_worlds_with_weights(view, count, &self.search_weights, rng)
+        }
     }
 
     /// Fast neural play choice for `seat` in a determinized state, if a play
@@ -820,6 +840,7 @@ impl GrandmasterBot {
             };
         } else {
             // 3-Stage CRN Paired Racing (Successive Halving) PIMC
+            let prepared_belief = self.prepare_belief_for_view(view);
             let adaptive_worlds = self.adaptive_world_count(view, mode, self.cfg.play_worlds);
             let total_rollout_budget = adaptive_worlds * num_moves.min(5);
 
@@ -835,7 +856,7 @@ impl GrandmasterBot {
             let w1 = w1_by_branch
                 .clamp(8, (adaptive_worlds / 3).max(8))
                 .min(adaptive_worlds);
-            let worlds1 = self.sample_worlds_for_view(view, w1, &mut rng);
+            let worlds1 = self.sample_worlds_with_prepared(prepared_belief.as_ref(), view, w1, &mut rng);
             let n1 = worlds1.len();
             let r1_scores = self.rollout_moves_on_worlds(view, &worlds1, &active, &moves, 0);
             for (slot, &m_idx) in active.iter().enumerate() {
@@ -891,7 +912,7 @@ impl GrandmasterBot {
                 let rem_budget = total_rollout_budget.saturating_sub(spent_rollouts);
                 let w2_cap = (rem_budget / active.len().max(1)).max(8);
                 let w2 = (adaptive_worlds / 2).max(12).min(w2_cap);
-                let worlds2 = self.sample_worlds_for_view(view, w2, &mut rng);
+                let worlds2 = self.sample_worlds_with_prepared(prepared_belief.as_ref(), view, w2, &mut rng);
                 let n2 = worlds2.len();
                 let r2_scores = self.rollout_moves_on_worlds(
                     view,
@@ -943,7 +964,7 @@ impl GrandmasterBot {
             if !done {
                 let rem_budget = total_rollout_budget.saturating_sub(spent_rollouts);
                 let w3 = (rem_budget / active.len().max(1)).clamp(8, adaptive_worlds * 2);
-                let worlds3 = self.sample_worlds_for_view(view, w3, &mut rng);
+                let worlds3 = self.sample_worlds_with_prepared(prepared_belief.as_ref(), view, w3, &mut rng);
                 let n3 = worlds3.len();
                 let r3_scores = self.rollout_moves_on_worlds(
                     view,
