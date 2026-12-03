@@ -22,9 +22,12 @@
 //!   baseline: `400 * log10(3p / (1 - p))`, where `p` is the challenger's
 //!   win rate. It is 0 at `p = 0.25`, positive above, negative below.
 
-use crate::core::{match_winner, play_hand, Bot, CardSet, Deal, PassDirection, DEFAULT_TARGET_SCORE};
-use rand::rngs::SmallRng;
+use crate::core::{
+    Bot, CardSet, DEFAULT_TARGET_SCORE, Deal, MatchObjective, PassDirection, match_winner,
+    play_hand,
+};
 use rand::SeedableRng;
+use rand::rngs::SmallRng;
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -159,7 +162,10 @@ pub struct ChallengerReport {
 impl ChallengerReport {
     pub fn print_report(&self) {
         let s = &self.stats;
-        println!("=== Challenger benchmark: {} vs {} ===", self.challenger_name, self.defender_name);
+        println!(
+            "=== Challenger benchmark: {} vs {} ===",
+            self.challenger_name, self.defender_name
+        );
         println!(
             "Sets: {}  Matches: {} ({} per set, {} deals per set)  Target: {}",
             self.num_sets, s.total_matches, self.matches_per_set, DEALS_PER_SET, self.target_score
@@ -187,16 +193,22 @@ impl ChallengerReport {
         );
         println!(
             "Moons shot per 1000 hands/seat: challenger {:.2}  vs  defenders {:.2}  (conceded {:.2})",
-            s.moons_shot_per_1000_challenger, s.moons_shot_per_1000_defenders, s.moons_conceded_per_1000
+            s.moons_shot_per_1000_challenger,
+            s.moons_shot_per_1000_defenders,
+            s.moons_conceded_per_1000
         );
         println!("Avg hands per match: {:.2}", s.avg_hands_per_match);
         if !self.sets.is_empty() {
-            println!("Per-set win rates: {:?}", self.sets.iter().map(|r| r.win_rate).collect::<Vec<_>>());
+            println!(
+                "Per-set win rates: {:?}",
+                self.sets.iter().map(|r| r.win_rate).collect::<Vec<_>>()
+            );
         }
     }
 }
 
 /// Play one duplicate set: a fixed stream of 24 deals, all 4 rotations.
+#[allow(dead_code)]
 fn run_one_set(
     set_idx: usize,
     challenger: &dyn Bot,
@@ -204,7 +216,30 @@ fn run_one_set(
     target_score: u16,
     seed: u64,
 ) -> DuplicateMatchResult {
-    let mut rng = SmallRng::seed_from_u64(seed ^ (set_idx as u64).wrapping_mul(SEED_MIX).wrapping_add(0xA53A));
+    run_one_set_with_objective(
+        set_idx,
+        challenger,
+        defender,
+        target_score,
+        seed,
+        MatchObjective::WinnerTakeAll,
+        false,
+    )
+}
+
+/// Like [`run_one_set`] with an explicit objective / PlayOK moon rule.
+fn run_one_set_with_objective(
+    set_idx: usize,
+    challenger: &dyn Bot,
+    defender: &dyn Bot,
+    target_score: u16,
+    seed: u64,
+    objective: MatchObjective,
+    allow_moon_minus_26: bool,
+) -> DuplicateMatchResult {
+    let mut rng = SmallRng::seed_from_u64(
+        seed ^ (set_idx as u64).wrapping_mul(SEED_MIX).wrapping_add(0xA53A),
+    );
     let deals: Vec<Deal> = (0..DEALS_PER_SET).map(|_| Deal::random(&mut rng)).collect();
 
     let bots: [&dyn Bot; 4] = [challenger, defender, defender, defender];
@@ -226,15 +261,26 @@ fn run_one_set(
                 .wrapping_mul(SEED_MIX)
                 .wrapping_add(0x51ED),
         );
-        let out = crate::core::play_match(bots, target_score, &deals, rotation, &mut rng_match);
+        let out = crate::core::play_match_with_objective(
+            bots,
+            target_score,
+            &deals,
+            rotation,
+            &mut rng_match,
+            objective,
+            allow_moon_minus_26,
+        );
 
         if out.winner == 0 {
             challenger_wins += 1;
         }
         final_chal_sum += out.final_scores[0] as f64;
-        final_def_sum += (out.final_scores[1] + out.final_scores[2] + out.final_scores[3]) as f64 / 3.0;
+        final_def_sum +=
+            (out.final_scores[1] + out.final_scores[2] + out.final_scores[3]) as f64 / 3.0;
         pts_chal_sum += out.total_hand_points[0] as f64;
-        pts_def_sum += (out.total_hand_points[1] + out.total_hand_points[2] + out.total_hand_points[3]) as f64 / 3.0;
+        pts_def_sum +=
+            (out.total_hand_points[1] + out.total_hand_points[2] + out.total_hand_points[3]) as f64
+                / 3.0;
         qs_chal += out.qs_taken[0] as f64;
         qs_def += (out.qs_taken[1] + out.qs_taken[2] + out.qs_taken[3]) as f64;
         moons_chal += out.moons_shot[0];
@@ -275,9 +321,43 @@ pub fn run_challenger_benchmark(
     target_score: u16,
     seed: u64,
 ) -> ChallengerReport {
+    run_challenger_benchmark_with_objective(
+        challenger,
+        defender,
+        num_sets,
+        target_score,
+        seed,
+        MatchObjective::WinnerTakeAll,
+        false,
+    )
+}
+
+/// Like [`run_challenger_benchmark`] with an explicit objective. PlayOK
+/// (`MatchObjective::PlayOkPairwise`, target typically 75) is benchmarked
+/// directly: bots see the objective in every view and `-26` moons are
+/// applied when `allow_moon_minus_26` is set.
+pub fn run_challenger_benchmark_with_objective(
+    challenger: &dyn Bot,
+    defender: &dyn Bot,
+    num_sets: usize,
+    target_score: u16,
+    seed: u64,
+    objective: MatchObjective,
+    allow_moon_minus_26: bool,
+) -> ChallengerReport {
     let sets: Vec<DuplicateMatchResult> = (0..num_sets)
         .into_par_iter()
-        .map(|set_idx| run_one_set(set_idx, challenger, defender, target_score, seed))
+        .map(|set_idx| {
+            run_one_set_with_objective(
+                set_idx,
+                challenger,
+                defender,
+                target_score,
+                seed,
+                objective,
+                allow_moon_minus_26,
+            )
+        })
         .collect();
 
     let total_matches: usize = sets.iter().map(|s| s.matches).sum();
@@ -289,17 +369,43 @@ pub fn run_challenger_benchmark(
     // Weighted aggregates (matches / hands differ slightly between sets).
     let matches_f = total_matches.max(1) as f64;
     let hands_f = total_hands.max(1) as f64;
-    let avg_final_chal = sets.iter().map(|s| s.avg_final_score_challenger * s.matches as f64).sum::<f64>() / matches_f;
-    let avg_final_def = sets.iter().map(|s| s.avg_final_score_defenders * s.matches as f64).sum::<f64>() / matches_f;
-    let avg_pts_chal = sets.iter().map(|s| s.avg_points_per_hand_challenger * s.total_hands as f64).sum::<f64>() / hands_f;
-    let avg_pts_def = sets.iter().map(|s| s.avg_points_per_hand_defenders * s.total_hands as f64).sum::<f64>() / hands_f;
-    let qs_chal = sets.iter().map(|s| s.qs_rate_challenger * s.total_hands as f64).sum::<f64>();
-    let qs_def = sets.iter().map(|s| s.qs_rate_defenders * 3.0 * s.total_hands as f64).sum::<f64>();
+    let avg_final_chal = sets
+        .iter()
+        .map(|s| s.avg_final_score_challenger * s.matches as f64)
+        .sum::<f64>()
+        / matches_f;
+    let avg_final_def = sets
+        .iter()
+        .map(|s| s.avg_final_score_defenders * s.matches as f64)
+        .sum::<f64>()
+        / matches_f;
+    let avg_pts_chal = sets
+        .iter()
+        .map(|s| s.avg_points_per_hand_challenger * s.total_hands as f64)
+        .sum::<f64>()
+        / hands_f;
+    let avg_pts_def = sets
+        .iter()
+        .map(|s| s.avg_points_per_hand_defenders * s.total_hands as f64)
+        .sum::<f64>()
+        / hands_f;
+    let qs_chal = sets
+        .iter()
+        .map(|s| s.qs_rate_challenger * s.total_hands as f64)
+        .sum::<f64>();
+    let qs_def = sets
+        .iter()
+        .map(|s| s.qs_rate_defenders * 3.0 * s.total_hands as f64)
+        .sum::<f64>();
 
     // Paired set-level CI for the win rate (variance-reduced).
     let set_rates: Vec<f64> = sets.iter().map(|s| s.win_rate).collect();
     let (_set_mean, _se, ci_low, ci_high) = mean_se_ci(&set_rates);
-    let win_rate = if total_matches == 0 { 0.0 } else { challenger_wins as f64 / total_matches as f64 };
+    let win_rate = if total_matches == 0 {
+        0.0
+    } else {
+        challenger_wins as f64 / total_matches as f64
+    };
 
     let stats = ChallengerStats {
         total_matches,
@@ -314,12 +420,36 @@ pub fn run_challenger_benchmark(
         avg_final_score_defenders: avg_final_def,
         avg_points_per_hand_challenger: avg_pts_chal,
         avg_points_per_hand_defenders: avg_pts_def,
-        qs_rate_challenger: if total_hands == 0 { 0.0 } else { qs_chal / hands_f },
-        qs_rate_defenders: if total_hands == 0 { 0.0 } else { qs_def / (3.0 * hands_f) },
-        moons_shot_per_1000_challenger: if total_hands == 0 { 0.0 } else { moons_chal as f64 * 1000.0 / hands_f },
-        moons_shot_per_1000_defenders: if total_hands == 0 { 0.0 } else { moons_def as f64 * 1000.0 / (3.0 * hands_f) },
-        moons_conceded_per_1000: if total_hands == 0 { 0.0 } else { moons_def as f64 * 1000.0 / hands_f },
-        avg_hands_per_match: if total_matches == 0 { 0.0 } else { total_hands as f64 / matches_f },
+        qs_rate_challenger: if total_hands == 0 {
+            0.0
+        } else {
+            qs_chal / hands_f
+        },
+        qs_rate_defenders: if total_hands == 0 {
+            0.0
+        } else {
+            qs_def / (3.0 * hands_f)
+        },
+        moons_shot_per_1000_challenger: if total_hands == 0 {
+            0.0
+        } else {
+            moons_chal as f64 * 1000.0 / hands_f
+        },
+        moons_shot_per_1000_defenders: if total_hands == 0 {
+            0.0
+        } else {
+            moons_def as f64 * 1000.0 / (3.0 * hands_f)
+        },
+        moons_conceded_per_1000: if total_hands == 0 {
+            0.0
+        } else {
+            moons_def as f64 * 1000.0 / hands_f
+        },
+        avg_hands_per_match: if total_matches == 0 {
+            0.0
+        } else {
+            total_hands as f64 / matches_f
+        },
     };
 
     ChallengerReport {
@@ -383,7 +513,10 @@ impl SingleHandReport {
             "=== Single-hand benchmark: {} vs {} ===",
             self.challenger_name, self.defender_name
         );
-        println!("Deals: {}  Hands: {} ({} rotations x pass dirs per deal)", self.num_deals, self.total_hands, 4);
+        println!(
+            "Deals: {}  Hands: {} ({} rotations x pass dirs per deal)",
+            self.num_deals, self.total_hands, 4
+        );
         println!(
             "Paired mean diff/hand (challenger - defender mean): {:+.3}  (SE {:.3}, 95% CI {:+.3} .. {:+.3})",
             self.mean_diff, self.se, self.ci_low, self.ci_high
@@ -396,7 +529,10 @@ impl SingleHandReport {
             "Q♠ rate/hand/seat: challenger {:.3}  vs  defenders {:.3}",
             self.challenger_qs_rate, self.defender_qs_rate
         );
-        println!("Moons shot: challenger {}  vs  defenders {}", self.moons_challenger, self.moons_defenders);
+        println!(
+            "Moons shot: challenger {}  vs  defenders {}",
+            self.moons_challenger, self.moons_defenders
+        );
         println!("By pass direction:");
         for b in &self.by_pass_dir {
             println!(
@@ -437,7 +573,9 @@ fn summarise_hands(aggs: &[HandAgg]) -> (f64, f64, f64, f64, f64, f64, f64, f64,
     let def_qs = aggs.iter().map(|a| a.def_qs_count).sum::<f64>() / (3.0 * n);
     let chal_moons: u32 = aggs.iter().map(|a| a.chal_moon).sum();
     let def_moons: u32 = aggs.iter().map(|a| a.def_moons).sum();
-    (mean_diff, se, ci_low, ci_high, chal_avg, def_avg, chal_qs, def_qs, chal_moons, def_moons)
+    (
+        mean_diff, se, ci_low, ci_high, chal_avg, def_avg, chal_qs, def_qs, chal_moons, def_moons,
+    )
 }
 
 /// Play `num_deals` random deals across all 4 rotations and all 4 pass
@@ -475,8 +613,10 @@ pub fn run_single_hand_benchmark(
             let bots: [&dyn Bot; 4] = [challenger, defender, defender, defender];
             let (_state, outcome) = play_hand(deal, pass_dir, [0; 4], DEFAULT_TARGET_SCORE, bots);
             let chal = outcome.scored_points[0] as f64;
-            let def_mean =
-                (outcome.scored_points[1] + outcome.scored_points[2] + outcome.scored_points[3]) as f64 / 3.0;
+            let def_mean = (outcome.scored_points[1]
+                + outcome.scored_points[2]
+                + outcome.scored_points[3]) as f64
+                / 3.0;
             let def_moons = outcome
                 .moon_shooter
                 .map(|m| if m == 0 { 0 } else { 1 })
@@ -487,7 +627,11 @@ pub fn run_single_hand_benchmark(
                 def_pts_mean: def_mean,
                 chal_qs: if outcome.qs_taker == 0 { 1.0 } else { 0.0 },
                 def_qs_count: if outcome.qs_taker == 0 { 0.0 } else { 1.0 },
-                chal_moon: if outcome.moon_shooter == Some(0) { 1 } else { 0 },
+                chal_moon: if outcome.moon_shooter == Some(0) {
+                    1
+                } else {
+                    0
+                },
                 def_moons,
             };
             (pass_dir, agg)
@@ -627,7 +771,10 @@ impl DiagnosticsReport {
             "Moons made: {}  suffered: {}  failed attempts (18-25 pts): {}",
             self.moons_made, self.moons_suffered, self.failed_moon_attempts
         );
-        println!("Avg scored pts by pass dir [L/R/A/H]: {:?}", self.avg_pts_by_pass_dir);
+        println!(
+            "Avg scored pts by pass dir [L/R/A/H]: {:?}",
+            self.avg_pts_by_pass_dir
+        );
         println!("Endgame close losses: {}", self.endgame_close_losses);
         println!("Endgame bust helps: {}", self.endgame_bust_helps);
         println!(
@@ -679,7 +826,14 @@ fn trick_log(state: &crate::core::HandState) -> String {
     for i in 0..state.history_len as usize {
         let t = &state.history[i];
         let cards: Vec<String> = t.cards.iter().map(|c| c.to_string()).collect();
-        parts.push(format!("T{}: {}>{} {} (+{})", i, t.leader, t.winner, cards.join(" "), t.points));
+        parts.push(format!(
+            "T{}: {}>{} {} (+{})",
+            i,
+            t.leader,
+            t.winner,
+            cards.join(" "),
+            t.points
+        ));
     }
     parts.join("; ")
 }
@@ -693,7 +847,11 @@ fn run_one_diagnostic_match(
     seed: u64,
 ) -> MatchDiag {
     let rotation = match_idx % 4;
-    let mut rng = SmallRng::seed_from_u64(seed ^ (match_idx as u64).wrapping_mul(SEED_MIX).wrapping_add(0xD1A6));
+    let mut rng = SmallRng::seed_from_u64(
+        seed ^ (match_idx as u64)
+            .wrapping_mul(SEED_MIX)
+            .wrapping_add(0xD1A6),
+    );
     let bots: [&dyn Bot; 4] = [target, opponents, opponents, opponents];
 
     let mut scores = [0i16; 4];
@@ -712,9 +870,8 @@ fn run_one_diagnostic_match(
 
         // --- Q♠ diagnostics (holding = held after the pass, i.e. at trick 0).
         if outcome.qs_taker == 0 {
-            let post_pass = CardSet(
-                (state.initial_hands[0].0 & !state.passed[0].0) | state.received[0].0,
-            );
+            let post_pass =
+                CardSet((state.initial_hands[0].0 & !state.passed[0].0) | state.received[0].0);
             if post_pass.has_qs() {
                 diag.qs_holding += 1;
             } else {
@@ -753,7 +910,9 @@ fn run_one_diagnostic_match(
             let target_is_first = pre_scores[0] == min_pre;
             if !target_is_first {
                 let max_pre = pre_scores.iter().copied().max().unwrap_or(0);
-                let fourth: Vec<usize> = (0..4).filter(|&s| s != 0 && pre_scores[s] == max_pre).collect();
+                let fourth: Vec<usize> = (0..4)
+                    .filter(|&s| s != 0 && pre_scores[s] == max_pre)
+                    .collect();
                 if fourth.len() == 1 {
                     let seat = fourth[0];
                     let gained = outcome.scored_points[seat] as i16;
@@ -859,7 +1018,11 @@ pub fn run_diagnostics(
     worst.truncate(10);
 
     let avg_pts_by_pass_dir = std::array::from_fn(|i| {
-        if pts_count[i] == 0 { 0.0 } else { pts_sum[i] / pts_count[i] as f64 }
+        if pts_count[i] == 0 {
+            0.0
+        } else {
+            pts_sum[i] / pts_count[i] as f64
+        }
     });
 
     DiagnosticsReport {
@@ -868,7 +1031,11 @@ pub fn run_diagnostics(
         num_matches,
         total_hands,
         target_wins,
-        win_rate: if num_matches == 0 { 0.0 } else { target_wins as f64 / num_matches as f64 },
+        win_rate: if num_matches == 0 {
+            0.0
+        } else {
+            target_wins as f64 / num_matches as f64
+        },
         qs_taken_when_holding_qs: qs_holding,
         qs_taken_when_not_holding_qs: qs_not_holding,
         qs_taken_by_pass_dir: qs_by_pass,
@@ -883,7 +1050,11 @@ pub fn run_diagnostics(
         } else {
             trick0_pts_sum / trick0_wins as f64
         },
-        trick0_win_rate: if total_hands == 0 { 0.0 } else { trick0_wins as f64 / total_hands as f64 },
+        trick0_win_rate: if total_hands == 0 {
+            0.0
+        } else {
+            trick0_wins as f64 / total_hands as f64
+        },
         worst_hands: worst,
     }
 }
@@ -905,9 +1076,8 @@ pub fn collect_empirical_outcomes(
     let counts = (0..num_hands)
         .into_par_iter()
         .fold(HashMap::<[u8; 4], u64>::new, |mut acc, idx| {
-            let mut rng = SmallRng::seed_from_u64(
-                seed.wrapping_add((idx as u64).wrapping_mul(SEED_MIX)),
-            );
+            let mut rng =
+                SmallRng::seed_from_u64(seed.wrapping_add((idx as u64).wrapping_mul(SEED_MIX)));
             let deal = Deal::random(&mut rng);
             let pass_dir = PassDirection::from_hand_index(idx);
             let (_st, out) = play_hand(deal, pass_dir, [0, 0, 0, 0], DEFAULT_TARGET_SCORE, bots);
@@ -1105,9 +1275,8 @@ pub fn run_move_diff(
                             DEFAULT_TARGET_SCORE,
                         );
                     }
-                    let stu_pass_set = CardSet(
-                        stu_pass[0].bit() | stu_pass[1].bit() | stu_pass[2].bit(),
-                    );
+                    let stu_pass_set =
+                        CardSet(stu_pass[0].bit() | stu_pass[1].bit() | stu_pass[2].bit());
 
                     let evals = if let Some(gm) = teacher_gm {
                         gm.evaluate_pass_candidates(
@@ -1144,9 +1313,8 @@ pub fn run_move_diff(
                             let stu_ev = evals
                                 .iter()
                                 .find(|e| {
-                                    CardSet(
-                                        e.cards[0].bit() | e.cards[1].bit() | e.cards[2].bit(),
-                                    ) == stu_pass_set
+                                    CardSet(e.cards[0].bit() | e.cards[1].bit() | e.cards[2].bit())
+                                        == stu_pass_set
                                 })
                                 .map(|e| e.score)
                                 .unwrap_or_else(|| {
@@ -1402,7 +1570,10 @@ mod tests {
         let random = RandomBot::new(3);
         let report = run_single_hand_benchmark(&greedy, &random, 8, 99);
         assert_eq!(report.total_hands, 32);
-        assert_eq!(report.by_pass_dir.iter().map(|b| b.hands).sum::<usize>(), 32);
+        assert_eq!(
+            report.by_pass_dir.iter().map(|b| b.hands).sum::<usize>(),
+            32
+        );
         assert!(report.by_pass_dir.iter().all(|b| b.hands == 8));
         assert!(report.ci_low <= report.mean_diff && report.mean_diff <= report.ci_high);
         assert!(report.se >= 0.0);
@@ -1411,7 +1582,10 @@ mod tests {
         let expected_avg = 26.0
             + 52.0 * ((report.moons_challenger + report.moons_defenders) as f64)
                 / (report.total_hands as f64);
-        assert!((total_avg - expected_avg).abs() < 1e-9, "avg total {total_avg} vs {expected_avg}");
+        assert!(
+            (total_avg - expected_avg).abs() < 1e-9,
+            "avg total {total_avg} vs {expected_avg}"
+        );
         let json = serde_json::to_string(&report).expect("report serialises");
         assert!(json.contains("mean_diff"));
     }
@@ -1425,7 +1599,10 @@ mod tests {
         assert!(report.total_hands > 0);
         assert!((0.0..=1.0).contains(&report.win_rate));
         // Every hand has exactly one Q♠ taker; target split must not exceed hands.
-        assert!(report.qs_taken_when_holding_qs + report.qs_taken_when_not_holding_qs <= report.total_hands as u32);
+        assert!(
+            report.qs_taken_when_holding_qs + report.qs_taken_when_not_holding_qs
+                <= report.total_hands as u32
+        );
         assert_eq!(
             report.qs_taken_by_pass_dir.iter().sum::<u32>(),
             report.qs_taken_when_holding_qs + report.qs_taken_when_not_holding_qs

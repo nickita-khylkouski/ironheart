@@ -3,7 +3,9 @@
 
 Implements V5 spec §2, §3, §1.1 (canonical observation), §1.4 (.ihbn INT8
 export + integer reference), §4.2 (teacher targets, loss, optimizer, splits)
-and §6 (parity / smoke test) standalone — it does not import `ml/obs.py`.
+and §6 (parity / smoke test). Unified on the canonical `ml/obs.py` /
+`ml/ihbn.py` / `ml/dataset.py` ABI (Wave 2): bag rows, rules ids and
+`.ihbn` export all come from those modules, matching `src/ml/*` exactly.
 
 Run with the project venv (PyTorch 2.15 + MPS):
     /.../ironheart/ml/.venv/bin/python ml/train_nnue.py --kind play \
@@ -14,6 +16,7 @@ Run with the project venv (PyTorch 2.15 + MPS):
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import math
 import os
@@ -30,47 +33,48 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+# Canonical Wave 2 ABI: ml/obs.py (encoder / bag layout / RulesId),
+# ml/ihbn.py (.ihbn writer/reader + INT8 kernels), ml/dataset.py (splits).
+# The script lives in ml/, so its directory is on sys.path when run as
+# `python ml/train_nnue.py`; add it explicitly for other invocations.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dataset as dataset_mod  # noqa: E402
+import ihbn as ihbn_mod  # noqa: E402
+import obs as obs_mod  # noqa: E402
+
 
 def crelu(x):
     return x.clamp(0.0, 1.0)
 
 # ---------------------------------------------------------------------------
-# §0/§1.1/§1.4 constants (must match src/bots/nnue.rs exactly)
+# §0/§1.1/§1.4 constants — imported from the canonical ml/obs.py / ml/ihbn.py
+# (single source of truth, mirroring src/ml/obs.rs / src/ml/ihbn.rs).
 # ---------------------------------------------------------------------------
-OBS_SCHEMA = 0x0005_0001
-IHBN_VERSION = 1
-KIND_PLAY = 2
-KIND_PASS = 3
-RULES_WINNER_TAKE_ALL = 0
-RULES_PLAYOK75 = 1
+OBS_SCHEMA = obs_mod.OBS_SCHEMA
+IHBN_VERSION = ihbn_mod.IHBN_VERSION
+KIND_PLAY = ihbn_mod.MODEL_KIND_PLAY
+KIND_PASS = ihbn_mod.MODEL_KIND_PASS
+# RulesId: CardGamesIo100=1 (/100.0), PlayOk75Pairwise=2 (/50.0).
+RULES_CARDGAMES100 = int(obs_mod.RulesId.CardGamesIo100)
+RULES_PLAYOK75 = int(obs_mod.RulesId.PlayOk75Pairwise)
+RULES_WINNER_TAKE_ALL = RULES_CARDGAMES100  # backwards-compatible alias
 PLAY_BAG_D = 144
 PASS_BAG_D = 64
-PLAY_BAG_ROWS = 14270
-PASS_BAG_ROWS = 2934
+PLAY_BAG_ROWS = obs_mod.PLAY_BAG_ROWS  # 14272
+PASS_BAG_ROWS = obs_mod.PASS_BAG_ROWS  # 2936
 NUM_TRIPLES = 286
 TEMPERATURE = 0.025
 
+GLOBAL_TABLE_SIZES = np.array(obs_mod.GLOBAL_TABLE_SIZES, dtype=np.int64)
+GLOBAL_OFFSETS = np.array(obs_mod.GLOBAL_OFFSETS, dtype=np.int64)
+BIN_PLANE_OFFSETS = list(obs_mod.BIN_PLANE_OFFSETS)  # [0, 52, 104, 156]
+DOMAIN_OFFSET = obs_mod.DOMAIN_OFFSET  # 208
+JOINT_OFFSET = obs_mod.JOINT_OFFSET  # 572
+GLOBAL_BASE = obs_mod.GLOBAL_BASE  # 11388
+
 
 def global_table_rows(g: int) -> int:
-    if g <= 9:
-        return 256
-    if g <= 25:
-        return 2
-    if g <= 29:
-        return 2
-    if g <= 33:
-        return 14
-    if g <= 37:
-        return 27
-    if g <= 41:
-        return 14
-    return {42: 2, 43: 4, 44: 5, 45: 13, 46: 4, 47: 2, 48: 2, 49: 2, 50: 1,
-            51: 5, 52: 5, 53: 17}[g]
-
-
-GLOBAL_OFFSETS = np.zeros(54, dtype=np.int64)
-for _g in range(54):
-    GLOBAL_OFFSETS[_g] = (GLOBAL_OFFSETS[_g - 1] + global_table_rows(_g - 1)) if _g else 0
+    return int(GLOBAL_TABLE_SIZES[g])
 
 HEART_P = np.array(
     [[0.25] * 4]
@@ -186,123 +190,58 @@ def _replay(played: list[int], opening_leader: int):
     return actors, winners, h, pts, queen_captor, leader
 
 
-def decode_record(rec: bytes, kind: int, stride: int) -> Example:
-    family = struct.unpack_from("<Q", rec, 0)[0]
-    phase, seat, pass_dir, flags = rec[12], rec[13], rec[14], rec[15]
-    scores = list(struct.unpack_from("<4h", rec, 16))
-    target = struct.unpack_from("<H", rec, 24)[0]
-    opening = rec[26]
-    L = rec[27]
-    voids = list(rec[28:32])
-    pen_flags = rec[32]
-    hand_bits = struct.unpack_from("<Q", rec, 40)[0]
-    out_bits = struct.unpack_from("<Q", rec, 48)[0]
-    in_bits = struct.unpack_from("<Q", rec, 56)[0]
-    played = [b for b in rec[64:116] if b != 255]
+def decode_record(rec: bytes, kind: int, stride: int, rules_id: int = RULES_PLAYOK75) -> Example:
+    """Decode one IHDS record (128-byte observation + label suffix).
 
-    cards = np.zeros((52, 7), dtype=np.uint8)
-    for c in range(52):
-        if hand_bits >> c & 1:
-            cards[c, 0] = 1
-        if out_bits >> c & 1:
-            cards[c, 1] = 1
-        if in_bits >> c & 1:
-            cards[c, 2] = 1
+    The observation is decoded with the canonical `ml/obs.py`
+    `from_record_128` (strict §4.1 validation, exactly mirroring Rust
+    `CanonicalObs::from_record_128`), so `cards` / `globals` — including
+    the bag-row layout and the rules-id global — are canonical by
+    construction. Label suffixes are then read at the §4.1 offsets.
+    """
+    rules = obs_mod.RulesId.from_u32(int(rules_id)) or obs_mod.RulesId.PlayOk75Pairwise
+    obs = obs_mod.from_record_128(rec[:128], rules)
+    fields = obs_mod.parse_record_128(rec[:128])
+    cards = np.array(obs.cards, dtype=np.uint8)
+    g = np.array(obs.globals, dtype=np.uint8)
+    family = fields["family_id"]
+    played = list(fields["played_cards"])
+    pass_dir = fields["pass_dir"]
+    phase = fields["phase"]
 
-    actors, winners, h_hearts, pts, queen_captor, next_leader = (
-        _replay(played, opening) if opening != 255 else ([], [], np.zeros(4, dtype=np.int64),
-                                                          np.zeros(4, dtype=np.int64), -1, 0))
-    for pos, c in enumerate(played):
-        cards[c, 3] = pos + 1
-        cards[c, 4] = actors[pos] + 1
-
-    trick_idx = (L // 4) if phase == 1 else 0
-    trick_len = (L % 4) if phase == 1 else 0
-    completed = (L // 4) * 4
-    hearts_broken = any(c >= 39 for c in played[:completed]) if phase == 1 else False
-    # current trick leader (rel)
-    if phase == 0 or opening == 255:
-        cur_leader = 4
-    elif trick_len == 0:
-        cur_leader = next_leader if L > 0 else opening
-    else:
-        cur_leader = actors[completed]
-    # current winner / table points
-    cur_winner, table_pts = 4, 0
-    if trick_len:
-        cur_winner = _trick_winner(cur_leader, played[completed:])
-        table_pts = sum(1 if c >= 39 else 13 if c == 36 else 0 for c in played[completed:])
-
-    legal_mask = 0
+    ex = Example(cards=cards, globals=g, family=family, legal_mask=0, pass_dir=pass_dir)
     if kind == 3:  # play shard: legal mask is a label
-        legal_mask = struct.unpack_from("<Q", rec, 128)[0]
-    elif phase == 1:
-        cur_actor = (cur_leader + trick_len) & 3 if cur_leader < 4 else -1
-        if cur_actor == 0:
-            lead_suit = (played[completed] // 13) if trick_len else None
-            legal_mask = _legal_moves(hand_bits, lead_suit, trick_idx, hearts_broken)
-    for c in range(52):
-        if legal_mask >> c & 1:
-            cards[c, 5] = 1
-
-    # domain masks (col 6)
-    if phase == 1:
-        recipient = {0: 1, 1: 3, 2: 2}.get(pass_dir, 0)
-        for c in range(52):
-            if cards[c, 0] or cards[c, 3]:
-                continue
-            if (out_bits >> c & 1) and recipient:
-                cards[c, 6] = 1 << (recipient - 1)
-            else:
-                cards[c, 6] = 0b111
-
-    hand_sizes = [13] * 4
-    if phase == 1:
-        for a in actors:
-            hand_sizes[a] -= 1
-    suit_counts = [0] * 4
-    for c in range(52):
-        if hand_bits >> c & 1:
-            suit_counts[c // 13] += 1
-
-    g = np.zeros(54, dtype=np.uint8)
-    for r in range(4):
-        u = (int(scores[r]) + 32768) & 0xFFFF
-        g[2 * r], g[2 * r + 1] = u & 0xFF, (u >> 8) & 0xFF
-    g[8], g[9] = target & 0xFF, (target >> 8) & 0xFF
-    o = 10
-    for r in range(4):
-        for s in range(4):
-            g[o] = 1 if (voids[r] >> s) & 1 else 0
-            o += 1
-    for r in range(4):
-        g[26 + r] = 1 if (pen_flags >> r) & 1 else 0
-    for r in range(4):
-        g[30 + r] = hand_sizes[r]
-        g[34 + r] = int(pts[r])
-        g[38 + r] = suit_counts[r]
-    g[42] = phase
-    g[43] = pass_dir
-    g[44] = cur_leader if phase == 1 else 4
-    g[45] = trick_idx
-    g[46] = trick_len
-    g[47] = 1 if hearts_broken else 0
-    g[48] = 1 if (flags & 1) else 0
-    g[49] = 1 if (flags & 2) else 0
-    g[50] = 0
-    g[51] = opening if phase == 1 and opening != 255 else 4
-    g[52] = cur_winner
-    g[53] = table_pts
-
-    ex = Example(cards=cards, globals=g, family=family, legal_mask=legal_mask,
-                 pass_dir=pass_dir)
-    if kind == 3:  # play
+        ex.legal_mask = struct.unpack_from("<Q", rec, 128)[0]
         ex.play_target = np.frombuffer(rec[140:140 + 208], dtype="<f4").astype(np.float64)
     elif kind == 2:  # value
         ex.hearts = np.frombuffer(rec[128:132], dtype=np.uint8).astype(np.int64)
         ex.queen = rec[132]
-        ex.ctx = outcome_context(played, actors, h_hearts, queen_captor, trick_len,
-                                 cur_leader, cur_winner, trick_idx, phase)
+        opening = fields["opening_leader_rel"]
+        if phase == 1 and opening is not None:
+            voids_r, penalty_r, hand_points, hearts_broken, actors, current_leader, \
+                trick_idx, trick_len, _play_counts, cur_cards = obs_mod._replay_played(played, opening)
+            # hand_points is [4] points (incl. queen); convert to hearts-by-seat
+            # by recounting hearts in completed tricks (outcome_context input).
+            h_hearts = np.zeros(4, dtype=np.int64)
+            queen_captor = -1
+            completed = (len(played) // 4) * 4
+            leader = opening
+            for t0 in range(0, completed, 4):
+                trick = played[t0:t0 + 4]
+                w = _trick_winner(leader, trick)
+                for c in trick:
+                    if c >= 39:
+                        h_hearts[w] += 1
+                    if c == 36:
+                        queen_captor = w
+                leader = w
+            cur_winner = 4
+            if trick_len:
+                cur_winner = _trick_winner(current_leader, played[completed:])
+            ex.ctx = outcome_context(played, actors, h_hearts, queen_captor, trick_len,
+                                     current_leader, cur_winner, trick_idx, phase)
+        else:
+            ex.ctx = outcome_context(played, [], np.zeros(4, dtype=np.int64), -1, 0, 4, 4, 0, phase)
     elif kind == 4:  # pass
         ex.pass_target = np.frombuffer(rec[132:132 + 1144], dtype="<f4").astype(np.float64)
     return ex
@@ -342,9 +281,20 @@ def outcome_context(played, actors, h_hearts, queen_captor, trick_len, cur_leade
                 is_final=bool(is_final))
 
 
+def expand_data_paths(paths: list[str]) -> list[str]:
+    """Expand glob patterns; directories and file paths pass through."""
+    out: list[str] = []
+    for path in paths:
+        if any(ch in path for ch in "*?["):
+            out.extend(sorted(glob.glob(path)))
+        else:
+            out.append(path)
+    return out
+
+
 def read_shards(paths: list[str]) -> list[Example]:
     out: list[Example] = []
-    for path in paths:
+    for path in expand_data_paths(paths):
         files = sorted(Path(path).glob("*.bin")) if Path(path).is_dir() else [Path(path)]
         for fp in files:
             data = fp.read_bytes()
@@ -363,13 +313,16 @@ def read_shards(paths: list[str]) -> list[Example]:
             if zlib.crc32(data[64:]) & 0xFFFFFFFF != crc:
                 raise ValueError(f"{fp}: payload CRC mismatch")
             for i in range(nrec):
-                out.append(decode_record(data[64 + i * stride: 64 + (i + 1) * stride], kind, stride))
+                out.append(decode_record(data[64 + i * stride: 64 + (i + 1) * stride], kind, stride, rules))
     return out
 
 
-def split_family(family: int) -> str:
-    r = family % 20
-    return "train" if r < 18 else "val" if r == 18 else "test"
+def split_family(family: int, master_seed: int = 0) -> str:
+    """Deterministic SHA-256 family-hash 90/5/5 split (ml/dataset.py).
+
+    No family crosses splits; matches `dataset.family_split` exactly.
+    """
+    return dataset_mod.family_split(int(family), master_seed)
 
 
 # ---------------------------------------------------------------------------
@@ -383,21 +336,24 @@ def bag_rows_torch(cards: torch.Tensor, globals_: torch.Tensor, kind: str) -> tu
     dev = cards.device
     arange52 = torch.arange(52, device=dev)
     if kind == "play":
-        for plane in (0, 1, 2, 5):
+        # Canonical BIN_PLANE_OFFSETS [0,52,104,156] for planes 0,1,2,5.
+        # (The old `plane * 52` put plane 5 at 260, colliding with domain
+        # rows 208..572 — see ml/obs.py sparse_indices_play.)
+        for pi, plane in enumerate((0, 1, 2, 5)):
             m = cards[:, :, plane] > 0
             bb, cc = torch.nonzero(m, as_tuple=True)
-            rows.append(plane * 52 + cc)
+            rows.append(BIN_PLANE_OFFSETS[pi] + cc)
             batch.append(bb)
         m = cards[:, :, 6] > 0
         bb, cc = torch.nonzero(m, as_tuple=True)
-        rows.append(208 + cc * 7 + (cards[bb, cc, 6] - 1))
+        rows.append(DOMAIN_OFFSET + cc * 7 + (cards[bb, cc, 6] - 1))
         batch.append(bb)
         m = cards[:, :, 3] > 0
         bb, cc = torch.nonzero(m, as_tuple=True)
-        rows.append(572 + ((cc * 52 + (cards[bb, cc, 3] - 1)) * 4 + (cards[bb, cc, 4] - 1)))
+        rows.append(JOINT_OFFSET + ((cc * 52 + (cards[bb, cc, 3] - 1)) * 4 + (cards[bb, cc, 4] - 1)))
         batch.append(bb)
         grows = torch.from_numpy(GLOBAL_OFFSETS).to(dev)[None, :] + globals_
-        rows.append((572 + 52 * 52 * 4 + grows).reshape(-1))
+        rows.append((GLOBAL_BASE + grows).reshape(-1))
         batch.append(torch.arange(B, device=dev).repeat_interleave(54))
     else:
         m = cards[:, :, 0] > 0
@@ -411,19 +367,12 @@ def bag_rows_torch(cards: torch.Tensor, globals_: torch.Tensor, kind: str) -> tu
 
 
 def bag_rows_numpy(cards: np.ndarray, globals_: np.ndarray, kind: str) -> list[int]:
-    rows: list[int] = []
+    """Sparse bag rows via the canonical `ml/obs.py` sparse-index functions."""
+    obs = obs_mod.CanonicalObs(cards=[list(map(int, r)) for r in np.asarray(cards)],
+                               globals=list(map(int, np.asarray(globals_))))
     if kind == "play":
-        for plane in (0, 1, 2, 5):
-            rows += [plane * 52 + c for c in range(52) if cards[c, plane]]
-        rows += [208 + c * 7 + int(cards[c, 6]) - 1 for c in range(52) if cards[c, 6]]
-        rows += [572 + ((c * 52 + int(cards[c, 3]) - 1) * 4 + int(cards[c, 4]) - 1)
-                 for c in range(52) if cards[c, 3]]
-        base = 572 + 52 * 52 * 4
-    else:
-        rows += [c for c in range(52) if cards[c, 0]]
-        base = 52
-    rows += [base + int(GLOBAL_OFFSETS[g]) + int(globals_[g]) for g in range(54)]
-    return rows
+        return obs_mod.sparse_indices_play(obs)
+    return obs_mod.sparse_indices_pass(obs)
 
 
 # ---------------------------------------------------------------------------
@@ -747,122 +696,95 @@ def pass_ce(scores: torch.Tensor, batch: dict) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 def quantize_weight(w: np.ndarray, per_row: bool):
-    """Return (q int8, scale per channel) with round-ties-even."""
-    if per_row:
-        scale = (np.abs(w).max(axis=1) / 127.0).astype(np.float64)
-        scale[scale == 0] = 1.0
-        q = np.round(w / scale[:, None]).clip(-127, 127).astype(np.int8)
-        # np.round is ties-to-even
-    else:
-        scale = (np.abs(w).max(axis=0) / 127.0).astype(np.float64)
-        scale[scale == 0] = 1.0
-        q = np.round(w / scale[None, :]).clip(-127, 127).astype(np.int8)
-    return q, scale.astype(np.float32)
+    """Per-channel quantization via canonical `ml/ihbn.py::quantize_weights`
+    (round-ties-even, all-zero channel scale=1). Returns (q int8, scale f32)."""
+    q, s = ihbn_mod.quantize_weights(np.asarray(w, dtype=np.float32),
+                                      "row" if per_row else "col")
+    return q, s.astype(np.float32)
 
 
 def build_ihbn(kind: int, rules_id: int, layers: list[dict]) -> bytes:
-    """layers: list of dicts {op, rows, cols, q, scale, bias} in execution order."""
-    ndesc = len(layers)
-    header_len = 32
-    desc_len = ndesc * 32
-    offset = header_len + desc_len
-    payloads: list[tuple[int, bytes]] = []  # (offset, bytes) placeholder build
+    """Serialize layers via canonical `ml/ihbn.py::write_ihbn`.
+
+    `layers` entries: {op, rows, cols, q, scale, bias} (train_nnue names);
+    translated to ihbn.py's {op, q, scales, biases} descriptors.
+    """
     descs = []
-    blob = bytearray(header_len + desc_len)
-    for i, lay in enumerate(layers):
-        q_bytes = lay["q"].astype(np.int8).tobytes()
-        scale_bytes = lay["scale"].astype("<f4").tobytes()
-        bias_bytes = lay["bias"].astype("<f4").tobytes()
-        offs = []
-        for chunk in (q_bytes, scale_bytes, bias_bytes):
-            offset = (offset + 15) & ~15
-            offs.append(offset)
-            blob.extend(b"\x00" * (offset - len(blob)))
-            blob.extend(chunk)
-            offset += len(chunk)
-        descs.append((i, lay["op"], lay["rows"], lay["cols"], offs[0], offs[1], offs[2],
-                      len(q_bytes)))
-    # descriptors
-    for i, (did, op, rows, cols, qo, so, bo, qlen) in enumerate(descs):
-        o = 32 + i * 32
-        struct.pack_into("<HBBIIIIIII", blob, o, did, op, 0, rows, cols, qo, so, bo, qlen, 0)
-    struct.pack_into("<4sHBBIIIII", blob, 0, b"IHBN", IHBN_VERSION, kind, 1,
-                     OBS_SCHEMA, rules_id, 0x0001_0000 + kind, ndesc, len(blob))
-    crc = zlib.crc32(bytes(blob[32:])) & 0xFFFFFFFF
-    struct.pack_into("<I", blob, 28, crc)
-    return bytes(blob)
+    for lay in layers:
+        descs.append({
+            "op": lay["op"],
+            "q": np.asarray(lay["q"], dtype=np.int8),
+            "scales": np.asarray(lay["scale"], dtype=np.float32),
+            "biases": np.asarray(lay["bias"], dtype=np.float32),
+        })
+    return ihbn_mod.write_ihbn(kind, int(rules_id), descs)
 
 
 def parse_ihbn(data: bytes) -> dict:
-    if data[:4] != b"IHBN":
-        raise ValueError("bad magic")
-    ver, kind, quant = struct.unpack_from("<HBB", data, 4)
-    schema, rules, arch, ndesc, flen, crc = struct.unpack_from("<IIIIII", data, 8)
-    if flen != len(data) or (zlib.crc32(data[32:]) & 0xFFFFFFFF) != crc:
-        raise ValueError("ihbn length/crc mismatch")
-    layers = []
-    for i in range(ndesc):
-        did, op, res, rows, cols, qo, so, bo, qlen, res2 = struct.unpack_from("<HBBIIIIIII", data, 32 + i * 32)
-        n = cols if op == 1 else rows
-        q = np.frombuffer(data[qo:qo + qlen], dtype=np.int8).reshape(rows, cols).copy()
-        scale = np.frombuffer(data[so:so + 4 * n], dtype="<f4").copy()
-        bias = np.frombuffer(data[bo:bo + 4 * n], dtype="<f4").copy()
-        layers.append(dict(op=op, rows=rows, cols=cols, q=q, scale=scale, bias=bias))
-    return dict(kind=kind, rules=rules, arch=arch, layers=layers)
+    """Parse via canonical `ml/ihbn.py::read_ihbn`, returned in the
+    train_nnue layers format {kind, rules, layers:[{op,rows,cols,q,scale,bias}]}."""
+    m = ihbn_mod.read_ihbn(data)
+    layers = [{
+        "op": d["op"], "rows": d["rows"], "cols": d["cols"], "q": d["q"],
+        "scale": d["scales"], "bias": d["biases"],
+    } for d in m["descriptors"]]
+    return dict(kind=m["model_kind"], rules=m["rules_id"], arch=m["arch_id"], layers=layers)
 
 
-def _int_bag(layer, rows_idx: list[int]):
-    acc = layer["q"][rows_idx].astype(np.int64).sum(axis=0)
-    out = layer["bias"].astype(np.float64) + layer["scale"].astype(np.float64) * acc
-    return np.clip(out, 0, 1)
-
-
-def _int_affine(layer, x: np.ndarray):
-    qx = np.clip(np.round(127.0 * x), -127, 127).astype(np.int64)  # ties-to-even
-    dot = layer["q"].astype(np.int64) @ qx
-    return layer["bias"].astype(np.float64) + dot.astype(np.float64) * layer["scale"].astype(np.float64) / 127.0
+def _descriptors(parsed: dict):
+    # Accept both ihbn_mod.read_ihbn output and parse_ihbn's layers format.
+    if "descriptors" in parsed:
+        return parsed["descriptors"]
+    return [{
+        "op": l["op"], "rows": l["rows"], "cols": l["cols"], "q": l["q"],
+        "scales": l["scale"], "biases": l["bias"],
+    } for l in parsed["layers"]]
 
 
 def play_logits_int(parsed: dict, cards: np.ndarray, globals_: np.ndarray):
-    L = parsed["layers"]
-    h = _int_bag(L[0], bag_rows_numpy(cards, globals_, "play"))
-    h = np.clip(_int_affine(L[1], h), 0, 1)
-    h = np.clip(_int_affine(L[2], h), 0, 1)
-    return _int_affine(L[3], h), _int_affine(L[4], h)
+    """INT8 integer-reference play forward via `ml/ihbn.py` kernels + the
+    canonical `ml/obs.py` sparse indices (mirrors Rust IhbnModel exactly)."""
+    ds = _descriptors(parsed)
+    obs = obs_mod.CanonicalObs(cards=[list(map(int, r)) for r in np.asarray(cards)],
+                               globals=list(map(int, np.asarray(globals_))))
+    h = ihbn_mod.embedding_bag_crelu(ds[0], obs_mod.sparse_indices_play(obs))
+    h = ihbn_mod.crelu(ihbn_mod.affine(ds[1], h))
+    h = ihbn_mod.crelu(ihbn_mod.affine(ds[2], h))
+    return ihbn_mod.affine(ds[3], h), ihbn_mod.affine(ds[4], h)
 
 
 def pass_scores_int(parsed: dict, cards: np.ndarray, globals_: np.ndarray):
-    L = parsed["layers"]
-    h = _int_bag(L[0], bag_rows_numpy(cards, globals_, "pass"))
-    z = np.clip(_int_affine(L[1], h), 0, 1)
-    a = _int_affine(L[2], z)
-    g = _int_affine(L[3], z)
+    """INT8 integer-reference pass forward (gathered pair rows)."""
+    ds = _descriptors(parsed)
+    obs = obs_mod.CanonicalObs(cards=[list(map(int, r)) for r in np.asarray(cards)],
+                               globals=list(map(int, np.asarray(globals_))))
+    h = ihbn_mod.embedding_bag_crelu(ds[0], obs_mod.sparse_indices_pass(obs))
+    z = ihbn_mod.crelu(ihbn_mod.affine(ds[1], h))
+    a = ihbn_mod.affine(ds[2], z)
+    g = ihbn_mod.affine(ds[3], z)
     hand = [c for c in range(52) if cards[c, 0]]
     assert len(hand) == 13
     dir_ = int(globals_[43])
-    pair_of = {}
+    rows = []
     for ii in range(13):
         for jj in range(ii + 1, 13):
             ci, cj = hand[ii], hand[jj]
-            row = dir_ * 1326 + cj * (cj - 1) // 2 + ci
-            pair_of[(ii, jj)] = _int_affine_row(L[4], row, z)
-    # interaction features (numpy mirror of §3)
+            rows.append(dir_ * 1326 + cj * (cj - 1) // 2 + ci)
+    pair_vals = ihbn_mod.affine_gather_rows(ds[4], z, rows)
+    pair_of = {}
+    n = 0
+    for ii in range(13):
+        for jj in range(ii + 1, 13):
+            pair_of[(ii, jj)] = float(pair_vals[n])
+            n += 1
     scores = []
     for (i, j, k) in TRIPLES:
         tpos = [i, j, k]
-        tset = {hand[p] for p in tpos}
-        kset = [c for c in hand if c not in tset]
         f = interaction_features_np(hand, tpos)
         s = a[hand[i]] + a[hand[j]] + a[hand[k]] \
             + pair_of[(i, j)] + pair_of[(i, k)] + pair_of[(j, k)] + float(g @ f)
         scores.append(s)
     return np.array(scores)
-
-
-def _int_affine_row(layer, row: int, x: np.ndarray) -> float:
-    qx = np.clip(np.round(127.0 * x), -127, 127).astype(np.int64)
-    dot = int(layer["q"][row].astype(np.int64) @ qx)
-    return float(layer["bias"][row] + dot * float(layer["scale"][row]) / 127.0)
 
 
 def interaction_features_np(hand: list[int], tpos: list[int]) -> np.ndarray:
@@ -1087,29 +1009,59 @@ def synthetic_shards(outdir: Path, n: int = 48, seed: int = 7) -> dict[str, list
     for fam in range(n):
         deck = rng.permutation(52)
         hands = [deck[i * 13:(i + 1) * 13] for i in range(4)]
-        # simulate a partial hand: actors cycle from 2C holder
-        leader = int(np.where(hands[0] == 0)[0][0]) if 0 in hands[0] else 0
-        # find 2C holder properly
         for s in range(4):
             if 0 in hands[s]:
                 leader = s
+        opening_leader = leader
         cur = [list(map(int, h)) for h in hands]
+        # Simulate a *legal* partial hand (POV = seat 0, pass unknown):
+        # tricks are led by the previous winner and every play follows
+        # _legal_moves, so the resulting record passes the strict
+        # ml/obs.py §4.1 replay validation (voids / penalty flags / sizes).
         played: list[int] = []
-        actor = leader
-        L = int(rng.integers(0, 30))
-        for _ in range(L):
-            if not cur[actor]:
+        voids = [0, 0, 0, 0]
+        pen_flags = 0
+        hearts_broken = False
+        hand_bits_of = lambda seat: sum(1 << c for c in cur[seat])  # noqa: E731
+        max_l = int(rng.integers(0, 30))
+        trick_idx = 0
+        while len(played) < max_l:
+            trick: list[int] = []
+            trick_leader = leader
+            for pos in range(4):
+                if len(played) >= max_l:
+                    break
+                actor = (trick_leader + pos) & 3
+                if not cur[actor]:
+                    break
+                lead_suit = (trick[0] // 13) if trick else None
+                legal = _legal_moves(hand_bits_of(actor), lead_suit, trick_idx, hearts_broken)
+                legal_cards = [c for c in cur[actor] if (legal >> c) & 1] or list(cur[actor])
+                c = int(legal_cards[int(rng.integers(0, len(legal_cards)))])
+                # voids / penalty replay (mirrors ml/obs.py _replay_played)
+                if pos > 0:
+                    if c // 13 != lead_suit:
+                        voids[actor] |= 1 << lead_suit
+                        if trick_idx == 0 and (c >= 39 or c == 36):
+                            pen_flags |= 1 << actor
+                elif trick_idx >= 1 and not hearts_broken and c >= 39:
+                    voids[actor] |= (1 << 0) | (1 << 1) | (1 << 2)
+                if c >= 39:
+                    hearts_broken = True
+                cur[actor].remove(c)
+                played.append(c)
+                trick.append(c)
+            if len(trick) == 4:
+                leader = _trick_winner(trick_leader, trick)
+                trick_idx += 1
+            else:
                 break
-            c = cur[actor][int(rng.integers(0, len(cur[actor])))]
-            cur[actor].remove(c)
-            played.append(int(c))
-            actor = (actor + 1) & 3
         hand_bits = sum(1 << c for c in cur[0])
         scores = [int(x) for x in rng.integers(-20, 60, size=4)]
         common = dict(family=fam, phase=1, seat=0, pass_dir=0,
-                      scores=scores, target=75, opening=leader, hand_bits=hand_bits,
-                      out_bits=0, in_bits=0, played=played, voids=[0, 0, 0, 0],
-                      pen_flags=0, flags=3)
+                      scores=scores, target=75, opening=opening_leader, hand_bits=hand_bits,
+                      out_bits=0, in_bits=0, played=played, voids=voids,
+                      pen_flags=pen_flags, flags=0)
         # play record: legal mask = random nonempty subset of current hand
         legal_cards = [c for c in cur[0]]
         if not legal_cards:
@@ -1212,7 +1164,14 @@ def run_smoke(args) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kind", choices=["play", "pass"])
-    ap.add_argument("--data", nargs="*", default=[])
+    ap.add_argument("--data", nargs="*", default=[],
+                    help="IHDS .bin directories, files, or glob patterns")
+    ap.add_argument("--play-data", nargs="*", default=[],
+                    help="Play (352B) IHDS shards/dirs/globs (--kind play)")
+    ap.add_argument("--value-data", nargs="*", default=[],
+                    help="Value (136B) IHDS shards/dirs/globs (--kind play)")
+    ap.add_argument("--pass-data", nargs="*", default=[],
+                    help="Pass (1280B) IHDS shards/dirs/globs (--kind pass)")
     ap.add_argument("--out", default=None)
     ap.add_argument("--epochs", type=int, default=5)
     ap.add_argument("--batch", type=int, default=256)
@@ -1227,9 +1186,20 @@ def main() -> int:
 
     if args.smoke_test:
         return run_smoke(args)
+    # Merge the per-kind data flags into --data (dirs, files, or globs).
+    args.data = list(args.data) + list(args.play_data) + list(args.value_data) + list(args.pass_data)
     if not args.kind or not args.data:
-        ap.error("--kind and --data are required (or use --smoke-test)")
+        ap.error("--kind and --data/--play-data/--value-data/--pass-data are required (or use --smoke-test)")
+    if args.rules_id not in (RULES_CARDGAMES100, RULES_PLAYOK75):
+        ap.error(f"--rules-id must be 1 (CardGamesIo100) or 2 (PlayOk75Pairwise), got {args.rules_id}")
     examples = read_shards(args.data)
+    # Filter to the requested kind when a data directory holds mixed shards.
+    if args.kind == "pass":
+        examples = [e for e in examples if e.pass_target is not None]
+    else:
+        examples = [e for e in examples if e.play_target is not None or e.hearts is not None]
+    if not examples:
+        ap.error(f"no usable examples for --kind {args.kind} in {args.data}")
     train = [e for e in examples if split_family(e.family) == "train"]
     val = [e for e in examples if split_family(e.family) == "val"]
     if not train:

@@ -5,7 +5,7 @@ pub mod sampler;
 
 pub use endgame::{EndgameSolver, EndgameState};
 pub use neural_belief::{
-    dp_log_z, InconsistentObservation, PreparedBelief, SampleScratch,
+    InconsistentObservation, NeuralBeliefNet, PreparedBelief, SampleScratch, dp_log_z,
 };
 pub use pimc::{GrandmasterBot, PimcConfig};
-pub use sampler::{deduplicate_worlds, sample_worlds, SampledWorld, SearchWeights};
+pub use sampler::{SampledWorld, SearchWeights, deduplicate_worlds, sample_worlds};

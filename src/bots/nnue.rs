@@ -1,12 +1,22 @@
 //! Wave 2B · Play policy + factored 144-component / 4-moon value NNUE and the
 //! 286-pass neural ranker (V5 spec §2, §3, §1.1, §1.4, §6).
 //!
-//! MERGE ISOLATION: this file is deliberately self-contained. The shared
-//! canonical observation encoder ( §1.1), the `.ihbn` ABI ( §1.4) and the
-//! utility normalisation are implemented here verbatim so this branch compiles
-//! and passes standalone, without depending on `src/ml/*` (owned by the
-//! parallel Wave 2A agent). Field order, table order, architecture sizes and
-//! component indexing follow the spec exactly; see the doc comments below.
+//! Wave 2 ABI unification: this module no longer carries a private copy of
+//! the canonical observation encoder, sparse-bag layout, `.ihbn` loader or
+//! rules-id handling. All of those come from the single canonical source
+//! `crate::ml::obs` / `crate::ml::ihbn` (Wave 2A), so `nnue.rs`,
+//! `neural_belief.rs`, `obs.rs` and `ml/obs.py` agree field-for-field:
+//!
+//! * Sparse bag rows come from `sparse_indices_play` / `sparse_indices_pass`
+//!   (`PLAY_BAG_ROWS = 14272`, `PASS_BAG_ROWS = 2936`). The old private
+//!   `plane * 52 + c` row for plane 5 (`5*52 = 260`) collided with domain
+//!   rows `208..572`; the canonical `BIN_PLANE_OFFSETS = [0,52,104,156]`
+//!   fixes this.
+//! * Rules identity is `RulesId` (`CardGamesIo100 = 1 -> /100.0`,
+//!   `PlayOk75Pairwise = 2 -> /50.0`) via `u01_hand_outcome`. The old
+//!   private `RULES_WINNER_TAKE_ALL = 0 / RULES_PLAYOK75 = 1` with a flat
+//!   `/100.0` divisor mis-scaled PlayOK pairwise utilities by 2x.
+//! * `.ihbn` parsing / INT8 kernels come from `crate::ml::ihbn::IhbnModel`.
 //!
 //! Seat convention ( §0): network seat `r = (absolute - my_seat) & 3`, relative
 //! seat 0 is always the observer. The utility cache is stored in *absolute*
@@ -16,33 +26,21 @@ use std::sync::Mutex;
 
 use crate::core::card::{Card, CardSet, PassDirection};
 use crate::core::rules::MatchObjective;
-use crate::core::utility::hand_outcome_utility_with_rules;
 use crate::core::{Bot, PlayerView};
+use crate::ml::ihbn::{IhbnModel, MODEL_KIND_PASS, MODEL_KIND_PLAY};
+use crate::ml::obs::{
+    CanonicalObs, PASS_BAG_ROWS, PLAY_BAG_ROWS, RulesId, sparse_indices_pass, sparse_indices_play,
+    u01_hand_outcome,
+};
 
-// ===========================================================================
-// §0 / §1.4 · constants
-// ===========================================================================
+pub use crate::ml::ihbn::{MODEL_KIND_BELIEF, Model};
+/// Re-exported canonical ABI (previous private duplicates were deleted).
+pub use crate::ml::obs::{BIN_PLANE_OFFSETS, DOMAIN_OFFSET, GLOBAL_BASE, JOINT_OFFSET, OBS_SCHEMA};
 
-pub const OBS_SCHEMA: u32 = 0x0005_0001;
-pub const IHBN_FORMAT_VERSION: u16 = 1;
-pub const MODEL_KIND_BELIEF: u8 = 1;
-pub const MODEL_KIND_PLAY: u8 = 2;
-pub const MODEL_KIND_PASS: u8 = 3;
-pub const IHBN_QUANT_INT8: u8 = 1;
-
-/// Rules id 0: WinnerTakeAll, classic moon scoring.
-/// Rules id 1: PlayOK (PlayOkPairwise objective + `-26` moon option, target 75).
-pub const RULES_WINNER_TAKE_ALL: u32 = 0;
-pub const RULES_PLAYOK75: u32 = 1;
-
-#[inline(always)]
-pub fn rules_objective(rules_id: u32) -> (MatchObjective, bool) {
-    if rules_id == RULES_PLAYOK75 {
-        (MatchObjective::PlayOkPairwise, true)
-    } else {
-        (MatchObjective::WinnerTakeAll, false)
-    }
-}
+/// Backwards-compatible alias for the play policy+value network.
+pub type PlayPolicyValueNet = PlayNet;
+/// Type name used by the Wave 2 integration spec for the belief model.
+pub type NeuralBeliefNet = IhbnModel;
 
 pub const PLAY_BAG_D: usize = 144;
 pub const PASS_BAG_D: usize = 64;
@@ -72,22 +70,12 @@ pub const fn pair_row(dir: usize, i: usize, j: usize) -> usize {
 }
 
 // ===========================================================================
-// §1.1 · canonical observation
+// §1.1 · canonical observation (delegates to crate::ml::obs)
 // ===========================================================================
 
-/// Card fields `uint8[52,7]` and global fields `uint8[54]` per §1.1.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct CanonicalObs {
-    pub cards: [[u8; 7]; 52],
-    pub globals: [u8; 54],
-}
-
-impl Default for CanonicalObs {
-    fn default() -> Self {
-        Self { cards: [[0u8; 7]; 52], globals: [0u8; 54] }
-    }
-}
-
+/// Helper accessors on the canonical observation (the canonical type itself
+/// lives in `crate::ml::obs`; these inherent helpers are provided here for
+/// the NNUE policy/pass code paths).
 impl CanonicalObs {
     pub fn legal_mask(&self) -> u64 {
         let mut m = 0u64;
@@ -102,7 +90,9 @@ impl CanonicalObs {
         self.cards.iter().filter(|c| c[3] != 0).count()
     }
     pub fn hand_cards(&self) -> Vec<u8> {
-        (0..52u8).filter(|&c| self.cards[c as usize][0] != 0).collect()
+        (0..52u8)
+            .filter(|&c| self.cards[c as usize][0] != 0)
+            .collect()
     }
     pub fn phase(&self) -> u8 {
         self.globals[42]
@@ -112,227 +102,45 @@ impl CanonicalObs {
     }
 }
 
-/// `max_encoded_value+1` per global field ( §1.1). Global 50 (rules id) is the
-/// single category-zero row: one rules id per checkpoint.
-pub fn global_table_rows(g: usize) -> usize {
-    match g {
-        0..=9 => 256,
-        10..=25 => 2,
-        26..=29 => 2,
-        30..=33 => 14,
-        34..=37 => 27,
-        38..=41 => 14,
-        42 => 2,
-        43 => 4,
-        44 => 5,
-        45 => 13,
-        46 => 4,
-        47..=49 => 2,
-        50 => 1,
-        51 => 5,
-        52 => 5,
-        53 => 17,
-        _ => 1,
+/// Canonical rules identity for a view, from its Wave 1 objective.
+pub fn rules_id_from_view(view: &PlayerView) -> RulesId {
+    if view.objective == MatchObjective::PlayOkPairwise {
+        RulesId::PlayOk75Pairwise
+    } else {
+        RulesId::CardGamesIo100
     }
 }
 
-/// Start row of each global table inside the concatenated bag descriptor.
-pub fn global_table_offsets() -> [usize; 54] {
-    let mut off = [0usize; 54];
-    let mut acc = 0usize;
-    for g in 0..54 {
-        off[g] = acc;
-        acc += global_table_rows(g);
+/// Rules identity inferred from a match target (pre-pass has no objective).
+pub fn rules_id_from_target(target_score: u16) -> RulesId {
+    if target_score == RulesId::PlayOk75Pairwise.target_score() {
+        RulesId::PlayOk75Pairwise
+    } else {
+        RulesId::CardGamesIo100
     }
-    off
 }
 
-pub const PLAY_BAG_ROWS: usize = 4 * 52 + 52 * 7 + 52 * 52 * 4 + 2882; // 14270
-pub const PASS_BAG_ROWS: usize = 52 + 2882; // 2934
-
-/// Bag row layout (§1.1): binary planes 0,1,2,5, then domain, then joint
-/// history, then globals in offset order. Returns rows in table order.
-pub fn play_bag_rows(obs: &CanonicalObs) -> Vec<usize> {
-    let goff = global_table_offsets();
-    let mut rows = Vec::with_capacity(220);
-    for &plane in &[0usize, 1, 2, 5] {
-        for c in 0..52 {
-            if obs.cards[c][plane] != 0 {
-                rows.push(plane * 52 + c);
-            }
-        }
-    }
-    // domain base = 208; row = base + card*7 + (mask-1)
-    for c in 0..52 {
-        let m = obs.cards[c][6];
-        if m != 0 {
-            rows.push(208 + c * 7 + (m as usize - 1));
-        }
-    }
-    // joint base = 208 + 364 = 572; row = base + ((card*52 + ord-1)*4 + actor)
-    for c in 0..52 {
-        let ord = obs.cards[c][3];
-        if ord != 0 {
-            let actor = obs.cards[c][4] as usize; // 1+r stored
-            rows.push(572 + ((c * 52 + (ord as usize - 1)) * 4 + (actor - 1)));
-        }
-    }
-    let gbase = 572 + 52 * 52 * 4;
-    for g in 0..54 {
-        rows.push(gbase + goff[g] + obs.globals[g] as usize);
-    }
-    rows
-}
-
-/// Pass bag (§3): only the 52 hand rows and the 54 global tables.
-pub fn pass_bag_rows(obs: &CanonicalObs) -> Vec<usize> {
-    let goff = global_table_offsets();
-    let mut rows = Vec::with_capacity(70);
-    for c in 0..52 {
-        if obs.cards[c][0] != 0 {
-            rows.push(c);
-        }
-    }
-    for g in 0..54 {
-        rows.push(52 + goff[g] + obs.globals[g] as usize);
-    }
-    rows
-}
-
-fn suit_counts(hand: CardSet) -> [u8; 4] {
-    let mut out = [0u8; 4];
-    for c in hand.iter() {
-        out[c.suit_idx()] += 1;
-    }
-    out
+#[inline(always)]
+pub fn rules_objective(rules: RulesId) -> (MatchObjective, bool) {
+    (rules.objective(), rules.allow_moon_minus_26())
 }
 
 /// Encode a `PlayerView` for `view.seat`. `phase`: 0 = pass, 1 = play.
-/// `initial_hand` is excluded (§0). Relative seats throughout.
+/// Delegates to `crate::ml::obs::CanonicalObs`; `initial_hand` is excluded.
 pub fn encode_view(view: &PlayerView, phase: u8) -> CanonicalObs {
-    let seat = view.seat;
-    let rel = |abs: usize| ((abs + 4 - seat) & 3) as u8;
-    let mut obs = CanonicalObs::default();
-
-    // --- played ordinals & actors (completed tricks, then current trick) ---
-    let mut ordinal = [0u8; 52];
-    let mut actor = [0u8; 52];
-    let mut ord = 1u8;
-    for t in 0..(view.history_len as usize) {
-        let tr = &view.history[t];
-        for pos in 0..4 {
-            let c = tr.cards[pos].0 as usize;
-            ordinal[c] = ord;
-            actor[c] = rel(((tr.leader as usize) + pos) & 3) + 1;
-            ord += 1;
-        }
-    }
-    for pos in 0..(view.trick_len as usize) {
-        let c = view.trick_cards[pos].0 as usize;
-        ordinal[c] = ord;
-        actor[c] = rel((view.trick_leader + pos) & 3) + 1;
-        ord += 1;
-    }
-
-    // --- legal mask (only when it is actually our turn in play phase) ---
-    let current_abs = (view.trick_leader + view.trick_len as usize) & 3;
-    let my_turn = phase == 1 && current_abs == seat && view.trick_len < 4;
-    let legal = if my_turn { view.legal_moves() } else { CardSet::EMPTY };
-
-    // recipient of my outbound pass, relative (for domain singletons)
-    let outbound_recipient_rel: Option<usize> = match view.pass_dir {
-        PassDirection::Left => Some(1),
-        PassDirection::Right => Some(3),
-        PassDirection::Across => Some(2),
-        PassDirection::Hold => None,
-    };
-
-    for c in 0..52usize {
-        let card = Card(c as u8);
-        let mut f = [0u8; 7];
-        f[0] = u8::from(view.hand.contains(card));
-        f[1] = u8::from(view.passed_out.contains(card));
-        f[2] = u8::from(view.received.contains(card));
-        f[3] = ordinal[c];
-        f[4] = actor[c];
-        f[5] = u8::from(phase == 1 && legal.contains(card));
-        if phase == 1 && f[0] == 0 && f[3] == 0 {
-            // unseen: domain mask
-            if view.passed_out.contains(card) {
-                if let Some(r) = outbound_recipient_rel {
-                    if r >= 1 {
-                        f[6] = 1u8 << (r - 1);
-                    }
-                }
-            } else {
-                f[6] = 0b111;
-            }
-        }
-        obs.cards[c] = f;
-    }
-
-    // --- globals ---
-    let mut g = [0u8; 54];
-    for r in 0..4 {
-        let u = (view.match_scores[(seat + r) & 3] as i32 + 32768) as u16;
-        g[r * 2] = (u & 0xFF) as u8;
-        g[r * 2 + 1] = (u >> 8) as u8;
-    }
-    g[8] = (view.target_score & 0xFF) as u8;
-    g[9] = (view.target_score >> 8) as u8;
-    let mut o = 10usize;
-    for r in 0..4 {
-        for s in 0..4 {
-            g[o] = u8::from(view.is_void((seat + r) & 3, crate::core::Suit::from_u8(s as u8)));
-            o += 1;
-        }
-    }
-    for r in 0..4 {
-        g[26 + r] = u8::from(view.only_penalty_trick0[(seat + r) & 3]);
-    }
-    for r in 0..4 {
-        g[30 + r] = view.hand_sizes[(seat + r) & 3];
-    }
-    for r in 0..4 {
-        g[34 + r] = view.hand_points[(seat + r) & 3];
-    }
-    let sc = suit_counts(view.hand);
-    g[38..42].copy_from_slice(&sc);
-    g[42] = phase;
-    g[43] = view.pass_dir as u8;
-    let pre_pass = phase == 0;
-    if pre_pass {
-        g[44] = 4;
-        g[45] = 0;
-        g[46] = 0;
+    let rules = rules_id_from_view(view);
+    if phase == 0 {
+        CanonicalObs::from_pass_hand(
+            view.seat,
+            view.hand,
+            view.pass_dir,
+            view.match_scores,
+            view.target_score,
+            rules,
+        )
     } else {
-        g[44] = rel(view.trick_leader);
-        g[45] = view.trick_idx;
-        g[46] = view.trick_len;
+        CanonicalObs::from_player_view(view, rules, true, true)
     }
-    g[47] = u8::from(view.hearts_broken);
-    let hold = view.pass_dir == PassDirection::Hold;
-    g[48] = u8::from(phase == 1 && (hold || !view.passed_out.is_empty()));
-    g[49] = u8::from(phase == 1 && (hold || view.received_from.is_some() || !view.received.is_empty()));
-    g[50] = 0; // rules id: category zero in-checkpoint (§1.1)
-    // first-trick leader
-    if view.history_len > 0 {
-        g[51] = rel(view.history[0].leader as usize);
-    } else if phase == 1 && view.trick_idx == 0 && view.trick_len > 0 {
-        g[51] = rel(view.trick_leader);
-    } else if phase == 1 && view.trick_idx > 0 {
-        g[51] = rel(view.trick_leader); // unreachable in practice; keep available
-    } else {
-        g[51] = 4;
-    }
-    if view.trick_len > 0 {
-        if let Some((w, _, pts)) = view.current_trick_status() {
-            g[52] = rel(w);
-            g[53] = pts;
-        }
-    }
-    obs.globals = g;
-    obs
 }
 
 pub fn encode_view_play(view: &PlayerView) -> CanonicalObs {
@@ -350,309 +158,14 @@ pub fn encode_prepass(
     match_scores: [i16; 4],
     target_score: u16,
 ) -> CanonicalObs {
-    let mut obs = CanonicalObs::default();
-    for c in hand.iter() {
-        obs.cards[c.0 as usize][0] = 1;
-    }
-    let mut g = [0u8; 54];
-    for r in 0..4 {
-        let u = (match_scores[(seat + r) & 3] as i32 + 32768) as u16;
-        g[r * 2] = (u & 0xFF) as u8;
-        g[r * 2 + 1] = (u >> 8) as u8;
-    }
-    g[8] = (target_score & 0xFF) as u8;
-    g[9] = (target_score >> 8) as u8;
-    for r in 0..4 {
-        g[30 + r] = 13;
-    }
-    g[38..42].copy_from_slice(&suit_counts(hand));
-    g[42] = 0;
-    g[43] = pass_dir as u8;
-    g[44] = 4;
-    g[51] = 4;
-    g[52] = 4;
-    obs.globals = g;
-    obs
-}
-
-// ===========================================================================
-// §1.4 · .ihbn loader + integer inference
-// ===========================================================================
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
-}
-
-#[derive(Copy, Clone, Debug)]
-pub struct IhbnDescriptor {
-    pub id: u16,
-    pub op: u8,
-    pub rows: u32,
-    pub cols: u32,
-    pub q_offset: u32,
-    pub scale_offset: u32,
-    pub bias_offset: u32,
-    pub q_len: u32,
-}
-
-pub struct IhbnFile<'a> {
-    pub data: &'a [u8],
-    pub model_kind: u8,
-    pub rules_id: u32,
-    pub arch_id: u32,
-    pub descriptors: Vec<IhbnDescriptor>,
-}
-
-fn rd_u16(d: &[u8], o: usize) -> u32 {
-    u16::from_le_bytes([d[o], d[o + 1]]) as u32
-}
-fn rd_u32(d: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
-}
-
-impl<'a> IhbnFile<'a> {
-    pub fn load(data: &'a [u8], expected_kind: u8) -> Result<Self, String> {
-        if data.len() < 32 {
-            return Err("ihbn: truncated header".into());
-        }
-        if &data[0..4] != b"IHBN" {
-            return Err("ihbn: bad magic".into());
-        }
-        if rd_u16(data, 4) as u16 != IHBN_FORMAT_VERSION {
-            return Err("ihbn: unsupported format version".into());
-        }
-        let kind = data[6];
-        if kind != expected_kind {
-            return Err(format!("ihbn: model_kind {kind} != expected {expected_kind}"));
-        }
-        if data[7] != IHBN_QUANT_INT8 {
-            return Err("ihbn: unsupported quantization".into());
-        }
-        if rd_u32(data, 8) != OBS_SCHEMA {
-            return Err("ihbn: unsupported observation schema".into());
-        }
-        let rules_id = rd_u32(data, 12);
-        let arch_id = rd_u32(data, 16);
-        if arch_id != 0x0001_0000 + kind as u32 {
-            return Err("ihbn: architecture id mismatch".into());
-        }
-        let ndesc = rd_u32(data, 20) as usize;
-        let file_len = rd_u32(data, 24) as usize;
-        if file_len != data.len() {
-            return Err("ihbn: file length mismatch".into());
-        }
-        if rd_u32(data, 28) != crc32_ieee(&data[32..]) {
-            return Err("ihbn: CRC mismatch".into());
-        }
-        let desc_end = 32 + ndesc * 32;
-        if desc_end > data.len() {
-            return Err("ihbn: truncated descriptors".into());
-        }
-        let mut descs = Vec::with_capacity(ndesc);
-        let mut payload_ranges: Vec<(usize, usize)> = Vec::new();
-        for i in 0..ndesc {
-            let o = 32 + i * 32;
-            let d = IhbnDescriptor {
-                id: rd_u16(data, o) as u16,
-                op: data[o + 2],
-                rows: rd_u32(data, o + 4),
-                cols: rd_u32(data, o + 8),
-                q_offset: rd_u32(data, o + 12),
-                scale_offset: rd_u32(data, o + 16),
-                bias_offset: rd_u32(data, o + 20),
-                q_len: rd_u32(data, o + 24),
-            };
-            if d.id as usize != i {
-                return Err("ihbn: descriptor ids must increase from zero".into());
-            }
-            if d.reserved_ok(data, o) == false {
-                return Err("ihbn: reserved descriptor fields must be zero".into());
-            }
-            if d.q_len as usize != (d.rows as usize) * (d.cols as usize) {
-                return Err("ihbn: q_len != rows*cols".into());
-            }
-            for (off, len) in [
-                (d.q_offset as usize, d.q_len as usize),
-                (d.scale_offset as usize, 0usize), // filled below per op
-                (d.bias_offset as usize, 0usize),
-            ] {
-                let _ = (off, len);
-            }
-            // scale/bias lengths: bag -> per column (cols); affine -> per row (rows)
-            let n_scale = match d.op {
-                1 => d.cols as usize,
-                2 => d.rows as usize,
-                _ => return Err(format!("ihbn: unknown op {}", d.op)),
-            };
-            let ranges = [
-                (d.q_offset as usize, d.q_len as usize),
-                (d.scale_offset as usize, n_scale * 4),
-                (d.bias_offset as usize, n_scale * 4),
-            ];
-            for (off, len) in ranges {
-                if off < desc_end || off + len > data.len() {
-                    return Err("ihbn: payload out of bounds".into());
-                }
-                if off % 16 != 0 {
-                    return Err("ihbn: payload start not 16-byte aligned".into());
-                }
-                for &(a, b) in &payload_ranges {
-                    if off < b && a < off + len {
-                        return Err("ihbn: overlapping payloads".into());
-                    }
-                }
-                payload_ranges.push((off, off + len));
-                // validate scales/biases
-                if off == d.scale_offset as usize {
-                    for k in 0..n_scale {
-                        let s = f32::from_le_bytes([
-                            data[off + 4 * k],
-                            data[off + 4 * k + 1],
-                            data[off + 4 * k + 2],
-                            data[off + 4 * k + 3],
-                        ]);
-                        if !s.is_finite() || s <= 0.0 {
-                            return Err("ihbn: non-positive/non-finite scale".into());
-                        }
-                    }
-                }
-                if off == d.bias_offset as usize {
-                    for k in 0..n_scale {
-                        let s = f32::from_le_bytes([
-                            data[off + 4 * k],
-                            data[off + 4 * k + 1],
-                            data[off + 4 * k + 2],
-                            data[off + 4 * k + 3],
-                        ]);
-                        if !s.is_finite() {
-                            return Err("ihbn: non-finite bias".into());
-                        }
-                    }
-                }
-            }
-            descs.push(d);
-        }
-        Ok(Self { data, model_kind: kind, rules_id, arch_id, descriptors: descs })
-    }
-}
-
-impl IhbnDescriptor {
-    fn reserved_ok(&self, data: &[u8], o: usize) -> bool {
-        data[o + 3] == 0 && rd_u32(data, o + 28) == 0
-    }
-}
-
-/// One INT8 layer (embedding bag `op=1` or affine `op=2`).
-#[derive(Clone, Debug)]
-pub struct Layer {
-    pub rows: usize,
-    pub cols: usize,
-    pub is_bag: bool,
-    pub q: Vec<i8>,
-    pub scale: Vec<f32>,
-    pub bias: Vec<f32>,
-}
-
-impl Layer {
-    fn from_descriptor(f: &IhbnFile, d: &IhbnDescriptor) -> Result<Self, String> {
-        let (rows, cols) = (d.rows as usize, d.cols as usize);
-        let qo = d.q_offset as usize;
-        let mut q = vec![0i8; rows * cols];
-        for i in 0..rows * cols {
-            q[i] = f.data[qo + i] as i8;
-        }
-        let n = if d.op == 1 { cols } else { rows };
-        let read_f32s = |off: usize| -> Vec<f32> {
-            (0..n)
-                .map(|k| {
-                    f32::from_le_bytes([
-                        f.data[off + 4 * k],
-                        f.data[off + 4 * k + 1],
-                        f.data[off + 4 * k + 2],
-                        f.data[off + 4 * k + 3],
-                    ])
-                })
-                .collect()
-        };
-        Ok(Self {
-            rows,
-            cols,
-            is_bag: d.op == 1,
-            q,
-            scale: read_f32s(d.scale_offset as usize),
-            bias: read_f32s(d.bias_offset as usize),
-        })
-    }
-
-    fn expect_dims(&self, rows: usize, cols: usize, name: &str) -> Result<(), String> {
-        if self.rows != rows || self.cols != cols {
-            return Err(format!(
-                "ihbn: {name} dims {}x{} != expected {rows}x{cols}",
-                self.rows, self.cols
-            ));
-        }
-        Ok(())
-    }
-
-    /// Affine forward: `bias + dot_i32(qw, qx)*s/127`, optional CReLU.
-    /// `qx = round_ties_even(127*x)` (§1.4).
-    pub fn affine(&self, x: &[f32], crelu: bool) -> Vec<f32> {
-        debug_assert_eq!(x.len(), self.cols);
-        let qx: Vec<i32> = x
-            .iter()
-            .map(|&v| (127.0 * v).round_ties_even().clamp(-127.0, 127.0) as i32)
-            .collect();
-        let mut out = vec![0f32; self.rows];
-        for r in 0..self.rows {
-            let row = &self.q[r * self.cols..(r + 1) * self.cols];
-            let mut dot: i32 = 0;
-            for (j, &w) in row.iter().enumerate() {
-                dot += (w as i32) * qx[j];
-            }
-            let mut v = self.bias[r] + (dot as f32) * self.scale[r] / 127.0;
-            if crelu {
-                v = v.clamp(0.0, 1.0);
-            }
-            out[r] = v;
-        }
-        out
-    }
-
-    /// Single affine output row (used for the gathered pass pair head).
-    pub fn affine_row(&self, r: usize, qx: &[i32]) -> f32 {
-        let row = &self.q[r * self.cols..(r + 1) * self.cols];
-        let mut dot: i32 = 0;
-        for (j, &w) in row.iter().enumerate() {
-            dot += (w as i32) * qx[j];
-        }
-        self.bias[r] + (dot as f32) * self.scale[r] / 127.0
-    }
-
-    /// Embedding bag: i32 sum of selected rows, then `bias + s_col*sum`, CReLU.
-    pub fn bag(&self, rows_idx: &[usize]) -> Vec<f32> {
-        let mut acc = vec![0i32; self.cols];
-        for &r in rows_idx {
-            let row = &self.q[r * self.cols..(r + 1) * self.cols];
-            for j in 0..self.cols {
-                acc[j] += row[j] as i32;
-            }
-        }
-        (0..self.cols)
-            .map(|j| (self.bias[j] + self.scale[j] * acc[j] as f32).clamp(0.0, 1.0))
-            .collect()
-    }
-}
-
-#[inline(always)]
-pub fn quantize_row(x: &[f32]) -> Vec<i32> {
-    x.iter().map(|&v| (127.0 * v).round_ties_even().clamp(-127.0, 127.0) as i32).collect()
+    CanonicalObs::from_pass_hand(
+        seat,
+        hand,
+        pass_dir,
+        match_scores,
+        target_score,
+        rules_id_from_target(target_score),
+    )
 }
 
 fn softmax_masked(logits: &[f32], allowed: &[bool]) -> Vec<f32> {
@@ -700,6 +213,44 @@ fn logsumexp_masked(logits: &[f32], allowed: &[bool]) -> f32 {
         }
     }
     m + s.ln()
+}
+
+#[inline(always)]
+pub fn quantize_row(x: &[f32]) -> Vec<i32> {
+    x.iter()
+        .map(|&v| (127.0 * v).round_ties_even().clamp(-127.0, 127.0) as i32)
+        .collect()
+}
+
+fn argmax_masked(logits: &[f32], allowed: &[bool]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &l) in logits.iter().enumerate() {
+        if allowed[i] && (best.is_none() || l > best_v) {
+            best = Some(i);
+            best_v = l;
+        }
+    }
+    best
+}
+
+fn check_desc(
+    model: &IhbnModel,
+    id: usize,
+    rows: usize,
+    cols: usize,
+    name: &str,
+) -> Result<(), String> {
+    let d = model
+        .descriptor(id)
+        .map_err(|e| format!("ihbn: missing {name} descriptor: {e}"))?;
+    if d.rows != rows || d.cols != cols {
+        return Err(format!(
+            "ihbn: {name} dims {}x{} != expected {rows}x{cols}",
+            d.rows, d.cols
+        ));
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -758,11 +309,11 @@ pub fn nonmoon_prob(b: [u8; 4], q: usize, r: u8, p: [f32; 4]) -> f32 {
 /// Publicly derived outcome context (§2.2 steps 2–3), relative seats.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct OutcomeContext {
-    pub h: [u8; 4],                        // completed-trick hearts by rel seat
-    pub queen_completed: Option<usize>,   // rel seat, if captured in a completed trick
-    pub table_hearts: u8,                 // bundled tabled hearts (or ALL uncaptured if final trick)
-    pub queen_bundled: bool,              // queen is on the table (or bundled in the final trick)
-    pub candidate_w: [bool; 4],           // possible winners of the penalty bundle
+    pub h: [u8; 4],                     // completed-trick hearts by rel seat
+    pub queen_completed: Option<usize>, // rel seat, if captured in a completed trick
+    pub table_hearts: u8,               // bundled tabled hearts (or ALL uncaptured if final trick)
+    pub queen_bundled: bool,            // queen is on the table (or bundled in the final trick)
+    pub candidate_w: [bool; 4],         // possible winners of the penalty bundle
     pub is_final_trick: bool,
 }
 
@@ -775,7 +326,14 @@ impl OutcomeContext {
         candidate_w: [bool; 4],
         is_final_trick: bool,
     ) -> Self {
-        Self { h, queen_completed, table_hearts, queen_bundled, candidate_w, is_final_trick }
+        Self {
+            h,
+            queen_completed,
+            table_hearts,
+            queen_bundled,
+            candidate_w,
+            is_final_trick,
+        }
     }
 
     pub fn bundled_b(&self, w: usize) -> [u8; 4] {
@@ -891,7 +449,16 @@ pub fn outcome_context_from_view(view: &PlayerView) -> OutcomeContext {
     let table_hearts: u8 = table_cards.iter().filter(|c| c.is_heart()).count() as u8;
     let table_qs = table_cards.iter().any(|c| c.is_queen_spades());
     let is_final = view.trick_idx == 12;
-    let mut ctx = build_context(h, queen_completed, table_hearts, table_qs, trick_len, view.trick_leader, seat, is_final);
+    let mut ctx = build_context(
+        h,
+        queen_completed,
+        table_hearts,
+        table_qs,
+        trick_len,
+        view.trick_leader,
+        seat,
+        is_final,
+    );
     // precise candidate set when a penalty is on the table (or final trick):
     // current winner ∪ seats yet to play.
     if trick_len > 0 && (table_hearts > 0 || table_qs || is_final) {
@@ -950,7 +517,14 @@ fn build_context(
         (table_hearts, table_qs)
     };
     let _ = seat;
-    OutcomeContext::new(h, queen_completed, eff_hearts, queen_bundled, candidate_w, is_final)
+    OutcomeContext::new(
+        h,
+        queen_completed,
+        eff_hearts,
+        queen_bundled,
+        candidate_w,
+        is_final,
+    )
 }
 
 /// Derive the outcome context from the canonical observation alone.
@@ -993,7 +567,16 @@ pub fn outcome_context_from_obs(obs: &CanonicalObs) -> OutcomeContext {
     let leader = obs.globals[44] as usize; // relative (4 = unavailable)
     let leader = if leader > 3 { 0 } else { leader };
 
-    let mut ctx = build_context(h, queen_completed, table_hearts, table_qs, trick_len, leader, 0, is_final);
+    let mut ctx = build_context(
+        h,
+        queen_completed,
+        table_hearts,
+        table_qs,
+        trick_len,
+        leader,
+        0,
+        is_final,
+    );
     // precise candidate set when a penalty is on the table (non-final):
     // current winner ∪ seats yet to play.
     if !is_final && (table_hearts > 0 || table_qs) {
@@ -1069,7 +652,11 @@ pub fn outcome_distribution(
 
     // deterministic all-penalties-awarded shortcut
     if let Some(raw) = ctx.deterministic_raw() {
-        let mut out = OutcomeDistribution { normal_prob: 0.0, moon_prob: [0.0; 4], alpha: [0.0; 144] };
+        let mut out = OutcomeDistribution {
+            normal_prob: 0.0,
+            moon_prob: [0.0; 4],
+            alpha: [0.0; 144],
+        };
         if let Some(s) = crate::core::moon_shooter_of(raw) {
             out.moon_prob[s] = 1.0;
         } else {
@@ -1126,7 +713,16 @@ pub fn outcome_distribution(
     let alpha = softmax_masked(component_logits, &comp_allowed);
     let mut alpha144 = [0f32; 144];
     alpha144.copy_from_slice(&alpha);
-    OutcomeDistribution { normal_prob: class_probs[0], moon_prob: [class_probs[1], class_probs[2], class_probs[3], class_probs[4]], alpha: alpha144 }
+    OutcomeDistribution {
+        normal_prob: class_probs[0],
+        moon_prob: [
+            class_probs[1],
+            class_probs[2],
+            class_probs[3],
+            class_probs[4],
+        ],
+        alpha: alpha144,
+    }
 }
 
 // ===========================================================================
@@ -1134,15 +730,10 @@ pub fn outcome_distribution(
 // ===========================================================================
 
 #[inline(always)]
-pub fn utility_u01(
-    start_scores: [i16; 4],
-    raw: [u8; 4],
-    target: u16,
-    rules_id: u32,
-) -> [f32; 4] {
-    let (objective, allow_moon) = rules_objective(rules_id);
-    let u = hand_outcome_utility_with_rules(start_scores, raw, target, objective, allow_moon);
-    [u[0] / 100.0, u[1] / 100.0, u[2] / 100.0, u[3] / 100.0]
+/// End-of-hand utility on `[0,1]`, delegated to the canonical
+/// `crate::ml::obs::u01_hand_outcome` (WTA /100, PlayOK pairwise /50).
+pub fn utility_u01(start_scores: [i16; 4], raw: [u8; 4], target: u16, rules: RulesId) -> [f32; 4] {
+    u01_hand_outcome(start_scores, raw, target, rules)
 }
 
 /// All heart tuples with `sum <= max_sum`, ordered by increasing total then
@@ -1176,21 +767,21 @@ pub fn rotate_component_index(k_rel: usize, my_seat: usize) -> usize {
 pub struct UtilityExpectationCache {
     pub start_scores: [i16; 4], // absolute seat order
     pub target_score: u16,
-    pub rules_id: u32,
+    pub rules: RulesId,
     pub tuples: Vec<[u8; 4]>,
-    index_of: Vec<i32>,        // 14^4 dense lookup, -1 = absent
-    succ: Vec<[i32; 4]>,       // successor tuple index per seat (or -1)
-    m: Vec<f32>,               // [tuple][q][k]
-    g: Vec<f32>,               // [tuple][q][k][seat_abs]
+    index_of: Vec<i32>,          // 14^4 dense lookup, -1 = absent
+    succ: Vec<[i32; 4]>,         // successor tuple index per seat (or -1)
+    m: Vec<f32>,                 // [tuple][q][k]
+    g: Vec<f32>,                 // [tuple][q][k][seat_abs]
     pub moon_u01: [[f32; 4]; 4], // per absolute shooter: U01(S, 26 e_s) absolute
 }
 
 impl UtilityExpectationCache {
-    pub fn key(&self) -> ([i16; 4], u16, u32) {
-        (self.start_scores, self.target_score, self.rules_id)
+    pub fn key(&self) -> ([i16; 4], u16, RulesId) {
+        (self.start_scores, self.target_score, self.rules)
     }
 
-    pub fn new(start_scores: [i16; 4], target_score: u16, rules_id: u32) -> Self {
+    pub fn new(start_scores: [i16; 4], target_score: u16, rules_id: RulesId) -> Self {
         let tuples = enumerate_heart_tuples(13);
         debug_assert_eq!(tuples.len(), 2380);
         let mut index_of = vec![-1i32; 14 * 14 * 14 * 14];
@@ -1238,7 +829,8 @@ impl UtilityExpectationCache {
                         let is_moon = raw.iter().filter(|&&v| v == 26).count() == 1
                             || raw.iter().filter(|&&v| v == 0).count() == 3 && raw.contains(&26);
                         // exact moon test: some seat has 26 and others 0
-                        let moon = (0..4).any(|s| raw[s] == 26 && (0..4).all(|j| j == s || raw[j] == 0));
+                        let moon =
+                            (0..4).any(|s| raw[s] == 26 && (0..4).all(|j| j == s || raw[j] == 0));
                         let _ = is_moon;
                         let mm = if moon { 0.0 } else { 1.0 };
                         m[base] = mm;
@@ -1275,7 +867,17 @@ impl UtilityExpectationCache {
             raw[s] = 26;
             moon_u01[s] = utility_u01(start_scores, raw, target_score, rules_id);
         }
-        Self { start_scores, target_score, rules_id, tuples, index_of, succ, m, g, moon_u01 }
+        Self {
+            start_scores,
+            target_score,
+            rules: rules_id,
+            tuples,
+            index_of,
+            succ,
+            m,
+            g,
+            moon_u01,
+        }
     }
 
     pub fn tuple_count(&self) -> usize {
@@ -1299,7 +901,15 @@ impl UtilityExpectationCache {
     pub fn component_abs(&self, b: [u8; 4], q: usize, k: usize) -> (f32, [f32; 4]) {
         let i = self.tuple_index(b).expect("b sum must be <= 13");
         let base = (i * 4 + q) * 9 + k;
-        (self.m[base], [self.g[base * 4], self.g[base * 4 + 1], self.g[base * 4 + 2], self.g[base * 4 + 3]])
+        (
+            self.m[base],
+            [
+                self.g[base * 4],
+                self.g[base * 4 + 1],
+                self.g[base * 4 + 2],
+                self.g[base * 4 + 3],
+            ],
+        )
     }
 
     /// `(M, G)` rotated into the observer's relative seat order. `b_rel`,
@@ -1386,55 +996,71 @@ pub fn compose_value(
 }
 
 // ===========================================================================
-// §2.1 · play network
+// §2.1 · play network (PlayPolicyValueNet, aliases PlayNet)
 // ===========================================================================
 
+/// Play policy + factored value network backed by the canonical
+/// `crate::ml::ihbn::IhbnModel` (descriptors: bag, linear1, linear2,
+/// policy, value).
 #[derive(Clone)]
 pub struct PlayNet {
-    pub bag: Layer,
-    pub l1: Layer,
-    pub l2: Layer,
-    pub policy: Layer,
-    pub value: Layer,
-    pub rules_id: u32,
+    pub model: IhbnModel,
+    pub rules: RulesId,
 }
 
 impl PlayNet {
     pub fn load(data: &[u8]) -> Result<Self, String> {
-        let f = IhbnFile::load(data, MODEL_KIND_PLAY)?;
-        if f.descriptors.len() != 5 {
+        Self::from_ihbn_bytes(data)
+    }
+
+    /// Load from `.ihbn` bytes (canonical name for the Wave 2 spec).
+    pub fn from_ihbn_bytes(data: &[u8]) -> Result<Self, String> {
+        let model = IhbnModel::load(data).map_err(|e| e.0)?;
+        if model.model_kind != MODEL_KIND_PLAY {
+            return Err(format!(
+                "ihbn: model_kind {} != play ({MODEL_KIND_PLAY})",
+                model.model_kind
+            ));
+        }
+        if model.descriptors().len() != 5 {
             return Err("play: expected 5 descriptors (bag,linear1,linear2,policy,value)".into());
         }
-        let bag = Layer::from_descriptor(&f, &f.descriptors[0])?;
-        let l1 = Layer::from_descriptor(&f, &f.descriptors[1])?;
-        let l2 = Layer::from_descriptor(&f, &f.descriptors[2])?;
-        let policy = Layer::from_descriptor(&f, &f.descriptors[3])?;
-        let value = Layer::from_descriptor(&f, &f.descriptors[4])?;
-        bag.expect_dims(PLAY_BAG_ROWS, PLAY_BAG_D, "bag")?;
-        l1.expect_dims(128, 144, "linear1")?;
-        l2.expect_dims(96, 128, "linear2")?;
-        policy.expect_dims(52, 96, "policy")?;
-        value.expect_dims(NUM_VALUE_LOGITS, 96, "value")?;
-        Ok(Self { bag, l1, l2, policy, value, rules_id: f.rules_id })
+        check_desc(&model, 0, PLAY_BAG_ROWS, PLAY_BAG_D, "bag")?;
+        check_desc(&model, 1, 128, 144, "linear1")?;
+        check_desc(&model, 2, 96, 128, "linear2")?;
+        check_desc(&model, 3, 52, 96, "policy")?;
+        check_desc(&model, 4, NUM_VALUE_LOGITS, 96, "value")?;
+        let rules = RulesId::from_u32(model.rules_id)
+            .ok_or_else(|| format!("ihbn: unknown rules_id {}", model.rules_id))?;
+        Ok(Self { model, rules })
+    }
+
+    fn bag_indices(obs: &CanonicalObs) -> Vec<usize> {
+        let mut idx = Vec::new();
+        sparse_indices_play(obs, &mut idx);
+        idx
     }
 
     /// Shared trunk -> 96-dim CReLU features.
     pub fn trunk(&self, obs: &CanonicalObs) -> Vec<f32> {
-        let rows = play_bag_rows(obs);
-        let h = self.bag.bag(&rows);
-        let h = self.l1.affine(&h, true);
-        self.l2.affine(&h, true)
+        let rows = Self::bag_indices(obs);
+        let h = self
+            .model
+            .embedding_bag(0, &rows)
+            .expect("play bag embedding");
+        let h = self.model.affine_crelu(1, &h).expect("play linear1");
+        self.model.affine_crelu(2, &h).expect("play linear2")
     }
 
     pub fn policy_logits_from_trunk(&self, z: &[f32]) -> [f32; 52] {
-        let v = self.policy.affine(z, false);
+        let v = self.model.affine(3, z).expect("play policy head");
         let mut out = [0f32; 52];
         out.copy_from_slice(&v);
         out
     }
 
     pub fn value_logits_from_trunk(&self, z: &[f32]) -> [f32; 149] {
-        let v = self.value.affine(z, false);
+        let v = self.model.affine(4, z).expect("play value head");
         let mut out = [0f32; 149];
         out.copy_from_slice(&v);
         out
@@ -1442,7 +1068,10 @@ impl PlayNet {
 
     pub fn play_logits(&self, obs: &CanonicalObs) -> ([f32; 52], [f32; 149]) {
         let z = self.trunk(obs);
-        (self.policy_logits_from_trunk(&z), self.value_logits_from_trunk(&z))
+        (
+            self.policy_logits_from_trunk(&z),
+            self.value_logits_from_trunk(&z),
+        )
     }
 
     /// Hot path for opponent rollouts: policy head only, no value head and no
@@ -1456,7 +1085,11 @@ impl PlayNet {
         let best = argmax_masked(&logits, &allowed);
         let mut p = [0f32; 52];
         p.copy_from_slice(&probs);
-        PolicyOutput { logits, probs: p, best_card: best }
+        PolicyOutput {
+            logits,
+            probs: p,
+            best_card: best,
+        }
     }
 
     /// Full path: policy + composed value (relative seats).
@@ -1480,7 +1113,12 @@ impl PlayNet {
         comp.copy_from_slice(&vlogits[5..]);
         let ctx = outcome_context_from_obs(obs);
         let value = compose_value(&class, &comp, &ctx, cache, my_seat);
-        PlayValueOutput { policy_probs: p, policy_logits: logits, value_logits: vlogits, value_rel: value }
+        PlayValueOutput {
+            policy_probs: p,
+            policy_logits: logits,
+            value_logits: vlogits,
+            value_rel: value,
+        }
     }
 }
 
@@ -1497,18 +1135,6 @@ pub struct PlayValueOutput {
     pub policy_logits: [f32; 52],
     pub value_logits: [f32; 149],
     pub value_rel: [f32; 4],
-}
-
-fn argmax_masked(logits: &[f32], allowed: &[bool]) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &l) in logits.iter().enumerate() {
-        if allowed[i] && (best.is_none() || l > best_v) {
-            best = Some(i);
-            best_v = l;
-        }
-    }
-    best
 }
 
 // ===========================================================================
@@ -1570,14 +1196,12 @@ pub fn interaction_features(hand: &[u8; 13], triple: [usize; 3]) -> [f32; 16] {
     f
 }
 
+/// 286-pass neural ranker backed by the canonical `.ihbn` model
+/// (descriptors: bag, context, single, interaction, pair).
 #[derive(Clone)]
 pub struct PassRankerNet {
-    pub bag: Layer,
-    pub context: Layer,
-    pub single: Layer,
-    pub interaction: Layer,
-    pub pair: Layer,
-    pub rules_id: u32,
+    pub model: IhbnModel,
+    pub rules: RulesId,
 }
 
 #[derive(Clone, Debug)]
@@ -1585,53 +1209,69 @@ pub struct PassScores {
     pub scores: [f32; NUM_TRIPLES],
     pub best_index: usize,
     pub best_triple: [usize; 3], // positions in the ascending hand
-    pub best_cards: [u8; 3],    // global card ids
+    pub best_cards: [u8; 3],     // global card ids
 }
 
 impl PassRankerNet {
     pub fn load(data: &[u8]) -> Result<Self, String> {
-        let f = IhbnFile::load(data, MODEL_KIND_PASS)?;
-        if f.descriptors.len() != 5 {
-            return Err("pass: expected 5 descriptors (bag,context,single,interaction,pair)".into());
+        Self::from_ihbn_bytes(data)
+    }
+
+    /// Load from `.ihbn` bytes (canonical name for the Wave 2 spec).
+    pub fn from_ihbn_bytes(data: &[u8]) -> Result<Self, String> {
+        let model = IhbnModel::load(data).map_err(|e| e.0)?;
+        if model.model_kind != MODEL_KIND_PASS {
+            return Err(format!(
+                "ihbn: model_kind {} != pass ({MODEL_KIND_PASS})",
+                model.model_kind
+            ));
         }
-        let bag = Layer::from_descriptor(&f, &f.descriptors[0])?;
-        let context = Layer::from_descriptor(&f, &f.descriptors[1])?;
-        let single = Layer::from_descriptor(&f, &f.descriptors[2])?;
-        let interaction = Layer::from_descriptor(&f, &f.descriptors[3])?;
-        let pair = Layer::from_descriptor(&f, &f.descriptors[4])?;
-        bag.expect_dims(PASS_BAG_ROWS, PASS_BAG_D, "bag")?;
-        context.expect_dims(128, 64, "context")?;
-        single.expect_dims(52, 128, "single")?;
-        interaction.expect_dims(16, 128, "interaction")?;
-        pair.expect_dims(PAIR_MATRIX_ROWS, 128, "pair")?;
-        Ok(Self { bag, context, single, interaction, pair, rules_id: f.rules_id })
+        if model.descriptors().len() != 5 {
+            return Err(
+                "pass: expected 5 descriptors (bag,context,single,interaction,pair)".into(),
+            );
+        }
+        check_desc(&model, 0, PASS_BAG_ROWS, PASS_BAG_D, "bag")?;
+        check_desc(&model, 1, 128, 64, "context")?;
+        check_desc(&model, 2, 52, 128, "single")?;
+        check_desc(&model, 3, 16, 128, "interaction")?;
+        check_desc(&model, 4, PAIR_MATRIX_ROWS, 128, "pair")?;
+        let rules = RulesId::from_u32(model.rules_id)
+            .ok_or_else(|| format!("ihbn: unknown rules_id {}", model.rules_id))?;
+        Ok(Self { model, rules })
     }
 
     pub fn trunk(&self, obs: &CanonicalObs) -> Vec<f32> {
-        let rows = pass_bag_rows(obs);
-        let h = self.bag.bag(&rows);
-        self.context.affine(&h, true) // z
+        let mut rows = Vec::new();
+        sparse_indices_pass(obs, &mut rows);
+        let h = self
+            .model
+            .embedding_bag(0, &rows)
+            .expect("pass bag embedding");
+        self.model.affine_crelu(1, &h).expect("pass context")
     }
 
     /// Gathered pair scores for the 78 pairs of this hand, in `(i,j)` position
     /// order. Only 78 rows of the `3*1326` matrix are touched (§3).
     pub fn pair_scores_gathered(&self, z: &[f32], hand: &[u8; 13], dir: usize) -> [f32; NUM_PAIRS] {
-        let qz = quantize_row(z);
-        let mut out = [0f32; NUM_PAIRS];
-        let mut n = 0usize;
+        let mut rows = Vec::with_capacity(NUM_PAIRS);
         for i in 0..13 {
             for j in (i + 1)..13 {
-                let row = pair_row(dir, hand[i] as usize, hand[j] as usize);
-                out[n] = self.pair.affine_row(row, &qz);
-                n += 1;
+                rows.push(pair_row(dir, hand[i] as usize, hand[j] as usize));
             }
         }
+        let vals = self
+            .model
+            .affine_gather_rows(4, z, &rows)
+            .expect("pass pair gather");
+        let mut out = [0f32; NUM_PAIRS];
+        out.copy_from_slice(&vals);
         out
     }
 
     /// Full `3*1326` reference matmul (test/parity only).
     pub fn pair_scores_full(&self, z: &[f32]) -> Vec<f32> {
-        self.pair.affine(z, false)
+        self.model.affine(4, z).expect("pass pair full")
     }
 
     pub fn score_all(&self, obs: &CanonicalObs) -> PassScores {
@@ -1647,8 +1287,8 @@ impl PassRankerNet {
     pub fn score_all_from_hand(&self, hand: &[u8; 13], obs: &CanonicalObs) -> PassScores {
         let dir = obs.pass_dir() as usize;
         let z = self.trunk(obs);
-        let a = self.single.affine(&z, false); // a[card]
-        let g = self.interaction.affine(&z, false); // g[16]
+        let a = self.model.affine(2, &z).expect("pass single"); // a[card]
+        let g = self.model.affine(3, &z).expect("pass interaction"); // g[16]
         let pairs = self.pair_scores_gathered(&z, hand, dir);
         // pair score by hand positions
         let mut pair_of = [[0f32; 13]; 13];
@@ -1667,7 +1307,9 @@ impl PassRankerNet {
         for (t, &triple) in triples.iter().enumerate() {
             let [i, j, k] = triple;
             let f = interaction_features(hand, triple);
-            let mut s = a[hand[i] as usize] + a[hand[j] as usize] + a[hand[k] as usize]
+            let mut s = a[hand[i] as usize]
+                + a[hand[j] as usize]
+                + a[hand[k] as usize]
                 + pair_of[i][j]
                 + pair_of[i][k]
                 + pair_of[j][k];
@@ -1688,6 +1330,28 @@ impl PassRankerNet {
             best_cards: [hand[bt[0]], hand[bt[1]], hand[bt[2]]],
         }
     }
+
+    /// Top-K triples by score as global card ids, highest first. Used to
+    /// seed MC-Passer candidate sets in `GrandmasterBot`.
+    pub fn top_k(&self, obs: &CanonicalObs, k: usize) -> Vec<([u8; 3], f32)> {
+        let hand_vec = obs.hand_cards();
+        let mut hand = [0u8; 13];
+        for (i, &c) in hand_vec.iter().enumerate() {
+            hand[i] = c;
+        }
+        let s = self.score_all_from_hand(&hand, obs);
+        let triples = pass_triples();
+        let mut order: Vec<usize> = (0..NUM_TRIPLES).collect();
+        order.sort_by(|&a, &b| s.scores[b].total_cmp(&s.scores[a]));
+        order
+            .into_iter()
+            .take(k.min(NUM_TRIPLES))
+            .map(|idx| {
+                let t = triples[idx];
+                ([hand[t[0]], hand[t[1]], hand[t[2]]], s.scores[idx])
+            })
+            .collect()
+    }
 }
 
 // ===========================================================================
@@ -1702,7 +1366,11 @@ pub struct NnueBot {
 
 impl NnueBot {
     pub fn new(play: Option<PlayNet>, pass: Option<PassRankerNet>) -> Self {
-        Self { play, pass, cache: Mutex::new(None) }
+        Self {
+            play,
+            pass,
+            cache: Mutex::new(None),
+        }
     }
     pub fn empty() -> Self {
         Self::new(None, None)
@@ -1718,8 +1386,12 @@ impl NnueBot {
         };
         Ok(Self::new(play, pass))
     }
-    pub fn rules_id(&self) -> u32 {
-        self.play.as_ref().map(|p| p.rules_id).unwrap_or(0)
+    pub fn rules_id(&self) -> RulesId {
+        self.play
+            .as_ref()
+            .map(|p| p.rules)
+            .or_else(|| self.pass.as_ref().map(|p| p.rules))
+            .unwrap_or(RulesId::CardGamesIo100)
     }
     /// Build (once per score/target/rules key) and retain the utility cache.
     /// Deliberately does not clone the 1.7 MB cache out of the mutex.
@@ -1753,7 +1425,11 @@ impl Bot for NnueBot {
             if let Some(net) = &self.pass {
                 let obs = encode_prepass(hand, seat, pass_dir, match_scores, target_score);
                 let s = net.score_all(&obs);
-                return [Card(s.best_cards[0]), Card(s.best_cards[1]), Card(s.best_cards[2])];
+                return [
+                    Card(s.best_cards[0]),
+                    Card(s.best_cards[1]),
+                    Card(s.best_cards[2]),
+                ];
             }
         }
         crate::bots::GreedyBot.choose_pass(seat, hand, pass_dir, match_scores, target_score)
@@ -1809,58 +1485,143 @@ mod tests {
         }
     }
 
-    fn random_layer(rng: &mut Rng, rows: usize, cols: usize, is_bag: bool) -> Layer {
-        let q: Vec<i8> = (0..rows * cols).map(|_| (rng.f32() * 60.0) as i8).collect();
-        Layer {
-            rows,
-            cols,
-            is_bag,
-            q,
-            scale: vec![0.01f32; if is_bag { cols } else { rows }],
-            bias: (0..if is_bag { cols } else { rows }).map(|_| rng.f32() * 0.02).collect(),
+    /// Build a valid random `.ihbn` container for the given layer shapes
+    /// `(rows, cols, is_bag)` using the canonical `src/ml/ihbn.rs` layout
+    /// (32-byte header, 32-byte descriptors, 16-aligned payloads, CRC-32).
+    fn build_random_ihbn(
+        rng: &mut Rng,
+        kind: u8,
+        rules: RulesId,
+        shapes: &[(usize, usize, bool)],
+    ) -> Vec<u8> {
+        use crate::ml::ihbn::crc32_ieee;
+        let ndesc = shapes.len();
+        let mut cursor = 32 + ndesc * 32;
+        let mut descs: Vec<(usize, usize, bool, usize, usize, usize, usize)> = Vec::new();
+        let mut payloads: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (rows, cols, is_bag) in shapes {
+            let q: Vec<i8> = (0..rows * cols).map(|_| (rng.f32() * 60.0) as i8).collect();
+            let nvec = if *is_bag { *cols } else { *rows };
+            let scale = vec![0.01f32; nvec];
+            let bias: Vec<f32> = (0..nvec).map(|_| rng.f32() * 0.02).collect();
+            let mut offs = [0usize; 3];
+            for (slot, chunk) in [
+                q.iter().map(|&x| x as u8).collect::<Vec<_>>(),
+                scale
+                    .iter()
+                    .flat_map(|s| s.to_le_bytes())
+                    .collect::<Vec<_>>(),
+                bias.iter()
+                    .flat_map(|s| s.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            ]
+            .iter()
+            .enumerate()
+            {
+                cursor = (cursor + 15) & !15;
+                offs[slot] = cursor;
+                payloads.push((cursor, chunk.clone()));
+                cursor += chunk.len();
+            }
+            descs.push((
+                *rows,
+                *cols,
+                *is_bag,
+                offs[0],
+                offs[1],
+                offs[2],
+                rows * cols,
+            ));
         }
+        let total = cursor;
+        let mut file = vec![0u8; total];
+        file[0..4].copy_from_slice(b"IHBN");
+        file[4..6].copy_from_slice(&1u16.to_le_bytes());
+        file[6] = kind;
+        file[7] = 1;
+        file[8..12].copy_from_slice(&crate::ml::obs::OBS_SCHEMA.to_le_bytes());
+        file[12..16].copy_from_slice(&rules.as_u32().to_le_bytes());
+        file[16..20].copy_from_slice(&(0x0001_0000u32 + kind as u32).to_le_bytes());
+        file[20..24].copy_from_slice(&(ndesc as u32).to_le_bytes());
+        file[24..28].copy_from_slice(&(total as u32).to_le_bytes());
+        for (i, (rows, cols, is_bag, qo, so, bo, qlen)) in descs.iter().enumerate() {
+            let o = 32 + i * 32;
+            file[o..o + 2].copy_from_slice(&(i as u16).to_le_bytes());
+            file[o + 2] = if *is_bag { 1 } else { 2 };
+            file[o + 4..o + 8].copy_from_slice(&(*rows as u32).to_le_bytes());
+            file[o + 8..o + 12].copy_from_slice(&(*cols as u32).to_le_bytes());
+            file[o + 12..o + 16].copy_from_slice(&(*qo as u32).to_le_bytes());
+            file[o + 16..o + 20].copy_from_slice(&(*so as u32).to_le_bytes());
+            file[o + 20..o + 24].copy_from_slice(&(*bo as u32).to_le_bytes());
+            file[o + 24..o + 28].copy_from_slice(&(*qlen as u32).to_le_bytes());
+        }
+        for (off, chunk) in &payloads {
+            file[*off..off + chunk.len()].copy_from_slice(chunk);
+        }
+        let crc = crc32_ieee(&file[32..]);
+        file[28..32].copy_from_slice(&crc.to_le_bytes());
+        file
     }
 
     fn random_play_net(seed: u64) -> PlayNet {
         let mut rng = Rng(seed);
-        PlayNet {
-            bag: random_layer(&mut rng, PLAY_BAG_ROWS, 144, true),
-            l1: random_layer(&mut rng, 128, 144, false),
-            l2: random_layer(&mut rng, 96, 128, false),
-            policy: random_layer(&mut rng, 52, 96, false),
-            value: random_layer(&mut rng, 149, 96, false),
-            rules_id: RULES_PLAYOK75,
-        }
+        let bytes = build_random_ihbn(
+            &mut rng,
+            crate::ml::ihbn::MODEL_KIND_PLAY,
+            RulesId::PlayOk75Pairwise,
+            &[
+                (PLAY_BAG_ROWS, 144, true),
+                (128, 144, false),
+                (96, 128, false),
+                (52, 96, false),
+                (NUM_VALUE_LOGITS, 96, false),
+            ],
+        );
+        PlayNet::from_ihbn_bytes(&bytes).expect("random play net must load")
     }
     fn random_pass_net(seed: u64) -> PassRankerNet {
         let mut rng = Rng(seed);
-        PassRankerNet {
-            bag: random_layer(&mut rng, PASS_BAG_ROWS, 64, true),
-            context: random_layer(&mut rng, 128, 64, false),
-            single: random_layer(&mut rng, 52, 128, false),
-            interaction: random_layer(&mut rng, 16, 128, false),
-            pair: random_layer(&mut rng, PAIR_MATRIX_ROWS, 128, false),
-            rules_id: RULES_PLAYOK75,
-        }
+        let bytes = build_random_ihbn(
+            &mut rng,
+            crate::ml::ihbn::MODEL_KIND_PASS,
+            RulesId::PlayOk75Pairwise,
+            &[
+                (PASS_BAG_ROWS, 64, true),
+                (128, 64, false),
+                (52, 128, false),
+                (16, 128, false),
+                (PAIR_MATRIX_ROWS, 128, false),
+            ],
+        );
+        PassRankerNet::from_ihbn_bytes(&bytes).expect("random pass net must load")
     }
 
     fn test_cache() -> &'static UtilityExpectationCache {
         static CACHE: OnceLock<UtilityExpectationCache> = OnceLock::new();
-        CACHE.get_or_init(|| UtilityExpectationCache::new([70, -10, 85, 74], 75, RULES_PLAYOK75))
+        CACHE.get_or_init(|| {
+            UtilityExpectationCache::new([70, -10, 85, 74], 75, RulesId::PlayOk75Pairwise)
+        })
     }
 
     fn test_view() -> PlayerView {
-        let hand = CardSet(Card::parse("2C").unwrap().bit()
-            | Card::parse("5C").unwrap().bit()
-            | Card::parse("9D").unwrap().bit()
-            | Card::parse("JC").unwrap().bit());
+        let hand = CardSet(
+            Card::parse("2C").unwrap().bit()
+                | Card::parse("5C").unwrap().bit()
+                | Card::parse("9D").unwrap().bit()
+                | Card::parse("JC").unwrap().bit(),
+        );
         let mut history = [crate::core::CompletedTrick::default(); 13];
         // trick 0: seat0 2C, seat1 5D, seat2 9H, seat3 QS -> winner seat3 (QS not lead suit; 5D wins? lead clubs, 2C only club -> seat0 wins) -> use plain winner 0
         history[0] = crate::core::CompletedTrick {
             leader: 0,
             winner: 0,
             points: 14,
-            cards: [Card::parse("2C").unwrap(), Card::parse("5D").unwrap(), Card::parse("9H").unwrap(), Card::QUEEN_SPADES],
+            cards: [
+                Card::parse("2C").unwrap(),
+                Card::parse("5D").unwrap(),
+                Card::parse("9H").unwrap(),
+                Card::QUEEN_SPADES,
+            ],
         };
         PlayerView {
             seat: 0,
@@ -1878,7 +1639,12 @@ mod tests {
             only_penalty_trick0: [false, true, false, false],
             trick_idx: 3,
             trick_leader: 3,
-            trick_cards: [Card::parse("7H").unwrap(), Card::parse("KD").unwrap(), Card::TWO_CLUBS, Card::TWO_CLUBS],
+            trick_cards: [
+                Card::parse("7H").unwrap(),
+                Card::parse("KD").unwrap(),
+                Card::TWO_CLUBS,
+                Card::TWO_CLUBS,
+            ],
             trick_len: 1,
             hearts_broken: true,
             hand_points: [14, 0, 0, 0],
@@ -1893,13 +1659,23 @@ mod tests {
 
     #[test]
     fn bag_row_counts_match_spec() {
-        assert_eq!(PLAY_BAG_ROWS, 14270);
-        assert_eq!(PASS_BAG_ROWS, 2934);
-        // joint history table alone: 52*52*4*144
-        assert_eq!(52 * 52 * 4 * 144, 1_557_504);
-        let goff = global_table_offsets();
-        assert_eq!(goff[53] + global_table_rows(53), 2882);
-        assert_eq!(global_table_rows(50), 1, "rules id is category zero");
+        // Unified canonical layout from crate::ml::obs (Wave 2A).
+        assert_eq!(PLAY_BAG_ROWS, 14272);
+        assert_eq!(PASS_BAG_ROWS, 2936);
+        assert_eq!(
+            crate::ml::obs::GLOBAL_OFFSETS[53] + crate::ml::obs::GLOBAL_TABLE_SIZES[53],
+            crate::ml::obs::GLOBAL_TABLE_ROWS
+        );
+        assert_eq!(crate::ml::obs::GLOBAL_TABLE_ROWS, 2884);
+        // Binary planes 0,1,2,5 occupy BIN_PLANE_OFFSETS (0,52,104,156);
+        // plane 5 must NOT collide with domain rows (208..572) via 5*52=260.
+        assert_eq!(crate::ml::obs::BIN_PLANE_OFFSETS, [0, 52, 104, 156]);
+        assert_eq!(crate::ml::obs::DOMAIN_OFFSET, 208);
+        assert_eq!(crate::ml::obs::JOINT_OFFSET, 572);
+        assert_eq!(crate::ml::obs::GLOBAL_BASE, 11388);
+        // RulesId: CardGamesIo100=1 (/100), PlayOk75Pairwise=2 (/50).
+        assert_eq!(RulesId::CardGamesIo100.as_u32(), 1);
+        assert_eq!(RulesId::PlayOk75Pairwise.as_u32(), 2);
     }
 
     #[test]
@@ -1927,7 +1703,8 @@ mod tests {
         // current table points: 7H is 1 heart
         assert_eq!(obs.globals[53], 1);
         // bag rows: contains global rows and joint rows, count sane
-        let rows = play_bag_rows(&obs);
+        let mut rows = Vec::new();
+        sparse_indices_play(&obs, &mut rows);
         assert!(rows.len() > 54);
         assert!(rows.iter().all(|&r| r < PLAY_BAG_ROWS));
     }
@@ -1940,7 +1717,13 @@ mod tests {
         for c in [0u8, 5, 9, 13, 20, 26, 30, 33, 39, 44, 48, 50, 51] {
             bits |= 1u64 << c;
         }
-        let obs = encode_prepass(CardSet(bits), 2, PassDirection::Across, [10, 20, 30, 40], 100);
+        let obs = encode_prepass(
+            CardSet(bits),
+            2,
+            PassDirection::Across,
+            [10, 20, 30, 40],
+            100,
+        );
         assert_eq!(obs.phase(), 0);
         assert_eq!(obs.pass_dir(), 2);
         for c in 0..52 {
@@ -1949,15 +1732,16 @@ mod tests {
         }
         assert_eq!(obs.globals[30], 13);
         assert_eq!(obs.hand_cards().len(), 13);
-        let rows = pass_bag_rows(&obs);
+        let mut rows = Vec::new();
+        sparse_indices_pass(&obs, &mut rows);
         assert!(rows.iter().all(|&r| r < PASS_BAG_ROWS));
     }
 
     #[test]
     fn ihbn_loader_rejects_bad_inputs() {
-        assert!(IhbnFile::load(b"nope", 2).is_err());
-        assert!(IhbnFile::load(&[0u8; 64], 2).is_err());
-        assert!(IhbnFile::load(&[0u8; 64], 3).is_err());
+        assert!(PlayNet::from_ihbn_bytes(b"nope").is_err());
+        assert!(PlayNet::from_ihbn_bytes(&[0u8; 64]).is_err());
+        assert!(PassRankerNet::from_ihbn_bytes(&[0u8; 64]).is_err());
     }
 
     #[test]
@@ -1973,21 +1757,70 @@ mod tests {
         let mut rng = Rng(12345);
         let contexts: Vec<OutcomeContext> = vec![
             // nothing on table, queen free
-            OutcomeContext::new([3, 2, 1, 0], None, 0, false, [true, false, false, false], false),
+            OutcomeContext::new(
+                [3, 2, 1, 0],
+                None,
+                0,
+                false,
+                [true, false, false, false],
+                false,
+            ),
             // tabled hearts + tabled queen
-            OutcomeContext::new([2, 1, 0, 0], None, 3, true, [true, true, false, false], false),
+            OutcomeContext::new(
+                [2, 1, 0, 0],
+                None,
+                3,
+                true,
+                [true, true, false, false],
+                false,
+            ),
             // captured queen, 13 raw points on another seat already
-            OutcomeContext::new([13, 0, 0, 0], Some(2), 0, false, [true, false, false, false], false),
+            OutcomeContext::new(
+                [13, 0, 0, 0],
+                Some(2),
+                0,
+                false,
+                [true, false, false, false],
+                false,
+            ),
             // R=0, all hearts captured
-            OutcomeContext::new([5, 4, 3, 1], Some(1), 0, false, [true, false, false, false], false),
+            OutcomeContext::new(
+                [5, 4, 3, 1],
+                Some(1),
+                0,
+                false,
+                [true, false, false, false],
+                false,
+            ),
             // moon-shaped b (13 hearts with queen captor) -> deterministic moon
-            OutcomeContext::new([0, 0, 0, 13], Some(3), 0, false, [true, false, false, false], false),
+            OutcomeContext::new(
+                [0, 0, 0, 13],
+                Some(3),
+                0,
+                false,
+                [true, false, false, false],
+                false,
+            ),
             // final trick, all four candidates, queen bundled
             OutcomeContext::new([4, 4, 3, 1], None, 1, true, [true, true, true, true], true),
             // final trick, queen already captured, hearts bundled
-            OutcomeContext::new([4, 4, 3, 1], Some(0), 1, false, [true, true, false, false], true),
+            OutcomeContext::new(
+                [4, 4, 3, 1],
+                Some(0),
+                1,
+                false,
+                [true, true, false, false],
+                true,
+            ),
             // completed hearts only on one seat (moon still eligible)
-            OutcomeContext::new([6, 0, 0, 0], None, 0, false, [true, false, false, false], false),
+            OutcomeContext::new(
+                [6, 0, 0, 0],
+                None,
+                0,
+                false,
+                [true, false, false, false],
+                false,
+            ),
         ];
         for ctx in &contexts {
             for _ in 0..20 {
@@ -2011,16 +1844,44 @@ mod tests {
     #[test]
     fn moon_eligibility_cases() {
         // hearts split across two seats -> no moon
-        let ctx = OutcomeContext::new([3, 2, 0, 0], None, 0, false, [true, false, false, false], false);
+        let ctx = OutcomeContext::new(
+            [3, 2, 0, 0],
+            None,
+            0,
+            false,
+            [true, false, false, false],
+            false,
+        );
         assert_eq!(ctx.moon_eligible(), [false; 4]);
         // all completed hearts on seat 1, queen free -> only moon_1
-        let ctx = OutcomeContext::new([0, 5, 0, 0], None, 0, false, [true, false, false, false], false);
+        let ctx = OutcomeContext::new(
+            [0, 5, 0, 0],
+            None,
+            0,
+            false,
+            [true, false, false, false],
+            false,
+        );
         assert_eq!(ctx.moon_eligible(), [false, true, false, false]);
         // tabled hearts bundled to w=2 and completed hearts on seat 2 -> moon_2 via w=2
-        let ctx = OutcomeContext::new([0, 0, 4, 0], None, 2, false, [false, false, true, false], false);
+        let ctx = OutcomeContext::new(
+            [0, 0, 4, 0],
+            None,
+            2,
+            false,
+            [false, false, true, false],
+            false,
+        );
         assert!(ctx.moon_eligible()[2]);
         // queen captured by 0 kills moon_1
-        let ctx = OutcomeContext::new([0, 5, 0, 0], Some(0), 0, false, [true, false, false, false], false);
+        let ctx = OutcomeContext::new(
+            [0, 5, 0, 0],
+            Some(0),
+            0,
+            false,
+            [true, false, false, false],
+            false,
+        );
         assert!(!ctx.moon_eligible()[1]);
     }
 
@@ -2059,7 +1920,12 @@ mod tests {
             let mut g_brute = [0f32; 4];
             let mut mass = 0f32;
             for d in brute_allocations(r) {
-                let pmf = multinomial_log_pmf([d[0] as i32, d[1] as i32, d[2] as i32, d[3] as i32], r, p[k]).exp();
+                let pmf = multinomial_log_pmf(
+                    [d[0] as i32, d[1] as i32, d[2] as i32, d[3] as i32],
+                    r,
+                    p[k],
+                )
+                .exp();
                 mass += pmf;
                 let mut raw = b;
                 for s in 0..4 {
@@ -2069,7 +1935,7 @@ mod tests {
                 let moon = (0..4).any(|s| raw[s] == 26 && (0..4).all(|j| j == s || raw[j] == 0));
                 if !moon {
                     m_brute += pmf;
-                    let u = utility_u01(cache.start_scores, raw, cache.target_score, cache.rules_id);
+                    let u = utility_u01(cache.start_scores, raw, cache.target_score, cache.rules);
                     for j in 0..4 {
                         g_brute[j] += pmf * u[j];
                     }
@@ -2077,9 +1943,17 @@ mod tests {
             }
             assert!((mass - 1.0).abs() <= 2e-5, "multinomial mass {mass}");
             let (m, g) = cache.component_abs(b, q, k);
-            assert!((m - m_brute).abs() <= 2e-5, "M {m} vs brute {m_brute} b={b:?} q={q} k={k}");
+            assert!(
+                (m - m_brute).abs() <= 2e-5,
+                "M {m} vs brute {m_brute} b={b:?} q={q} k={k}"
+            );
             for j in 0..4 {
-                assert!((g[j] - g_brute[j]).abs() <= 2e-5, "G[{j}] {} vs brute {} b={b:?} q={q} k={k}", g[j], g_brute[j]);
+                assert!(
+                    (g[j] - g_brute[j]).abs() <= 2e-5,
+                    "G[{j}] {} vs brute {} b={b:?} q={q} k={k}",
+                    g[j],
+                    g_brute[j]
+                );
             }
         }
     }
@@ -2088,7 +1962,14 @@ mod tests {
     fn cache_composition_matches_direct_enumeration() {
         let cache = test_cache();
         let mut rng = Rng(4242);
-        let ctx = OutcomeContext::new([3, 1, 0, 2], None, 2, true, [true, true, false, true], false);
+        let ctx = OutcomeContext::new(
+            [3, 1, 0, 2],
+            None,
+            2,
+            true,
+            [true, true, false, true],
+            false,
+        );
         let class: [f32; 5] = [rng.f32(), rng.f32(), rng.f32(), rng.f32(), rng.f32()];
         let mut comp = [0f32; 144];
         for v in comp.iter_mut() {
@@ -2117,18 +1998,25 @@ mod tests {
                     }
                     let mm = nonmoon_prob(b, q, r, p[k]);
                     for d in brute_allocations(r) {
-                        let pmf = multinomial_log_pmf([d[0] as i32, d[1] as i32, d[2] as i32, d[3] as i32], r, p[k]).exp();
+                        let pmf = multinomial_log_pmf(
+                            [d[0] as i32, d[1] as i32, d[2] as i32, d[3] as i32],
+                            r,
+                            p[k],
+                        )
+                        .exp();
                         let mut raw = b;
                         for s in 0..4 {
                             raw[s] += d[s];
                         }
                         raw[q] += 13;
-                        let moon = (0..4).any(|s| raw[s] == 26 && (0..4).all(|j| j == s || raw[j] == 0));
+                        let moon =
+                            (0..4).any(|s| raw[s] == 26 && (0..4).all(|j| j == s || raw[j] == 0));
                         if moon {
                             continue; // conditioned out by M
                         }
                         // cache is in absolute seats with my_seat=0 -> relative == absolute
-                        let u = utility_u01(cache.start_scores, raw, cache.target_score, cache.rules_id);
+                        let u =
+                            utility_u01(cache.start_scores, raw, cache.target_score, cache.rules);
                         for j in 0..4 {
                             direct[j] += dist.normal_prob * a * (pmf / mm) * u[j];
                         }
@@ -2146,14 +2034,19 @@ mod tests {
         }
         let v = compose_value(&class, &comp, &ctx, cache, 0);
         for j in 0..4 {
-            assert!((v[j] - direct[j]).abs() <= 2e-5, "V[{j}] {} vs direct {}", v[j], direct[j]);
+            assert!(
+                (v[j] - direct[j]).abs() <= 2e-5,
+                "V[{j}] {} vs direct {}",
+                v[j],
+                direct[j]
+            );
         }
     }
 
     #[test]
     fn cache_rotation_consistency() {
         let scores = [10i16, 20, 30, 40];
-        let cache = UtilityExpectationCache::new(scores, 75, RULES_PLAYOK75);
+        let cache = UtilityExpectationCache::new(scores, 75, RulesId::PlayOk75Pairwise);
         // rotate scores by my_seat and query in relative coordinates
         let my = 2usize;
         let mut rel_scores = [0i16; 4];
@@ -2161,13 +2054,18 @@ mod tests {
             rel_scores[r] = scores[(my + r) & 3];
         }
         // a cache built on rel_scores with my_seat=0 must agree after rotation
-        let cache_rel = UtilityExpectationCache::new(rel_scores, 75, RULES_PLAYOK75);
+        let cache_rel = UtilityExpectationCache::new(rel_scores, 75, RulesId::PlayOk75Pairwise);
         let b_rel = [2u8, 1, 0, 3];
         let (m1, g1) = cache.component_relative(b_rel, 1, 6, my);
         let (m2, g2) = cache_rel.component_relative(b_rel, 1, 6, 0);
         assert!((m1 - m2).abs() <= 1e-6);
         for j in 0..4 {
-            assert!((g1[j] - g2[j]).abs() <= 1e-6, "rotated G[{j}] {} vs {}", g1[j], g2[j]);
+            assert!(
+                (g1[j] - g2[j]).abs() <= 1e-6,
+                "rotated G[{j}] {} vs {}",
+                g1[j],
+                g2[j]
+            );
         }
         // uniform component is rotation invariant in k; heavy/light rotate
         assert_eq!(rotate_component_index(0, 3), 0);
@@ -2182,7 +2080,7 @@ mod tests {
 
     #[test]
     fn negative_scores_near_termination_cache() {
-        let cache = UtilityExpectationCache::new([-26, 58, 62, 70], 75, RULES_PLAYOK75);
+        let cache = UtilityExpectationCache::new([-26, 58, 62, 70], 75, RulesId::PlayOk75Pairwise);
         for b in [[0u8, 0, 0, 0], [5, 4, 3, 1], [13, 0, 0, 0]] {
             for q in 0..4 {
                 let (m, g) = cache.component_abs(b, q, 0);
@@ -2307,7 +2205,11 @@ mod tests {
             assert!((full.policy_probs[c] - out.probs[c]).abs() <= 1e-6);
         }
         assert!(full.value_rel.iter().all(|&x| x.is_finite()));
-        assert!(full.value_rel.iter().all(|&x| x >= -1e-6 && x <= 1.0 + 1e-6));
+        assert!(
+            full.value_rel
+                .iter()
+                .all(|&x| x >= -1e-6 && x <= 1.0 + 1e-6)
+        );
         // logits shapes
         let (pl, vl) = net.play_logits(&obs);
         assert_eq!(pl.len(), 52);
@@ -2318,16 +2220,33 @@ mod tests {
     fn deterministic_all_penalties_awarded_compose() {
         let cache = test_cache();
         // all hearts captured, queen captured by seat 1: raw = [5,4+13,3,1]
-        let ctx = OutcomeContext::new([5, 4, 3, 1], Some(1), 0, false, [true, false, false, false], false);
+        let ctx = OutcomeContext::new(
+            [5, 4, 3, 1],
+            Some(1),
+            0,
+            false,
+            [true, false, false, false],
+            false,
+        );
         let class = [0.3, -1.0, 0.2, 0.0, 1.0];
         let comp = [0.7f32; 144];
         let d = outcome_distribution(&class, &comp, &ctx);
         assert!((d.total_mass() - 1.0).abs() <= 2e-5);
         assert_eq!(d.normal_prob, 1.0);
         let v = compose_value(&class, &comp, &ctx, cache, 0);
-        let expect = utility_u01(cache.start_scores, [5, 17, 3, 1], cache.target_score, RULES_PLAYOK75);
+        let expect = utility_u01(
+            cache.start_scores,
+            [5, 17, 3, 1],
+            cache.target_score,
+            RulesId::PlayOk75Pairwise,
+        );
         for j in 0..4 {
-            assert!((v[j] - expect[j]).abs() <= 2e-5, "V[{j}] {} vs {}", v[j], expect[j]);
+            assert!(
+                (v[j] - expect[j]).abs() <= 2e-5,
+                "V[{j}] {} vs {}",
+                v[j],
+                expect[j]
+            );
         }
     }
 
@@ -2340,8 +2259,8 @@ mod tests {
         let play_path = std::env::var("NNUE_PLAY_IHBN").expect("set NNUE_PLAY_IHBN");
         let pass_path = std::env::var("NNUE_PASS_IHBN").expect("set NNUE_PASS_IHBN");
         let fix_path = std::env::var("NNUE_PARITY_FIXTURE").expect("set NNUE_PARITY_FIXTURE");
-        let play = PlayNet::load(&std::fs::read(&play_path).unwrap()).unwrap();
-        let pass = PassRankerNet::load(&std::fs::read(&pass_path).unwrap()).unwrap();
+        let play = PlayNet::from_ihbn_bytes(&std::fs::read(&play_path).unwrap()).unwrap();
+        let pass = PassRankerNet::from_ihbn_bytes(&std::fs::read(&pass_path).unwrap()).unwrap();
         let text = std::fs::read_to_string(&fix_path).unwrap();
         let fix: serde_json::Value = serde_json::from_str(&text).unwrap();
         let to_obs = |o: &serde_json::Value| -> CanonicalObs {
@@ -2358,8 +2277,18 @@ mod tests {
         };
         let play_obs = to_obs(&fix["play_obs"]);
         let (pl, vl) = play.play_logits(&play_obs);
-        let exp_pl: Vec<f64> = fix["play_policy_logits"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
-        let exp_vl: Vec<f64> = fix["play_value_logits"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        let exp_pl: Vec<f64> = fix["play_policy_logits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect();
+        let exp_vl: Vec<f64> = fix["play_value_logits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect();
         let mut maxd = 0f64;
         for i in 0..52 {
             maxd = maxd.max((pl[i] as f64 - exp_pl[i]).abs());
@@ -2370,7 +2299,12 @@ mod tests {
         assert!(maxd <= 2e-4, "play parity max abs diff {maxd} > 2e-4");
         let pass_obs = to_obs(&fix["pass_obs"]);
         let s = pass.score_all(&pass_obs);
-        let exp: Vec<f64> = fix["pass_scores"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        let exp: Vec<f64> = fix["pass_scores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect();
         let mut maxd = 0f64;
         for i in 0..286 {
             maxd = maxd.max((s.scores[i] as f64 - exp[i]).abs());
@@ -2411,8 +2345,12 @@ mod tests {
         );
         // cold cache build
         let t = Instant::now();
-        let c = UtilityExpectationCache::new([70, -10, 85, 74], 75, RULES_PLAYOK75);
-        eprintln!("cold utility cache build: {:.1} ms ({} states)", t.elapsed().as_secs_f64() * 1000.0, c.tuple_count());
+        let c = UtilityExpectationCache::new([70, -10, 85, 74], 75, RulesId::PlayOk75Pairwise);
+        eprintln!(
+            "cold utility cache build: {:.1} ms ({} states)",
+            t.elapsed().as_secs_f64() * 1000.0,
+            c.tuple_count()
+        );
         // pass all-286
         let mut bits = 0u64;
         for cc in [0u8, 5, 9, 13, 20, 26, 30, 33, 36, 39, 44, 48, 51] {
