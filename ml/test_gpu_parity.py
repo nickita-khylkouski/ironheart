@@ -563,11 +563,35 @@ def test_smoke_training_and_resume():
     print(f"  [PASS] End-to-end v3 GPU smoke training + checkpoint resume on {dev_str} (warm-start, PCR search, Sinkhorn+DP belief, Pass DMC, Arena, QAT)")
 
 
+def test_unbroken_hearts_with_queen_after_opening_ace():
+    hands = torch.zeros((1, 4, 52), dtype=torch.bool)
+    for seat, idx in [(0, 0), (1, 12), (2, 1), (3, 2), (1, 36)]:
+        hands[0, seat, idx] = True
+    hands[0, 1, 39:50] = True
+    for idx in range(52):
+        if not hands[0, :, idx].any():
+            seat = next(s for s in range(4) if hands[0, s].sum() < 13)
+            hands[0, seat, idx] = True
+    for rid in (1, 2, 3):
+        state = apply_passes_gpu(hands.clone(), torch.tensor([3]), None,
+                                 torch.zeros((1, 4), dtype=torch.int16), rules_id=rid)
+        for idx in (0, 12, 1, 2):
+            assert legal_mask_gpu(state)[0, idx]
+            step_gpu(state, torch.tensor([idx]))
+        legal = legal_mask_gpu(state)[0]
+        assert legal[36] and legal.sum() == (12 if rid == 3 else 1)
+        if rid == 3:
+            step_gpu(state, torch.tensor([39]))
+            assert state.voids[0, 1].tolist() == [True, True, False, False]
+            assert state.penalty_only[0, 1]
+
+
 if __name__ == "__main__":
     print("=== Running IronHeart v7 GPU Parity & Smoke Tests ===")
     torch.set_num_threads(1)
     test_utility_parity()
     test_playok_wta()
+    test_unbroken_hearts_with_queen_after_opening_ace()
     test_env_and_obs_parity()
     test_env_and_obs_parity(rules_id=3, target=150)
     test_models_and_value_loss_parity()

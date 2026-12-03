@@ -193,7 +193,7 @@ def _replay(played: list[int], opening_leader: int):
     return actors, winners, h, pts, queen_captor, leader
 
 
-def decode_record(rec: bytes, kind: int, stride: int, rules_id: int = RULES_PLAYOK75) -> Example:
+def decode_record(rec: bytes, kind: int, stride: int, rules_id: int = RULES_PLAYOK75, pairwise_qs_breaks=False) -> Example:
     """Decode one IHDS record (128-byte observation + label suffix).
 
     The observation is decoded with the canonical `ml/obs.py`
@@ -202,8 +202,8 @@ def decode_record(rec: bytes, kind: int, stride: int, rules_id: int = RULES_PLAY
     the bag-row layout and the rules-id global — are canonical by
     construction. Label suffixes are then read at the §4.1 offsets.
     """
-    rules = obs_mod.RulesId.from_u32(int(rules_id)) or obs_mod.RulesId.PlayOk75Pairwise
-    obs = obs_mod.from_record_128(rec[:128], rules)
+    rules = obs_mod.RulesId(rules_id)
+    obs = obs_mod.from_record_128(rec[:128], rules, pairwise_qs_breaks)
     fields = obs_mod.parse_record_128(rec[:128])
     cards = np.array(obs.cards, dtype=np.uint8)
     g = np.array(obs.globals, dtype=np.uint8)
@@ -222,7 +222,7 @@ def decode_record(rec: bytes, kind: int, stride: int, rules_id: int = RULES_PLAY
         opening = fields["opening_leader_rel"]
         if phase == 1 and opening is not None:
             voids_r, penalty_r, hand_points, hearts_broken, actors, current_leader, \
-                trick_idx, trick_len, _play_counts, cur_cards = obs_mod._replay_played(played, opening)
+                trick_idx, trick_len, _play_counts, cur_cards = obs_mod._replay_played(played, opening, obs_mod.queen_rule(rules, pairwise_qs_breaks))
             # hand_points is [4] points (incl. queen); convert to hearts-by-seat
             # by recounting hearts in completed tricks (outcome_context input).
             h_hearts = np.zeros(4, dtype=np.int64)
@@ -305,7 +305,8 @@ def read_shards(paths: list[str]) -> list[Example]:
                 raise ValueError(f"{fp}: truncated IHDS header")
             magic, ver, kind, endian, schema, rules, stride, gen, nrec, _seed, _dig, crc, _res = \
                 IHDS_HDR.unpack_from(data, 0)
-            if magic != b"IHDS" or ver != 1 or endian != 1:
+            obs_mod.RulesId(rules)
+            if magic != b"IHDS" or ver != 1 or endian != 1 or schema != obs_mod.OBS_SCHEMA:
                 raise ValueError(f"{fp}: bad IHDS header")
             if stride not in STRIDE_TO_KIND:
                 raise ValueError(f"{fp}: unknown stride {stride}")
@@ -710,7 +711,7 @@ class ColumnarDataset:
         return batch
 
 
-def load_columnar(paths, seed=0, chunk=8192):
+def load_columnar(paths, seed=0, chunk=8192, expected_rules=None, pairwise_qs_breaks=False):
     """Load IHDS dirs/files/globs into {kind_name: ColumnarDataset}.
 
     Streams shards via memmap in bounded chunks; validates header + CRC
@@ -732,7 +733,10 @@ def load_columnar(paths, seed=0, chunk=8192):
         if len(hdr) < 64:
             raise ValueError(f'{fp}: truncated IHDS header')
         magic, ver, kind, endian, schema, rules, stride, gen, nrec, _seed, _dig, crc, _res = IHDS_HDR.unpack_from(hdr, 0)
-        if magic != b'IHDS' or ver != 1 or endian != 1:
+        obs_mod.RulesId(rules)
+        if expected_rules is not None and rules != expected_rules:
+            raise ValueError(f'{fp}: shard rules {rules} differ from output rules {expected_rules}')
+        if magic != b'IHDS' or ver != 1 or endian != 1 or schema != obs_mod.OBS_SCHEMA:
             raise ValueError(f'{fp}: bad IHDS header')
         if stride not in STRIDE_TO_KIND or STRIDE_TO_KIND[stride] != kind:
             raise ValueError(f'{fp}: kind/stride mismatch')
@@ -759,7 +763,7 @@ def load_columnar(paths, seed=0, chunk=8192):
         for s in range(0, int(nrec), chunk):
             e = min(int(nrec), s + chunk)
             recs = np.array(mm[s:e])
-            d = obs_mod.decode_batch(recs, int(rules))
+            d = obs_mod.decode_batch(recs, int(rules), pairwise_qs_breaks)
             sparse_flat, sparse_off = obs_mod.sparse_csr(d['cards'], d['globals'], 'pass' if kind == 4 else 'play')
             buf['sparse_parts'].append(sparse_flat)
             buf['sparse_offs'].append(sparse_off[:-1] + s_total)
@@ -1990,7 +1994,8 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--rules-id", type=int, default=RULES_PLAYOK75)
+    ap.add_argument("--pairwise-qs-breaks", action="store_true", help="Replay newer rules-2 records with PlayOK queen rules")
+    ap.add_argument("--rules-id", choices=(1, 2, 3), type=int, default=RULES_PLAYOK75)
     ap.add_argument("--smoke-test", action="store_true")
     ap.add_argument("--smoke-out", default=None)
     ap.add_argument("--cwd", default=str(Path(__file__).resolve().parent.parent))
@@ -2013,9 +2018,8 @@ def main() -> int:
     args.data = list(args.data) + list(args.play_data) + list(args.value_data) + list(args.pass_data)
     if not args.kind or not args.data:
         ap.error("--kind and --data/--play-data/--value-data/--pass-data are required (or use --smoke-test)")
-    if args.rules_id not in (RULES_CARDGAMES100, RULES_PLAYOK75):
-        ap.error(f"--rules-id must be 1 (CardGamesIo100) or 2 (PlayOk75Pairwise), got {args.rules_id}")
-    datasets = load_columnar(args.data, seed=args.seed)
+    datasets = load_columnar(args.data, seed=args.seed, expected_rules=args.rules_id,
+                             pairwise_qs_breaks=args.pairwise_qs_breaks)
     if args.kind == 'pass':
         if 'pass' not in datasets or not datasets['pass'].n:
             ap.error(f"no usable pass examples in {args.data}")

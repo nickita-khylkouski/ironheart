@@ -46,6 +46,16 @@ pub fn breaks_hearts(card: Card, qs_breaks_hearts: bool) -> bool {
     card.is_heart() || (qs_breaks_hearts && card == Card::QUEEN_SPADES)
 }
 
+/// Record what an unbroken heart lead proves about the leader's remaining cards.
+pub fn record_unbroken_heart_lead(voids: &mut u8, penalty_only: &mut bool, qs_breaks_hearts: bool) {
+    *voids |= (1 << Suit::Clubs as u8) | (1 << Suit::Diamonds as u8);
+    if qs_breaks_hearts {
+        *penalty_only = true;
+    } else {
+        *voids |= 1 << Suit::Spades as u8;
+    }
+}
+
 /// Exact CardGames.io Hearts legal-move generator (zero allocations).
 ///
 /// CardGames.io rules enforced:
@@ -61,6 +71,17 @@ pub fn legal_moves(
     trick_idx: u8,
     hearts_broken: bool,
 ) -> CardSet {
+    legal_moves_with_profile(hand, lead_suit, trick_idx, hearts_broken, false)
+}
+
+#[inline(always)]
+pub fn legal_moves_with_profile(
+    hand: CardSet,
+    lead_suit: Option<Suit>,
+    trick_idx: u8,
+    hearts_broken: bool,
+    qs_breaks_hearts: bool,
+) -> CardSet {
     debug_assert!(!hand.is_empty());
 
     match lead_suit {
@@ -73,7 +94,7 @@ pub fn legal_moves(
                 hand
             } else {
                 let non_hearts = CardSet(hand.0 & !HEARTS_BITS);
-                if non_hearts.is_empty() {
+                if non_hearts.is_empty() || (qs_breaks_hearts && hand.0 & !POINTS_BITS == 0) {
                     hand
                 } else {
                     non_hearts

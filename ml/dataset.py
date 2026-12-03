@@ -13,10 +13,10 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import binascii
 import hashlib
 import struct
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +27,7 @@ OBS_LEN = 128
 SCHEMA = 0x00050001
 KIND_STRIDES = {1: 152, 2: 136, 3: 352, 4: 1280}
 KIND_NAMES = {1: "belief", 2: "value", 3: "play", 4: "pass"}
-RULES_IDS = {1: "cardgames100", 2: "playok75"}
+RULES_IDS = {1: "cardgames100", 2: "playok75", 3: "playok75_wta"}
 
 # Card helpers mirroring src/core/card.rs: id = 13*suit + rank, suits C,D,S,H.
 def card_suit(c: int) -> int:
@@ -53,7 +53,7 @@ def resolve_trick(leader: int, cards) -> tuple[int, int]:
     return (leader + best_off) % 4, pts
 
 
-def legal_mask(own_hand_bits: int, played_cards, trick_idx: int, hearts_broken: bool) -> int:
+def legal_mask(own_hand_bits: int, played_cards, trick_idx: int, hearts_broken: bool, playok=False) -> int:
     """Mirror src/core/rules.rs::legal_moves for the focal player."""
     hand = [c for c in range(52) if (own_hand_bits >> c) & 1]
     if not played_cards:
@@ -67,7 +67,7 @@ def legal_mask(own_hand_bits: int, played_cards, trick_idx: int, hearts_broken: 
             legal = hand
         else:
             non_hearts = [c for c in hand if c < 39]
-            legal = non_hearts if non_hearts else hand
+            legal = non_hearts if any(c != 36 or not playok for c in non_hearts) else hand
     else:
         lead = card_suit(played_cards[-(trick_len)])
         follow = [c for c in hand if card_suit(c) == lead]
@@ -142,10 +142,11 @@ def load_shard(path):
     return hdr, records
 
 
-def replay_record(rec: np.ndarray, hdr: dict) -> None:
+def replay_record(rec: np.ndarray, hdr: dict, pairwise_qs_breaks=False) -> None:
     """Cross-check one 128-byte observation by public replay."""
     if len(rec) < OBS_LEN:
         raise ShardError("record shorter than observation")
+    playok = hdr["rules_id"] == 3 or (hdr["rules_id"] == 2 and pairwise_qs_breaks)
     obs = rec[:OBS_LEN]
     family, hand_idx = struct.unpack_from("<QI", obs, 0)
     phase, pov, pass_dir, flags = obs[12], obs[13], obs[14], obs[15]
@@ -211,8 +212,10 @@ def replay_record(rec: np.ndarray, hdr: dict) -> None:
                     if trick_idx == 0 and is_penalty(c):
                         penalty[actor_rel] = True
             elif trick_idx >= 1 and not hearts_broken and c >= 39:
-                void[actor_rel] |= (1 << 0) | (1 << 1) | (1 << 2)
-            if c >= 39:
+                void[actor_rel] |= 3 if playok else 7
+                if playok:
+                    penalty[actor_rel] = True
+            if c >= 39 or (playok and c == 36):
                 hearts_broken = True
             trick.append(c)
             i += 1
@@ -248,7 +251,7 @@ def replay_record(rec: np.ndarray, hdr: dict) -> None:
         if len(suffix) != 224:
             raise ShardError("play suffix length bad")
         mask = struct.unpack_from("<Q", suffix, 0)[0]
-        expected_mask = legal_mask(own_hand, played, derived_trick_idx, derived_hearts)
+        expected_mask = legal_mask(own_hand, played, derived_trick_idx, derived_hearts, playok)
         if mask != expected_mask:
             raise ShardError(f"play: legal mask mismatch stored={mask:#x} derived={expected_mask:#x}")
         n_worlds = struct.unpack_from("<H", suffix, 8)[0]
@@ -271,7 +274,7 @@ def replay_record(rec: np.ndarray, hdr: dict) -> None:
             raise ShardError("pass: utilities must be U01 in [0,1]")
 
 
-def validate_directory(directory) -> dict:
+def validate_directory(directory, pairwise_qs_breaks=False) -> dict:
     """Validate every .bin shard in *directory*; return summary stats."""
     directory = Path(directory)
     shards = sorted(directory.glob("*.bin"))
@@ -282,7 +285,7 @@ def validate_directory(directory) -> dict:
     for p in shards:
         hdr, records = load_shard(p)
         for rec in records:
-            replay_record(np.asarray(rec), hdr)
+            replay_record(np.asarray(rec), hdr, pairwise_qs_breaks)
         total += hdr["records"]
         by_kind[KIND_NAMES[hdr["kind"]]] = by_kind.get(KIND_NAMES[hdr["kind"]], 0) + hdr["records"]
     return {"shards": len(shards), "records": total, "by_kind": by_kind}
@@ -313,8 +316,10 @@ def load_all(directory):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print("usage: python ml/dataset.py <shard-dir>", file=sys.stderr)
-        raise SystemExit(2)
-    summary = validate_directory(sys.argv[1])
+    parser = argparse.ArgumentParser(description="Validate IHDS shards")
+    parser.add_argument("directory")
+    parser.add_argument("--pairwise-qs-breaks", action="store_true",
+                        help="Replay newer rules-2 records with PlayOK queen rules")
+    args = parser.parse_args()
+    summary = validate_directory(args.directory, args.pairwise_qs_breaks)
     print(f"OK shards={summary['shards']} records={summary['records']} by_kind={summary['by_kind']}")

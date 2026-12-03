@@ -13,6 +13,9 @@ const WTA: MatchObjective = MatchObjective::PlayOkSharedFirst;
 
 #[derive(Args)]
 pub struct WtaArgs {
+    /// Combine compatible, disjoint arena JSON reports without running matches.
+    #[arg(long, num_args=1..)]
+    summarize: Vec<PathBuf>,
     #[arg(long, default_value = "gm", value_parser = ["gm", "gm-ultra"])]
     tier: String,
     #[arg(long, default_value_t = 75)]
@@ -34,8 +37,11 @@ pub struct WtaArgs {
     /// Candidate DD weight at uncertain roots. Omit for the production value.
     #[arg(long)]
     dd_blend: Option<f64>,
+    /// Candidate neural value contribution in play and pass continuations (0 disables it).
+    #[arg(long)]
+    value_leaf_blend: Option<f64>,
     /// Compare two independent baseline executions.
-    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","pass_k","candidate_play","candidate_pass","candidate_belief"])]
+    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","pass_k","candidate_play","candidate_pass","candidate_belief"])]
     aa: bool,
     /// Evaluate the compact terminal LUT and current-trick queen bounds.
     #[arg(long)]
@@ -210,7 +216,9 @@ fn extended_number(x: f64) -> Value {
 
 fn paired(pairs: &[[f64; 2]]) -> Value {
     let n = 4 * pairs.len();
-    let sums = pairs.iter().fold([0., 0.], |[a, b], p| [a + p[0], b + p[1]]);
+    let sums = pairs
+        .iter()
+        .fold([0., 0.], |[a, b], p| [a + p[0], b + p[1]]);
     let mut rng = SmallRng::seed_from_u64(0x17ba7);
     let mut dp = Vec::with_capacity(BOOTSTRAPS);
     let mut de = Vec::with_capacity(BOOTSTRAPS);
@@ -244,12 +252,189 @@ fn paired(pairs: &[[f64; 2]]) -> Value {
         "undefined_elo_resamples":undefined,"bootstrap_replicates":BOOTSTRAPS})
 }
 
+fn apply_options(candidate: &mut Arm, args: &WtaArgs) {
+    if let Some(ms) = args.dd_budget_ms {
+        candidate.engine.dd_budget_ms = Some(ms);
+    }
+    if args.dd_lut {
+        candidate.engine.dd_lut = true;
+    }
+    if let Some(v) = args.dd_blend {
+        candidate.engine.search_weights.dd_uncertain_blend = v;
+    }
+    if let Some(v) = args.value_leaf_blend {
+        candidate.engine.cfg.neural_value_leaf_blend = v;
+    }
+    if let Some(v) = args.pass_k {
+        candidate.engine.cfg.pass_top_k = v;
+    }
+}
+
+type Counts = [[usize; 5]; 2];
+
+fn paired_rate(families: &[Counts], numerator: usize, denominator: usize) -> Value {
+    let difference = |indices: &[usize]| {
+        let mut totals = [[0usize; 2]; 2];
+        for &i in indices {
+            for (arm, total) in totals.iter_mut().enumerate() {
+                total[0] += families[i][arm][numerator];
+                total[1] += families[i][arm][denominator];
+            }
+        }
+        let [[a, n], [b, m]] = totals;
+        (n > 0 && m > 0).then(|| 100. * (a as f64 / n as f64 - b as f64 / m as f64))
+    };
+    let mut indices: Vec<_> = (0..families.len()).collect();
+    let estimate = difference(&indices);
+    let mut samples = Vec::with_capacity(BOOTSTRAPS);
+    let mut rng = SmallRng::seed_from_u64(0x17ba7);
+    for _ in 0..BOOTSTRAPS {
+        for i in &mut indices {
+            *i = rng.gen_range(0..families.len());
+        }
+        samples.extend(difference(&indices));
+    }
+    samples.sort_unstable_by(f64::total_cmp);
+    let undefined = BOOTSTRAPS - samples.len();
+    let lo = (BOOTSTRAPS / 40 - 1)
+        .checked_sub(undefined)
+        .map_or(-100., |i| samples[i]);
+    let hi = samples
+        .get(BOOTSTRAPS - BOOTSTRAPS / 40 - 1)
+        .copied()
+        .unwrap_or(100.);
+    json!({"delta_per_100":estimate, "ci95":[lo,hi], "undefined_resamples":undefined})
+}
+
+const COUNT_FIELDS: [&str; 5] = [
+    "hands",
+    "ordinary_hands",
+    "ordinary_qs_takes",
+    "own_moons",
+    "conceded_moons",
+];
+
+fn rate_report(counts: &[Counts]) -> Value {
+    json!({
+        "ordinary_qs_per_100_ordinary_hands": paired_rate(counts, 2, 1),
+        "own_moons_per_100_hands": paired_rate(counts, 3, 0),
+        "conceded_moons_per_100_hands": paired_rate(counts, 4, 0)
+    })
+}
+
+fn summarize(reports: &[Value]) -> Result<Value, String> {
+    let first = reports.first().ok_or("no reports")?;
+    let mut rows = std::collections::BTreeMap::new();
+    for report in reports {
+        for key in [
+            "pool",
+            "tier",
+            "target",
+            "objective",
+            "qs_breaks_hearts",
+            "allow_moon_minus_26",
+            "tie_at_target",
+            "effective_configurations",
+            "workers",
+            "executable_crc32",
+        ] {
+            if report[key].is_null() || report[key] != first[key] {
+                return Err(format!("missing or incompatible {key}"));
+            }
+        }
+        for arm in ["candidate", "control", "defenders"] {
+            let config = &report["effective_configurations"][arm];
+            if config["profile"] != "production"
+                || !config["dd_lut"].is_boolean()
+                || config.get("dd_budget_ms").is_none()
+                || !config["pass_k"].is_u64()
+                || !config["dd_blend"].is_number()
+                || !config["value_leaf_blend"].is_number()
+                || ["belief", "play", "pass"]
+                    .iter()
+                    .any(|k| !config["checkpoint_crc32"][k].is_string())
+            {
+                return Err(format!("incomplete {arm} configuration"));
+            }
+        }
+        let pool = match report["pool"].as_str() {
+            Some("Development") => Pool::Development,
+            Some("Final") => Pool::Final,
+            _ => return Err("unknown family pool".into()),
+        };
+        let integer = |key: &str| {
+            report[key]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or("invalid family range")
+        };
+        let indices = family_indices(integer("first_family")?, integer("families")?)?;
+        let wins: Vec<[f64; 2]> =
+            serde_json::from_value(report["family_wins"].clone()).map_err(|e| e.to_string())?;
+        let counts = report["family_counts"]
+            .as_array()
+            .ok_or("missing family counts")?;
+        if wins.len() != indices.len()
+            || counts.len() != indices.len()
+            || report["family_count_fields"] != json!(COUNT_FIELDS)
+            || report["family_wins_order"] != json!(["candidate", "control"])
+        {
+            return Err("incompatible family rows".into());
+        }
+        for ((idx, win), row) in indices.zip(wins).zip(counts) {
+            let arms: Counts =
+                serde_json::from_value(row["arms"].clone()).map_err(|e| e.to_string())?;
+            if row["index"].as_u64() != Some(idx as u64)
+                || row["family"] != pool.family(idx).to_string()
+                || win.iter().any(|v| !(0.0..=4.0).contains(v))
+                || arms
+                    .iter()
+                    .any(|&[hands, ordinary, queen, moons, conceded]| {
+                        queen > ordinary
+                            || ordinary
+                                .checked_add(moons)
+                                .and_then(|v| v.checked_add(conceded))
+                                != Some(hands)
+                    })
+                || rows.insert(idx, (win, arms)).is_some()
+            {
+                return Err(format!("invalid or duplicate family {idx}"));
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Err("empty reports".into());
+    }
+    let indices: Vec<_> = rows.keys().copied().collect();
+    let (wins, counts): (Vec<_>, Vec<_>) = rows.into_values().unzip();
+    Ok(
+        json!({"pool":first["pool"], "family_indices":indices, "families":counts.len(),
+        "effective_configurations":first["effective_configurations"], "tier":first["tier"], "target":first["target"],
+        "paired":paired(&wins), "paired_rates":rate_report(&counts)}),
+    )
+}
+
 pub fn cli(args: WtaArgs) -> Result<(), String> {
+    if !args.summarize.is_empty() {
+        let mut reports = Vec::new();
+        for path in &args.summarize {
+            let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            reports.push(
+                serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display()))?,
+            );
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summarize(&reports)?).unwrap()
+        );
+        return Ok(());
+    }
     if ![75, 100].contains(&args.target)
         || args.dd_blend.is_some_and(|v| !(0.0..=1.).contains(&v))
+        || args.value_leaf_blend.is_some_and(|v| !(0.0..=1.).contains(&v))
         || args.pass_k.is_some_and(|v| !(2..=286).contains(&v))
     {
-        return Err("expected target 75/100, DD blend in [0,1], pass K in [2,286]".into());
+        return Err("expected target 75/100, DD/value blend in [0,1], pass K in [2,286]".into());
     }
     let ids = family_indices(args.first_family, args.families)?;
     let load_path = |path: &std::path::Path, loader: fn(&[u8]) -> Result<String, String>| {
@@ -269,16 +454,8 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         engine: production_gm(&args.tier, WTA, true, true),
         moon: choose_moon_option,
     };
-    let has_candidate_models = args.candidate_play.is_some()
-        || args.candidate_pass.is_some()
-        || args.candidate_belief.is_some();
-    let mut control = baseline();
-    let research = args.research_profile.is_some() || args.control_profile.is_some();
+    let control = baseline();
     let defender = baseline();
-    if !has_candidate_models && !research {
-        control.engine.dd_lut = false;
-        control.engine.dd_budget_ms = None;
-    }
     let cand_belief_crc = match &args.candidate_belief {
         Some(p) => load_path(p, load_belief_model)?,
         None => belief_crc.clone(),
@@ -297,34 +474,16 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         "play": cand_play_crc,
     });
     let mut candidate = baseline();
-    let custom = args.dd_lut
-        || args.dd_budget_ms.is_some()
-        || args.dd_blend.is_some()
-        || args.pass_k.is_some();
-    if research && custom {
-        return Err(
-            "research profiles require production search settings"
-                .into(),
-        );
-    }
-    if !research && (args.aa || custom) {
-        candidate.engine.dd_budget_ms = args.dd_budget_ms;
-        candidate.engine.dd_lut = args.dd_lut;
-    }
+    apply_options(&mut candidate, &args);
     let candidate_lut = candidate.engine.dd_lut;
     let candidate_budget_ms = candidate.engine.dd_budget_ms;
-    if let Some(v) = args.dd_blend {
-        candidate.engine.search_weights.dd_uncertain_blend = v;
-    }
-    if let Some(v) = args.pass_k {
-        candidate.engine.cfg.pass_top_k = v;
-    }
-    let defenders = if research { &defender } else { &control };
+    let defenders = &defender;
     let config = |arm: &Arm, crc: &Value| {
         json!({
             "profile": "production", "dd_lut": arm.engine.dd_lut,
             "dd_budget_ms": arm.engine.dd_budget_ms, "pass_k": arm.engine.cfg.pass_top_k,
-            "dd_blend": arm.engine.search_weights.dd_uncertain_blend, "checkpoint_crc32": crc
+            "dd_blend": arm.engine.search_weights.dd_uncertain_blend,
+            "value_leaf_blend": arm.engine.cfg.neural_value_leaf_blend, "checkpoint_crc32": crc
         })
     };
     let configs = json!({"candidate": config(&candidate, &candidate_checkpoints),
@@ -357,17 +516,42 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     };
     let mut pairs = Vec::new();
     let mut totals = [Stats::default(), Stats::default()];
+    let mut family_rates = Vec::new();
+    let mut family_counts = Vec::new();
+    let mut counts = [[0usize; 5]; 2];
     for (i, rotation) in results.into_iter().enumerate() {
         if i % 4 == 0 {
             pairs.push([0., 0.]);
         }
         for (a, row) in rotation.into_iter().enumerate() {
             pairs.last_mut().unwrap()[a] += row.wins;
+            let values = [
+                row.hands,
+                row.ordinary_hands,
+                row.ordinary_qs_takes,
+                row.moons,
+                row.conceded,
+            ];
+            for (sum, value) in counts[a].iter_mut().zip(values) {
+                *sum += value;
+            }
             totals[a].merge(row);
+        }
+        if i % 4 == 3 {
+            let index = args.first_family + i / 4;
+            family_rates.push(counts);
+            family_counts.push(
+                json!({"index": index, "family": args.pool.family(index).to_string(),
+                "arms": counts}),
+            );
+            counts = [[0; 5]; 2];
         }
     }
     let [candidate, control] = totals.map(|s| s.report(4 * args.families));
+    let executable = std::fs::read(std::env::current_exe().map_err(|e|e.to_string())?)
+        .map_err(|e|e.to_string())?;
     let report = json!({
+        "executable_crc32": format!("{:08x}", crate::ml::ihbn::crc32_ieee(&executable)),
         "tier": args.tier,
         "target": args.target,
         "checkpoint_crc32": checkpoints,
@@ -376,8 +560,8 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         "qs_breaks_hearts": true,
         "allow_moon_minus_26": true,
         "tie_at_target": "share_first",
-        "control_configuration": if research { "profile-on-production" } else if has_candidate_models { "production" } else { "80e5dac" },
-        "defenders": if research { "three frozen production GM copies" } else { "three control-tier copies" },
+        "control_configuration": "production",
+        "defenders": "three frozen production copies",
         "effective_configurations": configs,
         "family_wins_order": ["candidate", "control"],
         "pool": args.pool,
@@ -388,10 +572,14 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         "workers": rayon::current_num_threads(),
         "dd_blend": args.dd_blend,
         "pass_k": args.pass_k,
+        "value_leaf_blend": args.value_leaf_blend,
         "candidate": candidate,
         "control": control,
         "paired": paired(&pairs),
         "family_wins": pairs,
+        "family_counts": family_counts,
+        "paired_rates": rate_report(&family_rates),
+        "family_count_fields": COUNT_FIELDS,
     });
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     Ok(())
@@ -399,6 +587,96 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_inherit_production() {
+        use clap::{CommandFactory, FromArgMatches, Parser};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: WtaArgs,
+        }
+
+        for flags in [
+            vec![],
+            vec!["--aa"],
+            vec!["--pass-k", "9"],
+            vec!["--dd-blend", "0.4"],
+            vec!["--value-leaf-blend", "0"],
+            vec!["--dd-budget-ms", "31"],
+            vec!["--dd-lut"],
+        ] {
+            let matches = Cli::command().get_matches_from(std::iter::once("test").chain(flags));
+            let args = Cli::from_arg_matches(&matches).unwrap().args;
+            let baseline = || Arm {
+                engine: production_gm("gm", WTA, true, true),
+                moon: choose_moon_option,
+            };
+            let control = baseline();
+            let mut candidate = baseline();
+            apply_options(&mut candidate, &args);
+            assert_eq!(
+                candidate.engine.dd_budget_ms,
+                args.dd_budget_ms.or(control.engine.dd_budget_ms)
+            );
+            assert_eq!(
+                candidate.engine.dd_lut,
+                args.dd_lut || control.engine.dd_lut
+            );
+            assert_eq!(
+                candidate.engine.cfg.pass_top_k,
+                args.pass_k.unwrap_or(control.engine.cfg.pass_top_k)
+            );
+            assert_eq!(candidate.engine.cfg.neural_value_leaf_blend,
+                args.value_leaf_blend.unwrap_or(control.engine.cfg.neural_value_leaf_blend));
+            assert_eq!(candidate.engine.cfg.neural_prior_blend,control.engine.cfg.neural_prior_blend);
+            assert_eq!(candidate.engine.cfg.neural_rollout_policy,control.engine.cfg.neural_rollout_policy);
+            assert_eq!(
+                candidate.engine.search_weights.dd_uncertain_blend,
+                args.dd_blend
+                    .unwrap_or(control.engine.search_weights.dd_uncertain_blend)
+            );
+        }
+    }
+
+    #[test]
+    fn summary_checks_family_identity_and_configuration() {
+        let config = json!({"profile":"production","dd_lut":true,"dd_budget_ms":108,
+            "pass_k":8,"dd_blend":0.4,"value_leaf_blend":0.35,"checkpoint_crc32":{"belief":"b","pass":"s","play":"p"}});
+        let report = |idx: usize| {
+            json!({
+                "pool":Pool::Development,"tier":"gm","target":75,"objective":"winner_take_all",
+                "qs_breaks_hearts":true,"allow_moon_minus_26":true,"tie_at_target":"share_first","workers":8,"executable_crc32":"test",
+                "effective_configurations":{"candidate":config,"control":config,"defenders":config},
+                "family_count_fields":COUNT_FIELDS,"family_wins_order":["candidate","control"],
+                "families":1,"first_family":idx,"family_wins":[[1,2]],
+                "family_counts":[{"index":idx,"family":Pool::Development.family(idx).to_string(),
+                    "arms":[[10,9,3,1,0],[8,6,2,1,1]]}]
+            })
+        };
+        let summary = summarize(&[report(1), report(0)]).unwrap();
+        assert_eq!(summary["family_indices"], json!([0, 1]));
+        assert!(summarize(&[report(0), report(0)]).is_err());
+        let mut corrupt = report(1);
+        corrupt["family_counts"][0]["family"] = "123".into();
+        assert!(summarize(&[report(0), corrupt]).is_err());
+        let mut different = report(1);
+        different["effective_configurations"]["control"]["dd_lut"] = false.into();
+        assert!(summarize(&[report(0), different]).is_err());
+    }
+
+    #[test]
+    fn rates_use_arm_specific_denominators() {
+        let families = [[[12, 10, 2, 1, 1], [6, 4, 2, 1, 1]]; 3];
+        let report = paired_rate(&families, 2, 1);
+        assert_eq!(report["delta_per_100"], -30.);
+        assert_eq!(report["ci95"], json!([-30., -30.]));
+        assert_eq!(
+            paired_rate(&[[[0; 5]; 2]], 2, 1)["delta_per_100"],
+            Value::Null
+        );
+    }
 
     #[test]
     fn paired_bootstrap_keeps_families_intact() {

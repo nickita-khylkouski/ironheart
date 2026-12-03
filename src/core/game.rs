@@ -1,7 +1,7 @@
 use crate::core::belief::{CompletedTrick, PlayerView};
 use crate::core::card::{Card, CardSet, PassDirection, Suit, TWO_CLUBS_BIT};
 use crate::core::rules::{
-    MatchObjective, legal_moves, match_is_terminal, resolve_trick,
+    MatchObjective, legal_moves_with_profile, match_is_terminal, resolve_trick,
 };
 use rand::Rng;
 
@@ -187,11 +187,12 @@ impl HandState {
     #[inline(always)]
     pub fn legal_moves_for_current(&self) -> CardSet {
         let p = self.current_player();
-        legal_moves(
+        legal_moves_with_profile(
             self.hands[p],
             self.lead_suit(),
             self.trick_idx,
             self.hearts_broken,
+            self.qs_breaks_hearts,
         )
     }
 
@@ -220,11 +221,9 @@ impl HandState {
                 }
             }
         } else if self.trick_idx >= 1 && !self.hearts_broken && card.suit() == Suit::Hearts {
-            // Exact CardGames.io rule: leading Hearts before Hearts are broken is only legal
-            // when the leader holds ONLY Hearts (void in Clubs, Diamonds, and Spades).
-            self.void_mask[p] |= (1u8 << (Suit::Clubs as u8))
-                | (1u8 << (Suit::Diamonds as u8))
-                | (1u8 << (Suit::Spades as u8));
+            crate::core::rules::record_unbroken_heart_lead(
+                &mut self.void_mask[p], &mut self.only_penalty_trick0[p], self.qs_breaks_hearts,
+            );
         }
 
         if crate::core::rules::breaks_hearts(card, self.qs_breaks_hearts) {
@@ -603,6 +602,33 @@ mod tests {
     use crate::core::Rank;
     use rand::SeedableRng;
     use rand::rngs::SmallRng;
+
+    #[test]
+    fn opening_ace_winner_with_hearts_and_queen() {
+        let mut hands = [CardSet::EMPTY; 4];
+        for (seat, idx) in [(0,0),(1,12),(2,1),(3,2),(1,36)] {
+            hands[seat].insert(Card(idx));
+        }
+        for idx in 39..50 { hands[1].insert(Card(idx)); }
+        for c in CardSet::FULL.iter() {
+            if hands.iter().all(|h| !h.contains(c)) {
+                hands.iter_mut().find(|h| h.len() < 13).unwrap().insert(c);
+            }
+        }
+        for playok in [false, true] {
+            let mut hand = HandState::new(Deal { hands }, PassDirection::Hold, [0; 4], 75);
+            hand.qs_breaks_hearts = playok;
+            for idx in [0,12,1,2] { hand.play_card(Card(idx)); }
+            let legal = hand.legal_moves_for_current();
+            assert_eq!(legal, hand.view_for(1).legal_moves());
+            assert_eq!(legal.len(), if playok {12} else {1});
+            if playok {
+                hand.play_card(Card(39));
+                assert_eq!(hand.void_mask[1], 3);
+                assert!(hand.only_penalty_trick0[1]);
+            }
+        }
+    }
 
     #[test]
     fn play_match_playok_moon_picks_optimal_plus_26_branch() {

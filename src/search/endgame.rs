@@ -29,7 +29,9 @@ use std::cell::RefCell;
 
 use crate::core::belief::PlayerView;
 use crate::core::card::{Card, CardSet, Rank, Suit, POINTS_BITS, QS_BIT};
-use crate::core::rules::{legal_moves, resolve_trick};
+#[cfg(test)]
+use crate::core::rules::legal_moves;
+use crate::core::rules::{legal_moves_with_profile, resolve_trick};
 #[allow(unused_imports)]
 use crate::core::utility::{hand_outcome_utility, hand_outcome_utility_with_rules, match_scores_utility_for};
 use crate::core::rules::MatchObjective;
@@ -49,19 +51,20 @@ pub const DEFAULT_NODE_LIMIT: u64 = 2_000_000;
 /// Maximum possible utility of any seat (a guaranteed match win).
 pub const MAX_UTILITY: f32 = 100.0;
 
-/// Utility within this distance of the theoretical maximum is treated as
-/// a guaranteed win; no move can meaningfully improve on it.
-const WIN_EPSILON: f32 = 99.999;
+/// Prefer the acting seat, then the next seats clockwise on exact utility ties.
+fn prefers(candidate: [f32; 4], current: [f32; 4], player: usize) -> bool {
+    for offset in 0..4 {
+        let seat = (player + offset) & 3;
+        if candidate[seat] != current[seat] {
+            return candidate[seat] > current[seat];
+        }
+    }
+    false
+}
 
-/// Tolerance for sound upper/lower bound verification (covers tiny simplex rounding).
 #[cfg(test)]
 const BOUND_EPSILON: f32 = 2e-3;
-
-/// Tight tolerance for exact upper-bound cutoffs (keeps error strictly < 1e-4).
 const CUTOFF_EPS: f32 = 1e-4;
-
-/// Tolerance when comparing two moves for the same seat.
-const MOVE_EPSILON: f32 = 1e-6;
 
 /// Sentinel card index indicating "no card".
 const NO_CARD: u8 = 255;
@@ -909,7 +912,6 @@ struct ProfStats {
     moves_total: u64,
     moves_tried: u64,
     korf_cuts: u64,
-    win_cuts: u64,
     ub_cuts: u64,
     first_move_cuts: u64,
 }
@@ -1194,11 +1196,12 @@ impl EndgameSolver {
             return (Vec::new(), true);
         }
         let lead_suit = state.lead_suit();
-        let legal = legal_moves(
+        let legal = legal_moves_with_profile(
             state.hands[player],
             lead_suit,
             state.trick_idx,
             state.hearts_broken,
+            state.qs_breaks_hearts,
         );
         let blockers = state.move_blockers();
         let pruned = prune_equivalent_moves(legal, blockers);
@@ -1281,11 +1284,12 @@ impl EndgameSolver {
             return Some([0.0f32; 52]);
         }
         let lead_suit = state.lead_suit();
-        let legal = legal_moves(
+        let legal = legal_moves_with_profile(
             state.hands[player],
             lead_suit,
             state.trick_idx,
             state.hearts_broken,
+            state.qs_breaks_hearts,
         );
         let target = active_moves.intersection(legal);
         if target.is_empty() {
@@ -1376,22 +1380,23 @@ impl EndgameSolver {
         self.solve_root_checked(state).0
     }
 
-    /// The provably optimal move (by the acting seat's own utility) and
-    /// its exact utility vector.
-    pub fn best_move(&mut self, state: &EndgameState) -> (Card, [f32; 4]) {
-        let results = self.solve_root(state);
+    /// The completed optimal move and utility vector; None if the budget
+    /// prevents an exact root solve or there are no legal root actions.
+    pub fn best_move(&mut self, state: &EndgameState) -> Option<(Card, [f32; 4])> {
+        let (results, complete) = self.solve_root_checked(state);
+        if !complete { return None; }
         let player = state.current_player();
         let mut best: Option<(Card, [f32; 4])> = None;
         for (card, value) in results {
             let better = match best {
                 None => true,
-                Some((_, best_value)) => value[player] > best_value[player] + MOVE_EPSILON,
+                Some((_, best_value)) => prefers(value, best_value, player),
             };
             if better {
                 best = Some((card, value));
             }
         }
-        best.unwrap_or((Card::TWO_CLUBS, state.terminal_utility()))
+        best
     }
 
     /// Convenience wrapper kept for internal/unit-test compatibility.
@@ -1584,7 +1589,7 @@ impl EndgameSolver {
                     return (u_win, true, false);
                 }
                 // Player can choose either to win or to duck the last points of the hand!
-                return if u_win[player] > u_duck[player] + MOVE_EPSILON {
+                return if prefers(u_win, u_duck, player) {
                     (u_win, true, false)
                 } else {
                     (u_duck, true, false)
@@ -1592,7 +1597,7 @@ impl EndgameSolver {
             }
 
             let lead_suit = node.lead_suit();
-            let legal = legal_moves(hand, lead_suit, node.trick_idx, node.hearts_broken);
+            let legal = legal_moves_with_profile(hand, lead_suit, node.trick_idx, node.hearts_broken, ctx.qs_breaks_hearts);
             if legal.is_empty() {
                 return (
                     ctx.terminal(node.hand_points),
@@ -1675,11 +1680,7 @@ impl EndgameSolver {
             // 8a. Constant-outcome / guaranteed-winner O(1) shortcut:
             //     If every feasible terminal allocation yields identical utilities
             //     (e.g. a seat has already locked a guaranteed match win), return immediately.
-            if (ub[0] - lb[0]) <= CUTOFF_EPS
-                && (ub[1] - lb[1]) <= CUTOFF_EPS
-                && (ub[2] - lb[2]) <= CUTOFF_EPS
-                && (ub[3] - lb[3]) <= CUTOFF_EPS
-            {
+            if ub == lb {
                 #[cfg(test)]
                 { self.prof.const_outcome += 1; }
                 return (ub, true, false);
@@ -1715,7 +1716,6 @@ impl EndgameSolver {
                 { self.prof.tt_korf_hit_nocut += 1; }
             }
 
-            let upper_bound = ub[player];
             let cards_rem = rem_cards as usize;
             let killers = self.killers[cards_rem * 4 + player];
             let ordered = order_moves(pruned, &node, player, tt_move, killers);
@@ -1757,7 +1757,7 @@ impl EndgameSolver {
                 exact = exact && child_exact;
 
                 if !child_korf_cut {
-                    if !have_best || value[player] > best[player] + MOVE_EPSILON {
+                    if !have_best || prefers(value, best, player) {
                         best = value;
                         best_card = card.0;
                         have_best = true;
@@ -1776,19 +1776,8 @@ impl EndgameSolver {
                     break;
                 }
 
-                // Guaranteed match win cutoff.
-                if have_best && best[player] >= WIN_EPSILON {
-                    self.record_killer(cards_rem, player, card);
-                    #[cfg(test)]
-                    {
-                        self.prof.win_cuts += 1;
-                        if tried == 1 { self.prof.first_move_cuts += 1; }
-                    }
-                    break;
-                }
-
-                // Exact theoretical upper-bound cutoff for `player`.
-                if have_best && best[player] >= upper_bound - CUTOFF_EPS {
+                // All four components must be optimal to skip possible primary ties.
+                if have_best && best == ub {
                     self.record_killer(cards_rem, player, card);
                     #[cfg(test)]
                     {
@@ -2364,7 +2353,7 @@ mod tests {
         if st.hands[player].is_empty() {
             return (st.terminal_utility(), true);
         }
-        let legal = legal_moves(st.hands[player], st.lead_suit(), st.trick_idx, st.hearts_broken);
+        let legal = legal_moves_with_profile(st.hands[player], st.lead_suit(), st.trick_idx, st.hearts_broken, st.qs_breaks_hearts);
         let mut best = [0.0f32; 4];
         let mut have_best = false;
         let mut unique = true;
@@ -2373,7 +2362,11 @@ mod tests {
             let child = st.apply(c);
             let (v, uq) = oracle_search(&child);
             unique = unique && uq;
-            if !have_best || v[player] > best[player] + MOVE_EPSILON {
+            let mut candidate_order = v;
+            let mut incumbent_order = best;
+            candidate_order.rotate_left(player);
+            incumbent_order.rotate_left(player);
+            if !have_best || candidate_order > incumbent_order {
                 best = v;
                 have_best = true;
             }
@@ -2498,7 +2491,7 @@ mod tests {
             [0, 0, 0, 0],
         );
         let mut solver = EndgameSolver::new();
-        let (best, value) = solver.best_move(&st);
+        let (best, value) = solver.best_move(&st).expect("completed exact solve");
         assert_eq!(best, card("QS"));
         let hero = 3usize;
         assert!(value[hero] > hand_outcome_utility([0, 0, 0, 0], [0, 0, 0, 13], 100)[hero]);
@@ -2532,7 +2525,7 @@ mod tests {
             [0, 0, 0, 0],
         );
         let mut solver = EndgameSolver::new();
-        let (best, value) = solver.best_move(&st);
+        let (best, value) = solver.best_move(&st).expect("completed exact solve");
         assert_eq!(best, card("QS"));
         let hero = 3usize;
         for (c, v) in solver.solve_root(&st) {
@@ -2560,7 +2553,7 @@ mod tests {
             [50, 50, 50, 50],
         );
         let mut solver = EndgameSolver::new();
-        let (best, value) = solver.best_move(&st);
+        let (best, value) = solver.best_move(&st).expect("completed exact solve");
         assert_eq!(best, card("AH"));
         let results = solver.solve_root(&st);
         let two_d = results
@@ -2742,13 +2735,13 @@ mod tests {
             )
         };
         let mut solver = EndgameSolver::new();
-        let (best1, v1) = solver.best_move(&mk([50, 50, 50, 50]));
+        let (best1, v1) = solver.best_move(&mk([50, 50, 50, 50])).expect("completed exact solve");
         let nodes1 = solver.node_count;
-        let (best2, v2) = solver.best_move(&mk([50, 50, 50, 50]));
+        let (best2, v2) = solver.best_move(&mk([50, 50, 50, 50])).expect("completed exact solve");
         assert_eq!(best1, best2);
         assert_eq!(v1, v2);
         assert!(solver.node_count > nodes1);
-        let (_, v3) = solver.best_move(&mk([0, 90, 90, 90]));
+        let (_, v3) = solver.best_move(&mk([0, 90, 90, 90])).expect("completed exact solve");
         assert_ne!(v1, v3);
     }
 
@@ -2773,6 +2766,8 @@ mod tests {
         );
         let mut solver = EndgameSolver::with_node_limit(1);
         let results = solver.solve_root(&st);
+        assert!(EndgameSolver::with_node_limit(1).best_move(&st).is_none(),
+            "an exhausted budget must not produce a provably optimal move");
         assert_eq!(results.len(), 3, "every legal move must be reported");
         for (_, v) in &results {
             assert!(v.iter().all(|u| u.is_finite()));
@@ -2795,8 +2790,8 @@ mod tests {
         );
         let mut solver = EndgameSolver::new();
         assert!(solver.solve_root(&st).is_empty());
-        let (_, v) = solver.best_move(&st);
-        assert_eq!(v, hand_outcome_utility([90, 90, 90, 90], [5, 0, 0, 21], 100));
+        assert!(solver.best_move(&st).is_none());
+        assert_eq!(st.terminal_utility(), hand_outcome_utility([90, 90, 90, 90], [5, 0, 0, 21], 100));
     }
 
     // -- v4 soundness tests ----------------------------------------------------
@@ -2913,7 +2908,6 @@ mod tests {
     fn solver_matches_unpruned_oracle_on_random_3_trick_endgames() {
         let mut rng = SmallRng::seed_from_u64(0xCAFE_BABE_9999);
         let mut solver = EndgameSolver::new();
-        let mut checked_unique = 0usize;
 
         for trial in 0..478 {
             let mut deck: Vec<Card> = CardSet::FULL.iter().collect();
@@ -2969,37 +2963,23 @@ mod tests {
                 st.allow_moon_minus_26 = trial % 4 < 2;
             }
 
-            let (oracle_v, is_unique) = oracle_search(&st);
+            st.objective = match trial % 3 {
+                0 => MatchObjective::WinnerTakeAll,
+                1 => MatchObjective::PlayOkPairwise,
+                _ => MatchObjective::PlayOkSharedFirst,
+            };
+            let (oracle_v, _) = oracle_search(&st);
             let (fast_v, exact) = solver.search(&st);
             assert!(exact, "trial {trial} should finish exact");
-            let acting = st.current_player();
-            if is_unique {
-                checked_unique += 1;
-                assert!(
-                    (fast_v[acting] - oracle_v[acting]).abs() < 1e-3,
-                    "trial {trial}: solver={fast_v:?} vs oracle={oracle_v:?} (acting={acting}, ms={match_scores:?}, hp={hand_points:?})"
-                );
-
-                // Also verify solve_root_for_moves agrees with oracle_search on every legal move!
-                let legal = legal_moves(hands[acting], None, 10, hb);
-                let res = solver.solve_root_for_moves(&st, legal).expect("must be exact");
-                for c in legal.iter() {
-                    let (child_oracle, child_uq) = oracle_search(&st.apply(c));
-                    if child_uq {
-                        assert!(
-                            (res[c.index()] - child_oracle[acting]).abs() < 1e-3,
-                            "trial {trial} move {c:?}: got {} vs oracle {}",
-                            res[c.index()],
-                            child_oracle[acting]
-                        );
-                    }
-                }
+            assert_eq!(fast_v, oracle_v, "trial {trial}");
+            let actor = st.current_player();
+            let legal = legal_moves_with_profile(hands[actor], None, 10, hb, st.qs_breaks_hearts);
+            let values = solver.solve_root_for_moves(&st, legal).expect("must be exact");
+            for c in legal.iter() {
+                let (expected, _) = oracle_search(&st.apply(c));
+                assert_eq!(values[c.index()], expected[actor], "trial {trial} move {c:?}");
             }
         }
-        assert!(
-            checked_unique >= 120,
-            "expected >=120 unique-equilibrium trials, got {checked_unique}"
-        );
     }
 
     fn gen_random_endgame(rng: &mut SmallRng, tricks: usize, trial: usize) -> EndgameState {
@@ -3115,11 +3095,12 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(0x17dd);
         let state = gen_random_endgame(&mut rng, 5, 0);
         let player = state.current_player();
-        let legal = legal_moves(
+        let legal = legal_moves_with_profile(
             state.hands[player],
             None,
             state.trick_idx,
             state.hearts_broken,
+            state.qs_breaks_hearts,
         );
         let mut solver = EndgameSolver::new();
         let polls = std::cell::Cell::new(0);

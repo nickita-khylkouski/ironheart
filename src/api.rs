@@ -658,9 +658,8 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             if i == 0 {
                 if t_idx >= 1 && !hearts_broken && c.suit() == Suit::Hearts
                 {
-                    forced_heart_voids[p] |= (1u8 << (Suit::Clubs as u8))
-                        | (1u8 << (Suit::Diamonds as u8))
-                        | (1u8 << (Suit::Spades as u8));
+                    crate::core::rules::record_unbroken_heart_lead(
+                        &mut forced_heart_voids[p], &mut only_penalty_trick0[p], qs_breaks_hearts);
                 }
             } else {
                 let lead_suit = cards[0].suit();
@@ -728,9 +727,8 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                         && !hearts_broken
                         && c.suit() == Suit::Hearts
                     {
-                        forced_heart_voids[p] |= (1u8 << (Suit::Clubs as u8))
-                            | (1u8 << (Suit::Diamonds as u8))
-                            | (1u8 << (Suit::Spades as u8));
+                        crate::core::rules::record_unbroken_heart_lead(
+                            &mut forced_heart_voids[p], &mut only_penalty_trick0[p], qs_breaks_hearts);
                     }
                 } else {
                     let lead_suit = trick_cards[0].suit();

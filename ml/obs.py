@@ -43,6 +43,11 @@ class RulesId(IntEnum):
             return None
 
 
+def queen_rule(rules_id, pairwise_qs_breaks=False):
+    rules = RulesId(rules_id)
+    return rules == RulesId.PlayOk75Wta or (rules == RulesId.PlayOk75Pairwise and pairwise_qs_breaks)
+
+
 def rel_seat(my: int, absolute: int) -> int:
     return (absolute - my) & 3
 
@@ -113,7 +118,7 @@ class CanonicalObs:
         return cls(cards=[list(r) for r in d["cards"]], globals=list(d["globals"]))
 
 
-def _legal_mask(hand_bits: int, trick_idx: int, trick_cards, hearts_broken: bool, phase_play: bool) -> int:
+def _legal_mask(hand_bits: int, trick_idx: int, trick_cards, hearts_broken: bool, phase_play: bool, playok=False) -> int:
     """Legal cards for me given lead suit / trick context, intersected with hand.
     Mirrors Rust `legal_mask` + `legal_moves` (rules.rs)."""
     if not phase_play or hand_bits == 0:
@@ -130,7 +135,7 @@ def _legal_mask(hand_bits: int, trick_idx: int, trick_cards, hearts_broken: bool
             legal = set(hand)
         else:
             non_hearts = {c for c in hand if _suit(c) != 3}
-            legal = non_hearts if non_hearts else set(hand)
+            legal = set(hand) if not non_hearts or (playok and non_hearts == {QS_INDEX}) else non_hearts
     else:
         follow = {c for c in hand if _suit(c) == lead_suit}
         if follow:
@@ -178,7 +183,9 @@ def _replay_played(played_cards, opening_rel, qs_breaks_hearts=False):
                 if trick_idx == 0 and _is_penalty(c):
                     penalty[actor] = True
         elif trick_idx >= 1 and not hearts and _suit(c) == 3:
-            voids[actor] |= (1 << 0) | (1 << 1) | (1 << 2)
+            voids[actor] |= 3 if qs_breaks_hearts else 7
+            if qs_breaks_hearts:
+                penalty[actor] = True
         if _suit(c) == 3 or (qs_breaks_hearts and c == 36):
             hearts = True
         cur_trick[pos] = c
@@ -202,7 +209,7 @@ def _replay_played(played_cards, opening_rel, qs_breaks_hearts=False):
             trick_idx, trick_len, play_counts, cur_cards)
 
 
-def record_to_canonical(fields: dict, rules: RulesId) -> CanonicalObs:
+def record_to_canonical(fields: dict, rules: RulesId, pairwise_qs_breaks=False) -> CanonicalObs:
     """Build a CanonicalObs from a decoded §4.1 record dict (see parse_record_128).
     Mirrors Rust `from_record_128_impl`, including hard-flag validation."""
     phase = fields["phase"]
@@ -248,7 +255,7 @@ def record_to_canonical(fields: dict, rules: RulesId) -> CanonicalObs:
         if bin(in_bits).count("1") != expect:
             raise ValueError("known incoming count")
     if phase == 1:
-        voids, penalty, hand_points, hearts, actors, current_leader, trick_idx, trick_len, play_counts, cur_cards = _replay_played(played_cards, opening_rel, rules == RulesId.PlayOk75Wta)
+        voids, penalty, hand_points, hearts, actors, current_leader, trick_idx, trick_len, play_counts, cur_cards = _replay_played(played_cards, opening_rel, queen_rule(rules, pairwise_qs_breaks))
         if list(voids) != list(voids_stored):
             raise ValueError(f"void mismatch {voids_stored} vs {voids}")
         penalty_stored = [bool((penalty_packed >> r) & 1) for r in range(4)]
@@ -284,7 +291,7 @@ def record_to_canonical(fields: dict, rules: RulesId) -> CanonicalObs:
     for idx, c in enumerate(played_cards):
         ordinal_of[c] = idx + 1
         actor_rel_of[c] = actors[idx]
-    legal = _legal_mask(hand_bits, trick_idx, cur_cards, hearts, phase == 1)
+    legal = _legal_mask(hand_bits, trick_idx, cur_cards, hearts, phase == 1, queen_rule(rules, pairwise_qs_breaks))
     obs = CanonicalObs()
     for card in range(52):
         obs.cards[card][0] = 1 if (hand_bits >> card) & 1 else 0
@@ -401,8 +408,8 @@ def parse_record_128(rec: bytes) -> dict:
     }
 
 
-def from_record_128(rec: bytes, rules: RulesId) -> CanonicalObs:
-    return record_to_canonical(parse_record_128(rec), rules)
+def from_record_128(rec: bytes, rules: RulesId, pairwise_qs_breaks=False) -> CanonicalObs:
+    return record_to_canonical(parse_record_128(rec), rules, pairwise_qs_breaks)
 
 
 def encode_record_128(obs: CanonicalObs, family_id: int, hand_index: int,
@@ -537,7 +544,7 @@ def _u64(rec, lo):
     return rec[:, lo:lo + 8].copy().view(_np.dtype('<u8')).ravel()
 
 
-def decode_batch(records, rules_id):
+def decode_batch(records, rules_id, pairwise_qs_breaks=False):
     """Vectorized decode of a chunk of >=128-byte IHDS observation records.
 
     ``records``: uint8 ndarray [B, stride>=128] (label suffix ignored).
@@ -547,6 +554,7 @@ def decode_batch(records, rules_id):
     see test_parity parity checks in the trainers' sanity scripts.
     """
     np = _np
+    playok = queen_rule(rules_id, pairwise_qs_breaks)
     rec = np.asarray(records, dtype=np.uint8)
     if rec.ndim != 2 or rec.shape[1] < 128:
         raise ValueError('decode_batch expects [B, >=128] uint8 records')
@@ -633,9 +641,11 @@ def decode_batch(records, rules_id):
                 mrows, mactor = rows[m], actor_act[m]
                 for r in range(4):
                     sel = mrows[mactor == r]
-                    voids[sel, r] |= 0b0111
+                    voids[sel, r] |= 3 if playok else 7
+                    if playok:
+                        penalty[sel, r] = True
         # hearts update (full batch, active only)
-        hearts = np.where(active & ((played[:, idx] >= 39) | ((int(rules_id) == 3) & (played[:, idx] == 36))), True, hearts)
+        hearts = np.where(active & ((played[:, idx] >= 39) | (playok & (played[:, idx] == 36))), True, hearts)
         if pos == 3:
             lead_suit_all = cur_trick[:, 0] // 13
             lead_mask = (_SUIT[None, :] == lead_suit_all[:, None]) if False else ((cur_trick // 13) == lead_suit_all[:, None])
@@ -653,6 +663,10 @@ def decode_batch(records, rules_id):
             queen_captor[qrows] = winner[active & has_q]
             prev_winner = np.where(active, winner, prev_winner)
             current_leader = np.where(active, winner, current_leader)
+    if not np.array_equal(voids, voids_stored):
+        raise ValueError("void mismatch between replay and record")
+    if not np.array_equal(penalty_packed, (penalty * (1 << np.arange(4))).sum(axis=1)):
+        raise ValueError("penalty-only mismatch between replay and record")
     trick_idx_arr = (L // 4).astype(np.int64)
     trick_len_arr = (L % 4).astype(np.int64)
     hand_sizes = (13 - play_counts).astype(np.int64)
@@ -667,7 +681,7 @@ def decode_batch(records, rules_id):
         follow = hand_bool & (_SUIT[None, :] == np.where(lead_suit >= 0, lead_suit, 0)[:, None])
         has_follow = follow.any(axis=1)
         nonhearts = hand_bool & (_SUIT[None, :] != 3)
-        has_nonhearts = nonhearts.any(axis=1)
+        has_nonhearts = (nonhearts & ((arange52 != 36) | (not playok))).any(axis=1)
         nonpen = hand_bool & (~_PENALTY_CARD[None, :])
         has_nonpen = nonpen.any(axis=1)
         card0 = (arange52[None, :] == 0)

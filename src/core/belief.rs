@@ -1,5 +1,5 @@
 use crate::core::card::{Card, CardSet, PassDirection, Suit, HEARTS_BITS, QS_BIT};
-use crate::core::rules::{legal_moves, MatchObjective};
+use crate::core::rules::{legal_moves_with_profile, MatchObjective};
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct CompletedTrick {
@@ -27,6 +27,7 @@ pub struct PlayerView {
     /// Bit `suit as u8` is 1 iff that player has shown void in that suit.
     pub void_mask: [u8; 4],
     pub hand_sizes: [u8; 4],
+    /// Remaining cards must be penalties (opening slough or PlayOK unbroken heart lead).
     pub only_penalty_trick0: [bool; 4],
 
     pub trick_idx: u8,
@@ -60,7 +61,7 @@ impl PlayerView {
 
     #[inline(always)]
     pub fn legal_moves(&self) -> CardSet {
-        legal_moves(self.hand, self.lead_suit(), self.trick_idx, self.hearts_broken)
+        legal_moves_with_profile(self.hand, self.lead_suit(), self.trick_idx, self.hearts_broken, self.qs_breaks_hearts)
     }
 
     /// All cards NOT in my hand and NOT yet played (i.e. distributed among the 3 opponents).

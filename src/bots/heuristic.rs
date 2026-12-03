@@ -1,5 +1,5 @@
 use crate::core::{
-    legal_moves, marginal_point_value_for, match_scores_utility_for, Bot, Card, CardSet,
+    marginal_point_value_for, match_scores_utility_for, Bot, Card, CardSet,
     CompletedTrick, HandState, MatchObjective, MoveEval, PassDirection, PassEval, PassView,
     PlayerView, Suit, HEARTS_BITS, QS_BIT,
 };
@@ -2681,7 +2681,8 @@ impl HeuristicBot {
     pub fn choose_play_from_state(&self, state: &HandState, seat: usize) -> Card {
         let hand = state.hands[seat];
         let lead_suit = state.lead_suit();
-        let legal = legal_moves(hand, lead_suit, state.trick_idx, state.hearts_broken);
+        let legal = crate::core::rules::legal_moves_with_profile(
+            hand, lead_suit, state.trick_idx, state.hearts_broken, state.qs_breaks_hearts);
         if legal.len() == 1 {
             return legal.first().unwrap();
         }

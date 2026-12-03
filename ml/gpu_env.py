@@ -500,12 +500,13 @@ def _legal_mask_from_hand(
     is_lead: bool,
     is_t0: bool,
     tb: _EnvTables,
+    qs_breaks_hearts: bool = False,
 ) -> torch.Tensor:
     if is_lead:
         if is_t0:
             return hand & tb.two_clubs_mask
         non_hearts = hand & tb.not_heart[None, :]
-        unbroken_legal = torch.where(non_hearts.any(dim=1, keepdim=True), non_hearts, hand)
+        unbroken_legal = torch.where((hand & tb.not_penalty if qs_breaks_hearts else non_hearts).any(dim=1, keepdim=True), non_hearts, hand)
         return torch.where(hearts_broken[:, None], hand, unbroken_legal)
 
     follow = hand & (tb.suit_of_card[None, :] == cur_lead_suit[:, None])
@@ -529,7 +530,7 @@ def legal_mask_gpu(state: GPUHeartsState) -> torch.Tensor:
         lead_suit = state.cur_trick_cards[:, 0].clamp_min(0) // 13
     return _legal_mask_from_hand(
         hand, state.hearts_broken, lead_suit,
-        state.trick_len == 0, state.trick_idx == 0, tb,
+        state.trick_len == 0, state.trick_idx == 0, tb, state.qs_breaks_hearts,
     )
 
 
@@ -575,7 +576,9 @@ def _step_core(
 
     if pos == 0:
         forced_heart_lead = (~is_t0_t) & (~hearts_broken) & is_heart_c
-        voids[b_idx, actor, :3] |= forced_heart_lead[:, None]
+        voids[b_idx, actor, :2 if qs_breaks_hearts else 3] |= forced_heart_lead[:, None]
+        if qs_breaks_hearts:
+            penalty_only[b_idx, actor] |= forced_heart_lead
         cur_lead_suit.copy_(suit_c)
         cur_trick_cards[:, 0] = action
         cur_trick_cards[:, 1:] = -1
@@ -831,7 +834,7 @@ def encode_play_obs_gpu(
     if legal_mask is None:
         legal_mask = _legal_mask_from_hand(
             my_hand, state.hearts_broken, state.cur_lead_suit,
-            state.trick_len == 0, state.trick_idx == 0, tb,
+            state.trick_len == 0, state.trick_idx == 0, tb, state.qs_breaks_hearts,
         ) if seat is None else torch.zeros_like(my_hand)
 
     my_out = state.out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
@@ -1195,7 +1198,7 @@ def encode_rollout_step_gpu(
     hands_rel_bool = state.hands.gather(1, abs_of_rel[:, :, None].expand(B, 4, 52))
     my_hand = hands_rel_bool[:, 0, :]
 
-    legal = _legal_mask_from_hand(my_hand, state.hearts_broken, state.cur_lead_suit, tl == 0, ti == 0, tb)
+    legal = _legal_mask_from_hand(my_hand, state.hearts_broken, state.cur_lead_suit, tl == 0, ti == 0, tb, state.qs_breaks_hearts)
     my_out = state.out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
     my_in = state.in_cards[b_idx, my] if in_known else torch.zeros_like(my_hand)
     dense_208 = torch.cat([my_hand, my_out, my_in, legal], dim=1).float()

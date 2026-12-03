@@ -318,9 +318,8 @@ impl PreparedBelief {
                         }
                     }
                 } else if trick_idx >= 1 && !hearts && card.suit_idx() == Suit::Hearts as usize {
-                    voids_recon[p.actor] |= (1u8 << Suit::Clubs as u8)
-                        | (1u8 << Suit::Diamonds as u8)
-                        | (1u8 << Suit::Spades as u8);
+                    crate::core::rules::record_unbroken_heart_lead(
+                        &mut voids_recon[p.actor], &mut penalty_recon[p.actor], view.qs_breaks_hearts);
                 }
                 if crate::core::rules::breaks_hearts(card, view.qs_breaks_hearts) {
                     hearts = true;

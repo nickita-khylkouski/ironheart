@@ -26,7 +26,7 @@ use crate::core::PlayerView;
 use crate::core::card::{Card, CardSet, PassDirection};
 use crate::core::game::PassView;
 use crate::core::game::{Bot, Deal, HandState};
-use crate::core::rules::{MatchObjective, legal_moves};
+use crate::core::rules::MatchObjective;
 use crate::core::utility::hand_outcome_utility_with_rules;
 use crate::ml::ihbn::IhbnModel;
 use crate::ml::obs::{CanonicalObs, ModelRules};
@@ -1316,11 +1316,12 @@ pub fn generate_records_for_games(cfg: &GenConfig, game_ids: &[u64]) -> Vec<(u64
 // Re-export for validator reuse.
 pub fn legal_mask_for(state: &HandState) -> u64 {
     let p = state.current_player();
-    legal_moves(
+    crate::core::rules::legal_moves_with_profile(
         state.hands[p],
         state.lead_suit(),
         state.trick_idx,
         state.hearts_broken,
+        state.qs_breaks_hearts,
     )
     .0
 }

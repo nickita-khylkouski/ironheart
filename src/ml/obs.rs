@@ -17,7 +17,7 @@
 
 use crate::core::PlayerView;
 use crate::core::card::{Card, CardSet, FULL_DECK_BITS, PassDirection, Suit};
-use crate::core::rules::{MatchObjective, legal_moves, resolve_trick};
+use crate::core::rules::{MatchObjective, resolve_trick};
 use crate::core::utility::{hand_outcome_utility_with_rules, match_scores_utility_for};
 
 pub const OBS_SCHEMA: u32 = 0x0005_0001;
@@ -254,6 +254,7 @@ impl CanonicalObs {
             view.trick_len,
             view.trick_cards,
             view.hearts_broken,
+            view.qs_breaks_hearts,
             true,
         );
         // Card fields.
@@ -455,6 +456,7 @@ fn legal_mask(
     trick_len: u8,
     trick_cards: [Card; 4],
     hearts_broken: bool,
+    qs_breaks_hearts: bool,
     phase_play: bool,
 ) -> CardSet {
     if !phase_play || hand.is_empty() {
@@ -468,7 +470,7 @@ fn legal_mask(
     } else {
         Some(trick_cards[0].suit())
     };
-    legal_moves(hand, lead, trick_idx, hearts_broken).intersection(hand)
+    crate::core::rules::legal_moves_with_profile(hand, lead, trick_idx, hearts_broken, qs_breaks_hearts).intersection(hand)
 }
 
 fn read_u64(b: &[u8]) -> u64 {
@@ -662,9 +664,8 @@ fn from_record_128_impl(
                 }
             }
         } else if trick_idx >= 1 && !hearts_broken && card.suit_idx() == Suit::Hearts as usize {
-            voids_recon[actor_rel] |= (1u8 << Suit::Clubs as u8)
-                | (1u8 << Suit::Diamonds as u8)
-                | (1u8 << Suit::Spades as u8);
+            crate::core::rules::record_unbroken_heart_lead(
+                &mut voids_recon[actor_rel], &mut penalty_recon[actor_rel], record_rules.qs_breaks_hearts);
         }
         if crate::core::rules::breaks_hearts(card, record_rules.qs_breaks_hearts) {
             hearts_broken = true;
@@ -769,6 +770,7 @@ fn from_record_128_impl(
         trick_len,
         trick_cards_arr,
         hearts_broken,
+        record_rules.qs_breaks_hearts,
         phase == 1,
     );
     let out_recip_rel: Option<usize> = if phase == 1 && out_known && !out_set.is_empty() {
@@ -1274,6 +1276,56 @@ mod tests {
                 sparse_indices_pass(&obs, &mut indices);
                 assert_eq!(indices[indices.len() - 4], 52 + GLOBAL_OFFSETS[50]);
             }
+        }
+    }
+
+    #[test]
+    fn heart_queen_exception_agrees_across_api_observation_and_belief() {
+        use crate::core::{Deal, HandState};
+        use crate::search::PreparedBelief;
+        let mut hands = [CardSet::EMPTY; 4];
+        for (seat, idx) in [(0, 0), (1, 12), (2, 1), (3, 2), (1, 36)] {
+            hands[seat].insert(Card(idx));
+        }
+        for idx in 39..50 { hands[1].insert(Card(idx)); }
+        for c in CardSet::FULL.iter() {
+            if hands.iter().all(|h| !h.contains(c)) {
+                hands.iter_mut().find(|h| h.len() < 13).unwrap().insert(c);
+            }
+        }
+        let mut st = HandState::new_with_objective(Deal { hands }, PassDirection::Hold,
+            [0; 4], 75, MatchObjective::PlayOkSharedFirst, true);
+        for idx in [0, 12, 1, 2] { st.play_card(Card(idx)); }
+        let lead_view = st.view_for(1);
+        let lead_obs = CanonicalObs::from_player_view(&lead_view, ModelRules::PlayOk75Wta, true, true);
+        assert_eq!(lead_obs.cards.iter().filter(|c| c[5] != 0).count(), 12);
+        assert_eq!(crate::dataset::legal_mask_for(&st), lead_view.legal_moves().0);
+        let heuristic = crate::bots::HeuristicBot::new("test", crate::bots::HeuristicWeights::gen8_champion());
+        assert!(lead_view.legal_moves().contains(heuristic.choose_play_from_state(&st, 1)));
+        st.play_card(Card(39));
+        for complete in [false, true] {
+            if complete {
+                while st.trick_len != 0 { st.play_card(st.legal_moves_for_current().first().unwrap()); }
+            }
+            assert_eq!(st.void_mask[1] & (1 << Suit::Spades as u8), 0);
+            assert!(st.only_penalty_trick0[1]);
+            let pov = st.current_player();
+            let view = st.view_for(pov);
+            PreparedBelief::prepare(&view, &[[0.; 3]; 52]).unwrap();
+            let obs = CanonicalObs::from_player_view(&view, ModelRules::PlayOk75Wta, true, true);
+            let rec = encode_record_128(&obs, 0, 0, pov as u8, 0).unwrap();
+            assert_eq!(CanonicalObs::from_record_128(&rec, ModelRules::PlayOk75Wta).unwrap(), obs);
+            let history: Vec<_> = st.history[..st.history_len as usize].iter().map(|t|
+                serde_json::json!({"leader": (usize::from(t.leader) + 4 - pov) % 4,
+                    "cards": t.cards.map(|c| c.to_string())})).collect();
+            let request = serde_json::json!({"bot":"gen7", "mode":"play", "target_score":75,
+                "match_scores":[0,0,0,0], "objective":"winner_take_all", "allow_moon_minus_26":true,
+                "pass_dir":"hold", "hand":view.hand.iter().map(|c|c.to_string()).collect::<Vec<_>>(),
+                "completed_tricks":history,
+                "current_trick":{"leader":(st.trick_leader+4-pov)%4,
+                    "cards":st.trick_cards[..st.trick_len as usize].iter().map(|c|c.to_string()).collect::<Vec<_>>()}});
+            let response: serde_json::Value = serde_json::from_str(&crate::api::evaluate_json(&request.to_string())).unwrap();
+            assert_eq!(response["ok"], true, "{response}");
         }
     }
 
