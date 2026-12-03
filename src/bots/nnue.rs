@@ -29,7 +29,7 @@ use crate::core::rules::MatchObjective;
 use crate::core::{Bot, PlayerView};
 use crate::ml::ihbn::{
     ARCH_ID_PLAY_V1, ARCH_ID_PLAY_V2, ARCH_ID_PLAY_V3, IhbnModel, MODEL_KIND_PASS,
-    MODEL_KIND_PLAY, OP_AFFINE,
+    MODEL_KIND_PLAY, OP_AFFINE, OP_EMBED_BAG,
 };
 use crate::ml::obs::{
     CanonicalObs, PASS_BAG_ROWS, PLAY_BAG_ROWS, RulesId, sparse_indices_pass, sparse_indices_play,
@@ -226,21 +226,13 @@ pub fn quantize_row(x: &[f32]) -> Vec<i32> {
         .collect()
 }
 
-fn argmax_masked(logits: &[f32], allowed: &[bool]) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &l) in logits.iter().enumerate() {
-        if allowed[i] && (best.is_none() || l > best_v) {
-            best = Some(i);
-            best_v = l;
-        }
-    }
-    best
-}
+const PLAY_V3_MIN_WIDTH: usize = 16;
+const PLAY_V3_MAX_WIDTH: usize = 1024;
 
-fn check_desc(
+fn check_desc_op(
     model: &IhbnModel,
     id: usize,
+    op: u8,
     rows: usize,
     cols: usize,
     name: &str,
@@ -248,6 +240,9 @@ fn check_desc(
     let d = model
         .descriptor(id)
         .map_err(|e| format!("ihbn: missing {name} descriptor: {e}"))?;
+    if d.op != op {
+        return Err(format!("ihbn: {name} op {} != expected {op}", d.op));
+    }
     if d.rows != rows || d.cols != cols {
         return Err(format!(
             "ihbn: {name} dims {}x{} != expected {rows}x{cols}",
@@ -1169,8 +1164,9 @@ pub fn play_card_tactical_features(obs: &CanonicalObs) -> [[f32; NUM_PLAY_TACTIC
 
 /// Play policy + factored value network backed by the canonical
 /// `crate::ml::ihbn::IhbnModel`.
-/// Supports both v1 (5 descriptors: bag, linear1, linear2, policy, value)
-/// and v2 (6 descriptors: + policy_tactical 24x96).
+/// Supports v1 (5 descriptors: bag, linear1, linear2, policy, value),
+/// v2 (6 descriptors: + policy_tactical 24x96), and v3 (6 descriptors with
+/// dynamic trunk widths `bag_d -> h1_d -> h2_d`).
 #[derive(Clone)]
 pub struct PlayNet {
     pub model: IhbnModel,
@@ -1212,26 +1208,31 @@ impl PlayNet {
             let d2 = model
                 .descriptor(2)
                 .map_err(|e| format!("ihbn: linear2: {e}"))?;
+            for (nm, w) in [("bag", d0.cols), ("linear1", d1.rows), ("linear2", d2.rows)] {
+                if !(PLAY_V3_MIN_WIDTH..=PLAY_V3_MAX_WIDTH).contains(&w) {
+                    return Err(format!(
+                        "play v3: {nm} width {w} outside [{PLAY_V3_MIN_WIDTH}..={PLAY_V3_MAX_WIDTH}]"
+                    ));
+                }
+            }
             (d0.cols, d1.rows, d2.rows)
         } else {
             (PLAY_BAG_D, 128, 96)
         };
-        check_desc(&model, 0, PLAY_BAG_ROWS, bag_d, "bag")?;
-        check_desc(&model, 1, h1_d, bag_d, "linear1")?;
-        check_desc(&model, 2, h2_d, h1_d, "linear2")?;
-        check_desc(&model, 3, 52, h2_d, "policy")?;
-        check_desc(&model, 4, NUM_VALUE_LOGITS, h2_d, "value")?;
+        check_desc_op(&model, 0, OP_EMBED_BAG, PLAY_BAG_ROWS, bag_d, "bag")?;
+        check_desc_op(&model, 1, OP_AFFINE, h1_d, bag_d, "linear1")?;
+        check_desc_op(&model, 2, OP_AFFINE, h2_d, h1_d, "linear2")?;
+        check_desc_op(&model, 3, OP_AFFINE, 52, h2_d, "policy")?;
+        check_desc_op(&model, 4, OP_AFFINE, NUM_VALUE_LOGITS, h2_d, "value")?;
         if has_tactical {
-            check_desc(
+            check_desc_op(
                 &model,
                 5,
+                OP_AFFINE,
                 NUM_PLAY_TACTICAL_FEATURES,
                 h2_d,
                 "policy_tactical",
             )?;
-            if model.descriptors()[5].op != OP_AFFINE {
-                return Err("play: policy_tactical must be OP_AFFINE".into());
-            }
         }
         let rules = RulesId::from_u32(model.rules_id)
             .ok_or_else(|| format!("ihbn: unknown rules_id {}", model.rules_id))?;
@@ -1242,13 +1243,19 @@ impl PlayNet {
         })
     }
 
+    #[inline]
+    pub fn widths(&self) -> (usize, usize, usize) {
+        let ds = self.model.descriptors();
+        (ds[0].cols, ds[1].rows, ds[2].rows)
+    }
+
     fn bag_indices(obs: &CanonicalObs) -> Vec<usize> {
         let mut idx = Vec::new();
         sparse_indices_play(obs, &mut idx);
         idx
     }
 
-    /// Shared trunk -> 96-dim CReLU features.
+    /// Shared trunk -> CReLU features (`96`-dim for v1/v2, dynamic `h2_d` for v3).
     pub fn trunk(&self, obs: &CanonicalObs) -> Vec<f32> {
         let rows = Self::bag_indices(obs);
         let h = self
@@ -1259,6 +1266,65 @@ impl PlayNet {
         self.model.affine_crelu(2, &h).expect("play linear2")
     }
 
+    /// Run trunk once and output quantized `i8` final trunk activations (`q_z`) without heap allocs
+    /// for all networks with width <= 512 (covers v1, v2, and all v3 widths).
+    fn eval_trunk_q(&self, obs: &CanonicalObs, q_z_out: &mut [i8]) {
+        let (bag_d, h1_d, h2_d) = self.widths();
+        debug_assert_eq!(q_z_out.len(), h2_d);
+        let mut rows = Vec::with_capacity(128);
+        sparse_indices_play(obs, &mut rows);
+        let mut acc = [0i32; 512];
+        let mut q_bag = [0i8; 512];
+        let mut q_h1 = [0i8; 512];
+        if bag_d <= 512 && h1_d <= 512 && h2_d <= 512 {
+            self.model
+                .embedding_bag_crelu_quantized_into(
+                    0,
+                    &rows,
+                    &mut acc[..bag_d],
+                    &mut q_bag[..bag_d],
+                )
+                .expect("play bag");
+            self.model
+                .affine_crelu_quantized_into(1, &q_bag[..bag_d], &mut q_h1[..h1_d])
+                .expect("play linear1");
+            self.model
+                .affine_crelu_quantized_into(2, &q_h1[..h1_d], q_z_out)
+                .expect("play linear2");
+        } else {
+            let z = self.trunk(obs);
+            for (dst, &v) in q_z_out.iter_mut().zip(z.iter()) {
+                *dst = crate::ml::ihbn::quantize_activation(v) as i8;
+            }
+        }
+    }
+
+    fn policy_logits_from_qz(&self, obs: &CanonicalObs, q_z: &[i8]) -> [f32; 52] {
+        let mut out = [0.0f32; 52];
+        self.model
+            .affine_q_into(3, q_z, &mut out)
+            .expect("play policy head");
+        if self.has_tactical {
+            let mut g = [0.0f32; NUM_PLAY_TACTICAL_FEATURES];
+            self.model
+                .affine_q_into(5, q_z, &mut g)
+                .expect("play tactical head");
+            let feats = play_card_tactical_features(obs);
+            let mut m = obs.legal_mask();
+            while m != 0 {
+                let c = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let fc = &feats[c];
+                let mut dot = 0.0f32;
+                for k in 0..NUM_PLAY_TACTICAL_FEATURES {
+                    dot += g[k] * fc[k];
+                }
+                out[c] += dot;
+            }
+        }
+        out
+    }
+
     pub fn policy_logits_from_trunk(&self, z: &[f32]) -> [f32; 52] {
         let v = self.model.affine(3, z).expect("play policy head");
         let mut out = [0f32; 52];
@@ -1266,7 +1332,7 @@ impl PlayNet {
         out
     }
 
-    /// Full policy logits combining card-identity `a[c]` with optional v2
+    /// Full policy logits combining card-identity `a[c]` with optional v2/v3
     /// state-conditioned tactical feature dot product `dot(g(z), f_card(c, obs))`.
     pub fn policy_logits_for_obs(&self, obs: &CanonicalObs, z: &[f32]) -> [f32; 52] {
         let mut out = self.policy_logits_from_trunk(z);
@@ -1306,17 +1372,47 @@ impl PlayNet {
     /// Hot path for opponent rollouts: policy head only, no value head and no
     /// outcome composition (§2.1).
     pub fn policy_only(&self, obs: &CanonicalObs) -> PolicyOutput {
-        let z = self.trunk(obs);
-        let logits = self.policy_logits_for_obs(obs, &z);
+        let h2_d = self.widths().2;
+        let mut qz_stack = [0i8; 512];
+        let mut qz_heap = Vec::new();
+        let q_z: &mut [i8] = if h2_d <= 512 {
+            &mut qz_stack[..h2_d]
+        } else {
+            qz_heap.resize(h2_d, 0);
+            &mut qz_heap
+        };
+        self.eval_trunk_q(obs, q_z);
+        let logits = self.policy_logits_from_qz(obs, q_z);
         let mask = obs.legal_mask();
-        let allowed: Vec<bool> = (0..52).map(|c| mask & (1u64 << c) != 0).collect();
-        let probs = softmax_masked(&logits, &allowed);
-        let best = argmax_masked(&logits, &allowed);
-        let mut p = [0f32; 52];
-        p.copy_from_slice(&probs);
+        let allowed: [bool; 52] = std::array::from_fn(|c| mask & (1u64 << c) != 0);
+        let mut probs = [0.0f32; 52];
+        let mut m = f32::NEG_INFINITY;
+        let mut best: Option<usize> = None;
+        for c in 0..52 {
+            if allowed[c] && (best.is_none() || logits[c] > m) {
+                m = logits[c];
+                best = Some(c);
+            }
+        }
+        if m.is_finite() {
+            let mut s = 0.0f32;
+            for c in 0..52 {
+                if allowed[c] {
+                    let e = (logits[c] - m).exp();
+                    probs[c] = e;
+                    s += e;
+                }
+            }
+            if s > 0.0 {
+                let inv = 1.0 / s;
+                for p in probs.iter_mut() {
+                    *p *= inv;
+                }
+            }
+        }
         PolicyOutput {
             logits,
-            probs: p,
+            probs,
             best_card: best,
         }
     }
@@ -1460,11 +1556,11 @@ impl PassRankerNet {
                 "pass: expected 5 descriptors (bag,context,single,interaction,pair)".into(),
             );
         }
-        check_desc(&model, 0, PASS_BAG_ROWS, PASS_BAG_D, "bag")?;
-        check_desc(&model, 1, 128, 64, "context")?;
-        check_desc(&model, 2, 52, 128, "single")?;
-        check_desc(&model, 3, 16, 128, "interaction")?;
-        check_desc(&model, 4, PAIR_MATRIX_ROWS, 128, "pair")?;
+        check_desc_op(&model, 0, OP_EMBED_BAG, PASS_BAG_ROWS, PASS_BAG_D, "bag")?;
+        check_desc_op(&model, 1, OP_AFFINE, 128, 64, "context")?;
+        check_desc_op(&model, 2, OP_AFFINE, 52, 128, "single")?;
+        check_desc_op(&model, 3, OP_AFFINE, 16, 128, "interaction")?;
+        check_desc_op(&model, 4, OP_AFFINE, PAIR_MATRIX_ROWS, 128, "pair")?;
         let rules = RulesId::from_u32(model.rules_id)
             .ok_or_else(|| format!("ihbn: unknown rules_id {}", model.rules_id))?;
         Ok(Self { model, rules })
@@ -2443,6 +2539,79 @@ mod tests {
         let (pl, vl) = net.play_logits(&obs);
         assert_eq!(pl.len(), 52);
         assert_eq!(vl.len(), 149);
+    }
+
+    #[test]
+    fn play_v3_validates_width_bounds_and_descriptor_ops() {
+        use crate::ml::ihbn::{ARCH_ID_PLAY_V3, MODEL_KIND_PLAY, OP_AFFINE, OP_EMBED_BAG, crc32_ieee};
+
+        let make_v3_bytes = |seed: u64, bag_d: usize, h1_d: usize, h2_d: usize| -> Vec<u8> {
+            let mut rng = Rng(seed);
+            let mut bytes = build_random_ihbn(
+                &mut rng,
+                MODEL_KIND_PLAY,
+                RulesId::PlayOk75Pairwise,
+                &[
+                    (PLAY_BAG_ROWS, bag_d, true),
+                    (h1_d, bag_d, false),
+                    (h2_d, h1_d, false),
+                    (52, h2_d, false),
+                    (NUM_VALUE_LOGITS, h2_d, false),
+                    (NUM_PLAY_TACTICAL_FEATURES, h2_d, false),
+                ],
+            );
+            bytes[16..20].copy_from_slice(&ARCH_ID_PLAY_V3.to_le_bytes());
+            let crc = crc32_ieee(&bytes[32..]);
+            bytes[28..32].copy_from_slice(&crc.to_le_bytes());
+            bytes
+        };
+
+        // 1) Valid V3 (256 -> 192 -> 128) loads cleanly and zero-alloc policy_only matches play_logits
+        let valid_bytes = make_v3_bytes(31415, 256, 192, 128);
+        let net = PlayNet::from_ihbn_bytes(&valid_bytes).expect("valid v3 net must load");
+        assert_eq!(net.widths(), (256, 192, 128));
+        let obs = encode_view_play(&test_view());
+        let fast = net.policy_only(&obs);
+        let (full_logits, _) = net.play_logits(&obs);
+        for c in 0..52 {
+            assert!(
+                (fast.logits[c] - full_logits[c]).abs() <= 1e-6,
+                "v3 policy_only logit[{c}] {} vs play_logits {}",
+                fast.logits[c],
+                full_logits[c]
+            );
+        }
+
+        // 2) Rejects widths below PLAY_V3_MIN_WIDTH (16) and above PLAY_V3_MAX_WIDTH (1024)
+        let too_small = make_v3_bytes(101, 8, 64, 64);
+        assert!(
+            PlayNet::from_ihbn_bytes(&too_small).is_err(),
+            "bag_d=8 below min width must be rejected"
+        );
+        let too_large = make_v3_bytes(102, 64, 1040, 64);
+        assert!(
+            PlayNet::from_ihbn_bytes(&too_large).is_err(),
+            "h1_d=1040 above max width must be rejected"
+        );
+
+        // 3) Rejects mismatched descriptor op codes (with valid recomputed CRC)
+        let mut wrong_op0 = valid_bytes.clone();
+        wrong_op0[32 + 2] = OP_AFFINE;
+        let crc0 = crc32_ieee(&wrong_op0[32..]);
+        wrong_op0[28..32].copy_from_slice(&crc0.to_le_bytes());
+        assert!(
+            PlayNet::from_ihbn_bytes(&wrong_op0).is_err(),
+            "desc 0 with OP_AFFINE instead of OP_EMBED_BAG must be rejected"
+        );
+
+        let mut wrong_op1 = valid_bytes.clone();
+        wrong_op1[32 + 32 + 2] = OP_EMBED_BAG;
+        let crc1 = crc32_ieee(&wrong_op1[32..]);
+        wrong_op1[28..32].copy_from_slice(&crc1.to_le_bytes());
+        assert!(
+            PlayNet::from_ihbn_bytes(&wrong_op1).is_err(),
+            "desc 1 with OP_EMBED_BAG instead of OP_AFFINE must be rejected"
+        );
     }
 
     #[test]

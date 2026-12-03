@@ -2,15 +2,21 @@
 """Strict mathematical parity & smoke-test suite for IronHeart v6 GPU stack.
 
 Verifies:
-1. GPUUtilityTable exact parity against analytical terminal/tie/moon payoffs & Rust DP invariants.
-2. GPUHeartsState stepping, legal moves, canonical observation encoding `(dense_208, sparse_106)`,
-   24-dim PlayNet v2 tactical features, and 149-dim OutcomeContext match `ml/obs.py` &
+1. GPUUtilityTable exact parity against analytical terminal/tie/moon payoffs,
+   negative PlayOK75 scores, and Rust `moon_shooter_of` invariants.
+2. GPUHeartsState stepping, `batch_view`, legal moves, canonical observation encoding
+   `(dense_208, sparse_106)`, 24-bit int32 tactical bitpacking, 528-dim PerfectDou Oracle
+   state (+ precomputed hand baselines), and 149-dim OutcomeContext match `ml/obs.py` &
    `ml/train_nnue.py` BIT-FOR-BIT across full 52-card hands.
-3. PlayNetGPU (v2 & v3), PassNetGPU, and BeliefNetGPU hybrid GEMM+gather forward matches
-   `F.embedding_bag` (`train_nnue.py` / `train_belief.py`) to float32 machine precision (< 1e-5).
-4. ValueLossGPU matches `train_nnue.py::value_nll` to < 1e-5.
-5. Warm-start from `models/*.ihbn` + INT8 `.ihbn` export round-trip (v2 & v3).
-6. End-to-end MPS/CPU training smoke test (2 iters, Pass DMC, GPU Arena, QAT, .ihbn export).
+3. PlayNetGPU (v2 & v3, `policy_only`, function-preserving v2->v3 warm-start), PassNetGPU
+   (including CPU BF16 autocast regression test), BeliefNetGPU, OracleCriticGPU, and
+   Factorized Integer-TF32 QAT match reference implementations to float32 precision.
+4. ValueLossGPU matches `train_nnue.py::value_nll` to < 1e-4.
+5. Unified-temperature PPO ratio == 1.000000, analytical KL == 0.0, and 4-seat regularized
+   return + GAE(lambda=1) identity.
+6. End-to-end MPS/CPU v3 training smoke test (warm-start, Sinkhorn + DP belief eval,
+   KataGo PCR + Gumbel search distillation, Pass DMC, Duplicate GPU Arena, QAT, `.ihbn`
+   export) + clean checkpoint resume test.
 """
 from __future__ import annotations
 
@@ -20,25 +26,31 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ihbn as ihbn_mod
 import obs as obs_mod
 import train_nnue
 from gpu_env import (
+    ORACLE_DIM,
     PLAY_BAG_ROWS,
     apply_passes_gpu,
     deal_hands_gpu,
     encode_oracle_state_gpu,
     encode_pass_obs_gpu,
     encode_play_obs_gpu,
+    encode_rollout_step_gpu,
     heuristic_pass_gpu,
     heuristic_play_gpu,
     legal_mask_gpu,
     outcome_context_gpu,
+    precompute_oracle_hand_baselines,
+    sample_match_scores_gpu,
     step_gpu,
+    unpack_tactical_bits_gpu,
 )
-from gpu_models import BeliefNetGPU, PassNetGPU, PlayNetGPU, ValueLossGPU
+from gpu_models import BeliefNetGPU, OracleCriticGPU, PassNetGPU, PlayNetGPU, ValueLossGPU
 from gpu_train import TrainConfig, run_training
 from gpu_utility import GPUUtilityTable
 
@@ -48,10 +60,11 @@ def test_utility_parity():
     # 1. Exact terminal PlayOK75 pairwise payoffs (untied & tied)
     scores = torch.tensor(
         [
-            [10, 30, 50, 75],  # untied -> [50, 33.333, 16.667, 0]
-            [20, 20, 50, 80],  # 1st-2nd tie -> [41.667, 41.667, 16.667, 0]
-            [75, 75, 75, 75],  # 4-way tie -> [25, 25, 25, 25]
-            [0, 0, 0, 0],      # live equal -> [25, 25, 25, 25] (nearly)
+            [10, 30, 50, 75],   # untied -> [50, 33.333, 16.667, 0]
+            [20, 20, 50, 80],   # 1st-2nd tie -> [41.667, 41.667, 16.667, 0]
+            [75, 75, 75, 75],   # 4-way tie -> [25, 25, 25, 25]
+            [0, 0, 0, 0],       # live equal -> [25, 25, 25, 25] (nearly)
+            [-26, 0, 10, 20],   # negative PlayOK75 score from -26 moon
         ],
         dtype=torch.int32,
     )
@@ -60,34 +73,49 @@ def test_utility_parity():
     assert torch.allclose(u[1], torch.tensor([250.0 / 6.0, 250.0 / 6.0, 50.0 / 3.0, 0.0]), atol=1e-4), u[1]
     assert torch.allclose(u[2], torch.tensor([25.0, 25.0, 25.0, 25.0]), atol=1e-4), u[2]
     assert torch.allclose(u[3], u[3, 0].expand(4), atol=1e-5), u[3]
+    assert u[4, 0] > u[4, 1] > u[4, 2] > u[4, 3], u[4]
     # Live sum <= 100.0 invariant
     assert (u.sum(dim=1) <= 100.0 + 1e-4).all(), u.sum(dim=1)
 
-    # 2. PlayOK75 Shoot-the-Moon optimal -26 vs +26 choice
-    # Shooter at 55, opponents at [10, 15, 20]: +26 puts opponents at [36, 41, 46] (shooter still 4th!),
-    # while -26 puts shooter at 29 (closer/competitive, no immediate 4th-place lock).
-    # Shooter at 55, opponents at [50, 50, 50]: +26 ends match immediately with opponents at 76 -> shooter WINS 1st!
+    # 2. PlayOK75 Shoot-the-Moon optimal -26 vs +26 choice + [0, 26, 26, 26] parity
     ms = torch.tensor(
         [
             [55, 50, 50, 50],  # +26 gives [55, 76, 76, 76] -> shooter gets 50.0!
-            [60, 10, 20, 52],  # +26 gives [60, 36, 46, 78] -> terminal, shooter is 3rd (16.67); -26 gives [34, 10, 20, 52] live (>16.67!)
+            [60, 10, 20, 52],  # +26 terminal 3rd (16.67); -26 gives [34, 10, 20, 52] live (>16.67!)
+            [55, 50, 50, 50],  # pre-applied [0, 26, 26, 26] form (Rust moon_shooter_of parity)
         ],
         dtype=torch.int32,
     )
-    rp = torch.tensor([[26, 0, 0, 0], [26, 0, 0, 0]], dtype=torch.int32)
+    rp = torch.tensor([[26, 0, 0, 0], [26, 0, 0, 0], [0, 26, 26, 26]], dtype=torch.int32)
     hu = ut.hand_outcome_utility(ms, rp, target_score=75, rules_id=2)
     assert abs(hu[0, 0].item() - 50.0) < 1e-4, hu[0]
     assert hu[1, 0].item() > 17.0, f"expected -26 branch to beat +26 (16.67), got {hu[1]}"
-    print("  [PASS] GPUUtilityTable exact terminal, tie, live & PlayOK75 -26/+26 moon choice")
+    assert torch.allclose(hu[0], hu[2], atol=1e-4), (hu[0], hu[2])
+    print("  [PASS] GPUUtilityTable exact terminal, tie, live, negative-score & PlayOK75 -26/+26 moon choice")
 
 
 def test_env_and_obs_parity():
     torch.manual_seed(7)
+    ut = GPUUtilityTable()
     B = 16
     dev = torch.device("cpu")
+
+    # Check 6-regime match score sampler covers negative scores for PlayOK75
+    s_many = sample_match_scores_gpu(2048, dev, target_score=75, rules_id=2)
+    assert (s_many < 0).any(), "Expected PlayOK75 match score sampler to include negative (-26..-1) scores!"
+    assert (s_many == 0).all(dim=1).any(), "Expected opening [0,0,0,0] regime!"
+    assert (s_many >= 68).any(), "Expected high-pressure endgame regime!"
+
     pre_hands, pass_dir, match_scores = deal_hands_gpu(B, dev, rules_id=2, target_score=75)
     passes = heuristic_pass_gpu(pre_hands, pass_dir)
     state = apply_passes_gpu(pre_hands, pass_dir, passes, match_scores, rules_id=2, target_score=75)
+    precomputed_u = precompute_oracle_hand_baselines(state.match_scores, ut, target_score=75, rules_id=2)
+
+    # Verify batch_view slice works safely (resets b_idx!)
+    sub = state.batch_view(slice(4, 12))
+    sub_lg = legal_mask_gpu(sub)
+    assert sub_lg.shape == (8, 52) and sub_lg.any(dim=1).all()
+    _ = heuristic_play_gpu(sub, sub_lg, exploiter_mode=True)
 
     # Track played cards sequentially in Python to cross-check against `obs.py::record_to_canonical`
     played_hist = [[] for _ in range(B)]
@@ -95,9 +123,25 @@ def test_env_and_obs_parity():
     for step in range(52):
         legal = legal_mask_gpu(state)
         d208, s106, tac24, g54 = encode_play_obs_gpu(state, legal_mask=legal)
+        legal_f, d208_f, s106_f, tac24_f, tac_bits, orc_f, octx_f, owner_lbl_f, dom_mask_f = encode_rollout_step_gpu(
+            state,
+            return_tactical_bits=True,
+            util_table=ut,
+            precomputed_u=precomputed_u,
+        )
+        assert torch.equal(legal, legal_f)
+        assert torch.equal(d208, d208_f)
+        assert torch.equal(s106, s106_f)
+        assert torch.equal(tac24, tac24_f)
+        tac_unpacked = unpack_tactical_bits_gpu(tac_bits)
+        assert torch.equal(tac24, tac_unpacked), (tac24 - tac_unpacked).abs().max()
+
         octx = outcome_context_gpu(state)
-        oracle_x = encode_oracle_state_gpu(state)
-        assert oracle_x.shape == (B, 360) and torch.isfinite(oracle_x).all()
+        for k in octx:
+            assert torch.equal(octx[k], octx_f[k]), f"octx mismatch on {k}"
+        oracle_x = encode_oracle_state_gpu(state, util_table=ut)
+        assert oracle_x.shape == (B, ORACLE_DIM) and ORACLE_DIM == 528 and torch.isfinite(oracle_x).all()
+        assert torch.allclose(oracle_x, orc_f, atol=1e-6), (oracle_x - orc_f).abs().max()
 
         # Check exact parity with `ml/obs.py` & `ml/train_nnue.py` on sample steps
         if step in (0, 1, 3, 4, 11, 23, 37, 48, 51):
@@ -150,7 +194,10 @@ def test_env_and_obs_parity():
                 gpu_rows = [i for i in range(208) if d208[b, i].item() > 0.5]
                 gpu_rows.extend(int(x) for x in s106[b].tolist() if int(x) != PLAY_BAG_ROWS)
                 gpu_rows.sort()
-                assert gpu_rows == ref_rows, f"step={step} b={b} sparse row mismatch!\ngpu={set(gpu_rows)-set(ref_rows)}\nref={set(ref_rows)-set(gpu_rows)}"
+                assert gpu_rows == ref_rows, (
+                    f"step={step} b={b} sparse row mismatch!\n"
+                    f"gpu={set(gpu_rows)-set(ref_rows)}\nref={set(ref_rows)-set(gpu_rows)}"
+                )
 
                 # Check globals[54] exact parity
                 assert g54[b].tolist() == cobs.globals, f"step={step} b={b} globals mismatch"
@@ -177,30 +224,29 @@ def test_env_and_obs_parity():
                 assert int(octx["queen_completed"][b].item()) == ref_ctx["queen_completed"]
                 assert bool(octx["queen_bundled"][b].item()) == ref_ctx["queen_bundled"]
 
-        act = heuristic_play_gpu(state, legal)
-        # Verify action is strictly legal
+        act = heuristic_play_gpu(state, legal, exploiter_mode=(step % 2 == 1))
         assert legal[torch.arange(B), act].all(), f"illegal action at step {step}"
         for b in range(B):
             played_hist[b].append(int(act[b].item()))
         step_gpu(state, act)
 
-    # End-of-hand invariants: all hands empty, total points == 26, total hearts == 13, queen captured
+    # End-of-hand invariants
     assert not state.hands.any()
     assert (state.hand_points.sum(dim=1) == 26).all()
     assert (state.hearts_taken.sum(dim=1) == 13).all()
     assert (state.queen_captor >= 0).all()
-    print("  [PASS] GPUHeartsState + sparse_106 + tactical_24 + OutcomeContext BIT-FOR-BIT parity with obs.py/train_nnue.py")
+    print("  [PASS] GPUHeartsState + sparse_106 + bitpacked tactical_24 + 528-dim Oracle + OutcomeContext BIT-FOR-BIT parity")
 
 
 def test_models_and_value_loss_parity():
     torch.manual_seed(11)
+    ut = GPUUtilityTable()
     B = 8
     dev = torch.device("cpu")
     pre_hands, pass_dir, match_scores = deal_hands_gpu(B, dev, rules_id=2, target_score=75)
     passes = heuristic_pass_gpu(pre_hands, pass_dir)
     state = apply_passes_gpu(pre_hands, pass_dir, passes, match_scores, rules_id=2, target_score=75)
 
-    # Advance 17 steps into mid-hand
     for _ in range(17):
         legal = legal_mask_gpu(state)
         step_gpu(state, heuristic_play_gpu(state, legal))
@@ -221,18 +267,21 @@ def test_models_and_value_loss_parity():
     p_gpu = PlayNetGPU(arch="v2", with_aux=True).eval()
     p_ref = train_nnue.PlayNet(arch="v2").eval()
     with torch.no_grad():
-        p_ref.bag.weight.copy_(p_gpu.bag.weight)
+        p_ref.bag.weight.copy_(p_gpu.bag_weight)
         p_ref.bag_bias.copy_(p_gpu.bag_bias)
         for nm in ("l1", "l2", "policy", "value", "policy_tactical"):
             getattr(p_ref, nm).weight.copy_(getattr(p_gpu, nm).weight)
             getattr(p_ref, nm).bias.copy_(getattr(p_gpu, nm).bias)
 
         pol_g, val_g = p_gpu.forward_gpu(d208, s106, tac24)
+        pol_only_g, val_none = p_gpu.forward_gpu(d208, s106, tac24, policy_only=True)
+        assert val_none is None
         pol_r, val_r = p_ref.forward_bag(flat_t, offs_t, tactical=tac24)
         assert torch.allclose(pol_g, pol_r, atol=1e-5), (pol_g - pol_r).abs().max()
+        assert torch.allclose(pol_only_g, pol_g, atol=1e-6), (pol_only_g - pol_g).abs().max()
         assert torch.allclose(val_g, val_r, atol=1e-5), (val_g - val_r).abs().max()
 
-    # PassNetGPU vs train_nnue.PassNet parity
+    # PassNetGPU vs train_nnue.PassNet parity + CPU BF16 autocast regression test!
     pdir_nonhold = torch.tensor([0, 1, 2, 0, 1, 2, 0, 1], dtype=torch.long)
     h52, gs54, hc13 = encode_pass_obs_gpu(pre_hands, 0, pdir_nonhold, match_scores, target_score=75, rules_id=2)
     pflat, poffs = [], [0]
@@ -252,9 +301,27 @@ def test_models_and_value_loss_parity():
         sc_r = pass_ref.forward_bag(torch.tensor(pflat, dtype=torch.long), torch.tensor(poffs, dtype=torch.long), hc13, pdir_nonhold)
         assert torch.allclose(sc_g, sc_r, atol=1e-5), (sc_g - sc_r).abs().max()
 
+    # CPU BF16 autocast forward + backward regression check (fixes P0 dtype crash)
+    pass_gpu.train()
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        sc_bf16 = pass_gpu.forward_gpu(h52, gs54, hc13, pdir_nonhold)
+        loss_bf16 = sc_bf16.float().pow(2).mean()
+    loss_bf16.backward()
+    assert torch.isfinite(sc_bf16).all()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in pass_gpu.parameters())
+    pass_gpu.zero_grad(set_to_none=True)
+    pass_gpu.eval()
+
+    # OracleCriticGPU 528-dim forward + backward check
+    oracle = OracleCriticGPU(in_dim=ORACLE_DIM)
+    ox = encode_oracle_state_gpu(state, util_table=ut)
+    ov = oracle(ox)
+    assert ov.shape == (B, 4) and torch.isfinite(ov).all()
+    ov.pow(2).mean().backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in oracle.parameters())
+
     # ValueLossGPU vs train_nnue.value_nll parity
     octx = outcome_context_gpu(state)
-    # Finish hand to obtain exact valid terminal hearts & queen
     st_fin = state.clone()
     for _ in range(52 - 17):
         lg = legal_mask_gpu(st_fin)
@@ -282,48 +349,154 @@ def test_models_and_value_loss_parity():
     nll_r = train_nnue.value_nll(val_g, ref_batch)
     assert torch.allclose(nll_g, nll_r, atol=1e-4), (nll_g - nll_r).abs().max()
 
-    # Warm-start from models/*.ihbn & export v2 + v3 .ihbn
+    # Warm-start from models/*.ihbn, function-preserving v2->v3 warm-start, QAT parity & .ihbn export
     models_dir = Path(__file__).resolve().parent.parent / "models"
     if (models_dir / "play.ihbn").exists():
         p_gpu.load_from_ihbn(models_dir / "play.ihbn")
         pass_gpu.load_from_ihbn(models_dir / "pass.ihbn")
         bel_gpu = BeliefNetGPU().eval()
         bel_gpu.load_from_ihbn(models_dir / "belief.ihbn")
-        for raw in (p_gpu.export_ihbn(2), pass_gpu.export_ihbn(2), bel_gpu.export_ihbn(2)):
+
+        # Function-preserving v2 -> v3 warm-start parity!
+        p_v3 = PlayNetGPU(arch="v3", with_aux=True).eval()
+        p_v3.load_from_ihbn(models_dir / "play.ihbn", allow_wider=True, widen_mode="block_zero")
+        with torch.no_grad():
+            pol_v2, val_v2 = p_gpu.forward_gpu(d208, s106, tac24)
+            pol_v3, val_v3 = p_v3.forward_gpu(d208, s106, tac24)
+            assert torch.allclose(pol_v2, pol_v3, atol=1e-5), (pol_v2 - pol_v3).abs().max()
+            assert torch.allclose(val_v2, val_v3, atol=1e-5), (val_v2 - val_v3).abs().max()
+
+        # Factorized Integer-TF32 QAT export parity check (PlayNet v3 + PassNet + BeliefNet)
+        p_v3.qat = True
+        pass_gpu.qat = True
+        bel_gpu.qat = True
+        raw_v3 = p_v3.export_ihbn(2)
+        parsed_v3 = ihbn_mod.read_ihbn(raw_v3)
+        assert parsed_v3["arch_id"] == ihbn_mod.ARCH_ID_PLAY_V3
+        p_v3_re = PlayNetGPU(arch="v3", with_aux=False).eval()
+        p_v3_re.load_from_ihbn(raw_v3)
+        p_v3_re.qat = True
+        with torch.no_grad():
+            pol_qat_a, val_qat_a = p_v3.forward_gpu(d208, s106, tac24)
+            pol_qat_b, val_qat_b = p_v3_re.forward_gpu(d208, s106, tac24)
+            assert torch.allclose(pol_qat_a, pol_qat_b, atol=1e-5), (pol_qat_a - pol_qat_b).abs().max()
+            assert torch.allclose(val_qat_a, val_qat_b, atol=1e-5), (val_qat_a - val_qat_b).abs().max()
+            # Also verify BeliefNetGPU & PassNetGPU QAT forward runs cleanly and exports valid .ihbn
+            bl_out = bel_gpu.forward_gpu(d208, s106)
+            assert bl_out.shape == (B, 156) and torch.isfinite(bl_out).all()
+            ps_out = pass_gpu.forward_gpu(h52, gs54, hc13, pdir_nonhold)
+            assert ps_out.shape == (B, 286) and torch.isfinite(ps_out).all()
+        for raw in (p_gpu.export_ihbn(2), pass_gpu.export_ihbn(2), bel_gpu.export_ihbn(2), raw_v3):
             ihbn_mod.read_ihbn(raw)
-    p_v3 = PlayNetGPU(arch="v3", with_aux=True).eval()
-    raw_v3 = p_v3.export_ihbn(2)
-    parsed_v3 = ihbn_mod.read_ihbn(raw_v3)
-    assert parsed_v3["arch_id"] == ihbn_mod.ARCH_ID_PLAY_V3
-    print("  [PASS] PlayNetGPU (v2/v3), PassNetGPU, BeliefNetGPU, ValueLossGPU & .ihbn round-trip parity")
+    print("  [PASS] PlayNetGPU (v2/v3 + v2->v3 warm-start + QAT), PassNetGPU (incl. BF16), BeliefNetGPU, OracleCriticGPU, ValueLossGPU")
 
 
-def test_smoke_training():
+def test_ppo_kl_and_gae_math():
+    """Verify unified-temp PPO ratio==1.0, analytical KL==0.0, and 4-seat GAE(lambda=1) identity."""
+    torch.manual_seed(19)
+    B, T = 8, 52
+    temp = 1.05
+    logits = torch.randn(B, 52)
+    legal = torch.zeros(B, 52, dtype=torch.bool)
+    legal[:, :5] = True
+    masked = logits.masked_fill(~legal, -1e9)
+    log_probs = F.log_softmax(masked / temp, dim=-1)
+    # Sample action with log-domain Gumbel-max
+    u = torch.rand_like(log_probs).clamp_(1e-6, 1.0 - 1e-6)
+    gumbel = -torch.log(-torch.log(u))
+    act = (log_probs + gumbel).masked_fill(~legal, -1e9).argmax(dim=-1)
+    old_logp = log_probs.gather(1, act[:, None]).squeeze(1)
+    # Same weights -> PPO ratio MUST be 1.000000 and analytical KL MUST be 0.0
+    new_logp = log_probs.gather(1, act[:, None]).squeeze(1)
+    ratio = torch.exp(new_logp - old_logp)
+    assert torch.allclose(ratio, torch.ones_like(ratio), atol=1e-6), ratio
+    probs = log_probs.exp()
+    kl = (probs * (log_probs - log_probs)).sum(dim=-1).clamp_min(0.0)
+    assert torch.allclose(kl, torch.zeros_like(kl), atol=1e-7), kl
+
+    # Verify exact 4-seat future regularized return == GAE(lambda=1, gamma=1) + V
+    eta = 0.02
+    u_term = torch.rand(B, 4)
+    actors = torch.arange(T).remainder(4).unsqueeze(1).expand(T, B)
+    kl_step = torch.rand(T, B) * 0.1
+    vals_all = torch.rand(T, B, 4)
+
+    seat_ret = u_term.clone()
+    reg_ret_all = torch.zeros(T, B, 4)
+    for t in range(T - 1, -1, -1):
+        actor_oh = F.one_hot(actors[t], 4).float()
+        seat_ret = seat_ret - eta * kl_step[t].unsqueeze(1) * actor_oh
+        reg_ret_all[t] = seat_ret
+
+    # Compute per-seat GAE with lambda=1.0, gamma=1.0
+    adv = torch.zeros(T, B)
+    gae_seat = torch.zeros(B, 4)
+    next_v = u_term.clone()
+    for t in range(T - 1, -1, -1):
+        a_t = actors[t]
+        b_idx = torch.arange(B)
+        v_cur = vals_all[t, b_idx, a_t]
+        v_nxt = next_v[b_idx, a_t]
+        delta = -eta * kl_step[t] + v_nxt - v_cur
+        g_cur = delta + gae_seat[b_idx, a_t]
+        adv[t] = g_cur
+        gae_seat[b_idx, a_t] = g_cur
+        next_v[b_idx, a_t] = v_cur
+
+    v_acting = vals_all.gather(2, actors.unsqueeze(2)).squeeze(2)
+    r_acting = reg_ret_all.gather(2, actors.unsqueeze(2)).squeeze(2)
+    assert torch.allclose(adv + v_acting, r_acting, atol=1e-5), (adv + v_acting - r_acting).abs().max()
+    print("  [PASS] Unified-temp PPO ratio==1.0, analytical KL==0.0 & 4-seat GAE(lambda=1) exact return identity")
+
+
+def test_smoke_training_and_resume():
     dev_str = "mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu"
     with tempfile.TemporaryDirectory() as tmp:
         cfg = TrainConfig(
-            arch="v2",
-            iters=2,
-            batch_games=64,
-            minibatch_size=512,
+            arch="v3",
+            iters=3,
+            batch_games=32,
+            minibatch_size=256,
             ppo_epochs=1,
-            pass_every=1,
+            oracle_warmup_iters=1,
+            search_every=2,
+            p_search=0.25,
+            search_m=4,
+            search_worlds=2,
+            search_horizon=4,
+            pass_every=2,
             pass_deals=16,
             pass_candidates=8,
             eval_every=2,
-            eval_games=64,
-            qat_frac=0.5,
+            eval_games=32,
+            belief_eval_rows=32,
+            qat_frac=0.6,
             compile_models=False,
             bf16=False,
+            resume="never",
             warm_start_dir=str(Path(__file__).resolve().parent.parent / "models"),
             out_dir=tmp,
         )
         summary = run_training(cfg, device_str=dev_str)
+        assert summary["last_iter"] == 3, summary
+        assert summary["qat_ran"] is True, summary
+        assert (Path(tmp) / "checkpoint_latest.pt").exists()
+        assert (Path(tmp) / "baseline.pt").exists()
+        assert (Path(tmp) / "metrics.jsonl").exists()
         for k in ("play", "pass", "belief"):
             p = Path(summary["exported"][k])
             assert p.exists() and p.stat().st_size > 1000
-            ihbn_mod.read_ihbn(p.read_bytes())
-    print(f"  [PASS] End-to-end GPU smoke training on {dev_str} (2 iters + Pass DMC + Arena + QAT + .ihbn export)")
+            parsed = ihbn_mod.read_ihbn(p.read_bytes())
+            if k == "play":
+                assert parsed["arch_id"] == ihbn_mod.ARCH_ID_PLAY_V3
+
+        # Now resume from checkpoint_latest.pt for 1 more iter!
+        cfg.iters = 4
+        cfg.resume = "auto"
+        summary2 = run_training(cfg, device_str=dev_str)
+        assert summary2["last_iter"] == 4, summary2
+        assert summary2["elapsed_sec"] >= summary["elapsed_sec"]
+    print(f"  [PASS] End-to-end v3 GPU smoke training + checkpoint resume on {dev_str} (warm-start, PCR search, Sinkhorn+DP belief, Pass DMC, Arena, QAT)")
 
 
 if __name__ == "__main__":
@@ -331,5 +504,6 @@ if __name__ == "__main__":
     test_utility_parity()
     test_env_and_obs_parity()
     test_models_and_value_loss_parity()
-    test_smoke_training()
+    test_ppo_kl_and_gae_math()
+    test_smoke_training_and_resume()
     print("=== ALL GPU PARITY & SMOKE TESTS PASSED! ===")

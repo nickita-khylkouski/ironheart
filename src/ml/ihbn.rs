@@ -174,32 +174,77 @@ mod simd {
     use super::{bag_sum_scalar, dot_i8_scalar};
     use std::arch::aarch64::*;
 
+    #[target_feature(enable = "dotprod")]
     #[inline]
-    pub(super) fn dot(a: &[i8], b: &[i8]) -> i32 {
-        let (a, a_tail) = a.as_chunks::<16>();
-        let (b, b_tail) = b.as_chunks::<16>();
-        // SAFETY: NEON is available on the target. Loads support unaligned
-        // addresses and read exactly one complete chunk.
-        let sum = unsafe {
-            let mut low = vdupq_n_s32(0);
-            let mut high = vdupq_n_s32(0);
-
-            for (a, b) in a.iter().zip(b) {
-                let a = vld1q_s8(a.as_ptr());
-                let b = vld1q_s8(b.as_ptr());
-                let a_low = vmovl_s8(vget_low_s8(a));
-                let b_low = vmovl_s8(vget_low_s8(b));
-                let a_high = vmovl_high_s8(a);
-                let b_high = vmovl_high_s8(b);
-                low = vmlal_s16(low, vget_low_s16(a_low), vget_low_s16(b_low));
-                high = vmlal_s16(high, vget_low_s16(a_high), vget_low_s16(b_high));
-                low = vmlal_high_s16(low, a_low, b_low);
-                high = vmlal_high_s16(high, a_high, b_high);
+    unsafe fn dot_dotprod(a: &[i8], b: &[i8]) -> i32 {
+        let (a64, a_rem) = a.as_chunks::<64>();
+        let (b64, b_rem) = b.as_chunks::<64>();
+        let mut acc0 = vdupq_n_s32(0);
+        let mut acc1 = vdupq_n_s32(0);
+        let mut acc2 = vdupq_n_s32(0);
+        let mut acc3 = vdupq_n_s32(0);
+        for (ac, bc) in a64.iter().zip(b64) {
+            let ap = ac.as_ptr();
+            let bp = bc.as_ptr();
+            // SAFETY: Each 64-byte chunk covers ap[0..64] and bp[0..64].
+            unsafe {
+                acc0 = vdotq_s32(acc0, vld1q_s8(ap), vld1q_s8(bp));
+                acc1 = vdotq_s32(acc1, vld1q_s8(ap.add(16)), vld1q_s8(bp.add(16)));
+                acc2 = vdotq_s32(acc2, vld1q_s8(ap.add(32)), vld1q_s8(bp.add(32)));
+                acc3 = vdotq_s32(acc3, vld1q_s8(ap.add(48)), vld1q_s8(bp.add(48)));
             }
+        }
+        let (a16, a_tail) = a_rem.as_chunks::<16>();
+        let (b16, b_tail) = b_rem.as_chunks::<16>();
+        for (ac, bc) in a16.iter().zip(b16) {
+            // SAFETY: Each 16-byte chunk covers ac[0..16] and bc[0..16].
+            unsafe {
+                acc0 = vdotq_s32(acc0, vld1q_s8(ac.as_ptr()), vld1q_s8(bc.as_ptr()));
+            }
+        }
+        let sum = vaddvq_s32(vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3)));
+        sum.wrapping_add(dot_i8_scalar(a_tail, b_tail))
+    }
 
-            vaddvq_s32(vaddq_s32(low, high))
+    #[cfg(not(target_feature = "dotprod"))]
+    #[inline]
+    fn dot_neon_baseline(a: &[i8], b: &[i8]) -> i32 {
+        let (a16, a_tail) = a.as_chunks::<16>();
+        let (b16, b_tail) = b.as_chunks::<16>();
+        // SAFETY: NEON is mandatory on aarch64. vmull_s8 produces exact signed i16
+        // products in [-16256, 16384], and vpadalq_s16 widens to i32 before adding.
+        let sum = unsafe {
+            let mut acc0 = vdupq_n_s32(0);
+            let mut acc1 = vdupq_n_s32(0);
+            for (ac, bc) in a16.iter().zip(b16) {
+                let va = vld1q_s8(ac.as_ptr());
+                let vb = vld1q_s8(bc.as_ptr());
+                let p_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+                let p_hi = vmull_high_s8(va, vb);
+                acc0 = vpadalq_s16(acc0, p_lo);
+                acc1 = vpadalq_s16(acc1, p_hi);
+            }
+            vaddvq_s32(vaddq_s32(acc0, acc1))
         };
         sum.wrapping_add(dot_i8_scalar(a_tail, b_tail))
+    }
+
+    #[inline]
+    pub(super) fn dot(a: &[i8], b: &[i8]) -> i32 {
+        #[cfg(target_feature = "dotprod")]
+        {
+            // SAFETY: compile-time target_feature = "dotprod" guarantees sdot support.
+            unsafe { dot_dotprod(a, b) }
+        }
+        #[cfg(not(target_feature = "dotprod"))]
+        {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                // SAFETY: runtime feature check confirmed dotprod support.
+                unsafe { dot_dotprod(a, b) }
+            } else {
+                dot_neon_baseline(a, b)
+            }
+        }
     }
 
     #[inline]
@@ -598,13 +643,68 @@ impl IhbnModel {
         // The loader also accepts non-network shapes. Widen the partial sums
         // so rows larger than the largest safe i32 dot retain i64 precision.
         const MAX_DOT_COLS: usize = (i32::MAX / (128 * 128)) as usize;
-        let dot: i64 = self
-            .q_row(d, row)
-            .chunks(MAX_DOT_COLS)
-            .zip(qx.chunks(MAX_DOT_COLS))
-            .map(|(w, x)| i64::from(dot_i8(w, x)))
-            .sum();
+        let dot: i64 = if qx.len() <= MAX_DOT_COLS {
+            i64::from(dot_i8(self.q_row(d, row), qx))
+        } else {
+            self.q_row(d, row)
+                .chunks(MAX_DOT_COLS)
+                .zip(qx.chunks(MAX_DOT_COLS))
+                .map(|(w, x)| i64::from(dot_i8(w, x)))
+                .sum()
+        };
         self.bias(d, row) + dot as f32 * self.scale(d, row) / 127.0
+    }
+
+    /// Zero-allocation quantized embedding bag -> CReLU -> `i8` quantized output.
+    /// Avoids intermediate `Vec<i32>` and `Vec<f32>` allocations on the hot path.
+    pub fn embedding_bag_crelu_quantized_into(
+        &self,
+        desc_id: usize,
+        indices: &[usize],
+        acc_buf: &mut [i32],
+        q_out: &mut [i8],
+    ) -> IhbnResult<()> {
+        let d = self.descriptor(desc_id)?.clone();
+        if d.op != OP_EMBED_BAG || acc_buf.len() != d.cols || q_out.len() != d.cols {
+            return err("embedding bag buffer mismatch");
+        }
+        acc_buf.fill(0);
+        self.embedding_bag_accum_into(&d, indices, acc_buf)?;
+        for c in 0..d.cols {
+            let act = crelu(self.bias(&d, c) + acc_buf[c] as f32 * self.scale(&d, c));
+            q_out[c] = quantize_activation(act) as i8;
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation pre-quantized affine -> CReLU -> `i8` quantized output.
+    pub fn affine_crelu_quantized_into(
+        &self,
+        desc_id: usize,
+        qx: &[i8],
+        q_out: &mut [i8],
+    ) -> IhbnResult<()> {
+        let d = self.descriptor(desc_id)?.clone();
+        if d.op != OP_AFFINE || qx.len() != d.cols || q_out.len() != d.rows {
+            return err("affine buffer mismatch");
+        }
+        for row in 0..d.rows {
+            let act = crelu(self.affine_row(&d, row, qx));
+            q_out[row] = quantize_activation(act) as i8;
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation pre-quantized affine into caller-provided `f32` slice.
+    pub fn affine_q_into(&self, desc_id: usize, qx: &[i8], out: &mut [f32]) -> IhbnResult<()> {
+        let d = self.descriptor(desc_id)?.clone();
+        if d.op != OP_AFFINE || qx.len() != d.cols || out.len() != d.rows {
+            return err("affine output buffer mismatch");
+        }
+        for (row, slot) in out.iter_mut().enumerate() {
+            *slot = self.affine_row(&d, row, qx);
+        }
+        Ok(())
     }
     pub fn affine_crelu(&self, desc_id: usize, input: &[f32]) -> IhbnResult<Vec<f32>> {
         Ok(self
@@ -886,9 +986,49 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(0x1_48_42_4e);
         bench_bag::<64>(&mut rng);
         bench_bag::<144>(&mut rng);
+        bench_bag::<256>(&mut rng);
         bench_linear::<144, 128>(&mut rng);
         bench_linear::<128, 96>(&mut rng);
         bench_linear::<96, 149>(&mut rng);
+        bench_linear::<256, 192>(&mut rng);
+        bench_linear::<192, 128>(&mut rng);
+        bench_linear::<256, 256>(&mut rng);
+        bench_linear::<256, 160>(&mut rng);
+        bench_linear::<160, 149>(&mut rng);
+    }
+
+    #[test]
+    fn dot_i8_matches_scalar_bit_exact() {
+        let mut rng = SmallRng::seed_from_u64(0x5D07_BEEF_CAFE_BABEu64);
+        // Test every length 0..=512 (covering 64-byte unrolled chunks, 16-byte mid-chunks, and 0..15 scalar tails)
+        for len in 0..=512usize {
+            let a: Vec<i8> = (0..len).map(|_| rng.next_u32() as i8).collect();
+            let b: Vec<i8> = (0..len).map(|_| rng.next_u32() as i8).collect();
+            assert_eq!(
+                dot_i8(&a, &b),
+                dot_i8_scalar(&a, &b),
+                "random mismatch at len={len}"
+            );
+        }
+        // Extremal i8::MIN * i8::MIN (+16384), i8::MIN * i8::MAX (-16256), i8::MAX * i8::MAX (+16129)
+        for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 256, 512] {
+            for (va, vb) in [
+                (i8::MIN, i8::MIN),
+                (i8::MIN, i8::MAX),
+                (i8::MAX, i8::MIN),
+                (i8::MAX, i8::MAX),
+                (-1, -1),
+                (127, -128),
+            ] {
+                let a = vec![va; len];
+                let b = vec![vb; len];
+                assert_eq!(
+                    dot_i8(&a, &b),
+                    dot_i8_scalar(&a, &b),
+                    "extremal ({va},{vb}) mismatch at len={len}"
+                );
+            }
+        }
     }
 
     fn build_tiny() -> Vec<u8> {

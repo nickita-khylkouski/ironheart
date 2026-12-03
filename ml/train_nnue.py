@@ -975,7 +975,8 @@ class PlayNet(nn.Module):
 
     def trunk_bag(self, flat, offsets):
         """EmbeddingBag trunk from CSR flat/offsets ([B+1] offsets)."""
-        h = F.embedding_bag(flat, self.bag.weight, offsets[:-1], mode="sum") + self.bag_bias
+        w_bag = fake_quant_weight(self.bag.weight, False) if self.qat else self.bag.weight
+        h = F.embedding_bag(flat, w_bag, offsets[:-1], mode="sum") + self.bag_bias
         h = crelu(h)
         if self.qat:
             h = fake_quant_activation(h)
@@ -1041,11 +1042,15 @@ class PassNet(nn.Module):
         return fake_quant_weight(lin.weight, True) if self.qat else lin.weight
 
     def trunk_bag(self, flat, offsets):
-        h = F.embedding_bag(flat, self.bag.weight, offsets[:-1], mode="sum") + self.bag_bias
+        w_bag = fake_quant_weight(self.bag.weight, False) if self.qat else self.bag.weight
+        h = F.embedding_bag(flat, w_bag, offsets[:-1], mode="sum") + self.bag_bias
         h = crelu(h)
         if self.qat:
             h = fake_quant_activation(h)
-        return crelu(F.linear(h, self._w(self.context), self.context.bias))
+        z = crelu(F.linear(h, self._w(self.context), self.context.bias))
+        if self.qat:
+            z = fake_quant_activation(z)
+        return z
 
     def trunk(self, cards, globals_):
         flat, offsets = bag_flat_offsets_torch(cards, globals_, "pass")

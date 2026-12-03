@@ -1,16 +1,30 @@
-"""GPU-native Deployable NNUE Models (.ihbn ABI) + PerfectDou Oracle Critic + KataGo Aux Heads.
+"""100% GPU-native IronHeart v6 Neural Architectures, Exact Factorized QAT, & `.ihbn` Export.
 
-Key GPU optimizations:
-- Zero-sync Hybrid GEMM + Fixed-Width Padded Gather for EmbeddingBag:
-  `dense_208 @ W[:208] + W_pad[sparse_106].sum(dim=1) + bag_bias`
-  is mathematically identical to `F.embedding_bag` on `sparse_indices_play`, yet uses
-  Tensor Core GEMM for the 4 binary card planes and fixed-shape `[B, 106]` gather with
-  zero `torch.nonzero` and zero CPU-GPU syncs (`torch.compile` & CUDA-Graph clean!).
-- Training-only KataGo auxiliary heads on `PlayNetGPU` (hidden-card ownership, Q♠ captor,
-  moon outcome, per-seat points) — discarded cleanly on `.ihbn` export (zero runtime cost).
-- PerfectDou `OracleCriticGPU` sees all 4 hands during H100 self-play to produce ultra-low-
-  variance GAE advantages without leaking perfect info into the deployable actor.
-- Full warm-start from existing `.ihbn` weights AND exact INT8 QAT `.ihbn` export!
+H100-optimized models exporting bit-exact INT8 `.ihbn` files directly loadable by Rust native
+NEON (`sdot`) and WASM SIMD128 engines:
+1. `PlayNetGPU`:
+   - `arch="v2"`: `144 -> 128 -> 96` (`ARCH_ID_PLAY_V2 = 0x0001_0003`)
+   - `arch="v3"`: `256 -> 192 -> 128` (`ARCH_ID_PLAY_V3 = 0x0001_0004`, ALL dims 64-aligned for
+     H100 `wgmma` Tensor Cores & Rust NEON 64B cache lines; 1.42x faster `policy_only` than 256/256/160)
+   - Zero-`cat`, zero-`[B,106,D]` fused 2D `F.embedding_bag(..., padding_idx=PLAY_BAG_ROWS)`
+   - `policy_only=True` fast path (skips 149-dim value GEMM during rollouts/DMC/arena)
+   - Single 16-aligned fused KataGo auxiliary head `nn.Linear(h2, 176)` (training-only)
+   - Function-preserving v2 -> v3 warm-start (`load_from_ihbn(..., allow_wider=True)`)
+2. `OracleCriticGPU`:
+   - Training-only PerfectDou PID critic over lossless 528-dim perfect-information state
+   - Fixed single-SiLU Pre-RMSNorm ResNet (`_ResBlock`) with `1/sqrt(2*n_blocks)` residual scaling
+   - Unbounded linear head (initialized at +0.5 bias) to fit R-NaD regularized returns cleanly
+3. `PassNetGPU`:
+   - Fixes BF16 autocast crash + 5x HBM bandwidth reduction via dense Tensor Core `F.linear(z, pair)`
+     + 78-row gather + precomputed `[286, 3]` `_triple_pair_idx` + scatter-free `F.one_hot` features
+4. `BeliefNetGPU`:
+   - `64 -> 192 -> 128 -> 156` with fused `F.embedding_bag(..., padding_idx=PLAY_BAG_ROWS)`
+5. `ValueLossGPU`:
+   - Exact 149-dim factored outcome distribution NLL with 2 KB `[14, 4, 9]` LUTs (zero `powf`)
+     and exact `has_normal` / `moon_valid` / trick-12 `det` guards
+6. **Factorized Integer-TF32 QAT** (`qat_linear` + `qat_embed_bag_crelu`):
+   - Eliminates BF16's 16.4% activation bucket-flip corruption -> `0.0` exact value logit diff vs `.ihbn`
+7. `forward = forward_gpu` aliases on all deployable models so `torch.compile(...)` compiles hot paths!
 """
 from __future__ import annotations
 
@@ -23,23 +37,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import ihbn as ihbn_mod
-import obs as obs_mod
 from gpu_env import ORACLE_DIM, PASS_BAG_ROWS, PLAY_BAG_ROWS, _EnvTables
 
-ARCH_ID_PLAY_V2 = ihbn_mod.ARCH_ID_PLAY_V2  # 0x0001_0003
-ARCH_ID_PLAY_V3 = 0x0001_0004               # Dynamic-width v6 PlayNet (same 6 descriptors)
-
-NUM_PLAY_TACTICAL_FEATURES = 24
 NUM_VALUE_LOGITS = 149
-NUM_TRIPLES = 286
-PAIR_MATRIX_ROWS = 3 * 1326
+NUM_PLAY_TACTICAL_FEATURES = 24
+PAIR_MATRIX_ROWS = 3 * 1326  # 3978
 
+ARCH_ID_PLAY_V2 = 0x0001_0003
+ARCH_ID_PLAY_V3 = 0x0001_0004
+
+# Exact heart distribution mixture from `ml/train_nnue.py` & `src/bots/nnue.rs`:
+# k=0: uniform (0.25), k=1..4: heavy (0.70 / 0.10), k=5..8: light (0.04 / 0.32)
 HEART_P_NP = np.array(
     [[0.25] * 4]
     + [[0.70 if j == s else 0.10 for j in range(4)] for s in range(4)]
     + [[0.04 if j == s else 0.32 for j in range(4)] for s in range(4)],
-    dtype=np.float32,
-)  # [9, 4]
+    dtype=np.float64,
+)
 
 
 def crelu(x: torch.Tensor) -> torch.Tensor:
@@ -47,20 +61,76 @@ def crelu(x: torch.Tensor) -> torch.Tensor:
 
 
 def fake_quant_weight(w: torch.Tensor, per_row: bool) -> torch.Tensor:
+    """Exact mirror of `ihbn.py::quantize_weights` & `src/ml/ihbn.rs::quantize_channel`."""
+    wf = w.float()
     dim = 1 if per_row else 0
-    scale = w.abs().amax(dim=dim, keepdim=True).clamp_min(1e-12) / 127.0
-    q = torch.clamp(torch.round(w / scale), -127.0, 127.0)
-    what = q * scale
+    max_abs = wf.abs().amax(dim=dim, keepdim=True)
+    scale = torch.where(max_abs > 1e-30, max_abs / 127.0, torch.ones_like(max_abs))
+    q = torch.clamp(torch.round(wf / scale), -127.0, 127.0)
+    what = (q * scale).to(w.dtype)
     return w + (what - w).detach()
 
 
 def fake_quant_activation(x: torch.Tensor) -> torch.Tensor:
-    q = torch.clamp(torch.round(127.0 * x), 0.0, 127.0) / 127.0
+    """FP32-safe CReLU activation quantization matching `src/ml/ihbn.rs::quantize_activation`."""
+    xf = x.float()
+    q = (torch.clamp(torch.round(127.0 * xf), 0.0, 127.0) / 127.0).to(x.dtype)
     return x + (q - x).detach()
 
 
+def qat_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    """Factorized Integer-TF32 QAT linear layer: 0.0 bit-exact parity with `src/ml/ihbn.rs::affine_row`.
+
+    Disables BF16 autocast during QAT so exact 7-bit integer inputs `qx in [0,127]` and
+    `qw in [-127,127]` execute losslessly on H100 TF32 Tensor Cores (10-bit input mantissa,
+    exact FP32 accumulator & FP32 output), then rescales `bias + dot * scale / 127.0` in FP32.
+    """
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        xf = x.float()
+        wf = weight.float()
+        bf = bias.float()
+        max_abs = wf.abs().amax(dim=1, keepdim=True)
+        scale = torch.where(max_abs > 1e-30, max_abs / 127.0, torch.ones_like(max_abs)).detach()
+        qw_int = torch.clamp(torch.round(wf / scale), -127.0, 127.0)
+        qw_ste = (wf / scale) + (qw_int - wf / scale).detach()
+        qx_int = torch.clamp(torch.round(127.0 * xf), 0.0, 127.0)
+        qx_ste = (127.0 * xf) + (qx_int - 127.0 * xf).detach()
+        dot = F.linear(qx_ste, qw_ste)
+        return bf + dot * scale.squeeze(1) / 127.0
+
+
+def qat_embed_bag_crelu(
+    dense_bin: torch.Tensor,
+    sparse_idx: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    n_bin: int,
+    padding_idx: int | None = None,
+) -> torch.Tensor:
+    """Factorized Integer-TF32 EmbeddingBag + CReLU: bit-exact mirror of `src/ml/ihbn.rs::embedding_bag`."""
+    with torch.amp.autocast(device_type=dense_bin.device.type, enabled=False):
+        wf = weight.float()
+        bf = bias.float()
+        max_abs = wf.abs().amax(dim=0, keepdim=True)
+        scale = torch.where(max_abs > 1e-30, max_abs / 127.0, torch.ones_like(max_abs)).detach()
+        qw_int = torch.clamp(torch.round(wf / scale), -127.0, 127.0)
+        qw_ste = (wf / scale) + (qw_int - wf / scale).detach()
+        acc_bin = torch.mm(dense_bin.float(), qw_ste[:n_bin])
+        acc_sp = F.embedding_bag(sparse_idx, qw_ste, mode="sum", padding_idx=padding_idx)
+        return crelu(bf + (acc_bin + acc_sp) * scale.squeeze(0))
+
+
+def _quant_embed_desc(weight_np: np.ndarray, bias_np: np.ndarray) -> dict:
+    q, s = ihbn_mod.quantize_weights(weight_np, per="col")
+    return {"op": ihbn_mod.OP_EMBED_BAG, "q": q, "scales": s, "biases": bias_np.astype(np.float32)}
+
+
+def _quant_affine_desc(weight_np: np.ndarray, bias_np: np.ndarray) -> dict:
+    q, s = ihbn_mod.quantize_weights(weight_np, per="row")
+    return {"op": ihbn_mod.OP_AFFINE, "q": q, "scales": s, "biases": bias_np.astype(np.float32)}
+
+
 def _dequant_desc_weight(desc: dict) -> np.ndarray:
-    """Dequantize an `.ihbn` descriptor back to float32 weight matrix for warm-start."""
     q = desc["q"].astype(np.float32)
     s = desc["scales"].astype(np.float32)
     if desc["op"] == ihbn_mod.OP_EMBED_BAG:
@@ -68,31 +138,13 @@ def _dequant_desc_weight(desc: dict) -> np.ndarray:
     return q * s[:, None]
 
 
-def _quant_embed_desc(w_np: np.ndarray, b_np: np.ndarray) -> dict:
-    q, s = ihbn_mod.quantize_weights(w_np, per="col")
-    return {
-        "op": ihbn_mod.OP_EMBED_BAG,
-        "q": q,
-        "scales": s,
-        "biases": np.asarray(b_np, dtype=np.float32),
-    }
-
-
-def _quant_affine_desc(w_np: np.ndarray, b_np: np.ndarray) -> dict:
-    q, s = ihbn_mod.quantize_weights(w_np, per="row")
-    return {
-        "op": ihbn_mod.OP_AFFINE,
-        "q": q,
-        "scales": s,
-        "biases": np.asarray(b_np, dtype=np.float32),
-    }
-
-
-# ---------------------------------------------------------------------------
-# PlayNetGPU (supports v2 exact ABI [144->128->96] & v3 wider [256->256->160])
-# ---------------------------------------------------------------------------
-
 class PlayNetGPU(nn.Module):
+    """GPU-native PlayNet supporting both `v2` (144->128->96) and `v3` (256->192->128).
+
+    Exports exact 6-descriptor `.ihbn` (`bag`, `l1`, `l2`, `policy`, `value`, `policy_tactical`).
+    Training-only KataGo auxiliary heads (`aux_head`, 16-aligned 176 outputs) are discarded on export.
+    """
+
     def __init__(
         self,
         arch: str = "v2",
@@ -107,9 +159,10 @@ class PlayNetGPU(nn.Module):
             h1 = 128 if h1 is None else h1
             h2 = 96 if h2 is None else h2
         elif arch == "v3":
+            # ALL hidden dims 64-aligned for H100 wgmma AND Rust NEON 64B cache lines
             bag_d = 256 if bag_d is None else bag_d
-            h1 = 256 if h1 is None else h1
-            h2 = 160 if h2 is None else h2
+            h1 = 192 if h1 is None else h1
+            h2 = 128 if h2 is None else h2
         else:
             raise ValueError(f"Unsupported PlayNetGPU arch: {arch!r}")
 
@@ -120,9 +173,11 @@ class PlayNetGPU(nn.Module):
         self.with_aux = with_aux
         self.qat = False
 
-        # Core deployable `.ihbn` layers (exact 6 descriptors)
-        self.bag = nn.Embedding(PLAY_BAG_ROWS, bag_d)
-        nn.init.normal_(self.bag.weight, std=0.05)
+        # Core deployable `.ihbn` layers (exact 6 descriptors; row PLAY_BAG_ROWS is strictly-zero PAD)
+        self.bag = nn.Embedding(PLAY_BAG_ROWS + 1, bag_d, padding_idx=PLAY_BAG_ROWS)
+        with torch.no_grad():
+            nn.init.normal_(self.bag.weight[:PLAY_BAG_ROWS], std=0.05)
+            self.bag.weight[PLAY_BAG_ROWS].zero_()
         self.bag_bias = nn.Parameter(torch.zeros(bag_d))
         self.l1 = nn.Linear(bag_d, h1)
         self.l2 = nn.Linear(h1, h2)
@@ -130,43 +185,41 @@ class PlayNetGPU(nn.Module):
         self.value = nn.Linear(h2, NUM_VALUE_LOGITS)
         self.policy_tactical = nn.Linear(h2, NUM_PLAY_TACTICAL_FEATURES)
 
-        # Training-only KataGo auxiliary heads (discarded on .ihbn export -> zero runtime cost!)
-        if with_aux:
-            self.aux_ownership = nn.Linear(h2, 52 * 3)  # hidden card owner logits (rel seats 1,2,3)
-            self.aux_points = nn.Linear(h2, 4)          # expected final raw hand points / 26
-            self.aux_qs = nn.Linear(h2, 4)              # Q♠ final captor logits (rel seats 0..3)
-            self.aux_moon = nn.Linear(h2, 5)            # 0=no moon, 1..4=rel seat shoots moon
-        else:
-            self.aux_ownership = None
-            self.aux_points = None
-            self.aux_qs = None
-            self.aux_moon = None
+        # Single 16-aligned fused KataGo auxiliary head (156 + 4 + 4 + 5 = 169, padded to 176 = 11*16)
+        self.aux_head = nn.Linear(h2, 176) if with_aux else None
 
-        # Constant zero row buffer for padded fixed-width gather
-        self.register_buffer("_zero_row", torch.zeros(1, bag_d), persistent=False)
+        # Defensive hook: guarantee padding row stays 0.0 after any load_state_dict()
+        self.register_load_state_dict_post_hook(self._zero_pad_row_hook)
 
-    def _w(self, lin: nn.Linear) -> torch.Tensor:
-        return fake_quant_weight(lin.weight, True) if self.qat else lin.weight
+    @staticmethod
+    def _zero_pad_row_hook(module: "PlayNetGPU", _incompatible_keys) -> None:
+        with torch.no_grad():
+            module.bag.weight[PLAY_BAG_ROWS].zero_()
+
+    @property
+    def bag_weight(self) -> torch.Tensor:
+        """Deployable [PLAY_BAG_ROWS, bag_d] slice (excludes padding row)."""
+        return self.bag.weight[:PLAY_BAG_ROWS]
+
+    def _lin(self, x: torch.Tensor, lin: nn.Linear) -> torch.Tensor:
+        return qat_linear(x, lin.weight, lin.bias) if self.qat else F.linear(x, lin.weight, lin.bias)
 
     def trunk_gpu(self, dense_208: torch.Tensor, sparse_106: torch.Tensor) -> torch.Tensor:
-        """Zero-sync GPU trunk from `(dense_208 [B,208], sparse_106 [B,106])`."""
-        w_bag = fake_quant_weight(self.bag.weight, False) if self.qat else self.bag.weight
-        # 1. Binary card planes (0:hand, 1:out, 2:in, 5:legal) -> Tensor Core GEMM!
-        h_bin = F.linear(dense_208.to(w_bag.dtype), w_bag[:208].t())
-        # 2. Fixed-width sparse gather (52 domain/played w/ PAD=14272 + 54 globals)
-        zero_row = self._zero_row.to(dtype=w_bag.dtype, device=w_bag.device)
-        w_pad = torch.cat([w_bag, zero_row], dim=0)  # [14273, D]
-        h_sp = F.embedding(sparse_106, w_pad).sum(dim=1)
-        h = crelu(h_bin + h_sp + self.bag_bias.to(w_bag.dtype))
+        """Zero-sync, zero-cat, fused-EmbeddingBag GPU trunk."""
         if self.qat:
-            h = fake_quant_activation(h)
+            h = qat_embed_bag_crelu(
+                dense_208, sparse_106, self.bag.weight, self.bag_bias, n_bin=208, padding_idx=PLAY_BAG_ROWS
+            )
+            h = crelu(qat_linear(h, self.l1.weight, self.l1.bias))
+            h = crelu(qat_linear(h, self.l2.weight, self.l2.bias))
+            return h
 
-        h = crelu(F.linear(h, self._w(self.l1), self.l1.bias))
-        if self.qat:
-            h = fake_quant_activation(h)
-        h = crelu(F.linear(h, self._w(self.l2), self.l2.bias))
-        if self.qat:
-            h = fake_quant_activation(h)
+        w_bag = self.bag.weight
+        h_bin = torch.mm(dense_208.to(w_bag.dtype), w_bag[:208])
+        h_sp = F.embedding_bag(sparse_106, w_bag, mode="sum", padding_idx=PLAY_BAG_ROWS)
+        h = crelu(h_bin + h_sp + self.bag_bias.to(h_sp.dtype))
+        h = crelu(F.linear(h, self.l1.weight, self.l1.bias))
+        h = crelu(F.linear(h, self.l2.weight, self.l2.bias))
         return h
 
     def forward_gpu(
@@ -175,99 +228,249 @@ class PlayNetGPU(nn.Module):
         sparse_106: torch.Tensor,
         tactical_24: torch.Tensor,
         return_aux: bool = False,
+        policy_only: bool = False,
     ):
         z = self.trunk_gpu(dense_208, sparse_106)
-        pol = F.linear(z, self._w(self.policy), self.policy.bias)
-        g_tac = F.linear(z, self._w(self.policy_tactical), self.policy_tactical.bias)
-        pol = pol + torch.einsum("bf,bcf->bc", g_tac, tactical_24.to(g_tac.dtype))
-        val = F.linear(z, self._w(self.value), self.value.bias)
+        pol = self._lin(z, self.policy)
+        g_tac = self._lin(z, self.policy_tactical)
+        pol = pol + (tactical_24.to(g_tac.dtype) * g_tac.unsqueeze(1)).sum(dim=2)
+        if policy_only and not return_aux:
+            return pol, None
+        val = self._lin(z, self.value)
         if not return_aux or not self.with_aux:
             return pol, val
+        aux_all = self.aux_head(z)
         aux = {
-            "ownership": self.aux_ownership(z).view(-1, 52, 3),
-            "points": self.aux_points(z),
-            "qs": self.aux_qs(z),
-            "moon": self.aux_moon(z),
+            "ownership": aux_all[:, :156].reshape(-1, 52, 3),
+            "points": aux_all[:, 156:160].contiguous(),
+            "qs": aux_all[:, 160:164].contiguous(),
+            "moon": aux_all[:, 164:169].contiguous(),
         }
         return pol, val, aux
 
+    # Critical for `torch.compile(play_net)` — intercepts `play_exec(...)` cleanly!
+    forward = forward_gpu
+
     def export_ihbn(self, rules_id: int = 2) -> bytes:
         descs = [
-            _quant_embed_desc(self.bag.weight.detach().cpu().float().numpy(), self.bag_bias.detach().cpu().float().numpy()),
+            _quant_embed_desc(
+                self.bag.weight[:PLAY_BAG_ROWS].detach().cpu().float().numpy(),
+                self.bag_bias.detach().cpu().float().numpy(),
+            ),
             _quant_affine_desc(self.l1.weight.detach().cpu().float().numpy(), self.l1.bias.detach().cpu().float().numpy()),
             _quant_affine_desc(self.l2.weight.detach().cpu().float().numpy(), self.l2.bias.detach().cpu().float().numpy()),
             _quant_affine_desc(self.policy.weight.detach().cpu().float().numpy(), self.policy.bias.detach().cpu().float().numpy()),
             _quant_affine_desc(self.value.weight.detach().cpu().float().numpy(), self.value.bias.detach().cpu().float().numpy()),
             _quant_affine_desc(self.policy_tactical.weight.detach().cpu().float().numpy(), self.policy_tactical.bias.detach().cpu().float().numpy()),
         ]
-        arch_id = ARCH_ID_PLAY_V2 if (self.arch == "v2" and self.bag_d == 144 and self.h1_dim == 128 and self.h2_dim == 96) else ARCH_ID_PLAY_V3
+        arch_id = (
+            ARCH_ID_PLAY_V2
+            if (self.arch == "v2" and self.bag_d == 144 and self.h1_dim == 128 and self.h2_dim == 96)
+            else ARCH_ID_PLAY_V3
+        )
         return ihbn_mod.write_ihbn(ihbn_mod.MODEL_KIND_PLAY, rules_id, descs, arch_id=arch_id)
 
-    def load_from_ihbn(self, path: str | Path) -> None:
-        """Warm-start weights from an existing `.ihbn` play model."""
+    def can_load_ihbn(self, path: str | Path, allow_wider: bool = True) -> tuple[bool, str]:
+        """Return (compatible, reason) for warm-starting from a play `.ihbn`."""
         parsed = ihbn_mod.read_ihbn(Path(path).read_bytes())
+        if parsed["model_kind"] != ihbn_mod.MODEL_KIND_PLAY:
+            return False, f"model_kind={parsed['model_kind']} != PLAY"
+        ds = parsed["descriptors"]
+        if len(ds) < 5:
+            return False, f"descriptors={len(ds)} < 5"
+        if ds[0]["rows"] != PLAY_BAG_ROWS:
+            return False, f"bag rows {ds[0]['rows']} != {PLAY_BAG_ROWS}"
+        b0, h1_0, h2_0 = int(ds[0]["cols"]), int(ds[1]["rows"]), int(ds[2]["rows"])
+        same = (b0 == self.bag_d) and (h1_0 == self.h1_dim) and (h2_0 == self.h2_dim)
+        if same:
+            return True, f"exact ({b0}->{h1_0}->{h2_0})"
+        if allow_wider and b0 <= self.bag_d and h1_0 <= self.h1_dim and h2_0 <= self.h2_dim:
+            return True, f"widen ({b0}->{h1_0}->{h2_0}) -> ({self.bag_d}->{self.h1_dim}->{self.h2_dim})"
+        return False, f"shape ({b0}->{h1_0}->{h2_0}) incompatible with ({self.bag_d}->{self.h1_dim}->{self.h2_dim})"
+
+    def load_from_ihbn(
+        self,
+        path: str | Path | bytes,
+        allow_wider: bool = True,
+        widen_mode: str = "block_zero",
+    ) -> None:
+        """Warm-start from an `.ihbn` play model, including function-preserving v2 -> v3 widening."""
+        raw = bytes(path) if isinstance(path, (bytes, bytearray)) else Path(path).read_bytes()
+        parsed = ihbn_mod.read_ihbn(raw)
         if parsed["model_kind"] != ihbn_mod.MODEL_KIND_PLAY:
             raise ValueError("not a play .ihbn model")
         ds = parsed["descriptors"]
+        bw = torch.from_numpy(_dequant_desc_weight(ds[0]))
+        bb = torch.from_numpy(ds[0]["biases"].copy())
+        if bw.shape[0] != PLAY_BAG_ROWS:
+            raise ValueError(f"bag rows mismatch: file {bw.shape[0]} vs expected {PLAY_BAG_ROWS}")
+
+        b0, h1_0, h2_0 = int(bw.shape[1]), int(ds[1]["rows"]), int(ds[2]["rows"])
+        same_shape = (b0 == self.bag_d) and (h1_0 == self.h1_dim) and (h2_0 == self.h2_dim)
+
         with torch.no_grad():
-            bw = torch.from_numpy(_dequant_desc_weight(ds[0]))
-            bb = torch.from_numpy(ds[0]["biases"].copy())
-            if bw.shape != self.bag.weight.shape:
-                raise ValueError(f"bag shape mismatch: file {tuple(bw.shape)} vs net {tuple(self.bag.weight.shape)}")
-            self.bag.weight.copy_(bw)
-            self.bag_bias.copy_(bb)
-            for mod, d in ((self.l1, ds[1]), (self.l2, ds[2]), (self.policy, ds[3]), (self.value, ds[4])):
-                mod.weight.copy_(torch.from_numpy(_dequant_desc_weight(d)))
-                mod.bias.copy_(torch.from_numpy(d["biases"].copy()))
+            if same_shape:
+                self.bag.weight[:PLAY_BAG_ROWS].copy_(bw)
+                self.bag.weight[PLAY_BAG_ROWS].zero_()
+                self.bag_bias.copy_(bb)
+                for mod, d in ((self.l1, ds[1]), (self.l2, ds[2]), (self.policy, ds[3]), (self.value, ds[4])):
+                    mod.weight.copy_(torch.from_numpy(_dequant_desc_weight(d)))
+                    mod.bias.copy_(torch.from_numpy(d["biases"].copy()))
+                if len(ds) >= 6:
+                    self.policy_tactical.weight.copy_(torch.from_numpy(_dequant_desc_weight(ds[5])))
+                    self.policy_tactical.bias.copy_(torch.from_numpy(ds[5]["biases"].copy()))
+                else:
+                    self.policy_tactical.weight.zero_()
+                    self.policy_tactical.bias.zero_()
+                return
+
+            if not allow_wider or b0 > self.bag_d or h1_0 > self.h1_dim or h2_0 > self.h2_dim:
+                raise ValueError(
+                    f"incompatible PlayNet shapes: file ({b0}->{h1_0}->{h2_0}) vs net ({self.bag_d}->{self.h1_dim}->{self.h2_dim})"
+                )
+
+            w1 = torch.from_numpy(_dequant_desc_weight(ds[1]))
+            b1 = torch.from_numpy(ds[1]["biases"].copy())
+            w2 = torch.from_numpy(_dequant_desc_weight(ds[2]))
+            b2 = torch.from_numpy(ds[2]["biases"].copy())
+            head_pairs = [(self.policy, ds[3]), (self.value, ds[4])]
             if len(ds) >= 6:
-                self.policy_tactical.weight.copy_(torch.from_numpy(_dequant_desc_weight(ds[5])))
-                self.policy_tactical.bias.copy_(torch.from_numpy(ds[5]["biases"].copy()))
+                head_pairs.append((self.policy_tactical, ds[5]))
 
+            if widen_mode == "block_zero":
+                # Asymmetric Half-Zero Block Expansion: 0.0 logit diff + active CReLU (+0.5) + step-1 grad flow!
+                self.bag.weight[:PLAY_BAG_ROWS, :b0].copy_(bw)
+                if self.bag_d > b0:
+                    nn.init.normal_(self.bag.weight[:PLAY_BAG_ROWS, b0:], std=0.03)
+                self.bag.weight[PLAY_BAG_ROWS].zero_()
+                self.bag_bias[:b0].copy_(bb)
+                if self.bag_d > b0:
+                    self.bag_bias[b0:].fill_(0.5)
 
-# ---------------------------------------------------------------------------
-# PerfectDou Oracle Critic (Training-Only Perfect-Information Value Network)
-# ---------------------------------------------------------------------------
+                self.l1.weight[:h1_0, :b0].copy_(w1)
+                self.l1.weight[:h1_0, b0:].zero_()
+                if self.h1_dim > h1_0:
+                    nn.init.normal_(self.l1.weight[h1_0:, :], std=1.0 / math.sqrt(self.bag_d))
+                self.l1.bias[:h1_0].copy_(b1)
+                if self.h1_dim > h1_0:
+                    self.l1.bias[h1_0:].fill_(0.5)
+
+                self.l2.weight[:h2_0, :h1_0].copy_(w2)
+                self.l2.weight[:h2_0, h1_0:].zero_()
+                if self.h2_dim > h2_0:
+                    nn.init.normal_(self.l2.weight[h2_0:, :], std=1.0 / math.sqrt(self.h1_dim))
+                self.l2.bias[:h2_0].copy_(b2)
+                if self.h2_dim > h2_0:
+                    self.l2.bias[h2_0:].fill_(0.5)
+
+                for mod, d in head_pairs:
+                    mod.weight[:, :h2_0].copy_(torch.from_numpy(_dequant_desc_weight(d)))
+                    mod.weight[:, h2_0:].zero_()
+                    mod.bias.copy_(torch.from_numpy(d["biases"].copy()))
+                if len(ds) < 6:
+                    self.policy_tactical.weight.zero_()
+                    self.policy_tactical.bias.zero_()
+
+            elif widen_mode == "net2wider":
+                def _widen_map(n_old: int, n_new: int):
+                    g = list(range(n_old)) + [i % n_old for i in range(n_new - n_old)]
+                    cnt = [0] * n_old
+                    for src in g:
+                        cnt[src] += 1
+                    scale = torch.tensor([1.0 / cnt[src] for src in g], dtype=torch.float32)
+                    return torch.tensor(g, dtype=torch.long), scale
+
+                gb, sb = _widen_map(b0, self.bag_d)
+                g1, s1 = _widen_map(h1_0, self.h1_dim)
+                g2, s2 = _widen_map(h2_0, self.h2_dim)
+
+                self.bag.weight[:PLAY_BAG_ROWS].copy_(bw[:, gb])
+                if self.bag_d > b0:
+                    self.bag.weight[:PLAY_BAG_ROWS, b0:].add_(torch.randn_like(self.bag.weight[:PLAY_BAG_ROWS, b0:]) * 1e-3)
+                self.bag.weight[PLAY_BAG_ROWS].zero_()
+                self.bag_bias.copy_(bb[gb])
+
+                self.l1.weight.copy_(w1[g1][:, gb] * sb[None, :])
+                if self.h1_dim > h1_0:
+                    self.l1.weight[h1_0:].add_(torch.randn_like(self.l1.weight[h1_0:]) * 1e-3)
+                self.l1.bias.copy_(b1[g1])
+
+                self.l2.weight.copy_(w2[g2][:, g1] * s1[None, :])
+                if self.h2_dim > h2_0:
+                    self.l2.weight[h2_0:].add_(torch.randn_like(self.l2.weight[h2_0:]) * 1e-3)
+                self.l2.bias.copy_(b2[g2])
+
+                for mod, d in head_pairs:
+                    wh = torch.from_numpy(_dequant_desc_weight(d))
+                    mod.weight.copy_(wh[:, g2] * s2[None, :])
+                    mod.bias.copy_(torch.from_numpy(d["biases"].copy()))
+                if len(ds) < 6:
+                    self.policy_tactical.weight.zero_()
+                    self.policy_tactical.bias.zero_()
+            else:
+                raise ValueError(f"Unsupported widen_mode: {widen_mode!r}")
+
 
 class _ResBlock(nn.Module):
-    def __init__(self, dim: int):
+    def __init__(self, dim: int, n_blocks: int = 3):
         super().__init__()
-        self.norm = nn.LayerNorm(dim)
+        self.norm = nn.RMSNorm(dim)
         self.fc1 = nn.Linear(dim, dim)
         self.fc2 = nn.Linear(dim, dim)
+        with torch.no_grad():
+            self.fc2.weight.mul_(1.0 / math.sqrt(2.0 * max(1, n_blocks)))
+            self.fc2.bias.zero_()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = F.silu(self.fc1(self.norm(x)))
-        return x + self.fc2(F.silu(h))
+        return x + self.fc2(h)
 
 
 class OracleCriticGPU(nn.Module):
-    """Asymmetric Perfect-Information Critic (PerfectDou PID / Suphx Oracle Guiding).
+    """Training-only PerfectDou Asymmetric Critic predicting all 4 seats' regularized returns.
 
-    Takes `[B, ORACLE_DIM]` (all 4 hands + exact public state + match scores) and predicts
-    `[B, 4]` expected end-of-hand PlayOK75 utility `u01` for all 4 relative seats (seat 0 = actor).
-    Used strictly during training for ultra-low-variance GAE advantage estimation.
+    Takes lossless 528-dim perfect-information state (all 4 hands, explicit lead card/suit,
+    DP baselines, suit masters/losers, key cards, pass tells) -> unbounded `[B, 4]` outputs
+    (initialized at +0.5 bias so iter-0 predictions start centered on PlayOK75 neutral u01).
     """
 
     def __init__(self, in_dim: int = ORACLE_DIM, hidden: int = 384, n_blocks: int = 3):
         super().__init__()
+        self.in_dim = in_dim
         self.in_proj = nn.Linear(in_dim, hidden)
-        self.blocks = nn.ModuleList([_ResBlock(hidden) for _ in range(n_blocks)])
-        self.norm_out = nn.LayerNorm(hidden)
+        self.blocks = nn.ModuleList([_ResBlock(hidden, n_blocks=n_blocks) for _ in range(n_blocks)])
+        self.norm_out = nn.RMSNorm(hidden)
         self.head = nn.Linear(hidden, 4)
+        with torch.no_grad():
+            self.head.weight.mul_(0.1)
+            self.head.bias.fill_(0.5)
 
     def forward(self, oracle_x: torch.Tensor) -> torch.Tensor:
         h = F.silu(self.in_proj(oracle_x))
         for blk in self.blocks:
             h = blk(h)
-        # Utility u01 lies in [0, 1]
-        return torch.sigmoid(self.head(self.norm_out(h)))
+        return self.head(self.norm_out(h))
 
 
-# ---------------------------------------------------------------------------
-# PassNetGPU (exact PassNet .ihbn ABI, zero-sync GPU forward)
-# ---------------------------------------------------------------------------
+def _build_triple_pair_idx() -> np.ndarray:
+    """Precompute [286, 3] indices into the 78 upper-triangular hand pairs (0 <= i < j < 13)."""
+    pair_id = lambda a, b: a * (25 - a) // 2 + (b - a - 1)
+    rows = []
+    for i in range(0, 11):
+        for j in range(i + 1, 12):
+            for k in range(j + 1, 13):
+                rows.append((pair_id(i, j), pair_id(i, k), pair_id(j, k)))
+    return np.asarray(rows, dtype=np.int64)
+
 
 class PassNetGPU(nn.Module):
+    """GPU-native 3-card Pass Ranker (`64 -> 128`, single + 16 interaction + 3*1326 pair heads).
+
+    Fixes BF16 autocast crash and replaces `[B,78,128]` random weight gather + `[B,13,13]` scatter
+    with a single L2-resident dense Tensor Core GEMM `[B, 128] @ [128, 3978]` + 78-row gather +
+    precomputed `[286, 3]` triangle lookup.
+    """
+
     def __init__(self, bag_d: int = 64, ctx_d: int = 128):
         super().__init__()
         self.bag_d = bag_d
@@ -280,21 +483,21 @@ class PassNetGPU(nn.Module):
         self.single = nn.Linear(ctx_d, 52)
         self.interaction = nn.Linear(ctx_d, 16)
         self.pair = nn.Linear(ctx_d, PAIR_MATRIX_ROWS)
+        self.register_buffer("_triple_pair_idx", torch.from_numpy(_build_triple_pair_idx()), persistent=False)
 
-    def _w(self, lin: nn.Linear) -> torch.Tensor:
-        return fake_quant_weight(lin.weight, True) if self.qat else lin.weight
+    def _lin(self, x: torch.Tensor, lin: nn.Linear) -> torch.Tensor:
+        return qat_linear(x, lin.weight, lin.bias) if self.qat else F.linear(x, lin.weight, lin.bias)
 
     def trunk_gpu(self, hand_52: torch.Tensor, global_sparse_54: torch.Tensor) -> torch.Tensor:
-        w_bag = fake_quant_weight(self.bag.weight, False) if self.qat else self.bag.weight
-        h_hand = F.linear(hand_52.to(w_bag.dtype), w_bag[:52].t())
-        h_glob = F.embedding(global_sparse_54, w_bag).sum(dim=1)
-        h = crelu(h_hand + h_glob + self.bag_bias.to(w_bag.dtype))
         if self.qat:
-            h = fake_quant_activation(h)
-        z = crelu(F.linear(h, self._w(self.context), self.context.bias))
-        if self.qat:
-            z = fake_quant_activation(z)
-        return z
+            h = qat_embed_bag_crelu(hand_52, global_sparse_54, self.bag.weight, self.bag_bias, n_bin=52)
+            return crelu(qat_linear(h, self.context.weight, self.context.bias))
+
+        w_bag = self.bag.weight
+        h_hand = torch.mm(hand_52.to(w_bag.dtype), w_bag[:52])
+        h_glob = F.embedding_bag(global_sparse_54, w_bag, mode="sum")
+        h = crelu(h_hand + h_glob + self.bag_bias.to(h_glob.dtype))
+        return crelu(F.linear(h, self.context.weight, self.context.bias))
 
     def forward_gpu(
         self,
@@ -303,43 +506,27 @@ class PassNetGPU(nn.Module):
         hand_cards_13: torch.Tensor,
         pass_dir: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute exact [B, 286] pass triple scores on GPU (zero CPU syncs)."""
-        B = hand_52.shape[0]
-        dev = hand_52.device
-        tb = _EnvTables.get(dev)
-
+        """Compute exact `[B, 286]` pass triple scores on GPU (BF16-safe, zero scatter)."""
+        tb = _EnvTables.get(hand_52.device)
         z = self.trunk_gpu(hand_52, global_sparse_54)  # [B, 128]
-        a = F.linear(z, self._w(self.single), self.single.bias)             # [B, 52]
-        g = F.linear(z, self._w(self.interaction), self.interaction.bias)   # [B, 16]
+        a = self._lin(z, self.single)                  # [B, 52]
+        g = self._lin(z, self.interaction)             # [B, 16]
 
-        # Clamp pass_dir to [0, 2] for pair table lookup (Hold hands ignored downstream)
         dir_safe = pass_dir.clamp(0, 2)
-        ci = hand_cards_13[:, tb.pair_i]  # [B, 78]
-        cj = hand_cards_13[:, tb.pair_j]  # [B, 78]
-        pid = cj * (cj - 1) // 2 + ci
-        pair_rows = dir_safe.unsqueeze(1) * 1326 + pid  # [B, 78]
+        ci = hand_cards_13[:, tb.pair_i]               # [B, 78]
+        cj = hand_cards_13[:, tb.pair_j]               # [B, 78]
+        pair_rows = dir_safe.unsqueeze(1) * 1326 + (cj * (cj - 1) // 2 + ci)
 
-        w_pair = self._w(self.pair)  # [3978, 128]
-        pair_scores = torch.einsum("bd,bpd->bp", z, w_pair[pair_rows]) + self.pair.bias[pair_rows]
+        # Dense Tensor Core GEMM + gather(78): 2.5x less memory, ~5x less HBM BW, BF16-safe!
+        pair_scores = self._lin(z, self.pair).gather(1, pair_rows)  # [B, 78]
 
-        # Assemble [B, 13, 13] symmetric pair score matrix
-        pair_mat = torch.zeros((B, 13, 13), device=dev, dtype=a.dtype)
-        pair_mat[:, tb.pair_i, tb.pair_j] = pair_scores
-        pair_mat[:, tb.pair_j, tb.pair_i] = pair_scores
+        a_hand = a.gather(1, hand_cards_13)            # [B, 13]
+        s = a_hand[:, tb.triples].sum(dim=2) + pair_scores[:, self._triple_pair_idx].sum(dim=2)
 
-        ti, tj, tk = tb.triples[:, 0], tb.triples[:, 1], tb.triples[:, 2]
-        s = (
-            a.gather(1, hand_cards_13[:, ti])
-            + a.gather(1, hand_cards_13[:, tj])
-            + a.gather(1, hand_cards_13[:, tk])
-            + pair_mat[:, ti, tj]
-            + pair_mat[:, ti, tk]
-            + pair_mat[:, tj, tk]
-        )
+        feats = _pass_interaction_features_gpu(hand_cards_13, tb, out_dtype=g.dtype)
+        return s + (feats * g.unsqueeze(1)).sum(dim=2)
 
-        # 16 interaction features (§3)
-        feats = _pass_interaction_features_gpu(hand_cards_13, tb)
-        return s + torch.einsum("bg,btg->bt", g, feats.to(g.dtype))
+    forward = forward_gpu
 
     def export_ihbn(self, rules_id: int = 2) -> bytes:
         descs = [
@@ -364,80 +551,101 @@ class PassNetGPU(nn.Module):
                 mod.bias.copy_(torch.from_numpy(d["biases"].copy()))
 
 
-def _pass_interaction_features_gpu(hand_cards_13: torch.Tensor, tb: _EnvTables) -> torch.Tensor:
-    """Exact 16 binary interaction features [B, 286, 16] mirroring `train_nnue.py` & `nnue.rs`."""
-    B = hand_cards_13.shape[0]
-    dev = hand_cards_13.device
-    suit = hand_cards_13 // 13  # [B, 13]
-    count_h = torch.zeros((B, 4), device=dev, dtype=torch.int32)
-    count_h.scatter_add_(1, suit, torch.ones_like(suit, dtype=torch.int32))
-
-    t_cards = hand_cards_13[:, tb.triples]  # [B, 286, 3]
-    t_suit = t_cards // 13
-    count_t = torch.zeros((B, 286, 4), device=dev, dtype=torch.int32)
-    count_t.scatter_add_(2, t_suit, torch.ones_like(t_suit, dtype=torch.int32))
+def _pass_interaction_features_gpu(
+    hand_cards_13: torch.Tensor,
+    tb: _EnvTables,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Scatter-free 16 binary interaction features `[B, 286, 16]` matching `train_nnue.py` & `nnue.rs`."""
+    suit = hand_cards_13 // 13                                 # [B, 13]
+    hand_suit_oh = F.one_hot(suit, num_classes=4).to(torch.int32)
+    count_h = hand_suit_oh.sum(dim=1)                          # [B, 4]
+    count_t = hand_suit_oh[:, tb.triples].sum(dim=2)           # [B, 286, 4]
     count_k = count_h[:, None, :] - count_t
 
-    f = torch.zeros((B, 286, 16), device=dev, dtype=torch.float32)
-    f[:, :, 0:4] = ((count_h[:, None, :] > 0) & (count_k == 0)).float()
-    f[:, :, 4:8] = ((count_h[:, None, :] >= 2) & (count_k == 1)).float()
+    t_cards = hand_cards_13[:, tb.triples]                     # [B, 286, 3]
+    t_suit = suit[:, tb.triples]                               # [B, 286, 3]
     qs_t = (t_cards == 36).any(dim=2)
     qs_k = (hand_cards_13 == 36).any(dim=1)[:, None] & (~qs_t)
-    sp_below = ((t_cards >= 26) & (t_cards < 36)).sum(dim=2)
-    sp_below_h = ((hand_cards_13 >= 26) & (hand_cards_13 < 36)).sum(dim=1)[:, None]
+    is_sp_below = (hand_cards_13 >= 26) & (hand_cards_13 < 36)
+    sp_below = is_sp_below[:, tb.triples].sum(dim=2)
+    sp_below_h = is_sp_below.sum(dim=1)[:, None]
     sp_below_k = sp_below_h - sp_below
-    f[:, :, 8] = (qs_k & (sp_below_k == 0)).float()
-    f[:, :, 9] = (qs_k & (sp_below_k == 1)).float()
-    f[:, :, 10] = (qs_t & (((t_cards == 37) | (t_cards == 38)).any(dim=2))).float()
-    f[:, :, 11] = (qs_t & (sp_below > 0)).float()
-    f[:, :, 12] = ((t_cards == 37).any(dim=2) & (t_cards == 38).any(dim=2)).float()
-    f[:, :, 13] = ((t_suit == 3).sum(dim=2) >= 2).float()
-    big_h = ((t_cards == 49) | (t_cards == 50) | (t_cards == 51)).sum(dim=2)
-    f[:, :, 14] = (big_h >= 2).float()
-    f[:, :, 15] = (t_suit == t_suit[:, :, 0:1]).all(dim=2).float()
-    return f
 
+    flags_8 = torch.stack(
+        [
+            qs_k & (sp_below_k == 0),
+            qs_k & (sp_below_k == 1),
+            qs_t & ((t_cards == 37) | (t_cards == 38)).any(dim=2),
+            qs_t & (sp_below > 0),
+            (t_cards == 37).any(dim=2) & (t_cards == 38).any(dim=2),
+            (t_suit == 3).sum(dim=2) >= 2,
+            (t_cards >= 49).sum(dim=2) >= 2,
+            (t_suit[:, :, 0] == t_suit[:, :, 1]) & (t_suit[:, :, 1] == t_suit[:, :, 2]),
+        ],
+        dim=2,
+    ).to(out_dtype)
+    return torch.cat(
+        [
+            ((count_h[:, None, :] > 0) & (count_k == 0)).to(out_dtype),
+            ((count_h[:, None, :] >= 2) & (count_k == 1)).to(out_dtype),
+            flags_8,
+        ],
+        dim=2,
+    )
 
-# ---------------------------------------------------------------------------
-# BeliefNetGPU (exact BeliefNet .ihbn ABI, zero-sync GPU forward)
-# ---------------------------------------------------------------------------
 
 class BeliefNetGPU(nn.Module):
+    """GPU-native Card-Ownership BeliefNet (`64 -> 192 -> 128 -> 156`), exact `belief.ihbn` ABI."""
+
     def __init__(self, bag_d: int = 64, h1: int = 192, h2: int = 128):
         super().__init__()
         self.bag_d = bag_d
         self.qat = False
-        self.emb = nn.Embedding(PLAY_BAG_ROWS, bag_d)
-        nn.init.normal_(self.emb.weight, std=0.02)
+        self.emb = nn.Embedding(PLAY_BAG_ROWS + 1, bag_d, padding_idx=PLAY_BAG_ROWS)
+        with torch.no_grad():
+            nn.init.normal_(self.emb.weight[:PLAY_BAG_ROWS], std=0.02)
+            self.emb.weight[PLAY_BAG_ROWS].zero_()
         self.emb_bias = nn.Parameter(torch.zeros(bag_d))
         self.l1 = nn.Linear(bag_d, h1)
         self.l2 = nn.Linear(h1, h2)
-        self.head = nn.Linear(h2, 156)  # 52 cards * 3 opponents
-        self.register_buffer("_zero_row", torch.zeros(1, bag_d), persistent=False)
+        self.head = nn.Linear(h2, 156)
+        self.register_load_state_dict_post_hook(self._zero_pad_row_hook)
 
-    def _w(self, lin: nn.Linear) -> torch.Tensor:
-        return fake_quant_weight(lin.weight, True) if self.qat else lin.weight
+    @staticmethod
+    def _zero_pad_row_hook(module: "BeliefNetGPU", _incompatible_keys) -> None:
+        with torch.no_grad():
+            module.emb.weight[PLAY_BAG_ROWS].zero_()
+
+    @property
+    def emb_weight(self) -> torch.Tensor:
+        return self.emb.weight[:PLAY_BAG_ROWS]
 
     def forward_gpu(self, dense_208: torch.Tensor, sparse_106: torch.Tensor) -> torch.Tensor:
-        w_emb = fake_quant_weight(self.emb.weight, False) if self.qat else self.emb.weight
-        h_bin = F.linear(dense_208.to(w_emb.dtype), w_emb[:208].t())
-        zero_row = self._zero_row.to(dtype=w_emb.dtype, device=w_emb.device)
-        w_pad = torch.cat([w_emb, zero_row], dim=0)
-        h_sp = F.embedding(sparse_106, w_pad).sum(dim=1)
-        bag = crelu(h_bin + h_sp + self.emb_bias.to(w_emb.dtype))
         if self.qat:
-            bag = fake_quant_activation(bag)
-        h1 = crelu(F.linear(bag, self._w(self.l1), self.l1.bias))
-        if self.qat:
-            h1 = fake_quant_activation(h1)
-        h2 = crelu(F.linear(h1, self._w(self.l2), self.l2.bias))
-        if self.qat:
-            h2 = fake_quant_activation(h2)
-        return F.linear(h2, self._w(self.head), self.head.bias)  # [B, 156]
+            bag = qat_embed_bag_crelu(
+                dense_208, sparse_106, self.emb.weight, self.emb_bias, n_bin=208, padding_idx=PLAY_BAG_ROWS
+            )
+            h1 = crelu(qat_linear(bag, self.l1.weight, self.l1.bias))
+            h2 = crelu(qat_linear(h1, self.l2.weight, self.l2.bias))
+            return qat_linear(h2, self.head.weight, self.head.bias)
+
+        w_emb = self.emb.weight
+        h_bin = torch.mm(dense_208.to(w_emb.dtype), w_emb[:208])
+        h_sp = F.embedding_bag(sparse_106, w_emb, mode="sum", padding_idx=PLAY_BAG_ROWS)
+        bag = crelu(h_bin + h_sp + self.emb_bias.to(h_sp.dtype))
+        h1 = crelu(F.linear(bag, self.l1.weight, self.l1.bias))
+        h2 = crelu(F.linear(h1, self.l2.weight, self.l2.bias))
+        return F.linear(h2, self.head.weight, self.head.bias)
+
+    forward = forward_gpu
 
     def export_ihbn(self, rules_id: int = 2) -> bytes:
         descs = [
-            _quant_embed_desc(self.emb.weight.detach().cpu().float().numpy(), self.emb_bias.detach().cpu().float().numpy()),
+            _quant_embed_desc(
+                self.emb.weight[:PLAY_BAG_ROWS].detach().cpu().float().numpy(),
+                self.emb_bias.detach().cpu().float().numpy(),
+            ),
             _quant_affine_desc(self.l1.weight.detach().cpu().float().numpy(), self.l1.bias.detach().cpu().float().numpy()),
             _quant_affine_desc(self.l2.weight.detach().cpu().float().numpy(), self.l2.bias.detach().cpu().float().numpy()),
             _quant_affine_desc(self.head.weight.detach().cpu().float().numpy(), self.head.bias.detach().cpu().float().numpy()),
@@ -450,30 +658,34 @@ class BeliefNetGPU(nn.Module):
             raise ValueError("not a belief .ihbn model")
         ds = parsed["descriptors"]
         with torch.no_grad():
-            self.emb.weight.copy_(torch.from_numpy(_dequant_desc_weight(ds[0])))
+            self.emb.weight[:PLAY_BAG_ROWS].copy_(torch.from_numpy(_dequant_desc_weight(ds[0])))
+            self.emb.weight[PLAY_BAG_ROWS].zero_()
             self.emb_bias.copy_(torch.from_numpy(ds[0]["biases"].copy()))
             for mod, d in ((self.l1, ds[1]), (self.l2, ds[2]), (self.head, ds[3])):
                 mod.weight.copy_(torch.from_numpy(_dequant_desc_weight(d)))
                 mod.bias.copy_(torch.from_numpy(d["biases"].copy()))
 
 
-# ---------------------------------------------------------------------------
-# Exact GPU Factored 149-dim Outcome Value NLL Loss (§2.2, Zero CPU Syncs!)
-# ---------------------------------------------------------------------------
-
 class ValueLossGPU(nn.Module):
-    """GPU-native exact 149-dim factored outcome distribution NLL (§2.2)."""
+    """GPU-native exact 149-dim factored outcome distribution NLL with 2 KB LUTs & safety guards."""
 
     def __init__(self):
         super().__init__()
-        self.register_buffer("heart_p", torch.from_numpy(HEART_P_NP))                 # [9, 4]
-        self.register_buffer("heart_logp", torch.from_numpy(np.log(HEART_P_NP)))      # [9, 4]
+        hp = HEART_P_NP.astype(np.float64)                           # [9, 4]
+        hp_t = hp.T                                                  # [4, 9]
+        r_vals = np.arange(14, dtype=np.float64)[:, None, None]      # [14, 1, 1]
+        one_minus_p = np.clip(1.0 - (hp_t[None, :, :] ** r_vals), 0.0, 1.0)
+        log_one_minus = np.log(np.maximum(one_minus_p, 1e-30))
         lf = np.zeros(14, dtype=np.float32)
         for n in range(1, 14):
             lf[n] = lf[n - 1] + math.log(n)
-        self.register_buffer("logfact", torch.from_numpy(lf))                         # [14]
-        self.register_buffer("eye4", torch.eye(4, dtype=torch.bool))                  # [4, 4]
-        self.register_buffer("arange4", torch.arange(4, dtype=torch.long))
+
+        self.register_buffer("heart_logp_t", torch.from_numpy(np.log(hp).T.astype(np.float32)))        # [4, 9]
+        self.register_buffer("one_minus_pow", torch.from_numpy(one_minus_p.astype(np.float32)))        # [14, 4, 9]
+        self.register_buffer("log_one_minus_pow", torch.from_numpy(log_one_minus.astype(np.float32)))  # [14, 4, 9]
+        self.register_buffer("logfact", torch.from_numpy(lf))                                          # [14]
+        self.register_buffer("eye4", torch.eye(4, dtype=torch.bool))                                   # [4, 4]
+        self.register_buffer("eye4_f", torch.eye(4, dtype=torch.float32))                              # [4, 4]
 
     def forward(
         self,
@@ -486,74 +698,83 @@ class ValueLossGPU(nn.Module):
         target_hearts: torch.Tensor,
         target_queen: torch.Tensor,
     ) -> torch.Tensor:
-        """Exact per-example outcome NLL `[B]` float32 (mirrors `train_nnue.py::value_nll`)."""
-        vl = value_logits.float()
-        B = vl.shape[0]
-        class_logits = vl[:, :5]
-        comp = vl[:, 5:].reshape(B, 4, 4, 9)
+        with torch.amp.autocast(device_type=value_logits.device.type, enabled=False):
+            vl = value_logits.float()
+            B = vl.shape[0]
+            class_logits = vl[:, :5]
+            comp = vl[:, 5:].reshape(B, 4, 4, 9)
 
-        # b[b, w, s]: hearts after bundling table_hearts to candidate w
-        b = h[:, None, :].expand(B, 4, 4).clone()
-        b[:, self.arange4, self.arange4] += table_hearts[:, None]
-        R = (13.0 - b.sum(dim=2)).clamp_min(0.0)  # [B, 4]
+            h_f = h.float()
+            th_tab = table_hearts.float()
+            b = h_f[:, None, :] + self.eye4_f[None, :, :] * th_tab[:, None, None]  # [B, 4, 4]
+            b_sum = h_f.sum(dim=1) + th_tab                                         # [B]
+            R_int = (13.0 - b_sum).round().clamp(0, 13).long()                      # [B]
 
-        # Allowed (w, q)
-        done = queen_completed >= 0
-        q_done_safe = queen_completed.clamp(0, 3)
-        q_done_mask = F.one_hot(q_done_safe, num_classes=4).bool()[:, None, :].expand(B, 4, 4)
-        q_allowed = torch.where(done[:, None, None], q_done_mask, torch.ones((B, 4, 4), device=vl.device, dtype=torch.bool))
-        q_allowed = torch.where(queen_bundled[:, None, None], self.eye4[None].expand(B, 4, 4), q_allowed)
-        allowed_wq = candidate_w[:, :, None] & q_allowed  # [B, 4, 4]
+            done = queen_completed >= 0
+            q_done_safe = queen_completed.long().clamp(0, 3)
+            q_allowed = (~done[:, None, None]) | self.eye4[q_done_safe][:, None, :]
+            q_allowed = torch.where(queen_bundled[:, None, None], self.eye4[None], q_allowed)
+            allowed_wq = candidate_w[:, :, None] & q_allowed                        # [B, 4, 4]
 
-        # Moon-exclusion normalizer M[b, w, q, k]
-        conc = (b.sum(dim=2, keepdim=True) - b) == 0  # [B, 4, 4]
-        moon_prob = self.heart_p.t()[None, None, :, :] ** R[:, :, None, None]  # [B, 4, 4, 9]
-        M = torch.where(conc[:, :, :, None], 1.0 - moon_prob, torch.ones_like(moon_prob))
-        comp_allowed = allowed_wq[:, :, :, None] & (M > 1e-12)
-        comp_allowed_flat = comp_allowed.reshape(B, 144)
-        any_comp = comp_allowed_flat.any(dim=1)
+            conc = (b_sum[:, None, None] - b) == 0.0                                # [B, 4, 4]
+            m_gt = (~conc[:, :, :, None]) | (self.one_minus_pow[R_int][:, None, :, :] > 1e-12)
+            comp_allowed = allowed_wq[:, :, :, None] & m_gt                         # [B, 4, 4, 9]
+            comp_allowed_flat = comp_allowed.reshape(B, 144)
+            any_comp = comp_allowed_flat.any(dim=1)
 
-        moon_elig = (allowed_wq & conc).any(dim=1)  # [B, 4]
-        class_allowed = torch.cat([any_comp.unsqueeze(1), moon_elig], dim=1)  # [B, 5]
-        class_allowed_safe = torch.where(
-            class_allowed.any(dim=1, keepdim=True),
-            class_allowed,
-            torch.ones_like(class_allowed),
-        )
-        cls_masked = class_logits.masked_fill(~class_allowed_safe, -1e9)
-        log_p_cls = cls_masked - torch.logsumexp(cls_masked, dim=1, keepdim=True)
+            moon_elig = (allowed_wq & conc).any(dim=1)                              # [B, 4]
+            class_allowed = torch.cat([any_comp.unsqueeze(1), moon_elig], dim=1)    # [B, 5]
+            class_allowed_safe = class_allowed.clone()
+            class_allowed_safe[:, 0] = class_allowed[:, 0] | (~class_allowed.any(dim=1))
+            cls_masked = class_logits.masked_fill(~class_allowed_safe, -1e9)
+            log_p_cls = cls_masked - torch.logsumexp(cls_masked, dim=1, keepdim=True)
 
-        # Target classification: moon iff target_hearts[q] == 13
-        th = target_hearts.float()
-        tq = target_queen.long().clamp(0, 3)
-        tq_hearts = th.gather(1, tq.unsqueeze(1)).squeeze(1)
-        is_moon = tq_hearts >= 12.5
-        moon_nll = -log_p_cls.gather(1, (tq + 1).unsqueeze(1)).squeeze(1)
+            th = target_hearts.float()
+            tq = target_queen.long().clamp(0, 3)
+            is_moon = th.gather(1, tq.unsqueeze(1)).squeeze(1) >= 12.5
+            moon_valid = is_moon & class_allowed.gather(1, (tq + 1).unsqueeze(1)).squeeze(1)
+            moon_logp = torch.where(
+                moon_valid,
+                log_p_cls.gather(1, (tq + 1).unsqueeze(1)).squeeze(1),
+                torch.zeros(B, device=vl.device, dtype=torch.float32),
+            )
 
-        # Normal branch: sum over allowed (w, k) consistent with residual d = target_hearts - b_w >= 0
-        comp_flat = comp.reshape(B, 144).masked_fill(~comp_allowed_flat, -1e9)
-        log_mix = (comp_flat - torch.logsumexp(comp_flat, dim=1, keepdim=True)).reshape(B, 4, 4, 9)
+            comp_allowed_safe = comp_allowed_flat.clone()
+            comp_allowed_safe[:, 0] = comp_allowed_flat[:, 0] | (~any_comp)
+            log_comp_norm = torch.logsumexp(
+                comp.reshape(B, 144).masked_fill(~comp_allowed_safe, -1e9), dim=1
+            )
 
-        # Select q = tq: log_mix_q [B, 4, 9], allowed_q [B, 4, 9], M_q [B, 4, 9]
-        q_idx = tq.view(B, 1, 1, 1).expand(B, 4, 1, 9)
-        log_mix_q = log_mix.gather(2, q_idx).squeeze(2)        # [B, 4, 9]
-        allowed_q = comp_allowed.gather(2, q_idx).squeeze(2)   # [B, 4, 9]
-        M_q = M.gather(2, q_idx).squeeze(2).clamp_min(1e-12)   # [B, 4, 9]
+            q_idx = tq.view(B, 1, 1, 1).expand(B, 4, 1, 9)
+            comp_q = comp.gather(2, q_idx).squeeze(2)                               # [B, 4, 9]
+            allowed_q = comp_allowed.gather(2, q_idx).squeeze(2)                    # [B, 4, 9]
+            conc_q = conc.gather(2, tq.view(B, 1, 1).expand(B, 4, 1)).squeeze(2)    # [B, 4]
+            log_M_q = torch.where(
+                conc_q[:, :, None],
+                self.log_one_minus_pow[R_int, tq][:, None, :],
+                torch.zeros((1, 1, 1), device=vl.device, dtype=torch.float32),
+            )
 
-        d = th[:, None, :] - b  # [B, 4, 4]
-        d_valid = (d >= -0.5).all(dim=2)  # [B, 4]
-        d_int = d.round().clamp(0, 13).long()
-        R_int = R.round().clamp(0, 13).long()
+            d = th[:, None, :] - b
+            d_valid = (d >= -0.5).all(dim=2) & ((d.sum(dim=2) - (13.0 - b_sum[:, None])).abs() < 0.5)
+            d_int = d.round().clamp(0, 13).long()
 
-        # Multinomial log PMF: log(R!) - sum_s log(d_s!) + sum_s d_s * log(p_k[s])
-        log_coeff = self.logfact[R_int] - self.logfact[d_int].sum(dim=2)  # [B, 4]
-        # d_int [B, 4, 4] x heart_logp [9, 4] -> [B, 4, 9]
-        log_pk = torch.einsum("bws,ks->bwk", d_int.float(), self.heart_logp)
-        log_pmf = log_coeff[:, :, None] + log_pk - torch.log(M_q)  # [B, 4, 9]
+            log_coeff = self.logfact[R_int][:, None] - self.logfact[d_int].sum(dim=2)
+            log_pk = torch.matmul(d_int.float(), self.heart_logp_t)                 # [B, 4, 9]
+            log_pmf = log_coeff[:, :, None] + log_pk - log_M_q
 
-        valid_wk = allowed_q & d_valid[:, :, None]
-        term = (log_mix_q + log_pmf).masked_fill(~valid_wk, -1e9)
-        log_normal = torch.logsumexp(term.reshape(B, 36), dim=1)
-        normal_nll = -(log_p_cls[:, 0] + log_normal)
+            valid_wk = (allowed_q & d_valid[:, :, None]).reshape(B, 36)
+            has_normal = valid_wk.any(dim=1) & any_comp
+            valid_wk_safe = valid_wk.clone()
+            valid_wk_safe[:, 0] = valid_wk[:, 0] | (~has_normal)
+            term = (comp_q - log_comp_norm[:, None, None] + log_pmf).reshape(B, 36).masked_fill(~valid_wk_safe, -1e9)
+            normal_logp = torch.where(
+                has_normal,
+                log_p_cls[:, 0] + torch.logsumexp(term, dim=1),
+                torch.zeros(B, device=vl.device, dtype=torch.float32),
+            )
 
-        return torch.where(is_moon, moon_nll, normal_nll)
+            logp = torch.where(is_moon, moon_logp, normal_logp)
+            det = (R_int == 0) & (done | queen_bundled) & (allowed_wq.reshape(B, 16).sum(dim=1) == 1)
+            logp = torch.where(det, torch.zeros_like(logp), logp)
+            return -logp

@@ -51,22 +51,13 @@ def quantize_weights(W: np.ndarray, per: str = "row"):
     column (embedding bag). Returns (q int8 [rows,cols], scales f32 [n],
     biases are supplied separately by the caller)."""
     W = np.asarray(W, dtype=np.float32)
-    if per == "row":
-        qs, ss = [], []
-        for r in range(W.shape[0]):
-            q, s = quantize_channel(W[r])
-            qs.append(q)
-            ss.append(s)
-        return np.stack(qs).astype(np.int8), np.asarray(ss, dtype=np.float32)
-    elif per == "col":
-        qs, ss = [], []
-        for c in range(W.shape[1]):
-            q, s = quantize_channel(W[:, c])
-            qs.append(q)
-            ss.append(s)
-        qmat = np.stack(qs, axis=1).astype(np.int8)
-        return qmat, np.asarray(ss, dtype=np.float32)
-    raise ValueError(per)
+    if per not in ("row", "col"):
+        raise ValueError(per)
+    axis = 1 if per == "row" else 0
+    max_abs = np.max(np.abs(W), axis=axis, keepdims=True).astype(np.float64)
+    s = np.where(max_abs == 0.0, 1.0, max_abs / 127.0)
+    q = np.clip(np.rint(W.astype(np.float64) / s), -127, 127).astype(np.int8)
+    return q, s.ravel().astype(np.float32)
 
 
 def write_ihbn(model_kind: int, rules_id: int, descriptors, arch_id: int | None = None) -> bytes:

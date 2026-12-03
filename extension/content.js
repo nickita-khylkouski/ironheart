@@ -274,8 +274,8 @@
   }
 
   function getOptimalMoonDecision(scores, targetScore, objective) {
-    const target = targetScore || 100;
     const obj = objective || "playok_pairwise";
+    const target = targetScore || (obj === "playok_pairwise" ? 75 : 100);
     const key = `${scores.join(",")}@${target}:${obj}`;
     if (moonChoiceCache.has(key)) {
       return moonChoiceCache.get(key);
@@ -567,7 +567,7 @@
     if (latestState && latestState.site === "playok") {
       const rm = latestState.room_name ? `${latestState.room_name}` : "";
       const elo = latestState.my_rating ? `Elo ${latestState.my_rating}` : "";
-      const pts = latestState.tableId ? ` · ${latestState.target_score || 100}pt` : "";
+      const pts = latestState.tableId ? ` · ${latestState.target_score || 75}pt` : "";
       const jw = latestState.jack_minus_10 ? " ⚠J♦" : "";
       const wsTag = latestState.ws_connected === false ? " · WS OFF" : "";
       const rmPrefix = rm ? ` · ${rm}` : "";
@@ -763,7 +763,7 @@
     activeHandLog.moon_choices.push({
       ts: Date.now(),
       match_scores: Array.isArray(state.match_scores) ? state.match_scores.slice() : null,
-      target_score: state.target_score || 100,
+      target_score: state.target_score || (state.site === "playok" ? 75 : 100),
       objective: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
       choice: chosenVal,
       choice_name: chosenVal === 1 ? "plus_26" : "minus_26",
@@ -981,7 +981,7 @@
   }
 
   function makeHandId(state) {
-    return `${state.site || "web"}:${state.tableId || "0"}:${state.handSerial || 0}`;
+    return `${state.site || "web"}:${state.tableId || "0"}:${state.tableEpoch || 0}:${state.handSerial || 0}`;
   }
 
   function scoresChanged(startScores, curScores) {
@@ -1060,9 +1060,10 @@
             payload: record,
           },
           (res) => {
-            if (chrome.runtime.lastError || !res || !res.ok) {
+            const lastErr = chrome.runtime && chrome.runtime.lastError;
+            if (lastErr || !res || !res.ok) {
               swWarning =
-                (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
+                (lastErr && lastErr.message) ||
                 (res && (res.localError || res.streamError)) ||
                 "SW dropped hand log";
               persistHandDirectToStorage(record);
@@ -1134,7 +1135,7 @@
         time_control_min: state.time_control_min || null,
         table_desc: state.table_desc || "",
         game_outcome: typeof state.game_outcome === "number" ? state.game_outcome : 8,
-        target_score: state.target_score || 100,
+        target_score: state.target_score || (state.site === "playok" ? 75 : 100),
         objective: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
         allow_moon_minus_26: state.site === "playok" ? true : Boolean(state.allow_moon_minus_26),
         jack_minus_10: Boolean(state.jack_minus_10),
@@ -1593,7 +1594,7 @@
       bot: settings.bot,
       mode: state.phase,
       match_scores: state.match_scores,
-      target_score: state.target_score || 100,
+      target_score: state.target_score || (state.site === "playok" ? 75 : 100),
       objective: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
       allow_moon_minus_26: state.site === "playok" ? true : Boolean(state.allow_moon_minus_26),
       pass_dir: state.pass_dir || "hold",

@@ -920,7 +920,7 @@ pub const PASS_BAG_ROWS: usize = 2936;
 fn push_globals(obs: &CanonicalObs, base: usize, out: &mut Vec<usize>) {
     for g in 0..54usize {
         let v = obs.globals[g] as usize;
-        debug_assert!(
+        assert!(
             v < GLOBAL_TABLE_SIZES[g],
             "global {g} value {v} out of table range"
         );

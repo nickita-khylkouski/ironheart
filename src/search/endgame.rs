@@ -560,25 +560,8 @@ fn compress_suit(hands: &[CardSet; 4], all_suit_bits: u16, shift: u32) -> u32 {
     (cnt << 26) | code
 }
 
-/// Check if `all_suit_bits` (assumed non-zero) belongs exclusively to a single seat.
-/// Returns `Some(seat)` if one seat holds all remaining cards of that suit, else `None`.
-#[inline(always)]
-fn solo_suit_owner(hands: &[CardSet; 4], all_suit_bits: u16, shift: u32) -> Option<usize> {
-    if ((hands[0].0 >> shift) & 0x1FFF) as u16 == all_suit_bits {
-        Some(0)
-    } else if ((hands[1].0 >> shift) & 0x1FFF) as u16 == all_suit_bits {
-        Some(1)
-    } else if ((hands[2].0 >> shift) & 0x1FFF) as u16 == all_suit_bits {
-        Some(2)
-    } else if ((hands[3].0 >> shift) & 0x1FFF) as u16 == all_suit_bits {
-        Some(3)
-    } else {
-        None
-    }
-}
-
-/// Canonical relative-rank + C/D/S suit-symmetry + solo non-point suit hash
-/// supporting BOTH trick-boundary (`trick_len == 0`) AND mid-trick (`trick_len == 1..=3`) states.
+/// Canonical relative-rank + C/D/S suit-symmetry hash supporting BOTH
+/// trick-boundary (`trick_len == 0`) AND mid-trick (`trick_len == 1..=3`) states.
 ///
 /// Soundness invariants:
 /// * Relative ranks within each suit completely determine trick winners.
@@ -588,11 +571,10 @@ fn solo_suit_owner(hands: &[CardSet; 4], all_suit_bits: u16, shift: u32) -> Opti
 /// * For Spades with Q♠ still live, the exact compressed index of Q♠ is hashed
 ///   separately so Q♠ can never alias a non-point spade.
 /// * For `trick_idx >= 1`:
-///   - Any non-lead, non-heart, non-Q♠ suit owned exclusively by a single seat
-///     is merged into `solo_cnt[owner]` (guaranteed uncontested 0-pt winner when
-///     led and 0-pt slough when void).
-///   - Remaining non-lead, non-heart, non-Q♠ suits are canonically sorted
-///     (2-way C/D symmetry or 6-way C/D/S symmetry once Q♠ is gone).
+///   - Non-lead, non-heart, non-Q♠ suits are encoded via `compress_suit` and
+///     canonically sorted (2-way C/D symmetry or 6-way C/D/S symmetry once Q♠ is gone).
+///     Solo suits of distinct sizes retain distinct `compress_suit` codes so void
+///     timing is preserved exactly; equal-size solo suits still collapse canonically.
 /// * `hearts_broken` is canonicalised to `true` whenever no heart or no
 ///   non-heart remains (cannot restrict leading).
 #[inline]
@@ -618,20 +600,13 @@ fn canonical_tt_hash(node: &NodeState, ctx: &SearchCtx) -> u64 {
     // Hearts-broken only matters when both hearts and non-hearts exist in hands.
     let eff_hb = node.hearts_broken || bits[3] == 0 || (bits[0] | bits[1] | bits[2]) == 0;
 
-    let mut solo_cnt = [0u8; 4];
-
-    // Helper closure: compress a non-lead, non-heart, non-Q♠ suit, merging solo suits into `solo_cnt`.
-    let mut non_point_code = |suit_idx: usize| -> u32 {
+    // Compress a non-lead, non-heart, non-Q♠ suit normally (preserves solo suit sizes!).
+    let non_point_code = |suit_idx: usize| -> u32 {
         let b = bits[suit_idx];
         if b == 0 {
             return 0;
         }
-        let shift = (suit_idx as u32) * 13;
-        if let Some(owner) = solo_suit_owner(&node.hands, b, shift) {
-            solo_cnt[owner] += b.count_ones() as u8;
-            return 0;
-        }
-        compress_suit(&node.hands, b, shift)
+        compress_suit(&node.hands, b, (suit_idx as u32) * 13)
     };
 
     let (slot0, slot1, slot2, slot3, lead_kind, lead_below): (u32, u32, u32, u32, u64, u64) =
@@ -761,18 +736,12 @@ fn canonical_tt_hash(node: &NodeState, ctx: &SearchCtx) -> u64 {
             }
         };
 
-    let solo_u64 = (solo_cnt[0] as u64)
-        | ((solo_cnt[1] as u64) << 4)
-        | ((solo_cnt[2] as u64) << 8)
-        | ((solo_cnt[3] as u64) << 12);
-
     let w0 = (slot0 as u64) | ((slot1 as u64) << 32);
     let w1 = (slot2 as u64) | ((slot3 as u64) << 32);
     let w2 = (node.hand_points[0] as u64)
         | ((node.hand_points[1] as u64) << 8)
         | ((node.hand_points[2] as u64) << 16)
         | ((node.hand_points[3] as u64) << 24)
-        | (solo_u64 << 32)
         | (qs_tag << 48)
         | ((eff_hb as u64) << 52)
         | ((is_trick0 as u64) << 53)
@@ -793,9 +762,8 @@ fn canonical_tt_hash(node: &NodeState, ctx: &SearchCtx) -> u64 {
 
 /// Remove mathematically isomorphic non-point suit moves from `pruned` at non-root nodes
 /// (when `trick_idx >= 1` and `player` is leading or void in `lead_suit`):
-/// 1. Multiple solo non-point suits owned exclusively by `player` collapse to ONE move.
-/// 2. Two non-lead, non-heart, non-Q♠ suits with identical `compress_suit` codes
-///    collapse to ONE suit.
+/// two non-lead, non-heart, non-Q♠ suits with identical `compress_suit` codes
+/// collapse to ONE suit (preserves distinct-size solo suits whose void timing differs).
 #[inline]
 fn prune_symmetric_suits(mut pruned: CardSet, node: &NodeState, player: usize) -> CardSet {
     if node.trick_idx == 0 {
@@ -814,7 +782,6 @@ fn prune_symmetric_suits(mut pruned: CardSet, node: &NodeState, player: usize) -
     let qs_live = (node.all_hands.0 & QS_BIT) != 0;
     let max_suit = if qs_live { 2usize } else { 3usize }; // {C, D} or {C, D, S}
 
-    let mut seen_solo = false;
     let mut seen_codes = [0u32; 3];
     let mut seen_n = 0usize;
 
@@ -825,31 +792,21 @@ fn prune_symmetric_suits(mut pruned: CardSet, node: &NodeState, player: usize) -
             let p_bits = ((pruned.0 >> shift) & 0x1FFF) as u16;
             if p_bits != 0 {
                 let all_bits = ((node.all_hands.0 >> shift) & 0x1FFF) as u16;
-                let hand_bits = ((node.hands[player].0 >> shift) & 0x1FFF) as u16;
-                if hand_bits == all_bits {
-                    // Solo non-point suit owned exclusively by `player`!
-                    if seen_solo {
-                        pruned.0 &= !(0x1FFFu64 << shift);
-                    } else {
-                        seen_solo = true;
+                let code = compress_suit(&node.hands, all_bits, shift);
+                let mut dup = false;
+                let mut j = 0usize;
+                while j < seen_n {
+                    if seen_codes[j] == code {
+                        dup = true;
+                        break;
                     }
+                    j += 1;
+                }
+                if dup {
+                    pruned.0 &= !(0x1FFFu64 << shift);
                 } else {
-                    let code = compress_suit(&node.hands, all_bits, shift);
-                    let mut dup = false;
-                    let mut j = 0usize;
-                    while j < seen_n {
-                        if seen_codes[j] == code {
-                            dup = true;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if dup {
-                        pruned.0 &= !(0x1FFFu64 << shift);
-                    } else {
-                        seen_codes[seen_n] = code;
-                        seen_n += 1;
-                    }
+                    seen_codes[seen_n] = code;
+                    seen_n += 1;
                 }
             }
         }
@@ -1470,7 +1427,13 @@ impl EndgameSolver {
                     let mut final_pts = node.hand_points;
                     final_pts[win_seat] += pts;
                     return (
-                        hand_outcome_utility(ctx.match_scores, final_pts, ctx.target_score),
+                        hand_outcome_utility_with_rules(
+                            ctx.match_scores,
+                            final_pts,
+                            ctx.target_score,
+                            ctx.objective,
+                            ctx.allow_moon_minus_26,
+                        ),
                         true,
                         false,
                     );
@@ -3118,6 +3081,144 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mid_trick_final_trick_uses_playok75_rules_and_moon_choice() {
+        let card = |s: &str| Card::parse(s).unwrap();
+        // Trick 12 (final trick), mid-trick (trick_len == 1):
+        // Seat 0 led A♥ (1 pt in trick_pts), seats 1,2,3 hold 2♣, 2♦, 2♠ -> seat 0 wins trick
+        // for 26 pts total (moon!). At [90, 80, 85, 88] target 100 under PlayOkPairwise + allow_moon_minus_26,
+        // seat 0's optimal moon branch is +26 to opponents -> utility [50.0, 0.0, 0.0, 0.0] (NOT WTA 100.0!).
+        let st = EndgameState {
+            hands: [
+                CardSet::EMPTY,
+                cs(&["2C"]),
+                cs(&["2D"]),
+                cs(&["2S"]),
+            ],
+            trick_idx: 12,
+            trick_leader: 0,
+            trick_cards: [card("AH"), Card::TWO_CLUBS, Card::TWO_CLUBS, Card::TWO_CLUBS],
+            trick_len: 1,
+            hearts_broken: true,
+            hand_points: [25, 0, 0, 0],
+            match_scores: [90, 80, 85, 88],
+            target_score: 100,
+            objective: MatchObjective::PlayOkPairwise,
+            allow_moon_minus_26: true,
+        };
+        let mut solver = EndgameSolver::new();
+        let vals = solver
+            .solve_value_fast(&st, 100_000)
+            .expect("should solve mid-final-trick");
+        let expect = hand_outcome_utility_with_rules(
+            [90, 80, 85, 88],
+            [26, 0, 0, 0],
+            100,
+            MatchObjective::PlayOkPairwise,
+            true,
+        );
+        for p in 0..4 {
+            assert!(
+                (vals[p] - expect[p]).abs() < 1e-4,
+                "seat {p}: got {} vs PlayOK75 expect {} (WTA would be 100.0!)",
+                vals[p],
+                expect[p]
+            );
+        }
+
+        // Also test non-moon PlayOK75 mid-trick final trick at [55, 45, 70, 72] target 75:
+        // Seat 0 led 2♣, seat 2 sloughs 2♥ (1 pt), seat 3 wins with A♣ -> raw pts [5, 10, 10, 1]
+        // -> final scores [60, 55, 80, 73] (terminal under target 75, PlayOK pairwise in [0, 50]).
+        let st2 = EndgameState {
+            hands: [
+                CardSet::EMPTY,
+                cs(&["3C"]),
+                cs(&["2H"]),
+                cs(&["AC"]),
+            ],
+            trick_idx: 12,
+            trick_leader: 0,
+            trick_cards: [card("2C"), Card::TWO_CLUBS, Card::TWO_CLUBS, Card::TWO_CLUBS],
+            trick_len: 1,
+            hearts_broken: true,
+            hand_points: [5, 10, 10, 0],
+            match_scores: [55, 45, 70, 72],
+            target_score: 75,
+            objective: MatchObjective::PlayOkPairwise,
+            allow_moon_minus_26: true,
+        };
+        let vals2 = solver
+            .solve_value_fast(&st2, 100_000)
+            .expect("should solve non-moon PlayOK75");
+        let expect2 = hand_outcome_utility_with_rules(
+            [55, 45, 70, 72],
+            [5, 10, 10, 1],
+            75,
+            MatchObjective::PlayOkPairwise,
+            true,
+        );
+        for p in 0..4 {
+            assert!(
+                (vals2[p] - expect2[p]).abs() < 1e-4,
+                "non-moon seat {p}: got {} vs expect {}",
+                vals2[p],
+                expect2[p]
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_size_solo_suits_are_not_collapsed_in_pruning_or_tt() {
+        let card = |s: &str| Card::parse(s).unwrap();
+        // Player 1 is void in Hearts (led by Seat 0) and owns ALL remaining Clubs {2C, 3C} (size 2)
+        // AND ALL remaining Diamonds {4D} (size 1). Sloughing 4D creates a diamond void while
+        // sloughing 2C does not — both moves MUST survive `prune_symmetric_suits` and their
+        // successor states MUST have distinct `canonical_tt_hash` values.
+        let st = EndgameState {
+            hands: [
+                cs(&["5H", "6H"]),
+                cs(&["2C", "3C", "4D"]),
+                cs(&["7H", "8H", "9H"]),
+                cs(&["TH", "JH", "QH"]),
+            ],
+            trick_idx: 10,
+            trick_leader: 0,
+            trick_cards: [card("2H"), Card::TWO_CLUBS, Card::TWO_CLUBS, Card::TWO_CLUBS],
+            trick_len: 1,
+            hearts_broken: true,
+            hand_points: [0, 0, 0, 0],
+            match_scores: [0, 0, 0, 0],
+            target_score: 75,
+            objective: MatchObjective::PlayOkPairwise,
+            allow_moon_minus_26: true,
+        };
+        let node = NodeState::from_endgame(&st);
+        let blockers = node.move_blockers(1);
+        let pruned_eq = prune_equivalent_moves(node.hands[1], blockers);
+        let pruned_sym = prune_symmetric_suits(pruned_eq, &node, 1);
+        assert!(
+            pruned_sym.has_suit(Suit::Clubs) && pruned_sym.has_suit(Suit::Diamonds),
+            "distinct-size solo suits (2C/3C vs 4D) must NOT collapse: {:?}",
+            pruned_sym
+        );
+
+        let ctx = SearchCtx::new_full(
+            st.match_scores,
+            st.target_score,
+            st.objective,
+            st.allow_moon_minus_26,
+        );
+        let mut after_club = node;
+        after_club.apply_in_place(card("2C"));
+        let mut after_diamond = node;
+        after_diamond.apply_in_place(card("4D"));
+        assert_ne!(
+            canonical_tt_hash(&after_club, &ctx),
+            canonical_tt_hash(&after_diamond, &ctx),
+            "1-club+1-diamond solo state must NOT alias 2-club+0-diamond solo state in TT"
+        );
     }
 }
 

@@ -510,8 +510,8 @@ pub fn play_match<R: Rng + ?Sized>(
 /// Like [`play_match`] with an explicit objective. PlayOK pairwise matches
 /// terminate via `match_is_terminal` (any score >= target) and the winner is
 /// the pairwise-payoff argmax. When `allow_moon_minus_26` is set, a moon hand
-/// scores `-26` for the shooter (and 0 for others) instead of classic
-/// `+26` for the others — the PlayOK moon choice.
+/// selects the higher-utility branch between `-26` for the shooter and classic
+/// `+26` for the others via `choose_moon_option`.
 pub fn play_match_with_objective<R: Rng + ?Sized>(
     bots: [&dyn Bot; 4],
     target_score: u16,
@@ -545,21 +545,22 @@ pub fn play_match_with_objective<R: Rng + ?Sized>(
             allow_moon_minus_26,
         );
 
-        // Signed match-score delta for this hand. PlayOK `-26` moon choice:
-        // shooter takes -26, everyone else 0, instead of classic +26 others.
-        let mut delta = [0i16; 4];
-        for p in 0..4 {
-            delta[p] = outcome.scored_points[p] as i16;
-        }
-        if allow_moon_minus_26 {
-            if let Some(shooter) = outcome.moon_shooter {
-                delta = [0i16; 4];
-                delta[shooter] = -26;
-            }
-        }
+        // Signed match-score delta for this hand using the shooter's optimal PlayOK
+        // `-26` vs `+26` moon branch when `allow_moon_minus_26` is enabled.
+        let (delta, _) = crate::core::utility::scored_points_with_rules(
+            scores,
+            outcome.raw_points,
+            target_score,
+            objective,
+            allow_moon_minus_26,
+        );
         for p in 0..4 {
             scores[p] = scores[p].saturating_add(delta[p]);
-            total_hand_points[p] += outcome.scored_points[p] as u32;
+            if delta[p] >= 0 {
+                total_hand_points[p] += delta[p] as u32;
+            } else {
+                total_hand_points[p] = total_hand_points[p].saturating_sub((-delta[p]) as u32);
+            }
         }
         if let Some(m) = outcome.moon_shooter {
             moons_shot[m] += 1;
@@ -590,5 +591,131 @@ pub fn play_match_with_objective<R: Rng + ?Sized>(
                 total_hand_points,
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Rank;
+    use rand::SeedableRng;
+    use rand::rngs::SmallRng;
+
+    #[test]
+    fn play_match_playok_moon_picks_optimal_plus_26_branch() {
+        struct FixedBot;
+        impl Bot for FixedBot {
+            fn name(&self) -> &str {
+                "FixedBot"
+            }
+            fn choose_pass(
+                &self,
+                _seat: usize,
+                hand: CardSet,
+                _pass_dir: PassDirection,
+                _match_scores: [i16; 4],
+                _target_score: u16,
+            ) -> [Card; 3] {
+                // Pass lowest 3 cards in hand
+                let mut it = hand.iter();
+                [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]
+            }
+            fn choose_play(&self, view: &PlayerView) -> Card {
+                let legal = view.legal_moves();
+                if view.seat == 0 {
+                    // Seat 0 always plays highest rank (wins every trick)
+                    legal.iter().max_by_key(|c| (c.rank_u8(), c.suit() as u8)).unwrap()
+                } else {
+                    // Opponents always play lowest rank (feed seat 0)
+                    legal.iter().min_by_key(|c| (c.rank_u8(), c.suit() as u8)).unwrap()
+                }
+            }
+        }
+
+        // Deal so that AFTER Left pass (each seat passes lowest 3 bit-index cards = clubs/diamonds):
+        // Give Seat 0: 3 low clubs (passed to Seat 1) + 10 high cards (A/K/Q/J/T H, A/K/Q S, A/K D)
+        // Give Seat 3: 2C, AC, KC (passed to Seat 0? No, 2C, 3C, 4C are lowest -> passed to Seat 0)
+        // Wait: Seat 0 wins every trick if Seat 0 holds ALL Hearts and Spades high cards!
+        // Make Seat 0 hold 3C, 4C, 5C (lowest 3, passed away) + A/K/Q/J/T/9/8 H + A/K/Q S = 13 cards.
+        // Make Seat 3 hold 2C, AC, KC (3 cards in clubs = lowest 3 in Seat 3 if rest are D/S/H!)
+        // Wait: 2C=0, AC=12, KC=11 are ALL < any Diamond (13..25), so Seat 3 passes 2C, KC, AC to Seat 0!
+        // Then Seat 0 holds: 2C, KC, AC, A/K/Q/J/T/9/8 H, A/K/Q S!
+        // Seat 0 leads 2C? Wait, on Trick 0 Seat 0 plays 2C (highest club? No, AC/KC beat 2C, so Seat 0 must lead 2C and lose Trick 0, which has 0 points!).
+        // Then whoever wins Trick 0 leads, and Seat 0 wins EVERY point card (all Hearts & QS)!
+        // Let's verify: Seat 0 has 7 highest hearts (8H..AH) + QS/KS/AS, so Seat 0 takes ALL 13 hearts + QS = 26 pts!
+        let mut h0 = CardSet::EMPTY;
+        let mut h1 = CardSet::EMPTY;
+        let mut h2 = CardSet::EMPTY;
+        let mut h3 = CardSet::EMPTY;
+
+        // Seat 0 pre-pass: 3C,4C,5C (passed to Seat 1) + 8H..AH (7) + QS,KS,AS (3) = 13
+        for c in [
+            Card::new(Suit::Clubs, Rank::Three),
+            Card::new(Suit::Clubs, Rank::Four),
+            Card::new(Suit::Clubs, Rank::Five),
+            Card::new(Suit::Hearts, Rank::Eight),
+            Card::new(Suit::Hearts, Rank::Nine),
+            Card::new(Suit::Hearts, Rank::Ten),
+            Card::new(Suit::Hearts, Rank::Jack),
+            Card::new(Suit::Hearts, Rank::Queen),
+            Card::new(Suit::Hearts, Rank::King),
+            Card::new(Suit::Hearts, Rank::Ace),
+            Card::new(Suit::Spades, Rank::Queen),
+            Card::new(Suit::Spades, Rank::King),
+            Card::new(Suit::Spades, Rank::Ace),
+        ] {
+            h0.insert(c);
+        }
+        // Seat 3 pre-pass: 2C, KC, AC (passed to Seat 0) + 10 high/mid Diamonds (4D..KD)
+        for c in [
+            Card::TWO_CLUBS,
+            Card::new(Suit::Clubs, Rank::King),
+            Card::new(Suit::Clubs, Rank::Ace),
+            Card::new(Suit::Diamonds, Rank::Four),
+            Card::new(Suit::Diamonds, Rank::Five),
+            Card::new(Suit::Diamonds, Rank::Six),
+            Card::new(Suit::Diamonds, Rank::Seven),
+            Card::new(Suit::Diamonds, Rank::Eight),
+            Card::new(Suit::Diamonds, Rank::Nine),
+            Card::new(Suit::Diamonds, Rank::Ten),
+            Card::new(Suit::Diamonds, Rank::Jack),
+            Card::new(Suit::Diamonds, Rank::Queen),
+            Card::new(Suit::Diamonds, Rank::King),
+        ] {
+            h3.insert(c);
+        }
+        // Distribute remaining 26 cards evenly between h1 and h2
+        let rem = CardSet::FULL.difference(h0.union(h3));
+        for (idx, c) in rem.iter().enumerate() {
+            if idx < 13 {
+                h1.insert(c);
+            } else {
+                h2.insert(c);
+            }
+        }
+        let deal = Deal {
+            hands: [h0, h1, h2, h3],
+        };
+        let bot = FixedBot;
+        let bots: [&dyn Bot; 4] = [&bot, &bot, &bot, &bot];
+        let mut rng = SmallRng::seed_from_u64(1);
+
+        // At target_score = 26 and scores = [0, 0, 0, 0], seat 0 shooting the moon MUST choose
+        // `+26` to opponents -> [0, 26, 26, 26] (immediate terminal 50.0 win in 1 hand),
+        // NOT unconditional `-26` ([-26, 0, 0, 0], non-terminal)!
+        let out = play_match_with_objective(
+            bots,
+            26,
+            &[deal],
+            0,
+            &mut rng,
+            MatchObjective::PlayOkPairwise,
+            true,
+        );
+        assert_eq!(out.hands_played, 1, "should terminate immediately via +26 moon branch: {out:?}");
+        assert_eq!(out.moons_shot, [1, 0, 0, 0]);
+        assert_eq!(out.final_scores, [0, 26, 26, 26]);
+        assert_eq!(out.total_hand_points, [0, 26, 26, 26]);
+        assert_eq!(out.winner, 0);
     }
 }

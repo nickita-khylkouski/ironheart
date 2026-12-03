@@ -1,7 +1,7 @@
 use crate::core::{
-    legal_moves, marginal_point_value, match_scores_utility_for, Bot, Card, CardSet,
-    CompletedTrick, HandState, MatchObjective, MoveEval, PassDirection, PassEval, PlayerView,
-    Suit, HEARTS_BITS, QS_BIT,
+    legal_moves, marginal_point_value_for, match_scores_utility_for, Bot, Card, CardSet,
+    CompletedTrick, HandState, MatchObjective, MoveEval, PassDirection, PassEval, PassView,
+    PlayerView, Suit, HEARTS_BITS, QS_BIT,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -879,6 +879,7 @@ struct PlayCtx<'a> {
     objective: MatchObjective,
     #[allow(dead_code)]
     allow_moon_minus_26: bool,
+    obj_scale: f64,
     eg_mult: f64,
 
     // Lazy utility cache (f32::NAN sentinel => zero exp() calls on 0-pt tricks!)
@@ -996,6 +997,12 @@ impl<'a> PlayCtx<'a> {
             1.0
         };
 
+        let obj_scale = if objective == MatchObjective::PlayOkPairwise {
+            2.0
+        } else {
+            1.0
+        };
+
         Self {
             seat,
             hand,
@@ -1026,6 +1033,7 @@ impl<'a> PlayCtx<'a> {
             min_live,
             objective,
             allow_moon_minus_26,
+            obj_scale,
             eg_mult,
             u_before: Cell::new(f32::NAN),
             marg1: [
@@ -1183,6 +1191,16 @@ impl<'a> PlayCtx<'a> {
         after[target_seat] = after[target_seat].saturating_add(delta_pts as i16);
         let rem_after = self.remaining_points_in_deck().saturating_sub(delta_pts);
         self.smoothed_utility(after, rem_after)[self.seat] - u0
+    }
+
+    #[inline(always)]
+    fn marginal_100(&self, target_seat: usize, delta_pts: u8) -> f64 {
+        (self.marginal(target_seat, delta_pts) as f64) * self.obj_scale
+    }
+
+    #[inline(always)]
+    fn u_before_100(&self) -> f64 {
+        (self.u_before() as f64) * self.obj_scale
     }
 }
 
@@ -1396,6 +1414,23 @@ impl HeuristicBot {
         match_scores: [i16; 4],
         target_score: u16,
     ) -> (f64, f64, f64) {
+        Self::endgame_pass_marginals_for(
+            seat,
+            pass_dir,
+            match_scores,
+            target_score,
+            MatchObjective::WinnerTakeAll,
+        )
+    }
+
+    #[inline]
+    fn endgame_pass_marginals_for(
+        seat: usize,
+        pass_dir: PassDirection,
+        match_scores: [i16; 4],
+        target_score: u16,
+        objective: MatchObjective,
+    ) -> (f64, f64, f64) {
         let max_s = match_scores[0]
             .max(match_scores[1])
             .max(match_scores[2])
@@ -1407,10 +1442,33 @@ impl HeuristicBot {
         let Some(recip) = pass_dir.recipient(seat) else {
             return (0.0, 0.0, 0.0);
         };
+        let obj_scale = if objective == MatchObjective::PlayOkPairwise {
+            2.0
+        } else {
+            1.0
+        };
         let ramp = ((max_s - thresh) as f64 / 28.0).clamp(0.25, 1.0);
-        let u_qs = marginal_point_value(seat, recip, 13, match_scores, [0; 4], target_score) as f64;
-        let u_h1 =
-            marginal_point_value(seat, recip, 4, match_scores, [0; 4], target_score) as f64 / 4.0;
+        let u_qs = marginal_point_value_for(
+            seat,
+            recip,
+            13,
+            match_scores,
+            [0; 4],
+            target_score,
+            objective,
+        ) as f64
+            * obj_scale;
+        let u_h1 = marginal_point_value_for(
+            seat,
+            recip,
+            4,
+            match_scores,
+            [0; 4],
+            target_score,
+            objective,
+        ) as f64
+            * obj_scale
+            / 4.0;
         (ramp, u_qs, u_h1)
     }
 
@@ -1555,16 +1613,22 @@ impl HeuristicBot {
                 }
             }
             if has_as {
-                let effective =
+                let mut effective =
                     (w.pass_keep_as_no_qs + low_spades * w.pass_spade_guard_for_ak).min(0.5);
+                if low_spades_u32 >= 4 {
+                    effective = effective.max(-0.5);
+                }
                 score += effective;
                 if passed.has_qs() && pass_dir == PassDirection::Left {
                     score -= 4.2;
                 }
             }
             if has_ks {
-                let effective =
+                let mut effective =
                     (w.pass_keep_ks_no_qs + low_spades * w.pass_spade_guard_for_ak).min(0.5);
+                if low_spades_u32 >= 4 {
+                    effective = effective.max(-0.5);
+                }
                 score += effective;
                 if passed.has_qs() && pass_dir == PassDirection::Left {
                     score -= 3.2;
@@ -1741,6 +1805,25 @@ impl HeuristicBot {
         seat: usize,
         target_score: u16,
     ) -> Vec<(CardSet, &'static str, f32)> {
+        self.score_pass_archetypes_for(
+            hand,
+            pass_dir,
+            match_scores,
+            seat,
+            target_score,
+            MatchObjective::WinnerTakeAll,
+        )
+    }
+
+    pub fn score_pass_archetypes_for(
+        &self,
+        hand: CardSet,
+        pass_dir: PassDirection,
+        match_scores: [i16; 4],
+        seat: usize,
+        target_score: u16,
+        objective: MatchObjective,
+    ) -> Vec<(CardSet, &'static str, f32)> {
         if pass_dir == PassDirection::Hold {
             return Vec::new();
         }
@@ -1759,7 +1842,13 @@ impl HeuristicBot {
         let w = &self.w;
         let desp = Self::desperation(seat, match_scores, target_score);
         let protecting = Self::is_protecting_lead(seat, match_scores, target_score);
-        let eg = Self::endgame_pass_marginals(seat, pass_dir, match_scores, target_score);
+        let eg =
+            Self::endgame_pass_marginals_for(seat, pass_dir, match_scores, target_score, objective);
+        let obj_scale = if objective == MatchObjective::PlayOkPairwise {
+            2.0
+        } else {
+            1.0
+        };
         let max_s = match_scores[0]
             .max(match_scores[1])
             .max(match_scores[2])
@@ -1767,13 +1856,32 @@ impl HeuristicBot {
         let in_endgame = max_s >= target_score.saturating_sub(30) as i16 && pass_dir.recipient(seat).is_some();
         let eg_extra_u_qs = if in_endgame {
             let recip = pass_dir.recipient(seat).unwrap();
-            marginal_point_value(seat, recip, 13, match_scores, [0; 4], target_score) as f64
+            marginal_point_value_for(
+                seat,
+                recip,
+                13,
+                match_scores,
+                [0; 4],
+                target_score,
+                objective,
+            ) as f64
+                * obj_scale
         } else {
             0.0
         };
         let eg_extra_u_h1 = if in_endgame {
             let recip = pass_dir.recipient(seat).unwrap();
-            marginal_point_value(seat, recip, 4, match_scores, [0; 4], target_score) as f64 / 4.0
+            marginal_point_value_for(
+                seat,
+                recip,
+                4,
+                match_scores,
+                [0; 4],
+                target_score,
+                objective,
+            ) as f64
+                * obj_scale
+                / 4.0
         } else {
             0.0
         };
@@ -2366,8 +2474,9 @@ impl HeuristicBot {
                         ctx.target_score,
                         ctx.objective,
                         ctx.allow_moon_minus_26,
-                    )[my] as f64;
-                    let u_now = ctx.u_before() as f64;
+                    )[my] as f64
+                        * ctx.obj_scale;
+                    let u_now = ctx.u_before_100();
                     let moon_cost = (u_now - moon_u).max(0.0);
                     let ok = moon_cost > 1.5 && !(moon_u >= 95.0 && moon_cost <= 3.5);
                     let sc = (moon_cost / 11.0).clamp(0.30, 1.35) as f32;
@@ -2488,8 +2597,31 @@ impl HeuristicBot {
             if losers == 0 && unseen_higher_hearts == 0 {
                 m_score += 5.0;
             }
+            let mut moon_hp = [0u8; 4];
+            moon_hp[my] = 26;
+            let moon_win_u = crate::core::hand_outcome_utility_with_rules(
+                ctx.match_scores,
+                moon_hp,
+                ctx.target_score,
+                ctx.objective,
+                ctx.allow_moon_minus_26,
+            )[my] as f64
+                * ctx.obj_scale;
+            let moon_gain = (moon_win_u - ctx.u_before_100()).clamp(0.0, 60.0);
+            let moon_fail_u = marginal_point_value_for(
+                my,
+                my,
+                12,
+                ctx.match_scores,
+                ctx.hand_points,
+                ctx.target_score,
+                ctx.objective,
+            ) as f64
+                * ctx.obj_scale;
+            let gain_adj = ((moon_gain - 18.0) / 14.0).clamp(-1.8, 2.5);
+            let fail_pen = ((-moon_fail_u - 12.0) / 10.0).clamp(0.0, 2.2);
             let desp = Self::desperation(my, ctx.match_scores, ctx.target_score);
-            let thresh = w.moon_shoot_threshold - desp * 4.2;
+            let thresh = w.moon_shoot_threshold - desp * 3.0 - gain_adj + fail_pen;
             if m_score >= thresh {
                 return PlayMode::ShootMoon;
             }
@@ -2832,7 +2964,7 @@ impl HeuristicBot {
                     let mut avg_util = 0.0f64;
                     for s in 0..4 {
                         if s != ctx.seat && !ctx.is_void(s, suit) {
-                            avg_util += ctx.marginal(s, flush_pts) as f64;
+                            avg_util += ctx.marginal_100(s, flush_pts);
                             nv_cnt += 1;
                         }
                     }
@@ -2886,7 +3018,12 @@ impl HeuristicBot {
             }
         }
 
-        if suit != Suit::Hearts && ctx.hand.suit_len(suit) == 1 && rank <= 5.0 && void_opps == 0 {
+        if suit != Suit::Hearts
+            && ctx.hand.suit_len(suit) == 1
+            && rank <= 5.0
+            && void_opps == 0
+            && unseen_higher >= 1.0
+        {
             score += w.lead_short_suit_exit_bonus;
         }
 
@@ -3106,7 +3243,7 @@ impl HeuristicBot {
 
         if card.is_queen_spades() {
             if best_rank > 10 {
-                let util_delta = ctx.marginal(cur_winner, 13) as f64;
+                let util_delta = ctx.marginal_100(cur_winner, 13);
                 // Mirror endgame bust-guard from score_slough!
                 let mut base_bonus = if util_delta < -4.0 {
                     0.0
@@ -3180,7 +3317,7 @@ impl HeuristicBot {
                         tag = "4th-clean-shed";
                     }
                 } else {
-                    let util_delta = ctx.marginal(ctx.seat, total_pts) as f64;
+                    let util_delta = ctx.marginal_100(ctx.seat, total_pts);
                     score += util_delta * pts_scale;
                     if watched_shooter == Some(cur_winner)
                         && !card.is_queen_spades()
@@ -3196,7 +3333,7 @@ impl HeuristicBot {
                     tag = "4th-forced-take";
                 }
             } else {
-                let util_delta = ctx.marginal(cur_winner, total_pts) as f64;
+                let util_delta = ctx.marginal_100(cur_winner, total_pts);
                 // Endgame bust-guard: if letting cur_winner take these points severely hurts our match win prob
                 // (e.g. pushes 4th place over 100 while we trail 1st), do NOT blindly award duck safety bonus!
                 let duck_bonus = if util_delta < -6.0 {
@@ -3261,7 +3398,7 @@ impl HeuristicBot {
         if !beats_current {
             let mut duck_bonus = w.follow_duck_safety_bonus;
             if trick_pts > 0 {
-                let util_delta = ctx.marginal(cur_winner, trick_pts) as f64;
+                let util_delta = ctx.marginal_100(cur_winner, trick_pts);
                 if util_delta < -6.0 {
                     duck_bonus = 0.0;
                 }
@@ -3277,7 +3414,7 @@ impl HeuristicBot {
             let my_cost = if exp_pts < 0.25 {
                 0.0f64
             } else {
-                ctx.marginal(ctx.seat, exp_pts.round().clamp(1.0, 26.0) as u8) as f64
+                ctx.marginal_100(ctx.seat, exp_pts.round().clamp(1.0, 26.0) as u8)
             };
 
             if exp_pts <= 0.25 && ctx.trick_idx == 0 {
@@ -3413,7 +3550,7 @@ impl HeuristicBot {
         let target_scale = w.slough_target_utility_scale * eg_mult;
 
         if card.is_queen_spades() {
-            let util_delta = ctx.marginal(cur_winner, 13) as f64;
+            let util_delta = ctx.marginal_100(cur_winner, 13);
             let feeds_watched_shooter = watched_shooter
                 .map(|sh| {
                     cur_winner == sh
@@ -3443,6 +3580,9 @@ impl HeuristicBot {
             && (card == Card::ACE_SPADES || card == Card::KING_SPADES)
         {
             score += w.slough_ak_spade_qs_out + rank * 0.5;
+            if watched_shooter.is_some() && ctx.unseen.suit_len(Suit::Spades) <= 4 {
+                score -= 16.0;
+            }
             if ctx.hand.suit_len(Suit::Spades) == 1 {
                 score += w.slough_create_void_bonus;
             }
@@ -3450,7 +3590,7 @@ impl HeuristicBot {
         }
 
         if suit == Suit::Hearts {
-            let util_delta = ctx.marginal(cur_winner, 1) as f64;
+            let util_delta = ctx.marginal_100(cur_winner, 1);
 
             // Boss-Heart Protection in Normal & WatchMoon:
             let h_len = ctx.history.len();
@@ -3542,20 +3682,15 @@ impl HeuristicBot {
 
         (score, tag)
     }
-}
 
-impl Bot for HeuristicBot {
-    fn name(&self) -> &str {
-        &self.label
-    }
-
-    fn choose_pass(
+    pub fn choose_pass_with_objective(
         &self,
         seat: usize,
         hand: CardSet,
         pass_dir: PassDirection,
         match_scores: [i16; 4],
         target_score: u16,
+        objective: MatchObjective,
     ) -> [Card; 3] {
         let mut cards = [Card::TWO_CLUBS; 13];
         let mut n = 0usize;
@@ -3567,7 +3702,8 @@ impl Bot for HeuristicBot {
 
         let desp = Self::desperation(seat, match_scores, target_score);
         let protecting = Self::is_protecting_lead(seat, match_scores, target_score);
-        let eg = Self::endgame_pass_marginals(seat, pass_dir, match_scores, target_score);
+        let eg =
+            Self::endgame_pass_marginals_for(seat, pass_dir, match_scores, target_score, objective);
 
         let mut best_score = f64::NEG_INFINITY;
         let mut best_triple = [cards[0], cards[1], cards[2]];
@@ -3595,6 +3731,41 @@ impl Bot for HeuristicBot {
             }
         }
         best_triple
+    }
+}
+
+impl Bot for HeuristicBot {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn choose_pass(
+        &self,
+        seat: usize,
+        hand: CardSet,
+        pass_dir: PassDirection,
+        match_scores: [i16; 4],
+        target_score: u16,
+    ) -> [Card; 3] {
+        self.choose_pass_with_objective(
+            seat,
+            hand,
+            pass_dir,
+            match_scores,
+            target_score,
+            MatchObjective::WinnerTakeAll,
+        )
+    }
+
+    fn choose_pass_for(&self, view: PassView) -> [Card; 3] {
+        self.choose_pass_with_objective(
+            view.seat,
+            view.hand,
+            view.pass_dir,
+            view.match_scores,
+            view.target_score,
+            view.objective,
+        )
     }
 
     fn choose_play(&self, view: &PlayerView) -> Card {

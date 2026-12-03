@@ -5,7 +5,7 @@ use crate::bots::nnue::{
 use crate::core::game::PassView;
 use crate::core::{
     Bot, Card, CardSet, Deal, HandState, MatchObjective, MoveEval, POINTS_BITS, PassDirection,
-    PassEval, PlayerView, Rank, Suit, hand_outcome_utility_with_rules, score_hand,
+    PassEval, PlayerView, Rank, Suit, hand_outcome_utility_with_rules, scored_points_with_rules,
 };
 use crate::ml::ihbn::IhbnModel;
 use crate::ml::obs::CanonicalObs;
@@ -488,14 +488,16 @@ impl GrandmasterBot {
         if scorers >= 2 {
             return false;
         }
-        if scorers == 1 && sole != p && st.hand_points[sole] >= 8 {
-            return true;
+        if scorers == 1 {
+            // Only non-scorers are on moon alert against `sole`.
+            return sole != p && st.hand_points[sole] >= 8;
         }
         let recv = st.received[p];
         recv.len() == 3 && recv.iter().all(|c| c.rank_u8() <= 7)
     }
 
-    /// True when exactly one seat holds >= 12 points (active moon run at trick 8+).
+    /// True when a moon is still unbroken with >= 6 points collected or 0 points scored so far
+    /// (protects trick-8+ rollouts from imperfect-info value-leaf distortion on active moon runs).
     #[inline(always)]
     fn has_active_moon_run(st: &HandState) -> bool {
         let mut scorers = 0u32;
@@ -506,15 +508,18 @@ impl GrandmasterBot {
                 total += st.hand_points[s];
             }
         }
-        scorers == 1 && total >= 12
+        scorers <= 1 && (total >= 6 || st.hand_points.iter().all(|&p| p == 0))
     }
 
     /// Build a determinized `HandState` from an imperfect-information `PlayerView` and sampled `hands`.
     pub(crate) fn build_determinized_state(view: &PlayerView, hands: [CardSet; 4]) -> HandState {
         let mut initial_hands = [CardSet::EMPTY; 4];
         for p in 0..4 {
+            // Note: opponent passes are unobserved, so opponent `initial_hands` reflect post-pass cards;
+            // for `view.seat` we preserve the exact pre-pass `view.initial_hand`.
             initial_hands[p] = hands[p].union(view.played_by[p]);
         }
+        initial_hands[view.seat] = view.initial_hand;
         let mut passed = [CardSet::EMPTY; 4];
         let mut received = [CardSet::EMPTY; 4];
         passed[view.seat] = view.passed_out;
@@ -867,9 +872,10 @@ impl GrandmasterBot {
                 active_moves.insert(moves[m_idx]);
             }
 
-            // Mitigate omniscient-DD strategy fusion on uncertain 6+ trick Q♠ / ShootMoon states
-            let blend_rollout =
-                cards_left >= 21 && (view.qs_still_out() || mode == PlayMode::ShootMoon);
+            // Mitigate omniscient-DD strategy fusion on uncertain 6+ trick Q♠ / ShootMoon / StopMoon states
+            let blend_rollout = cards_left >= 21
+                && (view.qs_still_out()
+                    || matches!(mode, PlayMode::ShootMoon | PlayMode::StopMoon(_)));
             let dd_alpha = self.search_weights.dd_uncertain_blend.clamp(0.0, 1.0);
 
             let solve_one_world = |w_idx: usize, w: &SampledWorld| -> ([f64; 52], f64, usize) {
@@ -1021,6 +1027,11 @@ impl GrandmasterBot {
                     .then_with(|| h_scores[moves[b].index()].total_cmp(&h_scores[moves[a].index()]))
             });
 
+            let obj_ev_scale = if view.objective == MatchObjective::PlayOkPairwise {
+                0.5
+            } else {
+                1.0
+            };
             let mut done = n1 <= 1 || active.len() <= 1;
             if !done && total_worlds_used >= 8 {
                 let l = active[0];
@@ -1028,7 +1039,7 @@ impl GrandmasterBot {
                 let gap12 = weighted_mean(&world_scores[l], &world_weights)
                     - weighted_mean(&world_scores[r], &world_weights);
                 let se12 = paired_se(&world_scores[l], &world_scores[r], &world_weights);
-                if gap12 > 0.35 && gap12 > 3.2 * se12.max(1e-6) {
+                if gap12 > 0.35 * obj_ev_scale && gap12 > 3.2 * se12.max(1e-6) {
                     done = true;
                 }
             }
@@ -1089,7 +1100,7 @@ impl GrandmasterBot {
                 let gap12 = weighted_mean(&world_scores[l], &world_weights)
                     - weighted_mean(&world_scores[r], &world_weights);
                 let se12 = paired_se(&world_scores[l], &world_scores[r], &world_weights);
-                if gap12 > 0.25 && gap12 > 2.8 * se12.max(1e-6) {
+                if gap12 > 0.25 * obj_ev_scale && gap12 > 2.8 * se12.max(1e-6) {
                     done = true;
                 } else if active.len() > 2 {
                     let mean_l = weighted_mean(&world_scores[l], &world_weights);
@@ -1159,15 +1170,20 @@ impl GrandmasterBot {
 
         // Calibrated heuristic prior shrinkage for noisy PIMC rollouts; skipped on pure exact DD
         // so heuristic biases never override exact tactical lines (e.g. leading bare Q♠).
+        let obj_ev_scale = if view.objective == MatchObjective::PlayOkPairwise {
+            0.5
+        } else {
+            1.0
+        };
         let prior_scale = if is_pure_exact_dd {
             0.0
         } else {
-            self.search_weights.prior_blend / eff_worlds_used.sqrt()
+            (self.search_weights.prior_blend * obj_ev_scale) / eff_worlds_used.sqrt()
         };
         let neural_prior_scale = if is_pure_exact_dd || self.cfg.neural_prior_blend <= 0.0 {
             0.0
         } else {
-            self.cfg.neural_prior_blend / eff_worlds_used.sqrt()
+            (self.cfg.neural_prior_blend * obj_ev_scale) / eff_worlds_used.sqrt()
         };
         let neural_prior: Option<([f32; 52], f64)> = if neural_prior_scale > 0.0 {
             self.play_net.as_ref().map(|net| {
@@ -1377,7 +1393,13 @@ impl GrandmasterBot {
                                     let pv = st.view_for(seat);
                                     let v = eval_neural_value_utility(net, &pv, seat);
                                     if leaf_blend >= 1.0 {
-                                        let (scored, _) = score_hand(st.hand_points);
+                                        let (scored, _) = scored_points_with_rules(
+                                            match_scores,
+                                            st.hand_points,
+                                            target_score,
+                                            st.objective,
+                                            st.allow_moon_minus_26,
+                                        );
                                         return (v, scored[seat] as f64);
                                     }
                                     leaf_val = Some(v);
@@ -1391,7 +1413,13 @@ impl GrandmasterBot {
                             if let Some(vals) = with_thread_local_solver(3_000, |solver| {
                                 solver.solve_value_fast(&eg, 3_000)
                             }) {
-                                let (scored, _) = score_hand(st.hand_points);
+                                let (scored, _) = scored_points_with_rules(
+                                    match_scores,
+                                    st.hand_points,
+                                    target_score,
+                                    st.objective,
+                                    st.allow_moon_minus_26,
+                                );
                                 let rollout_u = vals[seat] as f64;
                                 let u_final = match leaf_val {
                                     Some(v) => leaf_blend * v + (1.0 - leaf_blend) * rollout_u,
@@ -1422,7 +1450,13 @@ impl GrandmasterBot {
                     };
                     st.play_card(mv);
                 }
-                let (scored, _) = score_hand(st.hand_points);
+                let (scored, _) = scored_points_with_rules(
+                    match_scores,
+                    st.hand_points,
+                    target_score,
+                    st.objective,
+                    st.allow_moon_minus_26,
+                );
                 let u = hand_outcome_utility_with_rules(
                     match_scores,
                     st.hand_points,
@@ -1506,13 +1540,14 @@ impl GrandmasterBot {
                 .explain_pass(seat, hand, pass_dir, match_scores, target_score);
         }
 
-        // Build diverse archetype shortlist via HeuristicBot::score_pass_archetypes
-        let archetypes = self.rollout_bot.score_pass_archetypes(
+        // Build diverse archetype shortlist via HeuristicBot::score_pass_archetypes_for
+        let archetypes = self.rollout_bot.score_pass_archetypes_for(
             hand,
             pass_dir,
             match_scores,
             seat,
             target_score,
+            view.objective,
         );
 
         let mut shortlist: Vec<([Card; 3], CardSet, f64, &'static str)> =
@@ -1548,6 +1583,21 @@ impl GrandmasterBot {
                         "neural",
                     ));
                 }
+            }
+        }
+        // Pick one representative per distinct archetype tag first so specialized
+        // keep-qs / endgame / moon passes are not truncated behind multiple def passes.
+        for target_kind in ["def", "void", "keep-qs", "endgame", "moon"] {
+            if shortlist.len() >= self.cfg.pass_top_k {
+                break;
+            }
+            if let Some((mask, kind, h_score)) = archetypes.iter().find(|(m, k, _)| {
+                *k == target_kind
+                    && m.len() == 3
+                    && m.difference(hand).is_empty()
+                    && !shortlist.iter().any(|x| x.1 == *m)
+            }) {
+                shortlist.push((cardset_to_triple(*mask), *mask, *h_score as f64, *kind));
             }
         }
         for (mask, kind, h_score) in &archetypes {
@@ -1642,13 +1692,18 @@ impl GrandmasterBot {
                 .then_with(|| shortlist[b].2.total_cmp(&shortlist[a].2))
         });
 
+        let pass_ev_scale = if view.objective == MatchObjective::PlayOkPairwise {
+            0.5
+        } else {
+            1.0
+        };
         let mut done = active.len() <= 1 || w2 == 0;
         if !done && active.len() >= 2 {
             let l = active[0];
             let r = active[1];
             let gap12 = mean_unweighted(&u_vals[l]) - mean_unweighted(&u_vals[r]);
             let se12 = paired_se_unweighted(&u_vals[l], &u_vals[r]);
-            if gap12 > 0.45 && gap12 > 3.0 * se12.max(1e-6) {
+            if gap12 > 0.45 * pass_ev_scale && gap12 > 3.0 * se12.max(1e-6) {
                 done = true;
             }
         }
@@ -1705,7 +1760,7 @@ impl GrandmasterBot {
                 let r = active[1];
                 let gap12 = mean_unweighted(&u_vals[l]) - mean_unweighted(&u_vals[r]);
                 let se12 = paired_se_unweighted(&u_vals[l], &u_vals[r]);
-                if gap12 > 0.30 && gap12 > 2.6 * se12.max(1e-6) {
+                if gap12 > 0.30 * pass_ev_scale && gap12 > 2.6 * se12.max(1e-6) {
                     done = true;
                 } else if active.len() > 2 {
                     let mean_l = mean_unweighted(&u_vals[l]);

@@ -465,9 +465,69 @@ pub fn hand_outcome_utility_with_rules(
     hand_outcome_utility_for(match_scores, raw_hand_points, target_score, objective)
 }
 
+/// Signed match-score delta for a completed hand under the active moon rule.
+/// When `allow_moon_minus_26` is true and a moon was shot, uses `choose_moon_option`
+/// to select the shooter's optimal `-26` (self) or `+26` (others) branch — matching
+/// [`hand_outcome_utility_with_rules`].
+#[inline]
+pub fn scored_points_with_rules(
+    match_scores: [i16; 4],
+    raw_hand_points: [u8; 4],
+    target_score: u16,
+    objective: MatchObjective,
+    allow_moon_minus_26: bool,
+) -> ([i16; 4], Option<usize>) {
+    let (scored, moon) = score_hand(raw_hand_points);
+    let mut delta = [0i16; 4];
+    for i in 0..4 {
+        delta[i] = scored[i] as i16;
+    }
+    if allow_moon_minus_26 {
+        if let Some(shooter) = moon {
+            delta = [0i16; 4];
+            if choose_moon_option(match_scores, shooter, target_score, objective) >= 0 {
+                for p in 0..4 {
+                    if p != shooter {
+                        delta[p] = 26;
+                    }
+                }
+            } else {
+                delta[shooter] = -26;
+            }
+        }
+    }
+    (delta, moon)
+}
+
 /// Marginal utility delta for `my_seat` if `target_seat` takes `delta_pts` penalty points right now
-/// (holding current hand_points fixed, ignoring moon flip).
+/// (holding current hand_points fixed, ignoring moon flip), evaluated under `objective`.
 /// Positive means GOOD for `my_seat`, negative means BAD for `my_seat`.
+#[inline]
+pub fn marginal_point_value_for(
+    my_seat: usize,
+    target_seat: usize,
+    delta_pts: u8,
+    match_scores: [i16; 4],
+    hand_points: [u8; 4],
+    target_score: u16,
+    objective: MatchObjective,
+) -> f32 {
+    if delta_pts == 0 {
+        return 0.0;
+    }
+    let mut base = [0i16; 4];
+    for i in 0..4 {
+        base[i] = match_scores[i].saturating_add(hand_points[i] as i16);
+    }
+    let u_before = match_scores_utility_for(base, target_score, objective)[my_seat];
+    let mut after = base;
+    after[target_seat] = after[target_seat].saturating_add(delta_pts as i16);
+    let u_after = match_scores_utility_for(after, target_score, objective)[my_seat];
+    u_after - u_before
+}
+
+/// Marginal utility delta for `my_seat` if `target_seat` takes `delta_pts` penalty points right now
+/// (WinnerTakeAll objective wrapper).
 #[inline]
 pub fn marginal_point_value(
     my_seat: usize,
@@ -477,18 +537,15 @@ pub fn marginal_point_value(
     hand_points: [u8; 4],
     target_score: u16,
 ) -> f32 {
-    if delta_pts == 0 {
-        return 0.0;
-    }
-    let mut base = [0i16; 4];
-    for i in 0..4 {
-        base[i] = match_scores[i].saturating_add(hand_points[i] as i16);
-    }
-    let u_before = match_scores_utility(base, target_score)[my_seat];
-    let mut after = base;
-    after[target_seat] = after[target_seat].saturating_add(delta_pts as i16);
-    let u_after = match_scores_utility(after, target_score)[my_seat];
-    u_after - u_before
+    marginal_point_value_for(
+        my_seat,
+        target_seat,
+        delta_pts,
+        match_scores,
+        hand_points,
+        target_score,
+        MatchObjective::WinnerTakeAll,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,5 +1480,53 @@ mod tests {
         assert!(u.iter().all(|&v| v > 0.0 && v < 50.0), "{u:?}");
         assert!(u.iter().sum::<f32>() <= 100.001, "{u:?}");
         assert!(u[0] > u[3], "leader should outrank trailer: {u:?}");
+    }
+
+    #[test]
+    fn marginal_point_value_for_playok75_vs_wta_bust_help() {
+        // Seat 0 (55) is in 2nd place behind seat 1 (45), with seats 2 (70) & 3 (72).
+        // Busting seat 3 (+13 -> 85 >= 75) locks in 2/3 pairwise wins (33.33/50) for seat 0
+        // under PlayOkPairwise (positive delta), whereas under WinnerTakeAll it locks in a
+        // 0.0 loss to seat 1 (negative delta)!
+        let scores = [55i16, 45, 70, 72];
+        let mpv_playok = marginal_point_value_for(
+            0, 3, 13, scores, [0; 4], 75, MatchObjective::PlayOkPairwise,
+        );
+        let mpv_wta = marginal_point_value_for(
+            0, 3, 13, scores, [0; 4], 75, MatchObjective::WinnerTakeAll,
+        );
+        assert!(
+            mpv_playok > 0.0,
+            "PlayOK75 busting 4th while in 2nd should be positive utility: {mpv_playok}"
+        );
+        assert!(
+            mpv_wta < 0.0,
+            "WTA busting 4th while in 2nd should be negative utility: {mpv_wta}"
+        );
+    }
+
+    #[test]
+    fn scored_points_with_rules_matches_choose_moon_option() {
+        // At [90, 80, 85, 88] target 100, +26 to opponents wins immediately (50.0).
+        let (delta_plus, shooter) = scored_points_with_rules(
+            [90, 80, 85, 88], [26, 0, 0, 0], 100, MatchObjective::PlayOkPairwise, true,
+        );
+        assert_eq!(shooter, Some(0));
+        assert_eq!(delta_plus, [0, 26, 26, 26]);
+
+        // At [60, 0, 90, 91] target 100, +26 busts 90/91 locking seat 0 behind seat 1 (2/3),
+        // while -26 drops seat 0 to 34 -> verify scored_points_with_rules matches choose_moon_option.
+        for scores in [[60i16, 0, 90, 91], [50, 0, 0, 0], [0, 0, 0, 0], [30, 95, 96, 97]] {
+            let opt = choose_moon_option(scores, 0, 100, MatchObjective::PlayOkPairwise);
+            let (delta, sh) = scored_points_with_rules(
+                scores, [26, 0, 0, 0], 100, MatchObjective::PlayOkPairwise, true,
+            );
+            assert_eq!(sh, Some(0));
+            if opt == 1 {
+                assert_eq!(delta, [0, 26, 26, 26], "scores={scores:?}");
+            } else {
+                assert_eq!(delta, [-26, 0, 0, 0], "scores={scores:?}");
+            }
+        }
     }
 }

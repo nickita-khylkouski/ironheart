@@ -4,11 +4,12 @@ Mirrors `src/core/utility.rs` (`match_scores_utility_for`, `hand_outcome_utility
 `u01_hand_outcome`) to < 1e-5 across all score vectors, including:
 - Exact PlayOK75 pairwise terminal payoffs (`[50, 33.333, 16.667, 0]` untied, exact tie-splits)
 - Exact CardGames.io 100 winner-take-all terminal payoffs (unique lowest wins)
-- Exact PlayOK optimal Shoot-the-Moon branch selection (`-26` from shooter vs `+26` to opponents)
+- Exact PlayOK optimal Shoot-the-Moon branch selection (`-26` from shooter vs `+26` to opponents),
+  supporting both raw `[26, 0, 0, 0]` and already-scored `[0, 26, 26, 26]` vectors, with i16 saturation
 - Exact 4D Freudenthal/Kuhn simplex 5-vertex interpolation over the 107,520-byte DP tables
-- Exact tie-averaging across tied sorted ranks + strictly bounded Korf Max^n tiebreak
+- Branchless 5-CAS sorting networks (ZERO `torch.sort`, ZERO `bmm`, ZERO `[B,4,4]` intermediates)
 
-Zero Python loops over batch, zero CPU-GPU syncs, `torch.compile`-clean.
+Zero Python loops over batch, zero CPU-GPU syncs, `torch.compile(fullgraph=True)`-clean (1 graph).
 """
 from __future__ import annotations
 
@@ -56,8 +57,31 @@ def _decode_table_bytes(path: Path) -> np.ndarray:
     p1 = arr[:, 1]
     p2 = arr[:, 2]
     p3 = np.maximum(0, 65535 - np.minimum(65535, p0 + p1) - p2)
-    out = np.stack([p0, p1, p2, p3], axis=1).astype(np.float32) * (1.0 / 65535.0)
-    return out  # [17920, 4] float32
+    return np.stack([p0, p1, p2, p3], axis=1).astype(np.float32) * (1.0 / 65535.0)
+
+
+def _cas_asc(
+    a: torch.Tensor, b: torch.Tensor, oa: torch.Tensor, ob: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    swap = a > b
+    return (
+        torch.where(swap, b, a),
+        torch.where(swap, a, b),
+        torch.where(swap, ob, oa),
+        torch.where(swap, oa, ob),
+    )
+
+
+def _cas_desc(
+    a: torch.Tensor, b: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    swap = a < b
+    return (
+        torch.where(swap, b, a),
+        torch.where(swap, a, b),
+        torch.where(swap, sb, sa),
+        torch.where(swap, sa, sb),
+    )
 
 
 class GPUUtilityTable(nn.Module):
@@ -85,6 +109,12 @@ class GPUUtilityTable(nn.Module):
             self.register_buffer(f"{name}_idx", torch.from_numpy(idx))
             self.register_buffer(f"{name}_frac", torch.from_numpy(frac))
 
+        # Pre-scaled cell-stride offset LUTs (eliminates 3 multiplies per lookup)
+        self.register_buffer("r_off", self.r_idx * STRIDE_R)
+        self.register_buffer("g1_off", self.g1_idx * STRIDE_G1)
+        self.register_buffer("d2_off", self.d2_idx * STRIDE_D2)
+        self.register_buffer("d3_off", self.d3_idx)
+        self.register_buffer("seat_ids", torch.tensor([0, 1, 2, 3], dtype=torch.long))
         self.register_buffer(
             "strides",
             torch.tensor([STRIDE_R, STRIDE_G1, STRIDE_D2, STRIDE_D3], dtype=torch.long),
@@ -93,13 +123,9 @@ class GPUUtilityTable(nn.Module):
     @staticmethod
     def pairwise_payoff(scores: torch.Tensor) -> torch.Tensor:
         """Exact PlayOK pairwise terminal payoff: [B, 4] -> [B, 4] float32, sum == 100."""
-        # s_i < s_j -> 1.0, s_i == s_j (j != i) -> 0.5
-        s_i = scores.unsqueeze(2)  # [B, 4, 1]
-        s_j = scores.unsqueeze(1)  # [B, 1, 4]
-        lt = (s_i < s_j).float()
-        eq = (s_i == s_j).float()
-        # Exclude diagonal (i == j) from eq: subtract 1.0 from row sum of eq
-        acc = lt.sum(dim=2) + 0.5 * (eq.sum(dim=2) - 1.0)
+        s_i = scores.unsqueeze(2)
+        s_j = scores.unsqueeze(1)
+        acc = (s_i < s_j).float().sum(dim=2) + 0.5 * ((s_i == s_j).float().sum(dim=2) - 1.0)
         return (50.0 / 3.0) * acc
 
     def match_scores_utility(
@@ -108,78 +134,99 @@ class GPUUtilityTable(nn.Module):
         target_score: int = 75,
         rules_id: int = 2,
     ) -> torch.Tensor:
-        """Exact match utility [B, 4] float32 matching `match_scores_utility_for`.
+        """Exact match utility [B, 4] float32 matching `src/core/utility.rs::match_scores_utility_for`."""
+        s_i32 = scores.to(torch.int32).clamp(-32768, 32767)
+        B = s_i32.shape[0]
+        s0, s1, s2, s3 = s_i32[:, 0], s_i32[:, 1], s_i32[:, 2], s_i32[:, 3]
+        o0 = self.seat_ids[0].expand(B)
+        o1 = self.seat_ids[1].expand(B)
+        o2 = self.seat_ids[2].expand(B)
+        o3 = self.seat_ids[3].expand(B)
 
-        rules_id: 1 = CardGamesIo100 (WTA, scale 100), 2 = PlayOk75Pairwise (scale 50).
-        scores: [B, 4] integer tensor (int16/int32/int64).
-        """
-        s_i32 = scores.to(torch.int32)
-        s_sorted, ord_idx = torch.sort(s_i32, dim=1, stable=True)  # ascending
+        # 5-CAS ascending sorting network (exact mirror of Rust `sort4_i16`)
+        s0, s1, o0, o1 = _cas_asc(s0, s1, o0, o1)
+        s2, s3, o2, o3 = _cas_asc(s2, s3, o2, o3)
+        s0, s2, o0, o2 = _cas_asc(s0, s2, o0, o2)
+        s1, s3, o1, o3 = _cas_asc(s1, s3, o1, o3)
+        s1, s2, o1, o2 = _cas_asc(s1, s2, o1, o2)
 
-        # Unscaled translation-invariant distances
-        r = (int(target_score) - s_sorted[:, 3]).clamp(0, 100).long()
-        g1 = (s_sorted[:, 1] - s_sorted[:, 0]).clamp(0, 80).long()
-        d2 = (s_sorted[:, 2] - s_sorted[:, 1]).clamp(0, 70).long()
-        d3 = (s_sorted[:, 3] - s_sorted[:, 2]).clamp(0, 70).long()
+        r = (int(target_score) - s3).clamp(0, 100).long()
+        g1 = (s1 - s0).clamp(0, 80).long()
+        d2 = (s2 - s1).clamp(0, 70).long()
+        d3 = (s3 - s2).clamp(0, 70).long()
 
-        ir = self.r_idx[r]
-        tr = self.r_frac[r]
-        ig1 = self.g1_idx[g1]
-        tg1 = self.g1_frac[g1]
-        id2 = self.d2_idx[d2]
-        td2 = self.d2_frac[d2]
-        id3 = self.d3_idx[d3]
-        td3 = self.d3_frac[d3]
+        i0 = self.r_off[r] + self.g1_off[g1] + self.d2_off[d2] + self.d3_off[d3]
+        f0 = self.r_frac[r]
+        f1 = self.g1_frac[g1]
+        f2 = self.d2_frac[d2]
+        f3 = self.d3_frac[d3]
 
-        # 4D Kuhn simplex: sort fractional coordinates descending
-        f = torch.stack([tr, tg1, td2, td3], dim=1)  # [B, 4]
-        f_desc, perm = torch.sort(f, dim=1, descending=True, stable=True)
-        st = self.strides[perm]  # [B, 4]
+        st0 = self.strides[0].expand(B)
+        st1 = self.strides[1].expand(B)
+        st2 = self.strides[2].expand(B)
+        st3 = self.strides[3].expand(B)
 
-        w0 = (1.0 - f_desc[:, 0]).unsqueeze(1)
-        w1 = (f_desc[:, 0] - f_desc[:, 1]).unsqueeze(1)
-        w2 = (f_desc[:, 1] - f_desc[:, 2]).unsqueeze(1)
-        w3 = (f_desc[:, 2] - f_desc[:, 3]).unsqueeze(1)
-        w4 = f_desc[:, 3].unsqueeze(1)
+        # 5-CAS descending sorting network for 4D Kuhn simplex
+        f0, f1, st0, st1 = _cas_desc(f0, f1, st0, st1)
+        f2, f3, st2, st3 = _cas_desc(f2, f3, st2, st3)
+        f0, f2, st0, st2 = _cas_desc(f0, f2, st0, st2)
+        f1, f3, st1, st3 = _cas_desc(f1, f3, st1, st3)
+        f1, f2, st1, st2 = _cas_desc(f1, f2, st1, st2)
 
-        i0 = ir * STRIDE_R + ig1 * STRIDE_G1 + id2 * STRIDE_D2 + id3 * STRIDE_D3
-        i1 = i0 + st[:, 0]
-        i2 = i1 + st[:, 1]
-        i3 = i2 + st[:, 2]
-        i4 = i3 + st[:, 3]
+        i1 = i0 + st0
+        i2 = i1 + st1
+        i3 = i2 + st2
+        i4 = i3 + st3
 
         table = self.table_pw if rules_id == 2 else self.table_wta
-        p = w0 * table[i0] + w1 * table[i1] + w2 * table[i2] + w3 * table[i3] + w4 * table[i4]
+        p = (
+            (1.0 - f0).unsqueeze(1) * table[i0]
+            + (f0 - f1).unsqueeze(1) * table[i1]
+            + (f1 - f2).unsqueeze(1) * table[i2]
+            + (f2 - f3).unsqueeze(1) * table[i3]
+            + f3.unsqueeze(1) * table[i4]
+        )
 
-        # Average probabilities across tied sorted ranks so equal scores get identical values
-        # eq_mat[b, i, j] = (s_sorted[b, i] == s_sorted[b, j])
-        eq_mat = (s_sorted.unsqueeze(2) == s_sorted.unsqueeze(1)).float()  # [B, 4, 4]
-        tie_cnt = eq_mat.sum(dim=2).clamp_min(1.0)  # [B, 4]
-        p_avg = torch.bmm(eq_mat, p.unsqueeze(2)).squeeze(2) / tie_cnt
+        # Closed-form tie averaging on sorted scores (ZERO bmm, ZERO [B, 4, 4]!)
+        p0, p1, p2, p3 = p[:, 0], p[:, 1], p[:, 2], p[:, 3]
+        e01 = (s0 == s1).float()
+        e12 = (s1 == s2).float()
+        e23 = (s2 == s3).float()
+        e02 = e01 * e12
+        e13 = e12 * e23
+        e03 = e02 * e23
+
+        pa0 = (p0 + e01 * p1 + e02 * p2 + e03 * p3) / (1.0 + e01 + e02 + e03)
+        pa1 = (e01 * p0 + p1 + e12 * p2 + e13 * p3) / (e01 + 1.0 + e12 + e13)
+        pa2 = (e02 * p0 + e12 * p1 + p2 + e23 * p3) / (e02 + e12 + 1.0 + e23)
+        pa3 = (e03 * p0 + e13 * p1 + e23 * p2 + p3) / (e03 + e13 + e23 + 1.0)
 
         # Strictly bounded positive tiebreak matching Rust `lookup_utility_with_table`
-        diff = (s_sorted - s_sorted[:, 0:1]).float()
-        tb = 0.05 / (1.0 + 0.05 * diff)
-        live_sorted = 99.80 * p_avg + tb  # [B, 4]
+        v0 = 99.80 * pa0 + 0.05
+        v1 = 99.80 * pa1 + 0.05 / (1.0 + 0.05 * (s1 - s0).float())
+        v2 = 99.80 * pa2 + 0.05 / (1.0 + 0.05 * (s2 - s0).float())
+        v3 = 99.80 * pa3 + 0.05 / (1.0 + 0.05 * (s3 - s0).float())
 
-        # Scatter back to original seat order
-        live = torch.empty_like(live_sorted)
-        live.scatter_(1, ord_idx, live_sorted)
-
-        # Exact terminal overrides
-        max_s = s_sorted[:, 3]
+        # Exact terminal overrides in sorted order (ZERO [B, 4, 4] pairwise_payoff!)
         if rules_id == 2:
             if target_score > 0:
-                term = max_s >= int(target_score)
-                term_payoff = self.pairwise_payoff(s_i32)
-                return torch.where(term.unsqueeze(1), term_payoff, live)
-            return live
+                term = s3 >= int(target_score)
+                c = 50.0 / 3.0
+                v0 = torch.where(term, c * (3.0 - 0.5 * (e01 + e02 + e03)), v0)
+                v1 = torch.where(term, c * (2.0 + 0.5 * e01 - 0.5 * (e12 + e13)), v1)
+                v2 = torch.where(term, c * (1.0 + 0.5 * (e02 + e12) - 0.5 * e23), v2)
+                v3 = torch.where(term, c * (0.5 * (e03 + e13 + e23)), v3)
         else:
-            # WinnerTakeAll: max >= target AND unique minimum (s_sorted[:, 0] < s_sorted[:, 1])
-            term = (max_s >= int(target_score)) & (s_sorted[:, 0] < s_sorted[:, 1])
-            wta_payoff = torch.zeros_like(live)
-            wta_payoff.scatter_(1, ord_idx[:, 0:1], 100.0)
-            return torch.where(term.unsqueeze(1), wta_payoff, live)
+            term = (s3 >= int(target_score)) & (s0 < s1)
+            v0 = torch.where(term, 100.0, v0)
+            v1 = torch.where(term, 0.0, v1)
+            v2 = torch.where(term, 0.0, v2)
+            v3 = torch.where(term, 0.0, v3)
+
+        ord_idx = torch.stack([o0, o1, o2, o3], dim=1)
+        out = torch.empty((B, 4), device=scores.device, dtype=torch.float32)
+        out.scatter_(1, ord_idx, torch.stack([v0, v1, v2, v3], dim=1))
+        return out
 
     def hand_outcome_utility(
         self,
@@ -189,31 +236,30 @@ class GPUUtilityTable(nn.Module):
         rules_id: int = 2,
     ) -> torch.Tensor:
         """Exact end-of-hand utility [B, 4] matching `hand_outcome_utility_with_rules`."""
-        ms = match_scores.to(torch.int32)
+        ms = match_scores.to(torch.int32).clamp(-32768, 32767)
         rp = raw_hand_points.to(torch.int32)
 
-        # Identify moon shooter (exact raw_hand_points == 26)
-        is_26 = rp == 26  # [B, 4]
-        has_moon = is_26.any(dim=1)  # [B]
-        shooter = is_26.long().argmax(dim=1)  # [B] (valid when has_moon)
+        # Matches Rust `moon_shooter_of`: handles both raw [26,0,0,0] AND scored [0,26,26,26]
+        is_26 = rp == 26
+        n26 = is_26.sum(dim=1)
+        is_scored_moon = (n26 == 3) & ((rp == 0).sum(dim=1) == 1)
+        has_moon = (n26 == 1) | is_scored_moon
+        is_shooter = torch.where(is_scored_moon.unsqueeze(1), rp == 0, is_26)
 
-        # Classic scored points: if moon -> shooter 0, others +26; else raw_hand_points
-        moon_plus_delta = torch.where(is_26, torch.zeros_like(rp), torch.full_like(rp, 26))
-        normal_next = ms + torch.where(has_moon.unsqueeze(1), moon_plus_delta, rp)
-        plus_u = self.match_scores_utility(normal_next, target_score, rules_id)
-
+        normal_next = (ms + torch.where(has_moon.unsqueeze(1), torch.where(is_shooter, 0, 26), rp)).clamp(-32768, 32767)
         if rules_id != 2:
-            return plus_u
+            return self.match_scores_utility(normal_next, target_score, rules_id)
 
-        # PlayOK75 allows shooter to choose -26 from self instead of +26 to opponents
-        minus_delta = torch.where(is_26, torch.full_like(rp, -26), torch.zeros_like(rp))
-        minus_next = ms + minus_delta
-        minus_u = self.match_scores_utility(minus_next, target_score, rules_id)
+        # Single batched [2*B, 4] lookup for both +26 and -26 branches (halves kernel launches, zero sync)
+        minus_next = (ms + torch.where(is_shooter, -26, 0)).clamp(-32768, 32767)
+        both_u = self.match_scores_utility(torch.cat([normal_next, minus_next], dim=0), target_score, rules_id)
+        B = ms.shape[0]
+        plus_u = both_u[:B]
+        minus_u = both_u[B:]
 
-        # Shooter picks whichever maximizes shooter's own continuation utility (ties -> +26)
-        idx = shooter.unsqueeze(1)
-        shooter_plus = plus_u.gather(1, idx).squeeze(1)
-        shooter_minus = minus_u.gather(1, idx).squeeze(1)
+        shooter = is_shooter.long().argmax(dim=1, keepdim=True)
+        shooter_plus = plus_u.gather(1, shooter).squeeze(1)
+        shooter_minus = minus_u.gather(1, shooter).squeeze(1)
         pick_minus = has_moon & (shooter_minus > shooter_plus)
         return torch.where(pick_minus.unsqueeze(1), minus_u, plus_u)
 

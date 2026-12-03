@@ -245,6 +245,7 @@ pub(crate) struct PreparedSampler<'a> {
     n_free: usize,
     c1_end: usize,
     c2_end: usize,
+    inconsistent: bool,
 }
 
 pub(crate) fn prepare_sampler<'a>(
@@ -265,6 +266,24 @@ pub(crate) fn prepare_sampler<'a>(
         if rem_passed.len() as u8 <= view.hand_sizes[to] {
             base_hands[to] = rem_passed;
             locked_mask = locked_mask.union(rem_passed);
+        }
+    }
+
+    // Publicly known 2♣ opening leader lock (matches neural_belief.rs)
+    let opening_leader: Option<usize> = if view.history_len > 0 {
+        Some(view.history[0].leader as usize)
+    } else if view.trick_idx == 0 {
+        Some(view.trick_leader)
+    } else {
+        None
+    };
+    if let Some(leader) = opening_leader {
+        if leader != my
+            && !locked_mask.contains(Card::TWO_CLUBS)
+            && (base_hands[leader].len() as u8) < view.hand_sizes[leader]
+        {
+            base_hands[leader].insert(Card::TWO_CLUBS);
+            locked_mask.insert(Card::TWO_CLUBS);
         }
     }
 
@@ -292,23 +311,25 @@ pub(crate) fn prepare_sampler<'a>(
         allowed[idx] = mask;
     }
 
-    // Guard against corrupted manual advisor input leaving some card with 0 allowed opponents
-    let any_allowed = allowed[0] | allowed[1] | allowed[2];
-    let uncovered = rem_pool.0 & !any_allowed;
-    if uncovered != 0 {
-        for idx in 0..3 {
-            if need[idx] > 0 {
-                allowed[idx] |= uncovered;
-            }
-        }
-    }
-
     // Fixed-point constraint propagation assumes every card in `rem_pool` belongs to one of
     // the 3 opponents (`sum(need) == rem_pool.len()`). When reconnecting mid-hand with
     // unobserved earlier tricks (`rem_pool.len() > sum(need)`), some cards in `rem_pool` are
-    // already dead/played, so skip forcing rules and only clear zero-need masks.
+    // already dead/played, so any card with 0 allowed opponents is guaranteed dead.
     let initial_total_need: u8 = need[0].saturating_add(need[1]).saturating_add(need[2]);
     let has_unobserved_dead = (rem_pool.len() as u8) > initial_total_need;
+
+    let any_allowed = allowed[0] | allowed[1] | allowed[2];
+    let uncovered = rem_pool.0 & !any_allowed;
+    let mut inconsistent = false;
+    if uncovered != 0 {
+        if has_unobserved_dead {
+            // Guaranteed dead cards (all remaining opponents are void in this suit/category)
+            rem_pool.0 &= !uncovered;
+        } else {
+            // Full-pool input has impossible void/constraint combination: never violate hard voids!
+            inconsistent = true;
+        }
+    }
 
     if has_unobserved_dead {
         for idx in 0..3 {
@@ -316,7 +337,7 @@ pub(crate) fn prepare_sampler<'a>(
                 allowed[idx] = 0;
             }
         }
-    } else {
+    } else if !inconsistent {
         // Fixed-point constraint propagation: lock all mathematically forced cards once!
         loop {
             let mut changed = false;
@@ -375,23 +396,25 @@ pub(crate) fn prepare_sampler<'a>(
     // Build compact free-card list (capacity 52 so partial/mid-hand pools never overflow)
     let mut free_cards = [(Card::TWO_CLUBS, 0u8); 52];
     let mut n_free = 0usize;
-    for c in rem_pool.iter() {
-        let bit = c.bit();
-        let mut mask = 0u8;
-        for idx in 0..3 {
-            if need[idx] > 0 && (allowed[idx] & bit) != 0 {
-                mask |= 1u8 << idx;
-            }
-        }
-        if mask == 0 {
+    if !inconsistent {
+        for c in rem_pool.iter() {
+            let bit = c.bit();
+            let mut mask = 0u8;
             for idx in 0..3 {
-                if need[idx] > 0 {
+                if need[idx] > 0 && (allowed[idx] & bit) != 0 {
                     mask |= 1u8 << idx;
                 }
             }
+            if mask == 0 {
+                if has_unobserved_dead {
+                    continue;
+                }
+                inconsistent = true;
+                break;
+            }
+            free_cards[n_free] = (c, mask);
+            n_free += 1;
         }
-        free_cards[n_free] = (c, mask);
-        n_free += 1;
     }
 
     // Sort by constraint tightness (1-allowed -> 2-allowed -> 3-allowed)
@@ -428,14 +451,18 @@ pub(crate) fn prepare_sampler<'a>(
 
     PreparedSampler {
         view, sw, base_hands, need, opps, locked_by_opp, free_allowed, clues,
-        effective_mh, free_cards, n_free, c1_end, c2_end,
+        effective_mh, free_cards, n_free, c1_end, c2_end, inconsistent,
     }
 }
 
 impl PreparedSampler<'_> {
     pub(crate) fn draw_independent(&self, rng: &mut impl Rng) -> [CardSet; 4] {
         // Fresh chain per independent draw, including its own burn-in.
-        sample_prepared(self, 1, 1, rng)[0].hands
+        sample_prepared(self, 1, 1, rng)
+            .into_iter()
+            .next()
+            .map(|w| w.hands)
+            .unwrap_or(self.base_hands)
     }
 }
 
@@ -447,12 +474,18 @@ fn sample_prepared<R: Rng + ?Sized>(
 ) -> Vec<SampledWorld> {
     let PreparedSampler {
         view, sw, base_hands, need, opps, locked_by_opp, free_allowed,
-        ref clues, effective_mh, mut free_cards, n_free, c1_end, c2_end,
+        ref clues, effective_mh, mut free_cards, n_free, c1_end, c2_end, inconsistent,
     } = *prepared;
+    if inconsistent {
+        return Vec::new();
+    }
     let target_worlds = num_worlds.max(1);
     let total_need: usize = (need[0] as usize) + (need[1] as usize) + (need[2] as usize);
-    if n_free == 0 || total_need == 0 {
+    if total_need == 0 {
         return vec![SampledWorld { hands: base_hands, weight: 1.0 }];
+    }
+    if n_free < total_need {
+        return Vec::new();
     }
 
     // Partial-pool path (mid-hand reconnect where earlier tricks were unobserved, so
@@ -667,22 +700,6 @@ fn sample_prepared<R: Rng + ?Sized>(
         } else if !worlds.is_empty() {
             break;
         }
-    }
-
-    // Ultimate unconstrained safety fallback (only reachable on inconsistent external advisor input)
-    if worlds.is_empty() {
-        let mut hands = base_hands;
-        let mut rem_need = need;
-        for &(card, _) in &free_cards[..n_free] {
-            for idx in 0..3 {
-                if rem_need[idx] > 0 {
-                    hands[opps[idx]].insert(card);
-                    rem_need[idx] -= 1;
-                    break;
-                }
-            }
-        }
-        worlds.push(SampledWorld { hands, weight: 1.0 });
     }
 
     worlds

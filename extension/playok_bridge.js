@@ -505,7 +505,7 @@
         mySeat: -1,
         activeSeat: -1,
         gameOutcome: 8,
-        targetScore: lt ? lt.targetScore : 100,
+        targetScore: lt ? lt.targetScore : 75,
         jackMinus10: lt ? lt.isJackMinus10 : false,
         isUnrated: lt ? lt.isUnrated : false,
         lobbyFilled: lt ? lt.filledCount : 0,
@@ -650,8 +650,15 @@
       const twoC = newlyPlayed.find((x) => x.code === "2C") || decoded.find((x) => x.code === "2C");
       if (twoC) {
         t.expectedLeader = twoC.seat;
-      } else {
+      } else if (decoded.length === 1) {
         t.expectedLeader = decoded[0].seat;
+      } else {
+        // Mid-trick reconnect with >1 table cards and unknown leader: record cards as seen
+        // rather than guessing leader from array order (which can fabricate false voids).
+        for (const x of newlyPlayed) {
+          t.seenPlayedCodes.add(x.code);
+        }
+        return;
       }
     }
 
@@ -875,6 +882,13 @@
         // BUG 1 FIX: Never let a stale leave attempt reload us during or right after a real game!
         recentLeaveAttempts.delete(tableId);
         if (!prevInGame) {
+          if (t.wasInGame) {
+            resetHandState(t);
+            t.prevHandLen = 0;
+            t.myHandRaw = [];
+            t.myHandCodes = [];
+            t.joinedAt = Date.now();
+          }
           t.lastPassDir = null;
           t.lastPassHandSerial = 0;
           t.unknownPassLoggedSerial = -1;
@@ -1777,7 +1791,7 @@
         objective: "playok_pairwise",
         allow_moon_minus_26: true,
         match_scores: [0, 0, 0, 0],
-        target_score: 100,
+        target_score: 75,
         jack_minus_10: false,
         my_username: myUsername || "",
         my_rating: rating,
@@ -1895,6 +1909,7 @@
     return {
       site: "playok",
       tableId: t.tableId,
+      tableEpoch: t.joinedAt,
       mySeat: t.mySeat,
       phase,
       handSerial: t.handSerial,
@@ -1902,7 +1917,7 @@
       objective: "playok_pairwise",
       allow_moon_minus_26: true,
       match_scores: matchScores,
-      target_score: t.targetScore || 100,
+      target_score: t.targetScore || 75,
       jack_minus_10: Boolean(t.jackMinus10),
       my_username: myUsername || "",
       my_rating: rating,
@@ -1938,6 +1953,13 @@
 
     let targetCode = cardCode;
     if (snap.legal_moves.length > 0 && !snap.legal_moves.includes(targetCode)) {
+      emitBridgeEvent("illegal_play_fallback", {
+        tableId: t.tableId,
+        handSerial: t.handSerial,
+        requested: cardCode,
+        fallback: snap.legal_moves[0],
+        legal_moves: snap.legal_moves.slice(),
+      });
       targetCode = snap.legal_moves[0];
     }
 

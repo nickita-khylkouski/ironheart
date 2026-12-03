@@ -377,7 +377,7 @@ impl PreparedBelief {
         // Publicly known 2C leader.
         let opening_leader: Option<usize> = if view.history_len > 0 {
             Some(view.history[0].leader as usize)
-        } else if view.trick_len > 0 && view.trick_idx == 0 {
+        } else if view.trick_idx == 0 {
             Some(view.trick_leader)
         } else {
             None

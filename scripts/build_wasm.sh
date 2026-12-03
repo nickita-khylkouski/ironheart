@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 echo "Building IronHeart v4 WebAssembly engine (wasm32-unknown-unknown)..."
-RUSTFLAGS="-C strip=symbols" cargo build \
+RUSTFLAGS="-C target-feature=+simd128 -C strip=symbols" cargo build \
   --target wasm32-unknown-unknown \
   --lib \
   --release \

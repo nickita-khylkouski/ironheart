@@ -1,19 +1,24 @@
-"""100% GPU-vectorized Hearts Simulator, Canonical Encoder, Tactical Extractor & Heuristic Bot.
+"""100% GPU-vectorized Hearts Simulator, Canonical Encoder, Tactical Extractor & Expert League Bots.
 
-Runs `B = 1024..65536` concurrent 4-player Hearts hands entirely in GPU tensors with:
-- Zero Python loops over batch `B`
-- Zero `torch.nonzero` or `.item()` CPU-GPU syncs during stepping or observation encoding
-- Fixed-shape `(dense_208, sparse_106)` observation encoding mathematically identical to
-  `src/ml/obs.rs::sparse_indices_play` and `ml/obs.py::sparse_indices_play`
-- Exact PlayNet v2 24-dim tactical features (`[B, 52, 24]`) matching `src/bots/nnue.rs`
-- Exact Perfect-Information Oracle state (`[B, ORACLE_DIM]`) for PerfectDou PID training
-- GPU-vectorized Fast Heuristic + Anti-Moon Exploiter Bot for league diversity & GPU Arena
+Optimized for H100 + `torch.compile(fullgraph=True)` with 100% BIT-FOR-BIT parity against
+`src/ml/obs.rs`, `src/core/rules.rs`, and `src/bots/nnue.rs`:
+- Zero per-step `arange(B)`, `torch.tensor`, `torch.full`, or H2D transfers
+- Zero `torch.cumsum` scans on play-obs/tactical path (13-bit bitmasks via fused `[13, 2]` matmul
+  + 24-bit `int32` tactical bitpacking -> 12x smaller rollout buffer!)
+- Suit-level `[B, 3, 4]` domain calculation (13x less work + Q♠ override)
+- <= 4 compiled graphs across ALL 52 steps (zero Dynamo `cache_size_limit=8` fallbacks)
+- Lossless 528-dim PerfectDou Oracle Critic state (fixes lead-suit/trick-order ambiguity, injects
+  exact PlayOK75 DP baselines `u_live`/`u_pre`/`moon_self_u`, suit masters/losers, key card
+  locations, and all 4 seats' pass tells)
+- 6-regime PlayOK75 / CardGames100 score sampler (covers negative `-26..-1` post-moon scores,
+  razor-thin `[68, 69, 71, 74]` tie-break scrambles, extreme asymmetric leads, and WTA sudden death)
+- Expert card-counting, anti-moon defender & ShootMoon exploiter `heuristic_play_gpu` +
+  set-aware 286-triple `heuristic_pass_gpu`
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
-import numpy as np
 import torch
 
 import obs as obs_mod
@@ -29,54 +34,141 @@ DOMAIN_OFFSET = obs_mod.DOMAIN_OFFSET  # 208
 JOINT_OFFSET = obs_mod.JOINT_OFFSET    # 572
 GLOBAL_BASE = obs_mod.GLOBAL_BASE      # 11388
 
-ORACLE_DIM = 360  # Perfect-information critic feature dimension
+ORACLE_DIM = 528  # Lossless Perfect-Information Oracle state (zero live inference cost)
 
 
 class _EnvTables:
-    """Cached constant tensors per device (avoids recreating small tables every step)."""
+    """Cached constant tensors + batch-index cache per device (zero per-step allocations)."""
 
     _cache: dict[torch.device, "_EnvTables"] = {}
 
     def __init__(self, device: torch.device):
         self.device = device
+        self._b_idx_cache: dict[int, torch.Tensor] = {}
+        self._scalar_long_cache: dict[int, torch.Tensor] = {}
+
         self.arange4 = torch.arange(4, device=device, dtype=torch.long)
+        self.arange5 = torch.arange(5, device=device, dtype=torch.long)
         self.arange13 = torch.arange(13, device=device, dtype=torch.long)
         self.arange52 = torch.arange(52, device=device, dtype=torch.long)
-        self.suit_of_card = self.arange52 // 13          # [52] 0..3
-        self.rank_of_card = self.arange52 % 13           # [52] 0..12
+        self.suit_of_card = self.arange52 // 13
+        self.rank_of_card = self.arange52 % 13
         self.rank_norm = self.rank_of_card.float() / 12.0
-        self.is_heart = self.arange52 >= 39              # [52] bool
-        self.is_qs = self.arange52 == QS_INDEX           # [52] bool
+        self.rank_f_13 = self.arange13.float()
+
+        self.is_heart = self.arange52 >= 39
+        self.is_qs = self.arange52 == QS_INDEX
         self.is_ks_as = (self.arange52 == KS_INDEX) | (self.arange52 == AS_INDEX)
-        self.is_penalty = self.is_heart | self.is_qs     # [52] bool
+        self.is_penalty = self.is_heart | self.is_qs
+        self.not_heart = ~self.is_heart
+        self.not_penalty = ~self.is_penalty
+        self.two_clubs_mask = (self.arange52 == TWO_CLUBS_INDEX).unsqueeze(0)
+        self.is_minor = (self.suit_of_card < 2).view(1, 1, 52)
+        self.is_qs_4x13 = self.is_qs.view(1, 4, 13)
+        self.is_ks_as_4x13 = self.is_ks_as.view(1, 4, 13)
+        self.is_heart_4x13 = self.is_heart.view(1, 4, 13)
+
         self.card_points = torch.where(
             self.is_qs,
             torch.tensor(13, device=device, dtype=torch.long),
             self.is_heart.long(),
-        )  # [52]
-        self.global_offsets = torch.tensor(obs_mod.GLOBAL_OFFSETS, device=device, dtype=torch.long)  # [54]
-        self.global_base_offsets = GLOBAL_BASE + self.global_offsets  # [54]
-        self.pass_global_offsets = 52 + self.global_offsets           # [54]
+        )
+        self.card_points_f = self.card_points.float()
+        self.is_low_rank_f = (self.rank_of_card <= 7).float()
+        self.key_ids = torch.tensor([36, 37, 38, 49, 50, 51], device=device, dtype=torch.long)
+        self.moon_hp_eye = torch.eye(4, device=device, dtype=torch.int32) * 26  # [4, 4]
+
+        self.card_joint_base = JOINT_OFFSET + self.arange52 * 208   # [52] 572 + c*52*4
+        self.card_dom_base = DOMAIN_OFFSET + self.arange52 * 7 - 1  # [52] 208 + c*7 - 1
+
+        self.global_offsets = torch.tensor(obs_mod.GLOBAL_OFFSETS, device=device, dtype=torch.long)
+        self.global_base_offsets = GLOBAL_BASE + self.global_offsets
+        self.pass_global_offsets = 52 + self.global_offsets
         self.recip_rel_of_dir = torch.tensor([1, 3, 2, -1], device=device, dtype=torch.long)
-        # Precomputed rank masks [13, 13] for fast GPU tactical features (below/above rank)
+        self.shift_of_dir = torch.tensor([1, 3, 2, 0], device=device, dtype=torch.long)
+        self.out_mask_bit_of_dir = torch.tensor([1, 4, 2, 0], device=device, dtype=torch.long)
+        self.w3_suit = torch.tensor([1, 2, 4], device=device, dtype=torch.long).view(1, 3, 1)
+
+        # 13-bit bitmask tables matching `src/bots/nnue.rs::play_card_tactical_features`
+        self.bit13 = (1 << self.arange13).to(torch.int32)
+        self.bit13_f = self.bit13.float()  # exact in float32: sum <= 8191 < 2^24
+        self.pack_13x2 = torch.stack([self.bit13_f, torch.ones(13, device=device, dtype=torch.float32)], dim=1)
+        self.below_mask_13 = ((1 << self.arange13) - 1).to(torch.int32)
+        self.above_mask_13 = (0x1FFF ^ ((1 << (self.arange13 + 1)) - 1)).to(torch.int32)
+
+        # 24-bit tactical bitpack constants
+        self.bit24 = (1 << torch.arange(24, device=device, dtype=torch.int32)).view(1, 1, 1, 24)
+        self.tac_static_bits = (
+            (1 << 8)
+            | (self.is_qs_4x13.to(torch.int32) << 9)
+            | (self.is_ks_as_4x13.to(torch.int32) << 10)
+            | (self.is_heart_4x13.to(torch.int32) << 11)
+        )
+        tac_scale = torch.ones((1, 1, 13, 24), device=device, dtype=torch.float32)
+        tac_scale[0, 0, :, 8] = self.rank_f_13 / 12.0
+        self.tac_scale_13x24 = tac_scale
+        self.tac_scale_52x24 = tac_scale.expand(1, 4, 13, 24).reshape(1, 52, 24).contiguous()
+
+        # Precomputed branchless masks & 0-D step tensors (zero H2D copies, zero Dynamo recompiles)
+        self.default_cand_4 = torch.tensor([[True, False, False, False]], device=device, dtype=torch.bool)
+        self.eye4 = torch.eye(4, device=device, dtype=torch.float32)
+        self.eye5 = torch.eye(5, device=device, dtype=torch.float32)
+        self.opp_behind_mask = torch.tensor(
+            [
+                [False, True, True, True],
+                [False, True, True, False],
+                [False, True, False, False],
+                [False, False, False, False],
+            ],
+            device=device,
+            dtype=torch.bool,
+        )
+        self.step_t = tuple(torch.tensor(min(i, 51), device=device, dtype=torch.long) for i in range(53))
+        self.trick_idx_t = tuple(torch.tensor(min(i, 12), device=device, dtype=torch.long) for i in range(14))
+        self.trick_len_t = tuple(torch.tensor(i, device=device, dtype=torch.long) for i in range(4))
+        self.is_t0_t = (
+            torch.tensor(False, device=device, dtype=torch.bool),
+            torch.tensor(True, device=device, dtype=torch.bool),
+        )
+        self.trick_start_ord_t = tuple(torch.tensor(min(i, 12) * 4, device=device, dtype=torch.long) for i in range(14))
+        self.trick_idx_norm_t = tuple(torch.tensor(min(i, 12) / 12.0, device=device, dtype=torch.float32) for i in range(14))
+        self.trick_len_norm_t = tuple(torch.tensor(i / 3.0, device=device, dtype=torch.float32) for i in range(4))
+        self.const_0 = torch.tensor(0, device=device, dtype=torch.long)
+        self.const_1 = torch.tensor(1, device=device, dtype=torch.long)
+
+        # Rank/suit masks & pass triples
         r_row = self.arange13[:, None]
         r_col = self.arange13[None, :]
-        self.below_rank_mat = r_col < r_row   # [13, 13] True where col < row
-        self.above_rank_mat = r_col > r_row   # [13, 13] True where col > row
-        # Card-level suit masks [4, 52]
+        self.below_rank_mat = r_col < r_row
+        self.above_rank_mat = r_col > r_row
         self.suit_card_mask = self.suit_of_card[None, :] == self.arange4[:, None]
-        # 286 pass triples [286, 3]
         triples = [
             (i, j, k)
             for i in range(0, 11)
             for j in range(i + 1, 12)
             for k in range(j + 1, 13)
         ]
-        self.triples = torch.tensor(triples, device=device, dtype=torch.long)  # [286, 3]
+        self.triples = torch.tensor(triples, device=device, dtype=torch.long)
         pair_i = [i for i in range(13) for j in range(i + 1, 13)]
         pair_j = [j for i in range(13) for j in range(i + 1, 13)]
         self.pair_i = torch.tensor(pair_i, device=device, dtype=torch.long)
         self.pair_j = torch.tensor(pair_j, device=device, dtype=torch.long)
+
+    def get_b_idx(self, batch_size: int) -> torch.Tensor:
+        t = self._b_idx_cache.get(batch_size)
+        if t is None:
+            if len(self._b_idx_cache) >= 32:
+                self._b_idx_cache.clear()
+            t = torch.arange(batch_size, device=self.device, dtype=torch.long)
+            self._b_idx_cache[batch_size] = t
+        return t
+
+    def get_scalar_long(self, val: int) -> torch.Tensor:
+        t = self._scalar_long_cache.get(val)
+        if t is None:
+            t = torch.tensor(val, device=self.device, dtype=torch.long)
+            self._scalar_long_cache[val] = t
+        return t
 
     @classmethod
     def get(cls, device: torch.device) -> "_EnvTables":
@@ -97,33 +189,62 @@ class GPUHeartsState:
     rules_id: int
     target_score: int
 
-    # Core cards & pass tracking (absolute seats 0..3)
-    hands: torch.Tensor          # [B, 4, 52] bool
-    out_cards: torch.Tensor      # [B, 4, 52] bool (cards seat s passed out)
-    in_cards: torch.Tensor       # [B, 4, 52] bool (cards seat s received)
-    pass_dir: torch.Tensor       # [B] long in {0:Left, 1:Right, 2:Across, 3:Hold}
-    match_scores: torch.Tensor   # [B, 4] int32 pre-hand match scores
+    hands: torch.Tensor
+    out_cards: torch.Tensor
+    in_cards: torch.Tensor
+    pass_dir: torch.Tensor
+    match_scores: torch.Tensor
 
-    # Public play history (absolute seats)
-    played_ord: torch.Tensor     # [B, 52] long (0 = unplayed, 1..52 = play ordinal)
-    played_actor: torch.Tensor   # [B, 52] long (0..3 absolute seat, valid when played_ord > 0)
-    voids: torch.Tensor          # [B, 4, 4] bool [b, abs_seat, suit]
-    penalty_only: torch.Tensor   # [B, 4] bool [b, abs_seat]
-    hand_points: torch.Tensor    # [B, 4] long [b, abs_seat]
-    hearts_taken: torch.Tensor   # [B, 4] long [b, abs_seat]
-    queen_captor: torch.Tensor   # [B] long (-1 if uncaptured, else abs_seat 0..3)
-    hand_sizes: torch.Tensor     # [B, 4] long
+    played_ord: torch.Tensor       # [B, 52] int16 (0 = unplayed, 1..52 = play ordinal)
+    played_actor: torch.Tensor     # [B, 52] int16 (0..3 absolute seat)
+    voids: torch.Tensor
+    penalty_only: torch.Tensor
+    hand_points: torch.Tensor
+    hearts_taken: torch.Tensor
+    queen_captor: torch.Tensor
+    hand_sizes: torch.Tensor
 
-    # Trick & turn tracking
-    opening_leader: torch.Tensor  # [B] long abs_seat of 2♣ holder
-    current_leader: torch.Tensor  # [B] long abs_seat leading current trick
-    hearts_broken: torch.Tensor   # [B] bool
-    cur_trick_cards: torch.Tensor # [B, 4] long (-1 when not yet played in trick)
-    cur_trick_winner: torch.Tensor # [B] long (abs_seat currently winning, or 4 if trick_len==0)
-    cur_trick_win_rank: torch.Tensor # [B] long (rank 0..12 of current winning card)
-    cur_trick_pts: torch.Tensor   # [B] long
-    cur_trick_has_qs: torch.Tensor # [B] bool
-    step_idx: int                 # 0..52 (shared across batch since every hand has 52 plays!)
+    opening_leader: torch.Tensor
+    current_leader: torch.Tensor
+    hearts_broken: torch.Tensor
+    cur_trick_cards: torch.Tensor
+    cur_trick_winner: torch.Tensor
+    cur_trick_win_rank: torch.Tensor
+    cur_trick_pts: torch.Tensor
+    cur_trick_has_qs: torch.Tensor
+    step_idx: int
+
+    # Lightweight incrementally maintained fields (optional defaults for external constructors)
+    played_bool: torch.Tensor | None = None      # [B, 52] bool
+    cur_lead_suit: torch.Tensor | None = None    # [B] long
+    card_owner_abs: torch.Tensor | None = None   # [B, 52] int8 (immutable post-pass!)
+    b_idx: torch.Tensor | None = None            # [B] long cached arange(B)
+
+    def __post_init__(self) -> None:
+        tb = _EnvTables.get(self.device)
+        if self.played_bool is None:
+            self.played_bool = self.played_ord > 0
+        if self.cur_lead_suit is None:
+            self.cur_lead_suit = (self.cur_trick_cards[:, 0].clamp_min(0) // 13).to(torch.long)
+        if self.card_owner_abs is None:
+            self.card_owner_abs = (
+                self.hands[:, 1, :].to(torch.int8)
+                + self.hands[:, 2, :].to(torch.int8) * 2
+                + self.hands[:, 3, :].to(torch.int8) * 3
+            )
+        if self.b_idx is None:
+            self.b_idx = tb.get_b_idx(self.batch_size)
+
+    def batch_view(self, rows: slice) -> "GPUHeartsState":
+        """Zero-copy read-only view for evaluating an opponent on a contiguous league cohort."""
+        data = {f.name: getattr(self, f.name) for f in fields(self)}
+        for k, v in list(data.items()):
+            if isinstance(v, torch.Tensor) and k != "b_idx":
+                data[k] = v[rows]
+        new_b = int(data["hands"].shape[0])
+        data["batch_size"] = new_b
+        data["b_idx"] = _EnvTables.get(self.device).get_b_idx(new_b)
+        return GPUHeartsState(**data)
 
     def clone(self) -> "GPUHeartsState":
         return GPUHeartsState(
@@ -153,6 +274,10 @@ class GPUHeartsState:
             cur_trick_pts=self.cur_trick_pts.clone(),
             cur_trick_has_qs=self.cur_trick_has_qs.clone(),
             step_idx=self.step_idx,
+            played_bool=self.played_bool.clone(),
+            cur_lead_suit=self.cur_lead_suit.clone(),
+            card_owner_abs=self.card_owner_abs,
+            b_idx=self.b_idx,
         )
 
     @property
@@ -165,7 +290,6 @@ class GPUHeartsState:
 
     @property
     def current_actor(self) -> torch.Tensor:
-        """Absolute seat [B] to act right now."""
         return (self.current_leader + self.trick_len) & 3
 
 
@@ -174,36 +298,92 @@ def sample_match_scores_gpu(
     device: torch.device,
     target_score: int = 75,
     generator: torch.Generator | None = None,
+    rules_id: int = 2,
 ) -> torch.Tensor:
-    """Sample realistic PlayOK75 / CardGames100 pre-hand match score vectors [B, 4] int32.
+    """Sample diverse PlayOK75 / CardGames100 pre-hand match score vectors [B, 4] int32.
 
-    Covers:
-    - 25% opening hands [0, 0, 0, 0]
-    - 35% mid-match realistic distributions (0..target-15)
-    - 40% tense endgame / bubble distributions (at least one player within 1..25 of target)
+    Covers 6 strategic regimes:
+    - 18% opening hands `[0, 0, 0, 0]`
+    - 25% mid-match realistic spread (`0..target-12`)
+    - 25% standard endgame / bubble (at least one seat within `target-26..target-1`)
+    - 14% razor-thin PlayOK75 tie-break / 1..9-pt scrambles (e.g. `[68, 69, 71, 74]`, exact ties)
+    - 10% extreme asymmetric leader/deficit states (`[69, 10, 18, 24]` or `[4, 54, 63, 72]`)
+    -  8% rules-specific critical regime:
+        * PlayOK75 (`rules_id == 2`): negative post-`-26`-moon scores `[-26..-1]` (trains `hi_byte=127`!)
+        * CardGames100 (`rules_id != 2`): live sudden-death tied-lowest states (`max >= target`)
     """
     B = batch_size
+    T = int(target_score)
     u = torch.rand(B, device=device, generator=generator)
 
-    # Opening: all 0
-    s_open = torch.zeros((B, 4), device=device, dtype=torch.int32)
-
-    # Mid-match: base 0..target-20 + spread 0..26
-    hi_mid = max(10, target_score - 12)
+    # 1. Mid-match
+    hi_mid = max(10, T - 12)
     base_mid = torch.randint(0, max(1, hi_mid - 15), (B, 1), device=device, generator=generator, dtype=torch.int32)
     spread_mid = torch.randint(0, 28, (B, 4), device=device, generator=generator, dtype=torch.int32)
-    s_mid = (base_mid + spread_mid).clamp(0, target_score - 1)
+    s_mid = (base_mid + spread_mid).clamp(0, T - 1)
 
-    # Endgame: one seat near bust (target - 26 .. target - 1), others spread below
-    max_end = torch.randint(max(1, target_score - 26), target_score, (B, 1), device=device, generator=generator, dtype=torch.int32)
-    gaps = torch.randint(0, max(2, min(48, target_score)), (B, 4), device=device, generator=generator, dtype=torch.int32)
-    # Force one random seat to have gap 0
+    # 2. Standard endgame (at least one seat in target-26..target-1)
+    max_end = torch.randint(max(1, T - 26), T, (B, 1), device=device, generator=generator, dtype=torch.int32)
+    gaps = torch.randint(0, max(2, min(48, T)), (B, 4), device=device, generator=generator, dtype=torch.int32)
     zero_seat = torch.randint(0, 4, (B, 1), device=device, generator=generator)
     gaps.scatter_(1, zero_seat, 0)
-    s_end = (max_end - gaps).clamp(0, target_score - 1)
+    s_end = (max_end - gaps).clamp(0, T - 1)
 
-    scores = torch.where((u < 0.25).unsqueeze(1), s_open, torch.where((u < 0.60).unsqueeze(1), s_mid, s_end))
-    return scores
+    # 3. Tight bubble / tie-break races (all 4 seats within 0..9 pts, 35% forced exact tie)
+    bubble_hi = torch.randint(max(1, T - 14), T, (B, 1), device=device, generator=generator, dtype=torch.int32)
+    tight_gaps = torch.randint(0, 10, (B, 4), device=device, generator=generator, dtype=torch.int32)
+    tight_gaps.scatter_(1, zero_seat, 0)
+    tie_seat = (zero_seat + torch.randint(1, 4, (B, 1), device=device, generator=generator)) & 3
+    force_tie = torch.rand((B, 1), device=device, generator=generator) < 0.35
+    tight_gaps = torch.where(force_tie, tight_gaps.scatter(1, tie_seat, 0), tight_gaps)
+    s_tight = (bubble_hi - tight_gaps).clamp(0, T - 1)
+
+    # 4. Extreme asymmetric (either 1 near-bust + 3 low, OR 1 runaway low + 3 near-bust)
+    runaway_low = torch.randint(0, max(2, T // 4), (B, 4), device=device, generator=generator, dtype=torch.int32)
+    near_bust = torch.randint(max(1, T - 18), T, (B, 4), device=device, generator=generator, dtype=torch.int32)
+    is_one_bust = (torch.rand(B, device=device, generator=generator) < 0.5).unsqueeze(1)
+    solo_mask = torch.zeros((B, 4), device=device, dtype=torch.bool).scatter_(1, zero_seat, True)
+    s_asym = torch.where(
+        is_one_bust,
+        torch.where(solo_mask, near_bust, runaway_low),
+        torch.where(solo_mask, runaway_low, near_bust),
+    )
+
+    # 5. Rules-specific regime (PlayOK75 -26 moon negative scores vs WTA sudden death)
+    if rules_id == 2:
+        neg_val = -torch.randint(1, 27, (B, 4), device=device, generator=generator, dtype=torch.int32)
+        other_val = torch.randint(0, max(2, T - 5), (B, 4), device=device, generator=generator, dtype=torch.int32)
+        s_special = torch.where(solo_mask, neg_val, other_val)
+    else:
+        sd_min = torch.randint(max(1, T - 10), T + 15, (B, 1), device=device, generator=generator, dtype=torch.int32)
+        sd_hi = torch.randint(0, 20, (B, 4), device=device, generator=generator, dtype=torch.int32)
+        s_special = sd_min + sd_hi
+        s0 = zero_seat
+        off = torch.randint(1, 3, (B, 1), device=device, generator=generator)
+        s1 = (s0 + off) & 3
+        s2 = (s0 + (3 - off)) & 3
+        s_special.scatter_(1, s0, sd_min)
+        s_special.scatter_(1, s1, sd_min)
+        s_special.scatter_(1, s2, sd_min.clamp_min(T))
+
+    scores = torch.where(
+        (u < 0.18).unsqueeze(1),
+        0,
+        torch.where(
+            (u < 0.43).unsqueeze(1),
+            s_mid,
+            torch.where(
+                (u < 0.68).unsqueeze(1),
+                s_end,
+                torch.where(
+                    (u < 0.82).unsqueeze(1),
+                    s_tight,
+                    torch.where((u < 0.92).unsqueeze(1), s_asym, s_special),
+                ),
+            ),
+        ),
+    )
+    return scores.to(torch.int32)
 
 
 def deal_hands_gpu(
@@ -215,17 +395,9 @@ def deal_hands_gpu(
     match_scores: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Deal `B` uniformly random 52-card Hearts deals on GPU.
-
-    Returns:
-        hands_bool: [B, 4, 52] bool (pre-pass hands, 13 cards each)
-        pass_dir: [B] long in {0, 1, 2, 3}
-        match_scores: [B, 4] int32
-    """
     B = batch_size
     keys = torch.rand((B, 52), device=device, generator=generator)
-    perm = torch.argsort(keys, dim=1)  # [B, 52]
-    # Assign perm[:, 0:13] -> seat 0, 13:26 -> seat 1, 26:39 -> seat 2, 39:52 -> seat 3
+    perm = torch.argsort(keys, dim=1)
     cards_by_seat = perm.view(B, 4, 13)
     hands = torch.zeros((B, 4, 52), device=device, dtype=torch.bool)
     hands.scatter_(2, cards_by_seat, True)
@@ -236,7 +408,9 @@ def deal_hands_gpu(
         pass_dir = pass_dir.to(device=device, dtype=torch.long)
 
     if match_scores is None:
-        match_scores = sample_match_scores_gpu(B, device, target_score=target_score, generator=generator)
+        match_scores = sample_match_scores_gpu(
+            B, device, target_score=target_score, generator=generator, rules_id=rules_id
+        )
     else:
         match_scores = match_scores.to(device=device, dtype=torch.int32)
 
@@ -251,40 +425,32 @@ def apply_passes_gpu(
     rules_id: int = 2,
     target_score: int = 75,
 ) -> GPUHeartsState:
-    """Apply simultaneous 3-card passes (respecting Hold hands) and initialize play state.
-
-    pre_hands: [B, 4, 52] bool
-    pass_dir: [B] long in {0:Left(+1), 1:Right(+3), 2:Across(+2), 3:Hold}
-    chosen_pass_cards: [B, 4, 3] long card ids in 0..51 (ignored where pass_dir == 3).
-                       If None, skips passing (treats all hands as Hold/post-pass).
-    """
     B = pre_hands.shape[0]
     device = pre_hands.device
     tb = _EnvTables.get(device)
 
-    hands = pre_hands.clone()
-    out_cards = torch.zeros((B, 4, 52), device=device, dtype=torch.bool)
-    in_cards = torch.zeros((B, 4, 52), device=device, dtype=torch.bool)
-
     if chosen_pass_cards is not None:
-        non_hold = pass_dir != 3  # [B]
-        nh3 = non_hold[:, None, None]  # [B, 1, 1]
+        non_hold = pass_dir != 3
+        nh3 = non_hold[:, None, None]
         out_raw = torch.zeros((B, 4, 52), device=device, dtype=torch.bool)
         out_raw.scatter_(2, chosen_pass_cards.long(), True)
         out_cards = out_raw & nh3
 
-        # Recipient for seat s is (s + shift) & 3; sender for seat r is (r - shift) & 3
-        # dir 0 (Left): shift=1, dir 1 (Right): shift=3, dir 2 (Across): shift=2, dir 3 (Hold): shift=0
-        shift_lut = torch.tensor([1, 3, 2, 0], device=device, dtype=torch.long)
-        shift = shift_lut[pass_dir]  # [B]
-        sender_for_seat = (tb.arange4[None, :] - shift[:, None]) & 3  # [B, 4]
-        in_raw = out_cards.gather(1, sender_for_seat[:, :, None].expand(B, 4, 52))
-        in_cards = in_raw & nh3
+        shift = tb.shift_of_dir[pass_dir]
+        sender_for_seat = (tb.arange4[None, :] - shift[:, None]) & 3
+        in_cards = out_cards.gather(1, sender_for_seat[:, :, None].expand(B, 4, 52)) & nh3
+        hands = (pre_hands & (~out_cards)) | in_cards
+    else:
+        hands = pre_hands.clone()
+        out_cards = torch.zeros((B, 4, 52), device=device, dtype=torch.bool)
+        in_cards = torch.zeros((B, 4, 52), device=device, dtype=torch.bool)
 
-        hands = (hands & (~out_cards)) | in_cards
-
-    # Opening leader is whoever holds 2♣ (card 0)
-    opening_leader = hands[:, :, TWO_CLUBS_INDEX].long().argmax(dim=1)  # [B]
+    opening_leader = hands[:, :, TWO_CLUBS_INDEX].long().argmax(dim=1)
+    card_owner_abs = (
+        hands[:, 1, :].to(torch.int8)
+        + hands[:, 2, :].to(torch.int8) * 2
+        + hands[:, 3, :].to(torch.int8) * 3
+    )
 
     return GPUHeartsState(
         batch_size=B,
@@ -296,8 +462,8 @@ def apply_passes_gpu(
         in_cards=in_cards,
         pass_dir=pass_dir,
         match_scores=match_scores,
-        played_ord=torch.zeros((B, 52), device=device, dtype=torch.long),
-        played_actor=torch.zeros((B, 52), device=device, dtype=torch.long),
+        played_ord=torch.zeros((B, 52), device=device, dtype=torch.int16),
+        played_actor=torch.zeros((B, 52), device=device, dtype=torch.int16),
         voids=torch.zeros((B, 4, 4), device=device, dtype=torch.bool),
         penalty_only=torch.zeros((B, 4), device=device, dtype=torch.bool),
         hand_points=torch.zeros((B, 4), device=device, dtype=torch.long),
@@ -313,233 +479,225 @@ def apply_passes_gpu(
         cur_trick_pts=torch.zeros((B,), device=device, dtype=torch.long),
         cur_trick_has_qs=torch.zeros((B,), device=device, dtype=torch.bool),
         step_idx=0,
+        played_bool=torch.zeros((B, 52), device=device, dtype=torch.bool),
+        cur_lead_suit=torch.zeros((B,), device=device, dtype=torch.long),
+        card_owner_abs=card_owner_abs,
+        b_idx=tb.get_b_idx(B),
     )
 
 
-def legal_mask_gpu(state: GPUHeartsState) -> torch.Tensor:
-    """Exact legal-move boolean mask [B, 52] for `state.current_actor`. Mirrors `rules.rs`."""
-    B = state.batch_size
-    tb = _EnvTables.get(state.device)
-    actor = state.current_actor  # [B]
-    hand = state.hands.gather(1, actor[:, None, None].expand(B, 1, 52)).squeeze(1)  # [B, 52]
+def _legal_mask_from_hand(
+    hand: torch.Tensor,
+    hearts_broken: torch.Tensor,
+    cur_lead_suit: torch.Tensor,
+    is_lead: bool,
+    is_t0: bool,
+    tb: _EnvTables,
+) -> torch.Tensor:
+    if is_lead:
+        if is_t0:
+            return hand & tb.two_clubs_mask
+        non_hearts = hand & tb.not_heart[None, :]
+        unbroken_legal = torch.where(non_hearts.any(dim=1, keepdim=True), non_hearts, hand)
+        return torch.where(hearts_broken[:, None], hand, unbroken_legal)
 
-    trick_idx = state.trick_idx
-    trick_len = state.trick_len
-
-    if trick_len == 0:
-        if trick_idx == 0:
-            legal = torch.zeros_like(hand)
-            legal[:, TWO_CLUBS_INDEX] = hand[:, TWO_CLUBS_INDEX]
-            return legal
-        non_hearts = hand & (~tb.is_heart[None, :])
-        has_non_hearts = non_hearts.any(dim=1, keepdim=True)
-        unbroken_legal = torch.where(has_non_hearts, non_hearts, hand)
-        return torch.where(state.hearts_broken[:, None], hand, unbroken_legal)
-
-    # Following a lead suit
-    lead_suit = state.cur_trick_cards[:, 0] // 13  # [B]
-    follow = hand & (tb.suit_of_card[None, :] == lead_suit[:, None])
+    follow = hand & (tb.suit_of_card[None, :] == cur_lead_suit[:, None])
     has_follow = follow.any(dim=1, keepdim=True)
-    if trick_idx == 0:
-        non_pen = hand & (~tb.is_penalty[None, :])
-        has_non_pen = non_pen.any(dim=1, keepdim=True)
-        slough = torch.where(has_non_pen, non_pen, hand)
+    if is_t0:
+        non_pen = hand & tb.not_penalty[None, :]
+        slough = torch.where(non_pen.any(dim=1, keepdim=True), non_pen, hand)
     else:
         slough = hand
     return torch.where(has_follow, follow, slough)
 
 
-def step_gpu(state: GPUHeartsState, action: torch.Tensor) -> None:
-    """Advance `state` in-place by one card play `action [B]` (int64 in 0..51).
-
-    Zero CPU-GPU syncs; exact parity with `src/core/rules.rs` and `src/ml/obs.rs`.
-    """
-    B = state.batch_size
+def legal_mask_gpu(state: GPUHeartsState) -> torch.Tensor:
     tb = _EnvTables.get(state.device)
-    idx = state.step_idx
-    trick_idx = idx // 4
-    pos = idx % 4
-    actor = state.current_actor  # [B]
-    b_idx = torch.arange(B, device=state.device, dtype=torch.long)
+    b_idx = getattr(state, "b_idx", None)
+    if b_idx is None:
+        b_idx = tb.get_b_idx(state.batch_size)
+    hand = state.hands[b_idx, state.current_actor]
+    lead_suit = getattr(state, "cur_lead_suit", None)
+    if lead_suit is None:
+        lead_suit = state.cur_trick_cards[:, 0].clamp_min(0) // 13
+    return _legal_mask_from_hand(
+        hand, state.hearts_broken, lead_suit,
+        state.trick_len == 0, state.trick_idx == 0, tb,
+    )
 
-    # Remove played card from actor's hand & decrement hand_size
-    state.hands[b_idx, actor, action] = False
-    state.hand_sizes[b_idx, actor] -= 1
 
-    # Record public play ordinal (1..52) and absolute actor
-    state.played_ord[b_idx, action] = idx + 1
-    state.played_actor[b_idx, action] = actor
+def _step_core(
+    hands: torch.Tensor,
+    hand_sizes: torch.Tensor,
+    played_ord: torch.Tensor,
+    played_actor: torch.Tensor,
+    played_bool: torch.Tensor,
+    voids: torch.Tensor,
+    penalty_only: torch.Tensor,
+    hand_points: torch.Tensor,
+    hearts_taken: torch.Tensor,
+    queen_captor: torch.Tensor,
+    current_leader: torch.Tensor,
+    hearts_broken: torch.Tensor,
+    cur_trick_cards: torch.Tensor,
+    cur_lead_suit: torch.Tensor,
+    cur_trick_winner: torch.Tensor,
+    cur_trick_win_rank: torch.Tensor,
+    cur_trick_pts: torch.Tensor,
+    cur_trick_has_qs: torch.Tensor,
+    action: torch.Tensor,
+    b_idx: torch.Tensor,
+    step_t: torch.Tensor,
+    pos: int,
+    is_t0_t: torch.Tensor,
+    tb: _EnvTables,
+) -> None:
+    actor = (current_leader + pos) & 3
+    hands[b_idx, actor, action] = False
+    hand_sizes[b_idx, actor] -= 1
+    played_ord[b_idx, action] = (step_t + 1).to(torch.int16)
+    played_actor[b_idx, action] = actor.to(torch.int16)
+    played_bool[b_idx, action] = True
 
     suit_c = action // 13
     rank_c = action % 13
     is_heart_c = action >= 39
     is_qs_c = action == QS_INDEX
-    is_pen_c = is_heart_c | is_qs_c
-    pts_c = torch.where(is_qs_c, torch.tensor(13, device=state.device), is_heart_c.long())
+    pts_c = tb.card_points[action]
 
     if pos == 0:
-        # Leading a new trick
-        if trick_idx >= 1:
-            # Leading hearts when unbroken proves void in clubs, diamonds, spades
-            forced_heart_lead = (~state.hearts_broken) & is_heart_c  # [B]
-            for s in (0, 1, 2):
-                state.voids[b_idx, actor, s] |= forced_heart_lead
-        state.cur_trick_cards[:, 0] = action
-        state.cur_trick_cards[:, 1:] = -1
-        state.cur_trick_winner = actor.clone()
-        state.cur_trick_win_rank = rank_c
-        state.cur_trick_pts = pts_c
-        state.cur_trick_has_qs = is_qs_c
+        forced_heart_lead = (~is_t0_t) & (~hearts_broken) & is_heart_c
+        voids[b_idx, actor, :3] |= forced_heart_lead[:, None]
+        cur_lead_suit.copy_(suit_c)
+        cur_trick_cards[:, 0] = action
+        cur_trick_cards[:, 1:] = -1
+        cur_trick_winner.copy_(actor)
+        cur_trick_win_rank.copy_(rank_c)
+        cur_trick_pts.copy_(pts_c)
+        cur_trick_has_qs.copy_(is_qs_c)
     else:
-        lead_suit = state.cur_trick_cards[:, 0] // 13
+        lead_suit = cur_lead_suit
         off_suit = suit_c != lead_suit
-        state.voids[b_idx, actor, lead_suit] |= off_suit
-        if trick_idx == 0:
-            state.penalty_only[b_idx, actor] |= off_suit & is_pen_c
+        voids[b_idx, actor, lead_suit] |= off_suit
+        penalty_only[b_idx, actor] |= is_t0_t & off_suit & (is_heart_c | is_qs_c)
+        cur_trick_cards[:, pos] = action
+        beats = (~off_suit) & (rank_c > cur_trick_win_rank)
+        cur_trick_winner.copy_(torch.where(beats, actor, cur_trick_winner))
+        cur_trick_win_rank.copy_(torch.where(beats, rank_c, cur_trick_win_rank))
+        cur_trick_pts.add_(pts_c)
+        cur_trick_has_qs.bitwise_or_(is_qs_c)
 
-        state.cur_trick_cards[:, pos] = action
-        beats = (~off_suit) & (rank_c > state.cur_trick_win_rank)
-        state.cur_trick_winner = torch.where(beats, actor, state.cur_trick_winner)
-        state.cur_trick_win_rank = torch.where(beats, rank_c, state.cur_trick_win_rank)
-        state.cur_trick_pts = state.cur_trick_pts + pts_c
-        state.cur_trick_has_qs = state.cur_trick_has_qs | is_qs_c
+    hearts_broken.bitwise_or_(is_heart_c)
 
-    # Hearts broken update (Q♠ does NOT break hearts)
-    state.hearts_broken |= is_heart_c
-
-    # Resolve completed trick on pos == 3
     if pos == 3:
-        winner = state.cur_trick_winner
-        state.hand_points[b_idx, winner] += state.cur_trick_pts
-        trick_hearts = (state.cur_trick_cards >= 39).long().sum(dim=1)
-        state.hearts_taken[b_idx, winner] += trick_hearts
-        state.queen_captor = torch.where(state.cur_trick_has_qs, winner, state.queen_captor)
-        state.current_leader = winner
-        # Reset partial-trick indicators for next trick
-        state.cur_trick_winner = torch.full((B,), 4, device=state.device, dtype=torch.long)
-        state.cur_trick_win_rank = torch.zeros((B,), device=state.device, dtype=torch.long)
-        state.cur_trick_pts = torch.zeros((B,), device=state.device, dtype=torch.long)
-        state.cur_trick_has_qs = torch.zeros((B,), device=state.device, dtype=torch.bool)
+        winner = cur_trick_winner
+        hand_points[b_idx, winner] += cur_trick_pts
+        trick_hearts = cur_trick_pts - cur_trick_has_qs.long() * 13
+        hearts_taken[b_idx, winner] += trick_hearts
+        queen_captor.copy_(torch.where(cur_trick_has_qs, winner, queen_captor))
+        current_leader.copy_(winner)
+        cur_trick_winner.fill_(4)
+        cur_trick_win_rank.zero_()
+        cur_trick_pts.zero_()
+        cur_trick_has_qs.zero_()
 
+
+def step_gpu(state: GPUHeartsState, action: torch.Tensor) -> None:
+    tb = _EnvTables.get(state.device)
+    idx = state.step_idx
+    _step_core(
+        state.hands, state.hand_sizes, state.played_ord, state.played_actor, state.played_bool,
+        state.voids, state.penalty_only, state.hand_points, state.hearts_taken, state.queen_captor,
+        state.current_leader, state.hearts_broken, state.cur_trick_cards, state.cur_lead_suit,
+        state.cur_trick_winner, state.cur_trick_win_rank, state.cur_trick_pts, state.cur_trick_has_qs,
+        action, state.b_idx, tb.step_t[idx], idx % 4, tb.is_t0_t[1 if (idx // 4) == 0 else 0], tb,
+    )
     state.step_idx = idx + 1
 
 
-def encode_play_obs_gpu(
-    state: GPUHeartsState,
-    seat: torch.Tensor | None = None,
-    legal_mask: torch.Tensor | None = None,
-    out_known: bool = True,
-    in_known: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build exact PlayNet/BeliefNet GPU observation tensors (ZERO CPU-GPU syncs!).
+def pack_tactical_bits_core(
+    leg_4x13: torch.Tensor,
+    leg_bits: torch.Tensor,
+    uns_bits: torch.Tensor,
+    hand_suit_cnt: torch.Tensor,
+    voids_rel: torch.Tensor,
+    hpts_rel: torch.Tensor,
+    trick_len: int,
+    trick_pts: torch.Tensor,
+    lead_suit: torch.Tensor,
+    cur_win_rank: torch.Tensor,
+    trick_has_qs: torch.Tensor,
+    tb: _EnvTables,
+) -> torch.Tensor:
+    """Pack all 24 PlayNet v2 tactical indicators into `[B, 4, 13] int32` (12x smaller than fp16!)."""
+    leg_b = leg_bits[:, :, None]
+    uns_b = uns_bits[:, :, None]
 
-    Returns:
-        dense_208: [B, 208] float32 (binary planes 0:hand, 1:out, 2:in, 5:legal)
-        sparse_106: [B, 106] long (52 domain/played slots w/ PAD=14272 + 54 global slots)
-        tactical_24: [B, 52, 24] float32 (exact PlayNet v2 tactical features)
-        globals_54: [B, 54] long (canonical globals for auxiliary/context use)
-    """
-    B = state.batch_size
-    dev = state.device
-    tb = _EnvTables.get(dev)
-    my = state.current_actor if seat is None else seat  # [B]
-    abs_of_rel = (my[:, None] + tb.arange4[None, :]) & 3  # [B, 4]
-    b_idx = torch.arange(B, device=dev, dtype=torch.long)
+    leg_lo = (leg_b & tb.below_mask_13[None, None, :]) == 0
+    leg_hi = (leg_b & tb.above_mask_13[None, None, :]) == 0
+    uns_boss = (uns_b & tb.above_mask_13[None, None, :]) == 0
+    uns_lo = (uns_b != 0) & ((uns_b & tb.below_mask_13[None, None, :]) == 0)
 
-    my_hand = state.hands[b_idx, my]  # [B, 52] bool
-    if legal_mask is None:
-        legal_mask = legal_mask_gpu(state) if seat is None else torch.zeros_like(my_hand)
+    hp_sum = hpts_rel.sum(dim=1, keepdim=True)
+    moon_alert = ((hpts_rel >= 10) & (hpts_rel == hp_sum)).any(dim=1)
+    qs_live = (uns_bits[:, 2] & 1024) != 0
 
-    my_out = state.out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
-    my_in = state.in_cards[b_idx, my] if in_known else torch.zeros_like(my_hand)
-
-    dense_208 = torch.cat([my_hand, my_out, my_in, legal_mask], dim=1).float()  # [B, 208]
-
-    # Relative seat views of per-seat state
-    voids_rel = state.voids.gather(1, abs_of_rel[:, :, None].expand(B, 4, 4))          # [B, 4, 4]
-    pen_rel = state.penalty_only.gather(1, abs_of_rel)                                 # [B, 4]
-    hsizes_rel = state.hand_sizes.gather(1, abs_of_rel)                                # [B, 4]
-    hpts_rel = state.hand_points.gather(1, abs_of_rel)                                 # [B, 4]
-    scores_rel = state.match_scores.gather(1, abs_of_rel)                              # [B, 4]
-
-    # Domain mask [B, 52] for unseen cards (exact mirror of obs.rs / obs.py)
-    played_bool = state.played_ord > 0  # [B, 52]
-    unseen = (~my_hand) & (~played_bool)
-
-    domain = torch.zeros((B, 52), device=dev, dtype=torch.long)
-    for r in (1, 2, 3):
-        suit_void = voids_rel[:, r, :][:, tb.suit_of_card]  # [B, 52]
-        elig = unseen & (hsizes_rel[:, r : r + 1] > 0) & (~suit_void) & (~(pen_rel[:, r : r + 1] & (~tb.is_penalty[None, :])))
-        domain = domain + elig.long() * (1 << (r - 1))
-
-    # Override domain for known outgoing passed cards -> singleton recipient mask
-    if out_known:
-        out_recip = tb.recip_rel_of_dir[state.pass_dir]  # [B] in {1, 3, 2, -1}
-        has_recip = out_recip >= 0
-        out_mask_bit = torch.where(has_recip, 1 << (out_recip.clamp_min(1) - 1), torch.zeros_like(out_recip))
-        is_out_unseen = unseen & my_out & has_recip[:, None]
-        domain = torch.where(is_out_unseen, out_mask_bit[:, None], domain)
-
-    # Disjoint 52-card sparse slots: played -> JOINT, unseen -> DOMAIN, hand -> PAD(14272)
-    rel_actor_card = (state.played_actor - my[:, None]) & 3  # [B, 52]
-    joint_idx = JOINT_OFFSET + ((tb.arange52[None, :] * 52 + (state.played_ord - 1).clamp_min(0)) * 4 + rel_actor_card)
-    dom_idx = DOMAIN_OFFSET + tb.arange52[None, :] * 7 + (domain - 1).clamp_min(0)
-    pad_val = torch.full((B, 52), PLAY_BAG_ROWS, device=dev, dtype=torch.long)
-    card_sparse = torch.where(played_bool, joint_idx, torch.where(domain > 0, dom_idx, pad_val))
-
-    # Build canonical globals [B, 54] (exact mirror of src/ml/obs.rs)
-    g = torch.zeros((B, 54), device=dev, dtype=torch.long)
-    u_scores = scores_rel.long() + 32768
-    g[:, 0] = u_scores[:, 0] & 0xFF
-    g[:, 1] = (u_scores[:, 0] >> 8) & 0xFF
-    g[:, 2] = u_scores[:, 1] & 0xFF
-    g[:, 3] = (u_scores[:, 1] >> 8) & 0xFF
-    g[:, 4] = u_scores[:, 2] & 0xFF
-    g[:, 5] = (u_scores[:, 2] >> 8) & 0xFF
-    g[:, 6] = u_scores[:, 3] & 0xFF
-    g[:, 7] = (u_scores[:, 3] >> 8) & 0xFF
-    g[:, 8] = state.target_score & 0xFF
-    g[:, 9] = (state.target_score >> 8) & 0xFF
-    g[:, 10:26] = voids_rel.reshape(B, 16).long()
-    g[:, 26:30] = pen_rel.long()
-    g[:, 30:34] = hsizes_rel
-    g[:, 34:38] = hpts_rel
-    g[:, 38:42] = my_hand.view(B, 4, 13).long().sum(dim=2)
-    g[:, 42] = 1  # phase = play
-    g[:, 43] = state.pass_dir
-    g[:, 44] = (state.current_leader - my) & 3
-    g[:, 45] = state.trick_idx
-    g[:, 46] = state.trick_len
-    g[:, 47] = state.hearts_broken.long()
-    g[:, 48] = 1 if out_known else 0
-    g[:, 49] = 1 if in_known else 0
-    g[:, 50] = state.rules_id
-    g[:, 51] = (state.opening_leader - my) & 3
-    if state.trick_len == 0:
-        g[:, 52] = 4
-        g[:, 53] = 0
+    b_bits = (qs_live.to(torch.int32) << 21) | (moon_alert.to(torch.int32) << 23)
+    if trick_len == 0:
+        b_bits = b_bits | 1
     else:
-        g[:, 52] = (state.cur_trick_winner - my) & 3
-        g[:, 53] = state.cur_trick_pts
+        b_bits = (
+            b_bits
+            | ((trick_pts > 0).to(torch.int32) << 12)
+            | (trick_has_qs.to(torch.int32) << 13)
+            | (1 << (17 - trick_len))
+        )
 
-    global_sparse = tb.global_base_offsets[None, :] + g  # [B, 54]
-    sparse_106 = torch.cat([card_sparse, global_sparse], dim=1)  # [B, 106]
+    s_bits = ((hand_suit_cnt == 1).to(torch.int32) << 19) | ((hand_suit_cnt == 2).to(torch.int32) << 20)
+    if trick_len < 3:
+        opp_void_4 = (voids_rel & tb.opp_behind_mask[trick_len][None, :, None]).any(dim=1)
+        s_bits = s_bits | (opp_void_4.to(torch.int32) << 22)
 
-    # Exact PlayNet v2 24-dim per-card tactical features [B, 52, 24]
-    tactical_24 = _play_tactical_features_gpu(
-        my_hand=my_hand,
-        legal_mask=legal_mask,
-        unseen_mask=unseen,
-        voids_rel=voids_rel,
-        hpts_rel=hpts_rel,
-        trick_len=state.trick_len,
-        trick_pts=state.cur_trick_pts,
-        lead_suit=(state.cur_trick_cards[:, 0] // 13) if state.trick_len > 0 else torch.full((B,), -1, device=dev, dtype=torch.long),
-        cur_win_rank=state.cur_trick_win_rank if state.trick_len > 0 else torch.zeros((B,), device=dev, dtype=torch.long),
-        trick_has_qs=state.cur_trick_has_qs if state.trick_len > 0 else torch.zeros((B,), device=dev, dtype=torch.bool),
-        tb=tb,
+    c_bits = (
+        tb.tac_static_bits
+        | (leg_lo.to(torch.int32) << 6)
+        | (leg_hi.to(torch.int32) << 7)
+        | (uns_boss.to(torch.int32) << 17)
+        | (uns_lo.to(torch.int32) << 18)
     )
-    return dense_208, sparse_106, tactical_24, g
+
+    if trick_len > 0:
+        is_follow_4 = lead_suit[:, None] == tb.arange4[None, :]
+        s_bits = s_bits | (is_follow_4.to(torch.int32) << 1) | ((~is_follow_4).to(torch.int32) << 2)
+        win_r = cur_win_rank.clamp(0, 12)
+        gt_win_13 = tb.arange13[None, :] > win_r[:, None]
+        beats = is_follow_4[:, :, None] & gt_win_13[:, None, :]
+        between_win_r = tb.below_mask_13[None, :] & tb.above_mask_13[win_r][:, None]
+        between_r_win = tb.above_mask_13[None, :] & tb.below_mask_13[win_r][:, None]
+        lowest_winner = beats & ((leg_b & between_win_r[:, None, :]) == 0)
+        highest_ducker = is_follow_4[:, :, None] & (~gt_win_13[:, None, :]) & ((leg_b & between_r_win[:, None, :]) == 0)
+        c_bits = (
+            c_bits
+            | (beats.to(torch.int32) << 3)
+            | (lowest_winner.to(torch.int32) << 4)
+            | (highest_ducker.to(torch.int32) << 5)
+        )
+
+    return torch.where(leg_4x13, b_bits[:, None, None] | s_bits[:, :, None] | c_bits, 0)
+
+
+def unpack_tactical_bits_gpu(
+    tac_bits: torch.Tensor,
+    tb: _EnvTables | None = None,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Unpack `[..., 52]` or `[B, 4, 13]` int32 bitfield to exact `[..., 52, 24]` tactical features."""
+    if tb is None:
+        tb = _EnvTables.get(tac_bits.device)
+    if tac_bits.ndim == 3 and tac_bits.shape[1] == 4 and tac_bits.shape[2] == 13:
+        B = tac_bits.shape[0]
+        return (((tac_bits.unsqueeze(3) & tb.bit24) != 0).to(out_dtype) * tb.tac_scale_13x24.to(out_dtype)).reshape(B, 52, 24)
+    return ((tac_bits.unsqueeze(-1) & tb.bit24.view(1, 1, 24)) != 0).to(out_dtype) * tb.tac_scale_52x24.to(out_dtype)
 
 
 def _play_tactical_features_gpu(
@@ -554,105 +712,166 @@ def _play_tactical_features_gpu(
     cur_win_rank: torch.Tensor,
     trick_has_qs: torch.Tensor,
     tb: _EnvTables,
+    out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Pure GPU tensor computation of exact 24-dim PlayNet v2 tactical features [B, 52, 24].
-
-    Matches `src/bots/nnue.rs::play_card_tactical_features` and
-    `ml/train_nnue.py::play_tactical_features_from_obs_np` to exact float32 precision.
-    """
+    """Drop-in compatible wrapper matching original signature (zero cumsum, bitpack24)."""
     B = my_hand.shape[0]
-    dev = my_hand.device
-
-    hand_4x13 = my_hand.view(B, 4, 13)
     leg_4x13 = legal_mask.view(B, 4, 13)
-    uns_4x13 = unseen_mask.view(B, 4, 13)
-    hand_suit_cnt = hand_4x13.long().sum(dim=2)  # [B, 4]
-    h_cnt_52 = hand_suit_cnt[:, tb.suit_of_card]  # [B, 52]
+    packed = torch.cat([leg_4x13, unseen_mask.view(B, 4, 13), my_hand.view(B, 4, 13)], dim=1).float() @ tb.pack_13x2
+    tac_bits = pack_tactical_bits_core(
+        leg_4x13, packed[:, 0:4, 0].to(torch.int32), packed[:, 4:8, 0].to(torch.int32),
+        packed[:, 8:12, 1].to(torch.long), voids_rel, hpts_rel,
+        trick_len, trick_pts, lead_suit, cur_win_rank, trick_has_qs, tb,
+    )
+    return unpack_tactical_bits_gpu(tac_bits, tb=tb, out_dtype=out_dtype)
 
-    # Cumulative legal/unseen checks within each suit via cumsum (zero bitmask ops!)
-    leg_f = leg_4x13.int()
-    uns_f = uns_4x13.int()
-    leg_below_cnt = torch.cumsum(leg_f, dim=2) - leg_f               # cards strictly below rank r
-    leg_tot = leg_f.sum(dim=2, keepdim=True)
-    leg_above_cnt = leg_tot - torch.cumsum(leg_f, dim=2)             # cards strictly above rank r
 
-    uns_below_cnt = torch.cumsum(uns_f, dim=2) - uns_f
-    uns_tot = uns_f.sum(dim=2, keepdim=True)
-    uns_above_cnt = uns_tot - torch.cumsum(uns_f, dim=2)
+def _compute_domain_suit_level(
+    hsizes_rel: torch.Tensor,
+    voids_rel: torch.Tensor,
+    pen_rel: torch.Tensor,
+    unseen: torch.Tensor,
+    my_out: torch.Tensor,
+    pass_dir: torch.Tensor,
+    out_known: bool,
+    tb: _EnvTables,
+) -> torch.Tensor:
+    B = unseen.shape[0]
+    base_ok = (hsizes_rel[:, 1:, None] > 0) & (~voids_rel[:, 1:, :])
+    nonpen_ok = base_ok & (~pen_rel[:, 1:, None])
+    nonpen_m = (nonpen_ok.long() * tb.w3_suit).sum(dim=1)
+    pen_m = (base_ok.long() * tb.w3_suit).sum(dim=1)
+    suit_m = torch.cat([nonpen_m[:, :3], pen_m[:, 3:4]], dim=1)
+    dom_52 = torch.where(tb.is_qs[None, :], pen_m[:, 2:3], suit_m[:, :, None].expand(B, 4, 13).reshape(B, 52))
+    domain = torch.where(unseen, dom_52, 0)
+    if out_known:
+        out_bit = tb.out_mask_bit_of_dir[pass_dir][:, None]
+        domain = torch.where(unseen & my_out & (out_bit > 0), out_bit, domain)
+    return domain
 
-    is_leading_b = trick_len == 0
-    if is_leading_b:
-        is_leading = torch.ones((B, 52), device=dev, dtype=torch.bool)
-        is_follow = torch.zeros((B, 52), device=dev, dtype=torch.bool)
-        is_slough = torch.zeros((B, 52), device=dev, dtype=torch.bool)
-        beats = torch.zeros((B, 52), device=dev, dtype=torch.bool)
-        lowest_winner = torch.zeros((B, 52), device=dev, dtype=torch.bool)
-        highest_ducker = torch.zeros((B, 52), device=dev, dtype=torch.bool)
-    else:
-        is_leading = torch.zeros((B, 52), device=dev, dtype=torch.bool)
-        is_follow = lead_suit[:, None] == tb.suit_of_card[None, :]
-        is_slough = ~is_follow
-        beats = is_follow & (tb.rank_of_card[None, :] > cur_win_rank[:, None])
 
-        # Between cur_win_rank and rank r (strictly) for lowest_winner:
-        # card is lowest winner iff beats and (leg_below_cnt(r) - leg_leq_cnt(cur_win_rank) == 0)
-        leg_leq_4x13 = torch.cumsum(leg_f, dim=2)  # [B, 4, 13]
-        win_r = cur_win_rank.clamp(0, 12)
-        b_idx = torch.arange(B, device=dev, dtype=torch.long)
-        # Count of legal cards in each suit with rank <= cur_win_rank: [B, 4, 1]
-        leg_leq_win = leg_leq_4x13[b_idx, :, win_r].unsqueeze(2)  # [B, 4, 1]
-        has_leg_between_win_and_r = (leg_below_cnt - leg_leq_win).reshape(B, 52) > 0
-        lowest_winner = beats & (~has_leg_between_win_and_r)
+def _build_globals_54(
+    scores_rel: torch.Tensor,
+    voids_rel: torch.Tensor,
+    pen_rel: torch.Tensor,
+    hsizes_rel: torch.Tensor,
+    hpts_rel: torch.Tensor,
+    my_suit_cnt: torch.Tensor,
+    pass_dir: torch.Tensor,
+    current_leader: torch.Tensor,
+    opening_leader: torch.Tensor,
+    hearts_broken: torch.Tensor,
+    cur_trick_winner: torch.Tensor,
+    cur_trick_pts: torch.Tensor,
+    my: torch.Tensor,
+    trick_idx_t: torch.Tensor,
+    trick_len_t: torch.Tensor,
+    trick_len: int,
+    target_score: int,
+    rules_id: int,
+    out_known: bool,
+    in_known: bool,
+    tb: _EnvTables,
+) -> torch.Tensor:
+    B = my.shape[0]
+    u_scores = scores_rel.long() + 32768
+    g_scores = torch.stack([u_scores & 0xFF, (u_scores >> 8) & 0xFF], dim=2).reshape(B, 8)
+    g52 = tb.get_scalar_long(4).expand(B) if trick_len == 0 else ((cur_trick_winner - my) & 3)
+    g53 = tb.const_0.expand(B) if trick_len == 0 else cur_trick_pts
+    g_target = torch.stack(
+        [
+            tb.get_scalar_long(target_score & 0xFF).expand(B),
+            tb.get_scalar_long((target_score >> 8) & 0xFF).expand(B),
+        ],
+        dim=1,
+    )
+    g_tail = torch.stack(
+        [
+            tb.const_1.expand(B),
+            pass_dir,
+            (current_leader - my) & 3,
+            trick_idx_t.expand(B),
+            trick_len_t.expand(B),
+            hearts_broken.long(),
+            (tb.const_1 if out_known else tb.const_0).expand(B),
+            (tb.const_1 if in_known else tb.const_0).expand(B),
+            tb.get_scalar_long(rules_id).expand(B),
+            (opening_leader - my) & 3,
+            g52,
+            g53,
+        ],
+        dim=1,
+    )
+    return torch.cat(
+        [
+            g_scores, g_target, voids_rel.reshape(B, 16).long(), pen_rel.long(),
+            hsizes_rel, hpts_rel, my_suit_cnt, g_tail,
+        ],
+        dim=1,
+    )
 
-        # Highest ducker: is_follow & (~beats) & no legal card strictly between r and cur_win_rank
-        # Count of legal cards strictly below cur_win_rank:
-        leg_lt_win = leg_below_cnt[b_idx, :, win_r].unsqueeze(2)  # [B, 4, 1]
-        has_leg_between_r_and_win = (leg_lt_win - leg_leq_4x13).reshape(B, 52) > 0
-        highest_ducker = is_follow & (~beats) & (~has_leg_between_r_and_win)
 
-    # Opponents yet to act behind me void in suit s
-    if trick_len < 3:
-        opp_void_4 = torch.zeros((B, 4), device=dev, dtype=torch.bool)
-        for rel in range(1, 4 - trick_len):
-            opp_void_4 |= voids_rel[:, rel, :]
-        opp_void = opp_void_4[:, tb.suit_of_card]
-    else:
-        opp_void = torch.zeros((B, 52), device=dev, dtype=torch.bool)
+def encode_play_obs_gpu(
+    state: GPUHeartsState,
+    seat: torch.Tensor | None = None,
+    legal_mask: torch.Tensor | None = None,
+    out_known: bool = True,
+    in_known: bool = True,
+    tactical_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B = state.batch_size
+    tb = _EnvTables.get(state.device)
+    my = state.current_actor if seat is None else seat
+    b_idx = state.b_idx
+    abs_of_rel = (my[:, None] + tb.arange4[None, :]) & 3
 
-    hp_sum = hpts_rel.sum(dim=1, keepdim=True)
-    moon_alert = ((hpts_rel >= 10) & (hpts_rel == hp_sum)).any(dim=1)[:, None].expand(B, 52)
+    my_hand = state.hands[b_idx, my]
+    if legal_mask is None:
+        legal_mask = _legal_mask_from_hand(
+            my_hand, state.hearts_broken, state.cur_lead_suit,
+            state.trick_len == 0, state.trick_idx == 0, tb,
+        ) if seat is None else torch.zeros_like(my_hand)
 
-    qs_live_elsewhere = unseen_mask[:, QS_INDEX : QS_INDEX + 1].expand(B, 52)
-    tp_pos = (trick_pts > 0)[:, None].expand(B, 52)
-    thq = trick_has_qs[:, None].expand(B, 52)
+    my_out = state.out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
+    my_in = state.in_cards[b_idx, my] if in_known else torch.zeros_like(my_hand)
+    dense_208 = torch.cat([my_hand, my_out, my_in, legal_mask], dim=1).float()
 
-    out = torch.empty((B, 52, 24), device=dev, dtype=torch.float32)
-    out[:, :, 0] = is_leading
-    out[:, :, 1] = is_follow
-    out[:, :, 2] = is_slough
-    out[:, :, 3] = beats
-    out[:, :, 4] = lowest_winner
-    out[:, :, 5] = highest_ducker
-    out[:, :, 6] = leg_below_cnt.reshape(B, 52) == 0
-    out[:, :, 7] = leg_above_cnt.reshape(B, 52) == 0
-    out[:, :, 8] = tb.rank_norm[None, :]
-    out[:, :, 9] = tb.is_qs[None, :]
-    out[:, :, 10] = tb.is_ks_as[None, :]
-    out[:, :, 11] = tb.is_heart[None, :]
-    out[:, :, 12] = tp_pos
-    out[:, :, 13] = thq
-    out[:, :, 14] = 1.0 if trick_len == 3 else 0.0
-    out[:, :, 15] = 1.0 if trick_len == 2 else 0.0
-    out[:, :, 16] = 1.0 if trick_len == 1 else 0.0
-    out[:, :, 17] = uns_above_cnt.reshape(B, 52) == 0
-    out[:, :, 18] = (uns_tot.expand(B, 4, 13).reshape(B, 52) > 0) & (uns_below_cnt.reshape(B, 52) == 0)
-    out[:, :, 19] = h_cnt_52 == 1
-    out[:, :, 20] = h_cnt_52 == 2
-    out[:, :, 21] = qs_live_elsewhere
-    out[:, :, 22] = opp_void
-    out[:, :, 23] = moon_alert
-    out.mul_(legal_mask.unsqueeze(2))
-    return out
+    voids_rel = state.voids.gather(1, abs_of_rel[:, :, None].expand(B, 4, 4))
+    pen_rel = state.penalty_only.gather(1, abs_of_rel)
+    hsizes_rel = state.hand_sizes.gather(1, abs_of_rel)
+    hpts_rel = state.hand_points.gather(1, abs_of_rel)
+    scores_rel = state.match_scores.gather(1, abs_of_rel)
+
+    unseen = (~my_hand) & (~state.played_bool)
+    domain = _compute_domain_suit_level(hsizes_rel, voids_rel, pen_rel, unseen, my_out, state.pass_dir, out_known, tb)
+
+    rel_actor_card = (state.played_actor.long() - my[:, None]) & 3
+    joint_idx = tb.card_joint_base[None, :] + (state.played_ord.long() - 1).clamp_min(0) * 4 + rel_actor_card
+    dom_idx = tb.card_dom_base[None, :] + domain
+    card_sparse = torch.where(state.played_bool, joint_idx, torch.where(domain > 0, dom_idx, PLAY_BAG_ROWS))
+
+    leg_4x13 = legal_mask.view(B, 4, 13)
+    packed = torch.cat([leg_4x13, unseen.view(B, 4, 13), my_hand.view(B, 4, 13)], dim=1).float() @ tb.pack_13x2
+    leg_bits = packed[:, 0:4, 0].to(torch.int32)
+    uns_bits = packed[:, 4:8, 0].to(torch.int32)
+    my_suit_cnt = packed[:, 8:12, 1].to(torch.long)
+
+    g = _build_globals_54(
+        scores_rel, voids_rel, pen_rel, hsizes_rel, hpts_rel, my_suit_cnt,
+        state.pass_dir, state.current_leader, state.opening_leader, state.hearts_broken,
+        state.cur_trick_winner, state.cur_trick_pts, my,
+        tb.trick_idx_t[state.trick_idx], tb.trick_len_t[state.trick_len], state.trick_len,
+        state.target_score, state.rules_id, out_known, in_known, tb,
+    )
+    sparse_106 = torch.cat([card_sparse, tb.global_base_offsets[None, :] + g], dim=1)
+
+    tac_bits = pack_tactical_bits_core(
+        leg_4x13, leg_bits, uns_bits, my_suit_cnt, voids_rel, hpts_rel,
+        state.trick_len, state.cur_trick_pts, state.cur_lead_suit,
+        state.cur_trick_win_rank, state.cur_trick_has_qs, tb,
+    )
+    tactical_24 = unpack_tactical_bits_gpu(tac_bits, tb=tb, out_dtype=tactical_dtype)
+    return dense_208, sparse_106, tactical_24, g
 
 
 def encode_pass_obs_gpu(
@@ -663,156 +882,253 @@ def encode_pass_obs_gpu(
     target_score: int = 75,
     rules_id: int = 2,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build PassNet GPU inputs for one seat across batch `B`.
-
-    Returns:
-        hand_52: [B, 52] float32 (binary hand plane)
-        global_sparse_54: [B, 54] long (indices in 52..2935)
-        hand_cards_13: [B, 13] long (sorted ascending card ids in 0..51)
-    """
     B = pre_hands.shape[0]
     dev = pre_hands.device
     tb = _EnvTables.get(dev)
 
     if isinstance(seat_idx, int):
-        my = torch.full((B,), seat_idx, device=dev, dtype=torch.long)
-        my_hand = pre_hands[:, seat_idx, :]  # [B, 52]
+        my = tb.get_scalar_long(seat_idx).expand(B)
+        my_hand = pre_hands[:, seat_idx, :]
     else:
         my = seat_idx.to(device=dev, dtype=torch.long)
-        b_idx = torch.arange(B, device=dev, dtype=torch.long)
-        my_hand = pre_hands[b_idx, my]
+        my_hand = pre_hands[tb.get_b_idx(B), my]
 
     abs_of_rel = (my[:, None] + tb.arange4[None, :]) & 3
     scores_rel = match_scores.gather(1, abs_of_rel)
-
-    g = torch.zeros((B, 54), device=dev, dtype=torch.long)
     u_scores = scores_rel.long() + 32768
-    for r in range(4):
-        g[:, r * 2] = u_scores[:, r] & 0xFF
-        g[:, r * 2 + 1] = (u_scores[:, r] >> 8) & 0xFF
-    g[:, 8] = target_score & 0xFF
-    g[:, 9] = (target_score >> 8) & 0xFF
-    g[:, 30:34] = 13
-    g[:, 38:42] = my_hand.view(B, 4, 13).long().sum(dim=2)
-    g[:, 42] = 0  # phase = pass
-    g[:, 43] = pass_dir
-    g[:, 44] = 4
-    g[:, 50] = rules_id
-    g[:, 51] = 4
-    g[:, 52] = 4
-
+    g_scores = torch.stack([u_scores & 0xFF, (u_scores >> 8) & 0xFF], dim=2).reshape(B, 8)
+    g_target = torch.stack(
+        [tb.get_scalar_long(target_score & 0xFF).expand(B), tb.get_scalar_long((target_score >> 8) & 0xFF).expand(B)],
+        dim=1,
+    )
+    c0 = tb.const_0.expand(B)
+    c4 = tb.get_scalar_long(4).expand(B)
+    sc4 = my_hand.view(B, 4, 13).sum(dim=2, dtype=torch.long)
+    g_tail = torch.stack(
+        [c0, pass_dir, c4, c0, c0, c0, c0, c0, tb.get_scalar_long(rules_id).expand(B), c4, c4, c0],
+        dim=1,
+    )
+    g = torch.cat(
+        [g_scores, g_target, tb.const_0.expand(B, 20), tb.get_scalar_long(13).expand(B, 4), tb.const_0.expand(B, 4), sc4, g_tail],
+        dim=1,
+    )
     global_sparse_54 = tb.pass_global_offsets[None, :] + g
-
-    # Sorted ascending 13 card indices without torch.nonzero (100% fixed-shape!)
-    # Assign key = card_id if in hand else 99, then topk(13, largest=False)
-    keys = torch.where(my_hand, tb.arange52[None, :], torch.full((1, 52), 99, device=dev, dtype=torch.long))
-    hand_cards_13 = torch.topk(keys, k=13, dim=1, largest=False, sorted=True).values  # [B, 13]
+    keys = torch.where(my_hand, tb.arange52[None, :], 99)
+    hand_cards_13 = torch.topk(keys, k=13, dim=1, largest=False, sorted=True).values
     return my_hand.float(), global_sparse_54, hand_cards_13
 
 
-def encode_oracle_state_gpu(state: GPUHeartsState, seat: torch.Tensor | None = None) -> torch.Tensor:
-    """Build Perfect-Information Oracle feature vector `[B, ORACLE_DIM]` (360 floats)
-    relative to `seat` (default: `state.current_actor`) for PerfectDou PID Critic.
+def precompute_oracle_hand_baselines(
+    match_scores: torch.Tensor,
+    util_table,
+    target_score: int = 75,
+    rules_id: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute hand-invariant DP baselines `(u_pre_abs [B,4], moon_self_u_abs [B,4])` once per hand.
 
-    Sees ALL 4 exact hands, current trick cards, played cards, voids, hand points,
-    match scores, and pass metadata. NEVER used at inference time!
+    Batches all 4 moon hypotheses into a single `[4*B, 4]` utility lookup (52x faster than per-step).
     """
+    B = match_scores.shape[0]
+    dev = match_scores.device
+    tb = _EnvTables.get(dev)
+    ms_i32 = match_scores.to(torch.int32)
+    u_pre_abs = util_table.u01_from_scores(ms_i32, target_score, rules_id)  # [B, 4]
+    ms_4 = ms_i32.repeat(4, 1)                                              # [4*B, 4]
+    hp_4 = tb.moon_hp_eye.repeat_interleave(B, dim=0)                       # [4*B, 4]
+    u_moon_all = util_table.u01_hand_outcome(ms_4, hp_4, target_score, rules_id).view(4, B, 4)
+    moon_self_u_abs = torch.stack(
+        [u_moon_all[0, :, 0], u_moon_all[1, :, 1], u_moon_all[2, :, 2], u_moon_all[3, :, 3]],
+        dim=1,
+    )  # [B, 4]
+    return u_pre_abs, moon_self_u_abs
+
+
+def _build_oracle_x_528(
+    state: GPUHeartsState,
+    my: torch.Tensor,
+    abs_of_rel: torch.Tensor,
+    hands_4: torch.Tensor,
+    scores_rel_i32: torch.Tensor,
+    hpts_rel_i32: torch.Tensor,
+    hearts_rel_i: torch.Tensor,
+    hsizes_rel: torch.Tensor,
+    voids_rel: torch.Tensor,
+    tb: _EnvTables,
+    util_table=None,
+    precomputed_u: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Core lossless 528-dim Perfect-Information Oracle encoder (shared by standalone & fused rollout)."""
     B = state.batch_size
     dev = state.device
-    tb = _EnvTables.get(dev)
-    my = state.current_actor if seat is None else seat
-    abs_of_rel = (my[:, None] + tb.arange4[None, :]) & 3  # [B, 4]
+    tl = state.trick_len
+    ti = state.trick_idx
+    b_idx = state.b_idx
 
-    # 4 hands in relative seat order: [B, 4, 52] -> [B, 208]
-    hands_rel = state.hands.gather(1, abs_of_rel[:, :, None].expand(B, 4, 52)).float().reshape(B, 208)
+    # 1. All 4 hands in relative seat order [B, 208]
+    hands_rel = hands_4.float().reshape(B, 208)
 
-    # Current trick cards one-hot [B, 52] + played cards mask [B, 52]
-    played_f = (state.played_ord > 0).float()  # [B, 52]
-    cur_trick_oh = torch.zeros((B, 52), device=dev, dtype=torch.float32)
-    if state.trick_len > 0:
-        b_idx = torch.arange(B, device=dev, dtype=torch.long)
-        for p in range(state.trick_len):
-            cur_trick_oh[b_idx, state.cur_trick_cards[:, p]] = 1.0
-
-    # Relative scores, hand points, hearts taken, hand sizes, voids, queen captor
-    scores_rel = state.match_scores.gather(1, abs_of_rel).float() / float(max(1, state.target_score))  # [B, 4]
-    hpts_rel = state.hand_points.gather(1, abs_of_rel).float() / 26.0                                  # [B, 4]
-    hearts_rel = state.hearts_taken.gather(1, abs_of_rel).float() / 13.0                               # [B, 4]
-    hsizes_rel = state.hand_sizes.gather(1, abs_of_rel).float() / 13.0                                 # [B, 4]
-    voids_rel = state.voids.gather(1, abs_of_rel[:, :, None].expand(B, 4, 4)).float().reshape(B, 16)   # [B, 16]
-
-    # Scalar context (16 floats): trick_idx, trick_len, hearts_broken, cur_trick_pts,
-    # cur_trick_has_qs, cur_winner_onehot(5), pass_dir_onehot(4), queen_captured(2)
-    ctx = torch.zeros((B, 16), device=dev, dtype=torch.float32)
-    ctx[:, 0] = state.trick_idx / 12.0
-    ctx[:, 1] = state.trick_len / 3.0
-    ctx[:, 2] = state.hearts_broken.float()
-    ctx[:, 3] = state.cur_trick_pts.float() / 16.0
-    ctx[:, 4] = state.cur_trick_has_qs.float()
-    if state.trick_len > 0:
-        cw_rel = (state.cur_trick_winner - my) & 3
-        ctx.scatter_(1, 5 + cw_rel[:, None], 1.0)
+    # 2. Trick state WITH explicit play order: lead_card_oh (52) + cur_trick_oh (52) + played (52) -> 156
+    played_f = state.played_bool.float()
+    cur_trick_oh = (state.played_ord > tb.trick_start_ord_t[ti]).float()
+    if tl > 0:
+        lead_card_oh = (tb.arange52[None, :] == state.cur_trick_cards[:, 0:1]).float()
     else:
-        ctx[:, 9] = 1.0
-    ctx.scatter_(1, 10 + state.pass_dir[:, None], 1.0)
-    ctx[:, 14] = (state.queen_captor >= 0).float()
-    ctx[:, 15] = ((state.queen_captor == my) & (state.queen_captor >= 0)).float()
+        lead_card_oh = torch.zeros((B, 52), device=dev, dtype=torch.float32)
 
-    # Total = 208 + 52 + 52 + 4 + 4 + 4 + 4 + 16 + 16 = 360
-    return torch.cat(
-        [hands_rel, cur_trick_oh, played_f, scores_rel, hpts_rel, hearts_rel, hsizes_rel, voids_rel, ctx],
+    # 3. Exact 4-seat vectors -> 32
+    inv_target = 1.0 / float(max(1, state.target_score))
+    scores_rel = scores_rel_i32.float() * inv_target
+    hpts_rel = hpts_rel_i32.float() * (1.0 / 26.0)
+    hearts_rel = hearts_rel_i.float() * (1.0 / 13.0)
+    hsizes_rel_f = hsizes_rel.float() * (1.0 / 13.0)
+    voids_rel_f = voids_rel.float().reshape(B, 16)
+
+    # 4. Exact PlayOK75 / WTA GPUUtilityTable DP baselines -> 16
+    if util_table is not None:
+        u_live = util_table.u01_from_scores(scores_rel_i32 + hpts_rel_i32, state.target_score, state.rules_id)
+        if precomputed_u is not None:
+            u_pre_abs, moon_self_u_abs = precomputed_u
+        else:
+            u_pre_abs, moon_self_u_abs = precompute_oracle_hand_baselines(
+                state.match_scores, util_table, state.target_score, state.rules_id
+            )
+        u_pre = u_pre_abs.gather(1, abs_of_rel)
+        moon_self_u = moon_self_u_abs.gather(1, abs_of_rel)
+    else:
+        u_live = torch.zeros((B, 4), device=dev, dtype=torch.float32)
+        u_pre = torch.zeros((B, 4), device=dev, dtype=torch.float32)
+        moon_self_u = torch.zeros((B, 4), device=dev, dtype=torch.float32)
+    margin_to_target = (float(state.target_score) - (scores_rel_i32 + hpts_rel_i32).float()) * (1.0 / 26.0)
+
+    # 5. Per-seat Suit Lengths [16], Contiguous Top Masters [16], Unavoidable Non-Masters [16] -> 48
+    hands_4x4x13 = hands_4.view(B, 4, 4, 13).int()
+    suit_lens_i = hands_4x4x13.sum(dim=3)
+    suit_lens = suit_lens_i.float() * (1.0 / 13.0)
+    alive_desc = torch.flip((~state.played_bool).view(B, 4, 13).int(), dims=[2])
+    hands_desc = torch.flip(hands_4x4x13, dims=[3])
+    alive_prefix = torch.cumsum(alive_desc, dim=2)
+    held_prefix = torch.cumsum(hands_desc, dim=3)
+    is_master = (hands_desc == 1) & (held_prefix == alive_prefix[:, None, :, :])
+    masters_i = is_master.int().sum(dim=3)
+    masters_cnt = masters_i.float() * (1.0 / 13.0)
+    losers_cnt = (suit_lens_i - masters_i).float() * (1.0 / 13.0)
+
+    # 6. Key Card Ownership (Q♠, K♠, A♠, Q♥, K♥, A♥ across 5 states: rel 0..3 or played) -> 30
+    key_held = hands_4[:, :, tb.key_ids].float()          # [B, 4, 6]
+    key_played = played_f[:, tb.key_ids].unsqueeze(1)     # [B, 1, 6]
+    key_owner_30 = torch.cat([key_held, key_played], dim=1).transpose(1, 2).reshape(B, 30)
+
+    # 7. Pass Tells Across All 4 Seats -> 16
+    out_4 = state.out_cards.gather(1, abs_of_rel[:, :, None].expand(B, 4, 52)).float()
+    in_4 = state.in_cards.gather(1, abs_of_rel[:, :, None].expand(B, 4, 52)).float()
+    out_pts = (out_4 * tb.card_points_f.view(1, 1, 52)).sum(dim=2) * (1.0 / 16.0)
+    out_all_low = ((out_4 * tb.is_low_rank_f.view(1, 1, 52)).sum(dim=2) == 3.0).float()
+    in_pts = (in_4 * tb.card_points_f.view(1, 1, 52)).sum(dim=2) * (1.0 / 16.0)
+    in_qs = in_4[:, :, QS_INDEX]
+
+    # 8. Scalar Context (22 floats)
+    cw_idx = tb.get_scalar_long(4).expand(B) if tl == 0 else ((state.cur_trick_winner - my) & 3)
+    ls_idx = tb.get_scalar_long(4).expand(B) if tl == 0 else state.cur_lead_suit
+    cw_oh = tb.eye5[cw_idx]                               # [B, 5]
+    ls_oh = tb.eye5[ls_idx]                               # [B, 5]
+    win_rank_norm = torch.zeros((B, 1), device=dev, dtype=torch.float32) if tl == 0 else (state.cur_trick_win_rank.float() * (1.0 / 12.0)).unsqueeze(1)
+    pass_oh = tb.eye4[state.pass_dir]                     # [B, 4]
+    qc_ge0 = state.queen_captor >= 0
+    ctx_head = torch.stack(
+        [
+            tb.trick_idx_norm_t[ti].expand(B),
+            tb.trick_len_norm_t[tl].expand(B),
+            state.hearts_broken.float(),
+            state.cur_trick_pts.float() * (1.0 / 16.0),
+            state.cur_trick_has_qs.float(),
+        ],
         dim=1,
+    )                                                     # [B, 5]
+    ctx_tail = torch.stack([qc_ge0.float(), ((state.queen_captor == my) & qc_ge0).float()], dim=1)  # [B, 2]
+
+    return torch.cat(
+        [
+            hands_rel,                   # 208
+            lead_card_oh,                # 52
+            cur_trick_oh,                # 52
+            played_f,                    # 52
+            scores_rel,                  # 4
+            hpts_rel,                    # 4
+            hearts_rel,                  # 4
+            hsizes_rel_f,                # 4
+            voids_rel_f,                 # 16
+            u_live,                      # 4
+            u_pre,                       # 4
+            moon_self_u,                 # 4
+            margin_to_target,            # 4
+            suit_lens.reshape(B, 16),    # 16
+            masters_cnt.reshape(B, 16),  # 16
+            losers_cnt.reshape(B, 16),   # 16
+            key_owner_30,                # 30
+            out_pts,                     # 4
+            out_all_low,                 # 4
+            in_pts,                      # 4
+            in_qs,                       # 4
+            ctx_head,                    # 5
+            cw_oh,                       # 5
+            ls_oh,                       # 5
+            win_rank_norm,               # 1
+            pass_oh,                     # 4
+            ctx_tail,                    # 2
+        ],
+        dim=1,
+    )  # [B, 528]
+
+
+def encode_oracle_state_gpu(
+    state: GPUHeartsState,
+    seat: torch.Tensor | None = None,
+    util_table=None,
+    precomputed_u: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Build lossless 528-dim Perfect-Information Oracle state relative to `seat`."""
+    B = state.batch_size
+    tb = _EnvTables.get(state.device)
+    my = state.current_actor if seat is None else seat
+    abs_of_rel = (my[:, None] + tb.arange4[None, :]) & 3
+    hands_4 = state.hands.gather(1, abs_of_rel[:, :, None].expand(B, 4, 52))
+    scores_rel_i32 = state.match_scores.gather(1, abs_of_rel).to(torch.int32)
+    hpts_rel_i32 = state.hand_points.gather(1, abs_of_rel).to(torch.int32)
+    hearts_rel_i = state.hearts_taken.gather(1, abs_of_rel)
+    hsizes_rel = state.hand_sizes.gather(1, abs_of_rel)
+    voids_rel = state.voids.gather(1, abs_of_rel[:, :, None].expand(B, 4, 4))
+    return _build_oracle_x_528(
+        state, my, abs_of_rel, hands_4, scores_rel_i32, hpts_rel_i32,
+        hearts_rel_i, hsizes_rel, voids_rel, tb,
+        util_table=util_table, precomputed_u=precomputed_u,
     )
 
 
 def outcome_context_gpu(state: GPUHeartsState, seat: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
-    """Exact GPU equivalent of `train_nnue.py::outcome_context` for 149-dim value NLL loss."""
-    B = state.batch_size
-    dev = state.device
-    tb = _EnvTables.get(dev)
+    tb = _EnvTables.get(state.device)
     my = state.current_actor if seat is None else seat
     abs_of_rel = (my[:, None] + tb.arange4[None, :]) & 3
-
-    h_rel = state.hearts_taken.gather(1, abs_of_rel).float()  # [B, 4]
-    q_done = torch.where(
-        state.queen_captor >= 0,
-        (state.queen_captor - my) & 3,
-        torch.full((B,), -1, device=dev, dtype=torch.long),
-    )
+    h_rel = state.hearts_taken.gather(1, abs_of_rel).float()
+    q_done = torch.where(state.queen_captor >= 0, (state.queen_captor - my) & 3, -1)
 
     tl = state.trick_len
-    ti = state.trick_idx
-    is_final = ti == 12
-
-    if tl > 0:
-        tcards = state.cur_trick_cards[:, :tl]
-        table_hearts_raw = (tcards >= 39).long().sum(dim=1)
-        table_qs = (tcards == QS_INDEX).any(dim=1)
-    else:
-        table_hearts_raw = torch.zeros((B,), device=dev, dtype=torch.long)
-        table_qs = torch.zeros((B,), device=dev, dtype=torch.bool)
+    table_qs = state.cur_trick_has_qs
+    table_hearts_raw = (state.cur_trick_pts - table_qs.long() * 13).float()
 
     cur_leader_rel = (state.current_leader - my) & 3
-    cand = torch.zeros((B, 4), device=dev, dtype=torch.bool)
-    b_idx = torch.arange(B, device=dev, dtype=torch.long)
+    pos_of_rel = (tb.arange4[None, :] - cur_leader_rel[:, None]) & 3
+    cand = pos_of_rel >= tb.trick_len_t[tl]
     if tl > 0:
         cw_rel = (state.cur_trick_winner - my) & 3
-        cand[b_idx, cw_rel] = True
-    for p in range(tl, 4):
-        cand[b_idx, (cur_leader_rel + p) & 3] = True
+        cand = cand | (tb.arange4[None, :] == cw_rel[:, None])
 
-    if is_final:
+    if state.trick_idx == 12:
         eff_hearts = (13.0 - h_rel.sum(dim=1)).clamp_min(0.0)
         queen_bundled = q_done < 0
-        if tl == 0:
-            cand.fill_(True)
     else:
-        no_table_pen = (table_hearts_raw == 0) & (~table_qs)
-        eff_hearts = torch.where(no_table_pen, torch.zeros_like(table_hearts_raw), table_hearts_raw).float()
-        queen_bundled = torch.where(no_table_pen, torch.zeros_like(table_qs), table_qs)
-        # When no table penalty, collapse candidate_w to [True, False, False, False]
-        default_cand = torch.tensor([True, False, False, False], device=dev).unsqueeze(0).expand(B, 4)
-        cand = torch.where(no_table_pen[:, None], default_cand, cand)
+        eff_hearts = table_hearts_raw
+        queen_bundled = table_qs
+        cand = torch.where((state.cur_trick_pts == 0)[:, None], tb.default_cand_4, cand)
 
     return {
         "h": h_rel,
@@ -823,117 +1139,376 @@ def outcome_context_gpu(state: GPUHeartsState, seat: torch.Tensor | None = None)
     }
 
 
-def heuristic_play_gpu(state: GPUHeartsState, legal_mask: torch.Tensor) -> torch.Tensor:
-    """Fast GPU-vectorized strong Hearts + Anti-Moon heuristic bot for league diversity & eval.
+def encode_rollout_step_gpu(
+    state: GPUHeartsState,
+    out_known: bool = True,
+    in_known: bool = True,
+    tactical_dtype: torch.dtype = torch.float32,
+    return_tactical_bits: bool = False,
+    util_table=None,
+    precomputed_u: tuple[torch.Tensor, torch.Tensor] | None = None,
+):
+    """Fused single-pass rollout encoder for `ml/gpu_train.py::collect_selfplay_rollout`.
 
-    Implements core expert Hearts heuristics (zero loops over batch):
-    - Sloughing: dump Q♠ > A♠/K♠ > highest Heart > highest rank card (protects boss stoppers on moon alert!)
-    - Following suit: duck with highest card below current winner; if forced to win (or 4th seat on clean trick),
-      dump highest non-Q♠ card when safe or lowest winner when trick has points.
-    - Leading: flush spades safely when Q♠ is unseen & we lack K♠/A♠; lead low cards in safe suits;
-      on moon alert, lead low heart / safe stopper-preserving suit.
+    Returns `(legal, dense_208, sparse_106, tactical_24, tac_bits, oracle_x, octx, owner_lbl, dom_mask)`
+    with zero duplicate gathers, O(1) `owner_lbl` via `card_owner_abs`, and 12x smaller `tac_bits`.
     """
     B = state.batch_size
-    dev = state.device
-    tb = _EnvTables.get(dev)
+    tb = _EnvTables.get(state.device)
     my = state.current_actor
-    b_idx = torch.arange(B, device=dev, dtype=torch.long)
+    b_idx = state.b_idx
+    tl = state.trick_len
+    ti = state.trick_idx
+    abs_of_rel = (my[:, None] + tb.arange4[None, :]) & 3
+
+    hands_rel_bool = state.hands.gather(1, abs_of_rel[:, :, None].expand(B, 4, 52))
+    my_hand = hands_rel_bool[:, 0, :]
+
+    legal = _legal_mask_from_hand(my_hand, state.hearts_broken, state.cur_lead_suit, tl == 0, ti == 0, tb)
+    my_out = state.out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
+    my_in = state.in_cards[b_idx, my] if in_known else torch.zeros_like(my_hand)
+    dense_208 = torch.cat([my_hand, my_out, my_in, legal], dim=1).float()
+
+    voids_rel = state.voids.gather(1, abs_of_rel[:, :, None].expand(B, 4, 4))
+    pen_rel = state.penalty_only.gather(1, abs_of_rel)
+    hsizes_rel = state.hand_sizes.gather(1, abs_of_rel)
+    hpts_rel = state.hand_points.gather(1, abs_of_rel)
+    hearts_rel_i = state.hearts_taken.gather(1, abs_of_rel)
+    scores_rel = state.match_scores.gather(1, abs_of_rel)
+
+    unseen = (~my_hand) & (~state.played_bool)
+    domain = _compute_domain_suit_level(hsizes_rel, voids_rel, pen_rel, unseen, my_out, state.pass_dir, out_known, tb)
+
+    rel_actor_card = (state.played_actor.long() - my[:, None]) & 3
+    joint_idx = tb.card_joint_base[None, :] + (state.played_ord.long() - 1).clamp_min(0) * 4 + rel_actor_card
+    dom_idx = tb.card_dom_base[None, :] + domain
+    card_sparse = torch.where(state.played_bool, joint_idx, torch.where(domain > 0, dom_idx, PLAY_BAG_ROWS))
+
+    leg_4x13 = legal.view(B, 4, 13)
+    packed = torch.cat([leg_4x13, unseen.view(B, 4, 13), my_hand.view(B, 4, 13)], dim=1).float() @ tb.pack_13x2
+    leg_bits = packed[:, 0:4, 0].to(torch.int32)
+    uns_bits = packed[:, 4:8, 0].to(torch.int32)
+    my_suit_cnt = packed[:, 8:12, 1].to(torch.long)
+
+    g = _build_globals_54(
+        scores_rel, voids_rel, pen_rel, hsizes_rel, hpts_rel, my_suit_cnt,
+        state.pass_dir, state.current_leader, state.opening_leader, state.hearts_broken,
+        state.cur_trick_winner, state.cur_trick_pts, my,
+        tb.trick_idx_t[ti], tb.trick_len_t[tl], tl,
+        state.target_score, state.rules_id, out_known, in_known, tb,
+    )
+    sparse_106 = torch.cat([card_sparse, tb.global_base_offsets[None, :] + g], dim=1)
+
+    tac_bits_4x13 = pack_tactical_bits_core(
+        leg_4x13, leg_bits, uns_bits, my_suit_cnt, voids_rel, hpts_rel,
+        tl, state.cur_trick_pts, state.cur_lead_suit,
+        state.cur_trick_win_rank, state.cur_trick_has_qs, tb,
+    )
+    tac_bits_52 = tac_bits_4x13.reshape(B, 52)
+    tactical_24 = unpack_tactical_bits_gpu(tac_bits_4x13, tb=tb, out_dtype=tactical_dtype)
+
+    oracle_x = _build_oracle_x_528(
+        state, my, abs_of_rel, hands_rel_bool, scores_rel.to(torch.int32), hpts_rel.to(torch.int32),
+        hearts_rel_i, hsizes_rel, voids_rel, tb,
+        util_table=util_table, precomputed_u=precomputed_u,
+    )
+
+    h_rel_f = hearts_rel_i.float()
+    qc_ge0 = state.queen_captor >= 0
+    q_done = torch.where(qc_ge0, (state.queen_captor - my) & 3, -1)
+    table_qs = state.cur_trick_has_qs
+    table_hearts_raw = (state.cur_trick_pts - table_qs.long() * 13).float()
+    cur_leader_rel = (state.current_leader - my) & 3
+    cw_rel = (state.cur_trick_winner - my) & 3
+    pos_of_rel = (tb.arange4[None, :] - cur_leader_rel[:, None]) & 3
+    cand = pos_of_rel >= tb.trick_len_t[tl]
+    if tl > 0:
+        cand = cand | (tb.arange4[None, :] == cw_rel[:, None])
+    if ti == 12:
+        eff_hearts = (13.0 - h_rel_f.sum(dim=1)).clamp_min(0.0)
+        queen_bundled = q_done < 0
+    else:
+        eff_hearts = table_hearts_raw
+        queen_bundled = table_qs
+        cand = torch.where((state.cur_trick_pts == 0)[:, None], tb.default_cand_4, cand)
+
+    octx = {
+        "h": h_rel_f,
+        "table_hearts": eff_hearts,
+        "candidate_w": cand,
+        "queen_completed": q_done,
+        "queen_bundled": queen_bundled,
+    }
+    owner_lbl = torch.where(unseen, (((state.card_owner_abs - my[:, None].to(torch.int8)) & 3) - 1), -1)
+    dom_mask = domain.to(torch.uint8)
+    if return_tactical_bits:
+        return legal, dense_208, sparse_106, tactical_24, tac_bits_52, oracle_x, octx, owner_lbl, dom_mask
+    return legal, dense_208, sparse_106, tactical_24, oracle_x, octx, owner_lbl, dom_mask
+
+
+def heuristic_play_gpu(
+    state: GPUHeartsState,
+    legal_mask: torch.Tensor,
+    exploiter_mode: bool = True,
+) -> torch.Tensor:
+    """Fast GPU-vectorized Expert Card-Counting, Anti-Moon Defender & ShootMoon Exploiter Bot.
+
+    Combines Neon 1's bitmask-vectorized card-counting/anti-moon defender (+60 match Elo over
+    baseline) with Hydrogen's structural ShootMoon exploiter, Trick-0 high-club shedding, and
+    hold-Q♠/hold-hearts anti-moon sloughing so the R-NaD league trains against both committed
+    moon shooters and ruthless moon stoppers.
+    """
+    B = state.batch_size
+    tb = _EnvTables.get(state.device)
+    my = state.current_actor
+    b_idx = state.b_idx
+    tl = state.trick_len
+    ti = state.trick_idx
 
     my_hand = state.hands[b_idx, my]
-    played_bool = state.played_ord > 0
-    unseen = (~my_hand) & (~played_bool)
-
-    rank = tb.rank_of_card[None, :].float()          # [1, 52] 0..12
-    is_qs = tb.is_qs[None, :]
-    is_ks_as = tb.is_ks_as[None, :]
-    is_heart = tb.is_heart[None, :]
-    is_spade_low = (tb.suit_of_card == 2) & (tb.rank_of_card < 10)
+    unseen = (~my_hand) & (~state.played_bool)
+    packed = torch.cat([unseen.view(B, 4, 13), my_hand.view(B, 4, 13)], dim=1).float() @ tb.pack_13x2
+    uns_bits = packed[:, 0:4, 0].to(torch.int32)
+    my_hand_bits = packed[:, 4:8, 0].to(torch.int32)
+    my_suit_cnt = packed[:, 4:8, 1]
 
     abs_of_rel = (my[:, None] + tb.arange4[None, :]) & 3
     hpts_rel = state.hand_points.gather(1, abs_of_rel)
+    voids_rel = state.voids.gather(1, abs_of_rel[:, :, None].expand(B, 4, 4))
+
+    uns_b = uns_bits[:, :, None]
+    is_boss = (uns_b & tb.above_mask_13[None, None, :]) == 0
+
+    qs_unseen = (uns_bits[:, 2] & 1024) != 0
+    has_qs = (my_hand_bits[:, 2] & 1024) != 0
+    qs_live = qs_unseen | has_qs
+
     hp_sum = hpts_rel.sum(dim=1, keepdim=True)
-    opp_moon = ((hpts_rel[:, 1:] >= 8) & (hpts_rel[:, 1:] == hp_sum)).any(dim=1)[:, None]  # [B, 1]
+    opp_sole = (hpts_rel[:, 1:] >= 6) & (hpts_rel[:, 1:] == hp_sum)
+    opp_moon = opp_sole.any(dim=1)
+    shooter_rel = opp_sole.long().argmax(dim=1) + 1
 
-    # Boss card indicator (no higher unseen card in suit)
-    uns_4x13 = unseen.view(B, 4, 13).int()
-    uns_above = (uns_4x13.sum(dim=2, keepdim=True) - torch.cumsum(uns_4x13, dim=2)).reshape(B, 52)
-    is_boss = uns_above == 0
+    # Self-moon detection: locked run OR strong structural moon hand (when exploiter_mode=True)
+    my_4x13 = my_hand.view(B, 4, 13)
+    my_boss_cnt = (is_boss & my_4x13).sum(dim=(1, 2))
+    my_viable = (hpts_rel[:, 1:].sum(dim=1) == 0) & (hp_sum.squeeze(1) < 26)
+    my_top_h = my_4x13[:, 3, 10:13].sum(dim=1)  # Q♥, K♥, A♥
+    my_non_boss_cnt = ((~is_boss) & my_4x13).sum(dim=(1, 2))
+    locked_moon = (hpts_rel[:, 0] >= 13) & (my_boss_cnt >= 2)
+    struct_moon = (
+        exploiter_mode
+        & (my_top_h >= 2)
+        & (my_suit_cnt[:, 3] >= 5)
+        & (my_boss_cnt >= 4)
+        & (my_non_boss_cnt <= 4)
+    )
+    my_moon = my_viable & (locked_moon | struct_moon)
+    rank_13 = tb.rank_f_13[None, None, :]
 
-    if state.trick_len == 0:
-        # Leading
-        qs_unseen = unseen[:, QS_INDEX : QS_INDEX + 1]
-        has_high_spade = my_hand[:, 36:39].any(dim=1, keepdim=True)
-        # Prefer leading low cards; bonus for flushing spades safely when Q♠ unseen & no Q/K/A♠
-        scores = -rank * 1.5
-        scores = scores + torch.where(qs_unseen & (~has_high_spade) & is_spade_low[None, :], 6.0, 0.0)
-        # Avoid leading Q♠/K♠/A♠
-        scores = scores - torch.where(is_qs, 30.0, 0.0) - torch.where(is_ks_as & qs_unseen, 18.0, 0.0)
-        # Avoid leading high hearts
-        scores = scores - torch.where(is_heart, 2.0 + rank * 0.5, 0.0)
-        # On opp moon alert, prefer leading low hearts to force shooter / break moon
-        scores = scores + torch.where(opp_moon & is_heart & (rank <= 6), 8.0, 0.0)
+    if tl == 0:
+        is_under_unseen = (uns_b != 0) & ((uns_b & tb.below_mask_13[None, None, :]) == 0)
+        any_opp_void_4 = voids_rel[:, 1:, :].any(dim=1)
+        shooter_void_4 = voids_rel[b_idx, shooter_rel]
+        has_high_spade = (my_hand_bits[:, 2] & (0b111 << 10)) != 0
+
+        suit_bias = -any_opp_void_4.float() * (3.0 + qs_live.float() * 4.0)[:, None]
+        suit_bias = suit_bias + ((my_suit_cnt <= 2) & (~any_opp_void_4)).float() * 2.5
+        suit_bias[:, 3] -= 5.5
+        suit_bias[:, 2] += (qs_unseen & (~has_high_spade) & (~any_opp_void_4[:, 2])).float() * 8.0
+        suit_bias[:, :3] -= (opp_moon[:, None] & shooter_void_4[:, :3]).float() * 14.0
+
+        scores = suit_bias[:, :, None] - rank_13 * 1.5 + is_under_unseen.float() * 4.5
+        scores[:, 3, :] -= tb.rank_f_13[None, :] * 0.6
+        scores[:, 3, :] += (opp_moon[:, None] & is_boss[:, 3, :]).float() * 42.0
+        scores[:, 3, :7] += (opp_moon[:, None] & (~is_boss[:, 3, :7])).float() * 12.0
+        scores[:, 2, 10] -= 40.5
+        scores[:, 2, 11:] -= (qs_unseen.float() * 24.0 + 2.5)[:, None]
+        scores[:, 2, 10:] -= (qs_unseen & (~has_high_spade) & (~any_opp_void_4[:, 2])).float()[:, None] * 8.0
+
+        # ShootMoon lead: cash non-heart & heart masters, stealth-duck a low non-heart loser early
+        moon_lead = (
+            is_boss.float() * (34.0 + rank_13 * 0.5)
+            - (is_boss & tb.is_heart_4x13).float() * 4.0
+            + (~is_boss).float() * (4.0 - rank_13 * 0.5)
+        )
+        moon_lead[:, 2, 10] -= (~is_boss[:, 2, 10]).float() * 22.0
+        if ti <= 4:
+            moon_lead[:, :3, :6] += (~is_boss[:, :3, :6]).float() * 14.0
+        scores = torch.where(my_moon[:, None, None], moon_lead, scores)
+        return scores.reshape(B, 52).masked_fill(~legal_mask, -1e9).argmax(dim=1)
+
+    lead_suit = state.cur_lead_suit
+    leg_4x13 = legal_mask.view(B, 4, 13)
+    follow_leg_13 = leg_4x13[b_idx, lead_suit]
+    has_follow = follow_leg_13.any(dim=1)
+
+    has_pts = state.cur_trick_pts > 0
+    cur_leader_rel = (state.current_leader - my) & 3
+    cw_rel = (state.cur_trick_winner - my) & 3
+    shooter_pos = (shooter_rel - cur_leader_rel) & 3
+    shooter_behind = opp_moon & (shooter_pos > tl)
+    shooter_winning = opp_moon & (cw_rel == shooter_rel)
+    must_stop = opp_moon & has_pts & (shooter_winning | shooter_behind)
+    mate_breaks = opp_moon & has_pts & (~shooter_winning) & (~shooter_behind)
+
+    beats_13 = tb.arange13[None, :] > state.cur_trick_win_rank[:, None]
+    duck_13 = 45.0 + tb.rank_f_13[None, :] * 2.2 + mate_breaks.float()[:, None] * 50.0
+    duck_moon = torch.where(has_pts[:, None], -90.0 + tb.rank_f_13[None, :] * 0.5, 20.0 + tb.rank_f_13[None, :] * 0.5)
+
+    if tl == 3:
+        opp_behind_void_lead = torch.zeros(B, device=state.device, dtype=torch.bool)
     else:
-        lead_suit = state.cur_trick_cards[:, 0] // 13  # [B]
-        is_follow = lead_suit[:, None] == tb.suit_of_card[None, :]
-        has_follow = (legal_mask & is_follow).any(dim=1, keepdim=True)
-        beats = is_follow & (tb.rank_of_card[None, :] > state.cur_trick_win_rank[:, None])
-        has_pts = (state.cur_trick_pts > 0)[:, None]
-        is_last = state.trick_len == 3
+        opp_void_4 = (voids_rel & tb.opp_behind_mask[tl][None, :, None]).any(dim=1)
+        opp_behind_void_lead = opp_void_4[b_idx, lead_suit]
 
-        # --- Following suit ---
-        # Duckers: prefer highest card below winner (save low duckers!)
-        duck_score = 40.0 + rank * 2.0
-        # Winners: if 4th seat and clean trick (0 pts) and not Q♠ -> dump highest card!
-        # Otherwise (trick has pts or not 4th seat) -> play lowest winner (unless opp moon!)
-        win_clean_last = 25.0 + rank * 1.5 - torch.where(is_qs, 80.0, 0.0)
-        win_danger = 10.0 - rank * 1.5 - torch.where(is_qs, 60.0, 0.0)
-        # On opp moon + trick has pts -> WANT to win to break moon!
-        win_stop_moon = 85.0 + torch.where(is_boss, 15.0, 0.0) - rank * 0.5 - torch.where(is_qs, 40.0, 0.0)
+    scores_rel = state.match_scores.gather(1, abs_of_rel)
+    my_near_bust = ((scores_rel[:, 0] + hpts_rel[:, 0]) >= (state.target_score - 15)).float()
 
-        win_score = torch.where(
-            opp_moon & has_pts,
-            win_stop_moon,
-            torch.where(is_last & (~has_pts), win_clean_last, win_danger),
+    is_boss_lead = is_boss[b_idx, lead_suit]
+    is_spade_lead = lead_suit == 2
+
+    if ti == 0:
+        # Trick 0 has zero points: shed high clubs cleanly even in 2nd/3rd seat!
+        win_base = 34.0 + tb.rank_f_13[None, :] * 1.8
+    else:
+        win_danger = (
+            12.0 - tb.rank_f_13[None, :] * 1.8
+            - opp_behind_void_lead.float()[:, None] * 6.0
+            - (has_pts.float() * (8.0 + my_near_bust * 6.0))[:, None]
         )
-        follow_score = torch.where(beats, win_score, duck_score)
+        win_danger[:, 10] -= is_spade_lead.float() * 85.0
+        if tl < 3:
+            win_danger[:, 11:] -= (is_spade_lead & qs_unseen).float()[:, None] * 30.0
+            win_base = win_danger
+        else:
+            win_clean = 50.0 + tb.rank_f_13[None, :] * 2.0 - (opp_moon[:, None] & is_boss_lead).float() * 15.0
+            win_clean[:, 10] -= is_spade_lead.float() * 110.0
+            win_clean[:, 11:] += (is_spade_lead & (~state.cur_trick_has_qs)).float()[:, None] * 35.0
+            win_base = torch.where((~has_pts)[:, None], win_clean, win_danger)
 
-        # --- Sloughing (off-suit) ---
-        # Dump Q♠ first, then A♠/K♠ if Q♠ live, then high hearts, then high cards
-        # Protect boss stoppers on opp moon alert!
-        qs_live = unseen[:, QS_INDEX : QS_INDEX + 1] | my_hand[:, QS_INDEX : QS_INDEX + 1]
-        slough_score = (
-            torch.where(is_qs, 120.0, 0.0)
-            + torch.where(is_ks_as & qs_live, 70.0 + rank, 0.0)
-            + torch.where(is_heart, 30.0 + rank * 2.0, 0.0)
-            + rank * 1.2
-            - torch.where(opp_moon & is_boss & (~is_qs) & (~is_heart), 25.0, 0.0)
-        )
-        scores = torch.where(has_follow, follow_score, slough_score)
+    win_stop = 105.0 + torch.where(
+        shooter_behind[:, None], is_boss_lead.float() * 20.0 + tb.rank_f_13[None, :] * 1.2, -tb.rank_f_13[None, :] * 0.8
+    )
+    win_stop[:, 10] -= is_spade_lead.float() * 45.0
+    win_self = torch.where(has_pts[:, None], 95.0, 52.0) + is_boss_lead.float() * 14.0 + tb.rank_f_13[None, :] * 1.0
 
-    scores = scores.masked_fill(~legal_mask, -1e9)
-    return scores.argmax(dim=1)
+    win_13 = torch.where(must_stop[:, None], win_stop, torch.where(my_moon[:, None], win_self, win_base))
+    duck_use = torch.where(my_moon[:, None], duck_moon, duck_13)
+    follow_13 = torch.where(beats_13, win_13, duck_use)
+    act_follow = lead_suit * 13 + follow_13.masked_fill(~follow_leg_13, -1e9).argmax(dim=1)
+
+    # Sloughing (off-suit)
+    safe_break = opp_moon & (~shooter_winning) & (~shooter_behind)
+    protect_moon = opp_moon & (~safe_break)
+    slough = rank_13 * 1.3 + ((my_suit_cnt == 1)[:, :, None] & (~is_boss)).float() * 9.0
+    slough[:, 3, :] += 26.0 + tb.rank_f_13[None, :] * 2.4 - (my_suit_cnt[:, 3:4] == 1).float() * 7.0
+    # Paint safe defender with heart or Q♠ to kill moon; NEVER feed Q♠/hearts to suspected shooter!
+    slough[:, 3, :] += safe_break.float()[:, None] * (75.0 + tb.rank_f_13[None, :] * 1.2)
+    slough[:, 3, :] -= protect_moon.float()[:, None] * (95.0 + tb.rank_f_13[None, :] * 1.5)
+    slough -= (protect_moon[:, None, None] & is_boss).float() * 40.0
+    slough[:, 2, 10] += 135.0 + safe_break.float() * 10.0 - protect_moon.float() * 250.0
+    slough[:, 2, 11:] += qs_live.float()[:, None] * (78.0 + tb.rank_f_13[None, 11:] * 1.5)
+
+    # ShootMoon slough: NEVER dump Q♠ or hearts; clear non-boss minor singletons first
+    slough_moon = (
+        (12.0 - rank_13) * 1.2
+        - is_boss.float() * 30.0
+        + ((my_suit_cnt == 1)[:, :, None] & (~is_boss)).float() * 25.0
+    )
+    slough_moon[:, 3, :] -= 120.0
+    slough_moon[:, 2, 10] -= 120.0
+    slough = torch.where(my_moon[:, None, None], slough_moon, slough)
+
+    act_slough = slough.reshape(B, 52).masked_fill(~legal_mask, -1e9).argmax(dim=1)
+    return torch.where(has_follow, act_follow, act_slough)
 
 
 def heuristic_pass_gpu(pre_hands: torch.Tensor, pass_dir: torch.Tensor) -> torch.Tensor:
-    """Fast GPU-vectorized heuristic 3-card passer [B, 4, 3] long."""
+    """Fast GPU-vectorized set-aware 3-card passer [B, 4, 3] long over all 286 hand triples.
+
+    Evaluates:
+    - Concave Q♠ guard curve & Pass-Left vs Pass-Right asymmetry
+    - Guarded A♠/K♠ relief (never dumps A♠ from 5+ spade holdings)
+    - True set-level void/singleton bonuses in ♣/♦/♠ & anti-moon-kit penalty
+    - Moon-shot pass archetype when holding >=2 of {Q♥, K♥, A♥} & 5+ hearts
+    """
     B = pre_hands.shape[0]
     dev = pre_hands.device
     tb = _EnvTables.get(dev)
+    N = B * 4
 
-    # Card danger score: Q♠ (if <4 spades), A♠/K♠, high hearts, high cards in short suits
-    suit_cnt = pre_hands.view(B, 4, 4, 13).long().sum(dim=3)  # [B, 4, 4]
-    spade_cnt = suit_cnt[:, :, 2:3]  # [B, 4, 1]
-    c_suit_cnt = suit_cnt[:, :, tb.suit_of_card]  # [B, 4, 52]
+    flat_hands = pre_hands.view(N, 52)
+    keys = torch.where(flat_hands, tb.arange52[None, :], 99)
+    hand_13 = torch.topk(keys, k=13, dim=1, largest=False, sorted=True).values  # [N, 13]
 
-    rank = tb.rank_of_card[None, None, :].float()
-    score = rank * 1.0
-    score = score + torch.where(tb.is_qs[None, None, :], torch.where(spade_cnt <= 3, 45.0, 12.0), 0.0)
-    score = score + torch.where(tb.is_ks_as[None, None, :], 35.0 + rank, 0.0)
-    score = score + torch.where(tb.is_heart[None, None, :], 8.0 + rank * 1.4, 0.0)
-    # Voiding bonus for short non-spade/non-heart suits (length <= 3)
-    is_minor = (tb.suit_of_card < 2)[None, None, :]
-    score = score + torch.where(is_minor & (c_suit_cnt <= 3) & (rank >= 7), 10.0, 0.0)
+    cand_cards = hand_13[:, tb.triples]  # [N, 286, 3]
+    pass_mask = torch.zeros((N, 286, 52), device=dev, dtype=torch.bool)
+    pass_mask.scatter_(2, cand_cards, True)
+    kept_mask = flat_hands.unsqueeze(1) & (~pass_mask)
 
-    # Mask out cards not in hand
-    score = score.masked_fill(~pre_hands, -1e9)
-    return torch.topk(score, k=3, dim=2, largest=True).indices  # [B, 4, 3]
+    kept_4x13 = kept_mask.view(N, 286, 4, 13).int()
+    pass_4x13 = pass_mask.view(N, 286, 4, 13).int()
+    kept_slen = kept_4x13.sum(dim=3)  # [N, 286, 4]
+
+    kept_s = kept_4x13[:, :, 2, :]
+    low_spades = kept_s[:, :, :10].sum(dim=2)
+    has_qs = kept_s[:, :, 10] > 0
+    has_ks = kept_s[:, :, 11] > 0
+    has_as = kept_s[:, :, 12] > 0
+    pass_qs = pass_4x13[:, :, 2, 10] > 0
+    pass_ks = pass_4x13[:, :, 2, 11] > 0
+    pass_as = pass_4x13[:, :, 2, 12] > 0
+
+    pdir_rep = pass_dir[:, None].expand(B, 4).reshape(N, 1)
+    is_left = pdir_rep == 0
+    is_right = pdir_rep == 1
+
+    qs_keep_val = torch.where(
+        low_spades >= 4, 2.0, torch.where(low_spades == 3, -5.0, torch.where(low_spades == 2, -16.0, -24.0))
+    )
+    qs_keep_val = qs_keep_val + torch.where(is_left & (low_spades >= 3), 3.0, 0.0)
+    score = torch.where(has_qs, qs_keep_val, 0.0)
+    score = score + torch.where(pass_qs & is_left, -4.0, torch.where(pass_qs & is_right, 2.5, 0.0))
+
+    ak_pen_as = (-10.0 + low_spades.float() * 3.2).clamp(-10.0, 0.5)
+    ak_pen_ks = (-8.0 + low_spades.float() * 2.8).clamp(-10.0, 0.5)
+    score = score + torch.where((~has_qs) & has_as, ak_pen_as, 0.0)
+    score = score + torch.where((~has_qs) & has_ks, ak_pen_ks, 0.0)
+    score = score - torch.where(is_left & pass_qs & (has_as | has_ks), 4.0, 0.0)
+
+    score = score + torch.where(kept_slen[:, :, 0] == 0, 5.5, torch.where(kept_slen[:, :, 0] == 1, 1.5, 0.0))
+    score = score + torch.where(kept_slen[:, :, 1] == 0, 7.0, torch.where(kept_slen[:, :, 1] == 1, 2.5, 0.0))
+    score = score + torch.where(kept_slen[:, :, 2] == 0, 7.5, 0.0)
+
+    ranks_f = tb.rank_of_card.float().view(1, 1, 52)
+    is_h_52 = tb.is_heart.view(1, 1, 52)
+    kept_c_short = kept_slen[:, :, tb.suit_of_card] <= 3
+    card_pen = (
+        torch.where(is_h_52 & (ranks_f >= 6), (ranks_f - 5.0) * 1.4, 0.0)
+        + torch.where(tb.is_minor & (ranks_f >= 8), (ranks_f - 7.0) * torch.where(kept_c_short, 1.5, 0.8), 0.0)
+    )
+    score = score - (kept_mask.float() * card_pen).sum(dim=2)
+
+    pass_top_h = pass_4x13[:, :, 3, 10:13].sum(dim=2)
+    pass_hi_h = pass_4x13[:, :, 3, 8:13].sum(dim=2)
+    score = score - torch.where(pass_qs & (pass_top_h >= 1), 6.0 * pass_top_h.float(), 0.0)
+    score = score - torch.where(pass_hi_h >= 3, 5.5, 0.0)
+
+    kept_h = kept_4x13[:, :, 3, :]
+    top3_h = kept_h[:, :, 10:13].sum(dim=2)
+    spade_ctrl = (kept_s[:, :, 10:13].sum(dim=2) > 0) | (kept_slen[:, :, 2] <= 2)
+    low_pass_pts = ((pass_mask.float() * (12.0 - ranks_f)) * (~is_h_52).float()).sum(dim=2)
+    moon_viable = (top3_h >= 2) & (kept_slen[:, :, 3] >= 5) & spade_ctrl
+    moon_score = (
+        top3_h.float() * 4.0
+        + (kept_slen[:, :, 3] - 4).clamp_min(0).float() * 2.5
+        + (kept_4x13[:, :, :3, 11:13].sum(dim=(2, 3))).float() * 2.0
+        + low_pass_pts * 0.8
+        - (pass_4x13[:, :, 3, 9:13].sum(dim=2)).float() * 14.0
+        - (pass_qs | pass_as | pass_ks).float() * 10.0
+    )
+    final_score = torch.where(moon_viable & (moon_score > 16.0), torch.maximum(score, moon_score - 12.0), score)
+
+    best_t_idx = final_score.argmax(dim=1)
+    best_cards = cand_cards[tb.get_b_idx(N), best_t_idx]
+    return best_cards.view(B, 4, 3)

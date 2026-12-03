@@ -5,9 +5,9 @@ pub mod ihbn;
 pub mod obs;
 
 pub use ihbn::{
-    BeliefForward, Descriptor, IhbnError, IhbnModel, IhbnResult, MODEL_KIND_BELIEF,
-    MODEL_KIND_PASS, MODEL_KIND_PLAY, Model, OP_AFFINE, OP_EMBED_BAG, crc32_ieee, crelu,
-    quantize_activation, round_ties_even,
+    ARCH_ID_PLAY_V1, ARCH_ID_PLAY_V2, ARCH_ID_PLAY_V3, BeliefForward, Descriptor, IhbnError,
+    IhbnModel, IhbnResult, MODEL_KIND_BELIEF, MODEL_KIND_PASS, MODEL_KIND_PLAY, Model, OP_AFFINE,
+    OP_EMBED_BAG, crc32_ieee, crelu, quantize_activation, round_ties_even,
 };
 pub use obs::{
     BAG_ROWS, BELIEF_BAG_ROWS, BIN_PLANE_OFFSETS, CanonicalObs, DOMAIN_OFFSET, GLOBAL_BASE,
