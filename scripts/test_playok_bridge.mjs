@@ -532,5 +532,90 @@ function encodeCardRaw(rankIdx, suitIdx) {
   console.log("PASS Test 8: Post-pass 13->10->13 transition preserves handSerial, pass_dir, passed_out, and received");
 }
 
-console.log("\nALL 8 PLAYOK BRIDGE SIMULATION TESTS PASSED!");
+// =========================================================================
+// TEST 9: Opponent leads 2C on Trick 1 + PlayOK re-broadcasts identical 13-card hand
+//         MUST NOT fire isNewDeal or wipe pass_dir / passed_out / received!
+// =========================================================================
+{
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [73, 203] });
+  h.serverSend({ i: [88, 203, 4, 1, 0] }); // seat 0, in-game
+
+  const pre13 = [
+    encodeCardRaw(13, 0), // KH
+    encodeCardRaw(12, 0), // QH
+    encodeCardRaw(9, 0),  // 9H
+    encodeCardRaw(7, 0),  // 7H
+    encodeCardRaw(13, 2), // KC
+    encodeCardRaw(11, 2), // JC
+    encodeCardRaw(10, 2), // TC
+    encodeCardRaw(8, 2),  // 8C
+    encodeCardRaw(5, 2),  // 5C
+    encodeCardRaw(13, 1), // KD
+    encodeCardRaw(13, 3), // KS
+    encodeCardRaw(11, 3), // JS
+    encodeCardRaw(9, 3),  // 9S
+  ];
+  // Pass prompt: pc=4 -> targetAbs=2 -> delta=2 -> "across"
+  const tlvPass = [13, 0, 0, 13, ...pre13, 14, 0, 4, 0, 6, 1, 0, 1, 3, 0];
+  h.serverSend({ i: [90, 203, 2 + tlvPass.length, 0, 8, ...tlvPass, 0] });
+  assert.equal(h.latestState.pass_dir, "across");
+  const serial0 = h.latestState.handSerial;
+
+  // Step 2: 10-card intermediate hand after passing 8C, KC, KD
+  const rem10 = pre13.filter(
+    (x) => x !== encodeCardRaw(8, 2) && x !== encodeCardRaw(13, 2) && x !== encodeCardRaw(13, 1)
+  );
+  const tlv10 = [13, 0, 0, 10, ...rem10];
+  h.serverSend({ i: [90, 203, 2 + tlv10.length, 0, 8, ...tlv10, 0] });
+
+  // Step 3: Post-pass 13 cards arrive with confirm_ok (tag 14 sub 2)
+  const post13 = [...rem10, encodeCardRaw(14, 2), encodeCardRaw(14, 1), encodeCardRaw(12, 3)];
+  const tlvConfirm = [13, 0, 0, 13, ...post13, 14, 2, 0, 0];
+  h.serverSend({ i: [90, 203, 2 + tlvConfirm.length, 0, 8, ...tlvConfirm, 0] });
+  assert.equal(h.latestState.pass_dir, "across");
+  assert.equal(h.latestState.handSerial, serial0);
+
+  // Step 4: Seat 2 leads 2C (tag 11: absSeat*128 + raw) -> seenPlayedCodes.size becomes 1!
+  const card2CSeat2 = 2 * 128 + encodeCardRaw(2, 2);
+  const card4CSeat3 = 3 * 128 + encodeCardRaw(4, 2);
+  const tlvOppLead = [11, 2, card2CSeat2, card4CSeat3];
+  h.serverSend({ i: [90, 203, 2 + tlvOppLead.length, 0, 8, ...tlvOppLead, 0] });
+
+  // Step 5: Now our turn on Trick 1: PlayOK re-broadcasts our IDENTICAL 13-card hand + play prompt!
+  const tlvMyTurn = [13, 0, 0, 13, ...post13, 14, 0, 0, 0, 6, 1, 0, 1, 1, 0];
+  h.serverSend({ i: [90, 203, 2 + tlvMyTurn.length, 0, 8, ...tlvMyTurn, 0] });
+
+  assert.equal(h.latestState.phase, "play");
+  assert.equal(
+    h.latestState.handSerial,
+    serial0,
+    "Trick-1 identical 13-card re-broadcast MUST NOT increment handSerial!"
+  );
+  assert.equal(
+    h.latestState.pass_dir,
+    "across",
+    "Trick-1 identical 13-card re-broadcast MUST preserve pass_dir='across'!"
+  );
+  assert.deepEqual(
+    Array.from(h.latestState.passed_out).sort(),
+    ["8C", "KC", "KD"].sort(),
+    "passed_out MUST survive opponent 2C lead + 13-card re-broadcast!"
+  );
+  assert.deepEqual(
+    Array.from(h.latestState.received).sort(),
+    ["AC", "AD", "QS"].sort(),
+    "received MUST survive opponent 2C lead + 13-card re-broadcast!"
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(h.latestState.current_trick)),
+    { leader: 2, cards: ["2C", "4C"] },
+    "current_trick MUST remain intact!"
+  );
+  console.log("PASS Test 9: Trick-1 opponent 2C lead + 13-card re-broadcast preserves pass_dir, passed_out, received, and current_trick");
+}
+
+console.log("\nALL 9 PLAYOK BRIDGE SIMULATION TESTS PASSED!");
+
 

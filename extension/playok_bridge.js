@@ -1100,13 +1100,24 @@
       }
 
       // When we pass 3 cards, PlayOK first sends a 10-card hand (`prevHandLen = 10`) and
-      // then sends the 13-card post-pass hand once all 4 players have passed. Never treat
-      // that 10 -> 13 (or 13 -> 13 with 10 shared cards) post-pass hand as a new deal!
+      // then sends the 13-card post-pass hand once all 4 players have passed. Additionally,
+      // when an opponent leads 2♣ on Trick 1 before our turn (`seenPlayedCodes.size` = 1..3),
+      // PlayOK often re-broadcasts our identical 13-card hand with our Trick-1 turn prompt.
+      // Never treat either a post-pass 13-card hand or a Trick-1 identical 13-card re-broadcast
+      // as a new deal (doing so wipes pass_dir, passed_out, and received!).
+      const isSameHand13 =
+        myHandUpdate !== null &&
+        myHandUpdate.codes.length === 13 &&
+        t.completedTricks.length === 0 &&
+        t.myHandCodes.length === 13 &&
+        myHandUpdate.codes.every((c) => t.myHandCodes.includes(c));
+
       const isPostPassHand =
         myHandUpdate !== null &&
         myHandUpdate.codes.length === 13 &&
         t.completedTricks.length === 0 &&
-        t.seenPlayedCodes.size === 0 &&
+        t.seenPlayedCodes.size <= 3 &&
+        !myHandUpdate.codes.some((c) => t.seenPlayedCodes.has(c)) &&
         ((t.prePassHand &&
           t.prePassHand.length === 13 &&
           myHandUpdate.codes.filter((c) => t.prePassHand.includes(c)).length === 10) ||
@@ -1118,6 +1129,7 @@
         myHandUpdate !== null &&
         myHandUpdate.codes.length === 13 &&
         !isPostPassHand &&
+        !isSameHand13 &&
         (t.completedTricks.length > 0 ||
           t.seenPlayedCodes.size > 0 ||
           (t.prevHandLen > 0 && t.prevHandLen < 13));
