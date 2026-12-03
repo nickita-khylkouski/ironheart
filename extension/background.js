@@ -4,6 +4,88 @@ let wasmInstancePromise = null;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
+// Optional neural `.ihbn` models, bundled under extension/models/.
+// Drop trained files there (exact names) and they are hot-loaded into the
+// WASM engine at startup; when absent the engine runs heuristic/PIMC only.
+const NEURAL_MODELS = [
+  { kind: "belief", path: "models/belief.ihbn" },
+  { kind: "play", path: "models/play.ihbn" },
+  { kind: "pass", path: "models/pass.ihbn" },
+];
+
+// Read the module's shared result buffer (fresh view: linear memory may
+// have grown since any earlier view was created).
+function readWasmResult(exports) {
+  const outLen = exports.ironheart_result_len();
+  const outPtr = exports.ironheart_result_ptr();
+  const memOut = new Uint8Array(exports.memory.buffer, outPtr, outLen);
+  return JSON.parse(textDecoder.decode(memOut));
+}
+
+// Call one of the Rust neural loaders with raw `.ihbn` bytes.
+function callNeuralLoader(exports, loaderName, bytes) {
+  const loader = exports[loaderName];
+  if (typeof loader !== "function") return { ok: false, error: `missing export ${loaderName}` };
+  const buf = new Uint8Array(bytes);
+  const inPtr = exports.ironheart_alloc(buf.length);
+  try {
+    new Uint8Array(exports.memory.buffer, inPtr, buf.length).set(buf);
+    loader(inPtr, buf.length);
+    return readWasmResult(exports);
+  } finally {
+    exports.ironheart_free(inPtr, buf.length);
+  }
+}
+
+// Fetch each optional neural model and hot-load it into the WASM engine.
+// Missing files (404) and invalid models are logged and skipped — neural
+// loading must never break engine startup.
+async function loadNeuralModels(exports) {
+  const loaded = { belief: false, play: false, pass: false };
+  const loaderFor = (kind) =>
+    typeof exports[`load_${kind}_model`] === "function"
+      ? `load_${kind}_model`
+      : `ironheart_load_${kind}_model`;
+  if (typeof exports[loaderFor("belief")] !== "function") {
+    console.info("[IronHeart] WASM build has no neural loaders; running heuristic/PIMC only.");
+    return loaded;
+  }
+  for (const { kind, path } of NEURAL_MODELS) {
+    try {
+      const resp = await fetch(chrome.runtime.getURL(path));
+      if (!resp.ok) continue; // No bundled model yet — perfectly fine.
+      const bytes = await resp.arrayBuffer();
+      if (!bytes || bytes.byteLength === 0) continue;
+      const res = callNeuralLoader(exports, loaderFor(kind), bytes);
+      if (res && res.ok) {
+        loaded[kind] = true;
+        console.log(`[IronHeart] Loaded neural ${kind} model (${bytes.byteLength} bytes) from ${path}`);
+      } else {
+        console.warn(
+          `[IronHeart] Rejected neural ${kind} model from ${path}: ${res && res.error ? res.error : "unknown error"} (running without it)`,
+        );
+      }
+    } catch (err) {
+      console.warn(`[IronHeart] Could not load neural ${kind} model from ${path}: ${err && err.message ? err.message : err}`);
+    }
+  }
+  const anyLoaded = loaded.belief || loaded.play || loaded.pass;
+  if (anyLoaded) {
+    try {
+      const statusFn = exports.ironheart_loaded_models_json || exports.loaded_models_json;
+      if (typeof statusFn === "function") {
+        statusFn();
+        console.log(`[IronHeart] Neural models active: ${JSON.stringify(readWasmResult(exports))}`);
+      }
+    } catch {
+      /* Status reporting is best-effort only. */
+    }
+  } else {
+    console.info("[IronHeart] No neural .ihbn models bundled; running heuristic/PIMC only.");
+  }
+  return loaded;
+}
+
 async function getWasm() {
   if (!wasmInstancePromise) {
     wasmInstancePromise = (async () => {
@@ -14,6 +96,9 @@ async function getWasm() {
       }
       const bytes = await resp.arrayBuffer();
       const { instance } = await WebAssembly.instantiate(bytes, {});
+      await loadNeuralModels(instance.exports).catch((err) =>
+        console.warn(`[IronHeart] Neural model loading failed: ${err && err.message ? err.message : err}`),
+      );
       return instance.exports;
     })().catch((err) => {
       wasmInstancePromise = null;
@@ -162,6 +247,24 @@ async function logHandToNative(nativeUrl, handRecord) {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || !msg.type) return false;
+
+  if (msg.type === "IRONHEART_LOADED_MODELS") {
+    (async () => {
+      try {
+        const exports = await getWasm();
+        const statusFn = exports.ironheart_loaded_models_json || exports.loaded_models_json;
+        if (typeof statusFn !== "function") {
+          sendResponse({ ok: true, belief: false, play: false, pass: false });
+          return;
+        }
+        statusFn();
+        sendResponse({ ok: true, ...readWasmResult(exports) });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err && err.message ? err.message : err) });
+      }
+    })();
+    return true;
+  }
 
   if (msg.type === "IRONHEART_PING_NATIVE") {
     pingNative(msg.nativeUrl).then(sendResponse);
