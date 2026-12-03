@@ -1,6 +1,7 @@
 use crate::bots::heuristic::{HeuristicBot, HeuristicWeights};
 use crate::bots::GreedyBot;
-use crate::core::{play_match, Bot, Deal, DEFAULT_TARGET_SCORE};
+use crate::arena::{mean_se_ci, MatchRules};
+use crate::core::{Bot, Deal, MatchObjective, DEFAULT_TARGET_SCORE};
 use crate::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -12,10 +13,14 @@ use std::time::Instant;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TuneStepLog {
+    #[serde(default)]
+    pub objective: MatchObjective,
     pub iter: usize,
     pub stage: String,
-    pub win_rate_vs_base: f64,
-    pub win_rate_vs_prev: f64,
+    #[serde(alias = "win_rate_vs_base")]
+    pub objective_share_vs_base: f64,
+    #[serde(alias = "win_rate_vs_prev")]
+    pub objective_share_vs_prev: f64,
     pub avg_pts_diff: f64,
     pub accepted: bool,
     pub elapsed_secs: f64,
@@ -30,6 +35,10 @@ pub struct TuneConfig {
     pub spsa_a: f64,
     pub seed: u64,
     pub target_score: u16,
+    #[serde(default)]
+    pub objective: MatchObjective,
+    #[serde(default)]
+    pub allow_moon_minus_26: bool,
     /// Use fine-grained coordinate sweeps `[1.0, 0.5, 0.25, 0.12]` (ideal when polishing a strong champion).
     #[serde(default)]
     pub fine: bool,
@@ -55,6 +64,8 @@ impl Default for TuneConfig {
             spsa_a: 0.30,
             seed: 20261202,
             target_score: DEFAULT_TARGET_SCORE,
+            objective: MatchObjective::WinnerTakeAll,
+            allow_moon_minus_26: false,
             fine: false,
             league: true,
             checkpoint_path: None,
@@ -71,50 +82,67 @@ pub fn eval_bot_on_shared_deals(
     match_deals: &[Vec<Deal>],
     target_score: u16,
 ) -> (f64, f64, f64) {
+    evaluate(cand, opps, match_deals, MatchRules::classic(target_score))
+}
+
+impl TuneConfig {
+    fn evaluate(
+        &self,
+        cand: &dyn Bot,
+        opps: [&dyn Bot; 3],
+        deals: &[Vec<Deal>],
+    ) -> (f64, f64, f64) {
+        let rules = MatchRules {
+            target_score: self.target_score,
+            objective: self.objective,
+            allow_moon_minus_26: self.allow_moon_minus_26,
+        };
+        evaluate(cand, opps, deals, rules)
+    }
+
+    fn fitness(&self, objective_share: f64, score_margin: f64) -> f64 {
+        match self.objective {
+            MatchObjective::PlayOkPairwise => objective_share * 100.0,
+            MatchObjective::WinnerTakeAll => objective_share * 100.0 + score_margin * 0.12,
+        }
+    }
+}
+
+/// First component is the fraction of total terminal utility (equal-seat baseline 0.25).
+/// The standard error is across complete four-rotation sets.
+fn evaluate(
+    cand: &dyn Bot,
+    opps: [&dyn Bot; 3],
+    match_deals: &[Vec<Deal>],
+    rules: MatchRules,
+) -> (f64, f64, f64) {
     let bots: [&dyn Bot; 4] = [cand, opps[0], opps[1], opps[2]];
     let per_set: Vec<(f64, f64)> = match_deals
         .par_iter()
         .enumerate()
         .map(|(set_idx, deals)| {
-            let mut local_wins = 0.0f64;
+            let mut local_share = 0.0f64;
             let mut local_margin = 0.0f64;
-            let mut rng = SmallRng::seed_from_u64(
-                (set_idx as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ 0xCAFE,
-            );
+            let mut rng =
+                SmallRng::seed_from_u64((set_idx as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ 0xCAFE);
             for rot in 0..4 {
-                let out = play_match(bots, target_score, deals, rot, &mut rng);
-                if out.winner == 0 {
-                    local_wins += 1.0;
-                }
-                let opp_avg =
-                    (out.final_scores[1] + out.final_scores[2] + out.final_scores[3]) as f64 / 3.0;
+                let out = match rules.objective {
+                    MatchObjective::PlayOkPairwise => rules.play_match(bots, deals, rot, &mut rng.clone()),
+                    MatchObjective::WinnerTakeAll => rules.play_match(bots, deals, rot, &mut rng),
+                };
+                local_share += out.objective_share(rules.objective);
+                let opp_avg = out.defender_mean();
                 local_margin += opp_avg - (out.final_scores[0] as f64);
             }
-            (local_wins / 4.0, local_margin / 4.0)
+            (local_share / 4.0, local_margin / 4.0)
         })
         .collect();
 
-    let n = per_set.len();
-    if n == 0 {
-        return (0.0, 0.0, 0.0);
-    }
-    let nf = n as f64;
-    let mean_wr = per_set.iter().map(|x| x.0).sum::<f64>() / nf;
-    let mean_m = per_set.iter().map(|x| x.1).sum::<f64>() / nf;
-    let se_wr = if n > 1 {
-        let var = per_set
-            .iter()
-            .map(|x| {
-                let d = x.0 - mean_wr;
-                d * d
-            })
-            .sum::<f64>()
-            / (nf - 1.0);
-        (var / nf).sqrt()
-    } else {
-        0.0
-    };
-    (mean_wr, mean_m, se_wr)
+    let shares: Vec<_> = per_set.iter().map(|&(share, _)| share).collect();
+    let (mean_share, se, _, _) = mean_se_ci(&shares);
+    let mean_margin =
+        per_set.iter().map(|&(_, margin)| margin).sum::<f64>() / per_set.len().max(1) as f64;
+    (mean_share, mean_margin, se)
 }
 
 /// Legacy wrapper for `HeuristicBot` callers.
@@ -126,12 +154,6 @@ pub fn eval_on_shared_deals(
 ) -> (f64, f64) {
     let (wr, m, _) = eval_bot_on_shared_deals(cand, opps, match_deals, target_score);
     (wr, m)
-}
-
-#[inline]
-fn fitness(win_rate: f64, score_margin: f64) -> f64 {
-    // Low margin tiebreak weight (0.12 vs legacy 0.55) so desperation moon risk is never penalized.
-    win_rate * 100.0 + score_margin * 0.12
 }
 
 fn generate_match_sets(num_sets: usize, seed: u64) -> Vec<Vec<Deal>> {
@@ -240,17 +262,15 @@ pub fn run_cma_es_self_play(
 
     // Read-only initial telemetry against anchor & Gen 6 (never ratcheted!)
     let init_sets = generate_match_sets(cfg.confirm_sets, cfg.seed ^ 0xA11C_E001);
-    let (init_anc_wr, init_anc_m, _) = eval_bot_on_shared_deals(
+    let (init_anc_wr, init_anc_m, _) = cfg.evaluate(
         &best_bot,
         [anchor, anchor, anchor],
         &init_sets,
-        cfg.target_score,
     );
-    let (init_g6_wr, init_g6_m, _) = eval_bot_on_shared_deals(
+    let (init_g6_wr, init_g6_m, _) = cfg.evaluate(
         &best_bot,
         [&gen6_bot, &gen6_bot, &gen6_bot],
         &init_sets,
-        cfg.target_score,
     );
     println!(
         "[CMA-ES] Init ({} params, λ={}, μ={}, σ={:.3}) | vs anchor={:.2}% ({:+.2}) | vs Gen6={:.2}% ({:+.2})",
@@ -274,29 +294,27 @@ pub fn run_cma_es_self_play(
                              sets_exp: &[Vec<Deal>]|
      -> (f64, f64) {
         let (wr_sp, m_sp, _) =
-            eval_bot_on_shared_deals(cand, [champ, champ, champ], sets_sp, cfg.target_score);
+            cfg.evaluate(cand, [champ, champ, champ], sets_sp);
         if !cfg.league {
-            return (wr_sp, fitness(wr_sp, m_sp));
+            return (wr_sp, cfg.fitness(wr_sp, m_sp));
         }
         let (wr_hof, m_hof, _) =
-            eval_bot_on_shared_deals(cand, [hof_a, hof_b, champ], sets_hof, cfg.target_score);
-        let (wr_g6, m_g6, _) = eval_bot_on_shared_deals(
+            cfg.evaluate(cand, [hof_a, hof_b, champ], sets_hof);
+        let (wr_g6, m_g6, _) = cfg.evaluate(
             cand,
             [&gen6_bot, &gen6_bot, &gen6_bot],
             sets_g6,
-            cfg.target_score,
         );
-        let (wr_exp, m_exp, _) = eval_bot_on_shared_deals(
+        let (wr_exp, m_exp, _) = cfg.evaluate(
             cand,
             [&gen2_bot, &greedy_bot, champ],
             sets_exp,
-            cfg.target_score,
         );
         let wr = 0.40 * wr_sp + 0.25 * wr_hof + 0.20 * wr_g6 + 0.15 * wr_exp;
-        let fit = 0.40 * fitness(wr_sp, m_sp)
-            + 0.25 * fitness(wr_hof, m_hof)
-            + 0.20 * fitness(wr_g6, m_g6)
-            + 0.15 * fitness(wr_exp, m_exp);
+        let fit = 0.40 * cfg.fitness(wr_sp, m_sp)
+            + 0.25 * cfg.fitness(wr_hof, m_hof)
+            + 0.20 * cfg.fitness(wr_g6, m_g6)
+            + 0.15 * cfg.fitness(wr_exp, m_exp);
         (wr, fit)
     };
 
@@ -452,20 +470,18 @@ pub fn run_cma_es_self_play(
                 cfg.confirm_sets,
                 cfg.seed.wrapping_add((gen_idx as u64).wrapping_mul(104729) + 77),
             );
-            let (wr_m, mg_m, se_m) = eval_bot_on_shared_deals(
+            let (wr_m, mg_m, se_m) = cfg.evaluate(
                 &cand_mean,
                 [&best_bot, &best_bot, &best_bot],
                 &c_sets,
-                cfg.target_score,
             );
-            let (wr_o, mg_o, se_o) = eval_bot_on_shared_deals(
+            let (wr_o, mg_o, se_o) = cfg.evaluate(
                 &cand_off,
                 [&best_bot, &best_bot, &best_bot],
                 &c_sets,
-                cfg.target_score,
             );
             let (pick_theta, pick_wr, pick_mg, pick_se, pick_tag) =
-                if fitness(wr_m, mg_m) >= fitness(wr_o, mg_o) {
+                if cfg.fitness(wr_m, mg_m) >= cfg.fitness(wr_o, mg_o) {
                     (mean.clone(), wr_m, mg_m, se_m, "mean")
                 } else {
                     (
@@ -508,11 +524,10 @@ pub fn run_cma_es_self_play(
                     (cfg.confirm_sets / 2).max(200),
                     cfg.seed.wrapping_add((gen_idx as u64) * 31337 + 999),
                 );
-                let (w6, _, _) = eval_bot_on_shared_deals(
+                let (w6, _, _) = cfg.evaluate(
                     &best_bot,
                     [&gen6_bot, &gen6_bot, &gen6_bot],
                     &g6_sets,
-                    cfg.target_score,
                 );
                 g6_wr = w6;
                 println!(
@@ -541,10 +556,11 @@ pub fn run_cma_es_self_play(
                 );
             }
             logs.push(TuneStepLog {
+                objective: cfg.objective,
                 iter: gen_idx,
                 stage: format!("cma-{}", pick_tag),
-                win_rate_vs_base: g6_wr,
-                win_rate_vs_prev: pick_wr,
+                objective_share_vs_base: g6_wr,
+                objective_share_vs_prev: pick_wr,
                 avg_pts_diff: pick_mg,
                 accepted,
                 elapsed_secs: elapsed,
@@ -553,23 +569,20 @@ pub fn run_cma_es_self_play(
     }
 
     let final_sets = generate_match_sets(cfg.confirm_sets, cfg.seed ^ 0xF1FA_0007);
-    let (fin_anc_wr, fin_anc_m, _) = eval_bot_on_shared_deals(
+    let (fin_anc_wr, fin_anc_m, _) = cfg.evaluate(
         &best_bot,
         [anchor, anchor, anchor],
         &final_sets,
-        cfg.target_score,
     );
-    let (fin_g6_wr, fin_g6_m, _) = eval_bot_on_shared_deals(
+    let (fin_g6_wr, fin_g6_m, _) = cfg.evaluate(
         &best_bot,
         [&gen6_bot, &gen6_bot, &gen6_bot],
         &final_sets,
-        cfg.target_score,
     );
-    let (fin_g5_wr, fin_g5_m, _) = eval_bot_on_shared_deals(
+    let (fin_g5_wr, fin_g5_m, _) = cfg.evaluate(
         &best_bot,
         [&gen5_bot, &gen5_bot, &gen5_bot],
         &final_sets,
-        cfg.target_score,
     );
     println!(
         "[CMA-ES] Complete: {} accepts in {:.1}s | vs anchor={:.2}% ({:+.2}) | vs Gen6={:.2}% ({:+.2}) | vs Gen5={:.2}% ({:+.2})",
@@ -588,7 +601,8 @@ pub fn run_cma_es_self_play(
 
 /// Track 2 Gen 7 Co-Evolution: Directly tune `SearchWeights` (Bayesian belief weights +
 /// MH rejuvenation + PIMC prior blend + DD uncertainty blend) via Mirrored `sep-CMA-ES`
-/// running `gm-fast` against `[heuristic, heuristic, heuristic]` (60%) + `[gm-fast-champ]` (40%).
+/// PlayOK ranks candidates by terminal pairwise score against three fixed v4 GMs.
+/// The classic mixed league uses 60% heuristic and 40% incumbent GM tables.
 pub fn run_cma_es_search_weights(
     base_heuristic: HeuristicWeights,
     initial_search: SearchWeights,
@@ -609,6 +623,9 @@ pub fn run_cma_es_search_weights(
         PimcConfig::fast(),
     );
 
+    let v4 = GrandmasterBot::with_search_weights(
+        "gm-v4", base_heuristic.clone(), SearchWeights::v4_champion(), PimcConfig::fast(),
+    );
     let lambda = 12usize; // 6 mirrored pairs (fast on 16 cores!)
     let mu = 5usize;
     let raw_w: Vec<f64> = (1..=mu)
@@ -636,8 +653,15 @@ pub fn run_cma_es_search_weights(
 
     for gen_idx in 1..=cfg.iterations.max(1) {
         let g_seed = cfg.seed.wrapping_add((gen_idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
-        let sets_h = generate_match_sets(((cfg.sets_per_eval as f64) * 0.6).round().max(12.0) as usize, g_seed ^ 0x101);
-        let sets_m = generate_match_sets(((cfg.sets_per_eval as f64) * 0.4).round().max(8.0) as usize, g_seed ^ 0x202);
+        let mixed = cfg.league && cfg.objective == MatchObjective::WinnerTakeAll;
+        let (n_h, n_m) = if mixed {
+            (((cfg.sets_per_eval as f64) * 0.6).round().max(12.0) as usize,
+             ((cfg.sets_per_eval as f64) * 0.4).round().max(8.0) as usize)
+        } else {
+            (0, cfg.sets_per_eval)
+        };
+        let sets_h = generate_match_sets(n_h, g_seed ^ 0x101);
+        let sets_m = generate_match_sets(n_m, g_seed ^ 0x202);
 
         let mut z_vecs = Vec::with_capacity(lambda);
         let mut x_vecs = Vec::with_capacity(lambda);
@@ -661,19 +685,14 @@ pub fn run_cma_es_search_weights(
                     sw,
                     PimcConfig::fast(),
                 );
-                let (wr_h, m_h, _) = eval_bot_on_shared_deals(
-                    &cand,
-                    [&h_opp, &h_opp, &h_opp],
-                    &sets_h,
-                    cfg.target_score,
-                );
-                let (wr_m, m_m, _) = eval_bot_on_shared_deals(
-                    &cand,
-                    [&best_gm, &best_gm, &best_gm],
-                    &sets_m,
-                    cfg.target_score,
-                );
-                let fit = 0.60 * fitness(wr_h, m_h) + 0.40 * fitness(wr_m, m_m);
+                let opponent = if cfg.objective == MatchObjective::PlayOkPairwise { &v4 } else { &best_gm };
+                let (wr_m, m_m, _) = cfg.evaluate(&cand, [opponent; 3], &sets_m);
+                let self_fit = cfg.fitness(wr_m, m_m);
+                if !mixed {
+                    return (k, self_fit, wr_m);
+                }
+                let (wr_h, m_h, _) = cfg.evaluate(&cand, [&h_opp; 3], &sets_h);
+                let fit = 0.60 * cfg.fitness(wr_h, m_h) + 0.40 * self_fit;
                 (k, fit, 0.60 * wr_h + 0.40 * wr_m)
             })
             .collect();
@@ -711,11 +730,10 @@ pub fn run_cma_es_search_weights(
                 cfg.confirm_sets,
                 cfg.seed.wrapping_add((gen_idx as u64) * 65537 + 19),
             );
-            let (wr_m, mg_m, se_m) = eval_bot_on_shared_deals(
+            let (wr_m, mg_m, se_m) = cfg.evaluate(
                 &cand_mean,
                 [&best_gm, &best_gm, &best_gm],
                 &c_sets,
-                cfg.target_score,
             );
             let z_stat = if se_m > 1e-9 { (wr_m - 0.25) / se_m } else { 0.0 };
             let accepted = z_stat >= 1.25 && wr_m > 0.255;
@@ -753,10 +771,11 @@ pub fn run_cma_es_search_weights(
                 );
             }
             logs.push(TuneStepLog {
+                objective: cfg.objective,
                 iter: gen_idx,
                 stage: "search-cma".to_string(),
-                win_rate_vs_base: 0.0,
-                win_rate_vs_prev: wr_m,
+                objective_share_vs_base: 0.0,
+                objective_share_vs_prev: wr_m,
                 avg_pts_diff: mg_m,
                 accepted,
                 elapsed_secs: elapsed,
@@ -828,37 +847,34 @@ pub fn run_spsa_self_play(
             let bot_p = HeuristicBot::new("c+", HeuristicWeights::from_vec(&theta_p));
             let bot_m = HeuristicBot::new("c-", HeuristicWeights::from_vec(&theta_m));
 
-            let (wr_p, m_p, _) = eval_bot_on_shared_deals(
+            let (wr_p, m_p, _) = cfg.evaluate(
                 &bot_p,
                 [&best_bot, &best_bot, &best_bot],
                 &batch_sets,
-                cfg.target_score,
             );
-            let (wr_m, m_m, _) = eval_bot_on_shared_deals(
+            let (wr_m, m_m, _) = cfg.evaluate(
                 &bot_m,
                 [&best_bot, &best_bot, &best_bot],
                 &batch_sets,
-                cfg.target_score,
             );
 
             let (cand_wr, cand_m, cand_dir, cand_theta) =
-                if fitness(wr_p, m_p) >= fitness(wr_m, m_m) {
+                if cfg.fitness(wr_p, m_p) >= cfg.fitness(wr_m, m_m) {
                     (wr_p, m_p, 1.0f64, theta_p)
                 } else {
                     (wr_m, m_m, -1.0f64, theta_m)
                 };
 
-            if cand_wr > 0.2540 || (cand_wr > 0.2520 && cand_m > 0.04) {
+            if cand_wr > 0.2540 || (cfg.objective == MatchObjective::WinnerTakeAll && cand_wr > 0.2520 && cand_m > 0.04) {
                 let cand_bot = HeuristicBot::new("cand", HeuristicWeights::from_vec(&cand_theta));
                 let confirm_sets = generate_match_sets(
                     cfg.confirm_sets,
                     cfg.seed.wrapping_add((step_id as u64) * 104729 + 13),
                 );
-                let (c_wr, c_m, c_se) = eval_bot_on_shared_deals(
+                let (c_wr, c_m, c_se) = cfg.evaluate(
                     &cand_bot,
                     [&best_bot, &best_bot, &best_bot],
                     &confirm_sets,
-                    cfg.target_score,
                 );
                 let z = if c_se > 1e-9 { (c_wr - 0.25) / c_se } else { 0.0 };
 
@@ -869,17 +885,15 @@ pub fn run_spsa_self_play(
                             (cfg.confirm_sets / 3).max(150),
                             cfg.seed.wrapping_add((step_id as u64) * 7333 + 5),
                         );
-                        let (l_cand, _, _) = eval_bot_on_shared_deals(
+                        let (l_cand, _, _) = cfg.evaluate(
                             &cand_bot,
                             [&init_bot, &gen6_bot, &greedy_bot],
                             &l_sets,
-                            cfg.target_score,
                         );
-                        let (l_prev, _, _) = eval_bot_on_shared_deals(
+                        let (l_prev, _, _) = cfg.evaluate(
                             &best_bot,
                             [&init_bot, &gen6_bot, &greedy_bot],
                             &l_sets,
-                            cfg.target_score,
                         );
                         l_cand >= l_prev - 0.008
                     } else {
@@ -906,10 +920,11 @@ pub fn run_spsa_self_play(
                             elapsed
                         );
                         logs.push(TuneStepLog {
+                            objective: cfg.objective,
                             iter: step_id,
                             stage: format!("pattern-s{}", s_idx + 1),
-                            win_rate_vs_base: 0.0,
-                            win_rate_vs_prev: c_wr,
+                            objective_share_vs_base: 0.0,
+                            objective_share_vs_prev: c_wr,
                             avg_pts_diff: c_m,
                             accepted: true,
                             elapsed_secs: elapsed,
@@ -927,11 +942,10 @@ pub fn run_spsa_self_play(
     }
 
     let final_sets = generate_match_sets(cfg.confirm_sets, cfg.seed ^ 0xBEEF_1234);
-    let (anc_wr, anc_m, _) = eval_bot_on_shared_deals(
+    let (anc_wr, anc_m, _) = cfg.evaluate(
         &best_bot,
         [anchor, anchor, anchor],
         &final_sets,
-        cfg.target_score,
     );
     println!(
         "[PATTERN] Final vs anchor: {:.2}% ({:+.2}) in {:.1}s",
@@ -941,4 +955,34 @@ pub fn run_spsa_self_play(
     );
 
     (HeuristicWeights::from_vec(&best_theta), logs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuner_uses_terminal_pairwise_ranks_and_ignores_point_margin() {
+        let cfg = TuneConfig {
+            target_score: 75,
+            objective: MatchObjective::PlayOkPairwise,
+            allow_moon_minus_26: true,
+            ..TuneConfig::default()
+        };
+        let mut rng = SmallRng::seed_from_u64(14);
+        let deals: Vec<_> = (0..24).map(|_| Deal::random(&mut rng)).collect();
+        let rules = MatchRules {
+            target_score: 75,
+            objective: cfg.objective,
+            allow_moon_minus_26: true,
+        };
+        let mut expected = 0.0;
+        for rotation in 0..4 {
+            let out = rules.play_match([&GreedyBot; 4], &deals, rotation, &mut rng);
+            expected += f64::from(crate::core::pairwise_payoff(out.final_scores)[0]) / 4.0;
+        }
+        let (share, _, _) = cfg.evaluate(&GreedyBot, [&GreedyBot; 3], &[deals]);
+        assert!((cfg.fitness(share, 99.0) - expected).abs() < 1e-9);
+        assert_eq!(cfg.fitness(share, 99.0), cfg.fitness(share, -99.0));
+    }
 }
