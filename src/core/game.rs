@@ -1,6 +1,9 @@
 use crate::core::belief::{CompletedTrick, PlayerView};
 use crate::core::card::{Card, CardSet, PassDirection, Suit, TWO_CLUBS_BIT};
-use crate::core::rules::{legal_moves, match_winner, resolve_trick, score_hand, MatchObjective};
+use crate::core::rules::{
+    MatchObjective, legal_moves, match_is_terminal, match_winner, pairwise_payoff, resolve_trick,
+    score_hand,
+};
 use rand::Rng;
 
 pub const DEFAULT_TARGET_SCORE: u16 = 100;
@@ -182,7 +185,12 @@ impl HandState {
     #[inline(always)]
     pub fn legal_moves_for_current(&self) -> CardSet {
         let p = self.current_player();
-        legal_moves(self.hands[p], self.lead_suit(), self.trick_idx, self.hearts_broken)
+        legal_moves(
+            self.hands[p],
+            self.lead_suit(),
+            self.trick_idx,
+            self.hearts_broken,
+        )
     }
 
     /// Play `card` for the current player. Returns `Some(CompletedTrick)` if this card finished the trick.
@@ -381,12 +389,42 @@ pub fn play_hand(
     target_score: u16,
     bots: [&dyn Bot; 4],
 ) -> (HandState, HandOutcome) {
-    let mut state = HandState::new(deal, pass_dir, match_scores, target_score);
+    play_hand_with_objective(
+        deal,
+        pass_dir,
+        match_scores,
+        target_score,
+        bots,
+        MatchObjective::WinnerTakeAll,
+        false,
+    )
+}
+
+/// Like [`play_hand`] but with an explicit match objective / PlayOK moon rule
+/// carried in every `PlayerView` (bots see `objective` / `allow_moon_minus_26`).
+pub fn play_hand_with_objective(
+    deal: Deal,
+    pass_dir: PassDirection,
+    match_scores: [i16; 4],
+    target_score: u16,
+    bots: [&dyn Bot; 4],
+    objective: MatchObjective,
+    allow_moon_minus_26: bool,
+) -> (HandState, HandOutcome) {
+    let mut state = HandState::new_with_objective(
+        deal,
+        pass_dir,
+        match_scores,
+        target_score,
+        objective,
+        allow_moon_minus_26,
+    );
 
     if pass_dir != PassDirection::Hold {
         let mut passes = [[Card::TWO_CLUBS; 3]; 4];
         for p in 0..4 {
-            passes[p] = bots[p].choose_pass(p, state.hands[p], pass_dir, match_scores, target_score);
+            passes[p] =
+                bots[p].choose_pass(p, state.hands[p], pass_dir, match_scores, target_score);
         }
         state.apply_passes(passes);
     }
@@ -422,6 +460,31 @@ pub fn play_match<R: Rng + ?Sized>(
     seat_rotation: usize,
     rng: &mut R,
 ) -> MatchOutcome {
+    play_match_with_objective(
+        bots,
+        target_score,
+        predealt,
+        seat_rotation,
+        rng,
+        MatchObjective::WinnerTakeAll,
+        false,
+    )
+}
+
+/// Like [`play_match`] with an explicit objective. PlayOK pairwise matches
+/// terminate via `match_is_terminal` (any score >= target) and the winner is
+/// the pairwise-payoff argmax. When `allow_moon_minus_26` is set, a moon hand
+/// scores `-26` for the shooter (and 0 for others) instead of classic
+/// `+26` for the others — the PlayOK moon choice.
+pub fn play_match_with_objective<R: Rng + ?Sized>(
+    bots: [&dyn Bot; 4],
+    target_score: u16,
+    predealt: &[Deal],
+    seat_rotation: usize,
+    rng: &mut R,
+    objective: MatchObjective,
+    allow_moon_minus_26: bool,
+) -> MatchOutcome {
     let mut scores = [0i16; 4];
     let mut hand_idx = 0usize;
     let mut moons_shot = [0u32; 4];
@@ -436,10 +499,30 @@ pub fn play_match<R: Rng + ?Sized>(
         };
         let deal = base_deal.rotated(seat_rotation);
         let pass_dir = PassDirection::from_hand_index(hand_idx);
-        let (_state, outcome) = play_hand(deal, pass_dir, scores, target_score, bots);
+        let (_state, outcome) = play_hand_with_objective(
+            deal,
+            pass_dir,
+            scores,
+            target_score,
+            bots,
+            objective,
+            allow_moon_minus_26,
+        );
 
+        // Signed match-score delta for this hand. PlayOK `-26` moon choice:
+        // shooter takes -26, everyone else 0, instead of classic +26 others.
+        let mut delta = [0i16; 4];
         for p in 0..4 {
-            scores[p] = scores[p].saturating_add(outcome.scored_points[p] as i16);
+            delta[p] = outcome.scored_points[p] as i16;
+        }
+        if allow_moon_minus_26 {
+            if let Some(shooter) = outcome.moon_shooter {
+                delta = [0i16; 4];
+                delta[shooter] = -26;
+            }
+        }
+        for p in 0..4 {
+            scores[p] = scores[p].saturating_add(delta[p]);
             total_hand_points[p] += outcome.scored_points[p] as u32;
         }
         if let Some(m) = outcome.moon_shooter {
@@ -448,7 +531,20 @@ pub fn play_match<R: Rng + ?Sized>(
         qs_taken[outcome.qs_taker] += 1;
         hand_idx += 1;
 
-        if let Some(winner) = match_winner(scores, target_score) {
+        if match_is_terminal(scores, target_score, objective) {
+            let winner = match objective {
+                MatchObjective::WinnerTakeAll => match_winner(scores, target_score).unwrap_or(0),
+                MatchObjective::PlayOkPairwise => {
+                    let pay = pairwise_payoff(scores);
+                    let mut best = 0usize;
+                    for s in 1..4 {
+                        if pay[s] > pay[best] {
+                            best = s;
+                        }
+                    }
+                    best
+                }
+            };
             return MatchOutcome {
                 final_scores: scores,
                 winner,

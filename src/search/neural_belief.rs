@@ -18,6 +18,11 @@ use crate::ml::ihbn::IhbnModel;
 use crate::ml::obs::sparse_indices_play;
 use crate::search::sampler::SampledWorld;
 
+/// Neural belief network: a canonical `.ihbn` belief model
+/// (`crate::ml::ihbn::IhbnModel`, kind = belief). Load with
+/// `IhbnModel::from_ihbn_bytes` / `IhbnModel::load`.
+pub type NeuralBeliefNet = IhbnModel;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InconsistentObservation(pub String);
 impl std::fmt::Display for InconsistentObservation {

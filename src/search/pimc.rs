@@ -1,18 +1,23 @@
 use crate::bots::heuristic::{HeuristicBot, HeuristicWeights, PlayMode};
+use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet, encode_prepass, encode_view_play};
 use crate::core::{
-    hand_outcome_utility, score_hand, Bot, Card, CardSet, Deal, HandState, MoveEval,
-    PassDirection, PassEval, PlayerView, Rank, Suit, POINTS_BITS,
+    Bot, Card, CardSet, Deal, HandState, MoveEval, POINTS_BITS, PassDirection, PassEval,
+    PlayerView, Rank, Suit, hand_outcome_utility, score_hand,
 };
+use crate::ml::ihbn::IhbnModel;
+use crate::ml::obs::RulesId;
 use crate::search::endgame::{
-    equivalent_representative, prune_equivalent_moves, with_thread_local_solver, EndgameState,
+    EndgameState, equivalent_representative, prune_equivalent_moves, with_thread_local_solver,
 };
+use crate::search::neural_belief::PreparedBelief;
 use crate::search::sampler::{
-    deduplicate_worlds, sample_worlds_with_weights, SampledWorld, SearchWeights,
+    SampledWorld, SearchWeights, deduplicate_worlds, sample_worlds_with_weights,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 #[cfg(feature = "native")]
 use rayon::prelude::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Configuration for `GrandmasterBot v4` (Exact Posterior MH-PIMC + CRN Paired Racing +
@@ -127,6 +132,17 @@ pub struct GrandmasterBot {
     pub search_weights: SearchWeights,
     pub cfg: PimcConfig,
     seed_counter: AtomicU64,
+    /// Optional neural belief model (`.ihbn` belief). When `Some`, play /
+    /// endgame worlds are drawn from the exact-DP neural sampler
+    /// (`PreparedBelief`), falling back to the Wave 1 MH sampler only on
+    /// `InconsistentObservation`. Default `None`: Wave 1 behavior untouched.
+    pub belief_net: Option<Arc<IhbnModel>>,
+    /// Optional play policy/value network. When `Some`, my rollout decisions
+    /// use the fast neural policy (`policy_only`) inside rollouts.
+    pub play_net: Option<Arc<PlayPolicyValueNet>>,
+    /// Optional pass ranker network. When `Some`, its top-K triples seed /
+    /// replace the MC-Passer candidate set (see `evaluate_pass_candidates`).
+    pub pass_net: Option<Arc<PassRankerNet>>,
 }
 
 impl GrandmasterBot {
@@ -171,7 +187,126 @@ impl GrandmasterBot {
             search_weights,
             cfg,
             seed_counter: AtomicU64::new(0x517CC1B727220A95),
+            belief_net: None,
+            play_net: None,
+            pass_net: None,
         }
+    }
+
+    /// Attach (or replace) the neural belief model. Builder form.
+    pub fn with_belief_net(mut self, net: Arc<IhbnModel>) -> Self {
+        self.belief_net = Some(net);
+        self
+    }
+    /// Attach (or replace) the play policy/value network. Builder form.
+    pub fn with_play_net(mut self, net: Arc<PlayPolicyValueNet>) -> Self {
+        self.play_net = Some(net);
+        self
+    }
+    /// Attach (or replace) the pass ranker network. Builder form.
+    pub fn with_pass_net(mut self, net: Arc<PassRankerNet>) -> Self {
+        self.pass_net = Some(net);
+        self
+    }
+    /// Attach all optional neural models at once. Builder form.
+    pub fn with_neural_models(
+        mut self,
+        belief_net: Option<Arc<IhbnModel>>,
+        play_net: Option<Arc<PlayPolicyValueNet>>,
+        pass_net: Option<Arc<PassRankerNet>>,
+    ) -> Self {
+        self.belief_net = belief_net;
+        self.play_net = play_net;
+        self.pass_net = pass_net;
+        self
+    }
+    pub fn set_belief_net(&mut self, net: Option<Arc<IhbnModel>>) {
+        self.belief_net = net;
+    }
+    pub fn set_play_net(&mut self, net: Option<Arc<PlayPolicyValueNet>>) {
+        self.play_net = net;
+    }
+    pub fn set_pass_net(&mut self, net: Option<Arc<PassRankerNet>>) {
+        self.pass_net = net;
+    }
+
+    /// Rules identity for neural encoders, from the view's objective.
+    #[inline]
+    fn neural_rules(view: &PlayerView) -> RulesId {
+        if view.objective == crate::core::MatchObjective::PlayOkPairwise {
+            RulesId::PlayOk75Pairwise
+        } else {
+            RulesId::CardGamesIo100
+        }
+    }
+
+    /// Sample posterior worlds for `view`: neural exact-DP sampler when a
+    /// belief net is attached, falling back to the Wave 1 MH sampler only
+    /// if the neural preparation reports `InconsistentObservation`.
+    pub fn sample_worlds_for_view(
+        &self,
+        view: &PlayerView,
+        count: usize,
+        rng: &mut SmallRng,
+    ) -> Vec<SampledWorld> {
+        if let Some(net) = &self.belief_net {
+            let rules = Self::neural_rules(view);
+            if let Ok(prepared) = PreparedBelief::prepare_with_model(view, net, rules) {
+                return prepared.sample_worlds(count, rng);
+            }
+            // InconsistentObservation (or infeasible DP): clean Wave 1 fallback.
+        }
+        sample_worlds_with_weights(view, count, &self.search_weights, rng)
+    }
+
+    /// Fast neural play choice for `seat` in a determinized state, if a play
+    /// net is attached and its policy argmax is legal.
+    pub fn neural_play_from_state(&self, state: &HandState, seat: usize) -> Option<Card> {
+        let net = self.play_net.as_ref()?;
+        let view = state.view_for(seat);
+        let obs = encode_view_play(&view);
+        let out = net.policy_only(&obs);
+        let c = Card(out.best_card? as u8);
+        if view.legal_moves().contains(c) {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    /// Fast neural play choice directly from a view (pure neural bot path).
+    pub fn neural_play(&self, view: &PlayerView) -> Option<Card> {
+        let net = self.play_net.as_ref()?;
+        let obs = encode_view_play(view);
+        let out = net.policy_only(&obs);
+        let c = Card(out.best_card? as u8);
+        if view.legal_moves().contains(c) {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    /// Direct neural pass choice (fast path for `pass_top_k <= 1`).
+    pub fn neural_pass(
+        &self,
+        seat: usize,
+        hand: CardSet,
+        pass_dir: PassDirection,
+        match_scores: [i16; 4],
+        target_score: u16,
+    ) -> Option<[Card; 3]> {
+        let net = self.pass_net.as_ref()?;
+        if pass_dir == PassDirection::Hold {
+            return None;
+        }
+        let obs = encode_prepass(hand, seat, pass_dir, match_scores, target_score);
+        let s = net.score_all(&obs);
+        Some([
+            Card(s.best_cards[0]),
+            Card(s.best_cards[1]),
+            Card(s.best_cards[2]),
+        ])
     }
 
     /// Deterministic per-decision RNG seeded purely from public game state + hand
@@ -313,12 +448,27 @@ impl GrandmasterBot {
                 }
             }
             let p = st.current_player();
-            let mv = self
-                .bot_for_seat(p, my, world_idx)
-                .choose_play_from_state(&st, p);
+            // Fast neural rollout: my decisions use the play net policy when
+            // attached (value-leaf / policy rollout option); opponents keep
+            // the heterogeneous heuristic ensemble.
+            let mv = if p == my {
+                self.neural_play_from_state(&st, p).unwrap_or_else(|| {
+                    self.bot_for_seat(p, my, world_idx)
+                        .choose_play_from_state(&st, p)
+                })
+            } else {
+                self.bot_for_seat(p, my, world_idx)
+                    .choose_play_from_state(&st, p)
+            };
             st.play_card(mv);
         }
-        crate::core::utility::hand_outcome_utility_with_rules(st.match_scores, st.hand_points, st.target_score, st.objective, st.allow_moon_minus_26)[my] as f64
+        crate::core::utility::hand_outcome_utility_with_rules(
+            st.match_scores,
+            st.hand_points,
+            st.target_score,
+            st.objective,
+            st.allow_moon_minus_26,
+        )[my] as f64
     }
 
     /// Evaluate a subset of candidate moves across shared CRN worlds, returning per-move
@@ -465,12 +615,7 @@ impl GrandmasterBot {
         let mut is_pure_exact_dd = false;
 
         if use_exact {
-            let raw_worlds = sample_worlds_with_weights(
-                view,
-                self.cfg.endgame_worlds,
-                &self.search_weights,
-                &mut rng,
-            );
+            let raw_worlds = self.sample_worlds_for_view(view, self.cfg.endgame_worlds, &mut rng);
             let raw_count = raw_worlds.len();
 
             // Pre-screen large move sets in deep endgames (6+ tricks, > 4 moves) on UNBIASED
@@ -505,8 +650,11 @@ impl GrandmasterBot {
                         survivors.push(m_idx);
                     } else {
                         let gap = means[leader] - means[m_idx];
-                        let se =
-                            paired_se(&screen_scores[leader], &screen_scores[m_idx], &screen_weights);
+                        let se = paired_se(
+                            &screen_scores[leader],
+                            &screen_scores[m_idx],
+                            &screen_weights,
+                        );
                         if gap <= 3.0 * se.max(0.05) {
                             survivors.push(m_idx);
                         }
@@ -545,8 +693,8 @@ impl GrandmasterBot {
                             for &m_idx in &active_indices {
                                 let c = moves[m_idx];
                                 let r_val = self.rollout_move(&base_state, my, c, w_idx);
-                                let blended =
-                                    dd_alpha * (dd_vals[c.index()] as f64) + (1.0 - dd_alpha) * r_val;
+                                let blended = dd_alpha * (dd_vals[c.index()] as f64)
+                                    + (1.0 - dd_alpha) * r_val;
                                 local[c.index()] = blended * w.weight;
                             }
                         } else {
@@ -561,7 +709,8 @@ impl GrandmasterBot {
                         let base_state = Self::build_determinized_state(view, w.hands);
                         for &m_idx in &active_indices {
                             let c = moves[m_idx];
-                            local[c.index()] = self.rollout_move(&base_state, my, c, w_idx) * w.weight;
+                            local[c.index()] =
+                                self.rollout_move(&base_state, my, c, w_idx) * w.weight;
                         }
                         (local, w.weight, 0usize)
                     }
@@ -621,7 +770,8 @@ impl GrandmasterBot {
                 for m_idx in 0..num_moves {
                     if !active_moves.contains(moves[m_idx]) {
                         let diff = (s_ev[m_idx] - leader_s_ev).min(-1e-3);
-                        rep_ev[moves[m_idx].index()] = (leader_dd_ev + diff).min(active_best_ev - 1e-3);
+                        rep_ev[moves[m_idx].index()] =
+                            (leader_dd_ev + diff).min(active_best_ev - 1e-3);
                     }
                 }
             }
@@ -656,7 +806,7 @@ impl GrandmasterBot {
             let w1 = w1_by_branch
                 .clamp(8, (adaptive_worlds / 3).max(8))
                 .min(adaptive_worlds);
-            let worlds1 = sample_worlds_with_weights(view, w1, &self.search_weights, &mut rng);
+            let worlds1 = self.sample_worlds_for_view(view, w1, &mut rng);
             let n1 = worlds1.len();
             let r1_scores = self.rollout_moves_on_worlds(view, &worlds1, &active, &moves, 0);
             for (slot, &m_idx) in active.iter().enumerate() {
@@ -712,7 +862,7 @@ impl GrandmasterBot {
                 let rem_budget = total_rollout_budget.saturating_sub(spent_rollouts);
                 let w2_cap = (rem_budget / active.len().max(1)).max(8);
                 let w2 = (adaptive_worlds / 2).max(12).min(w2_cap);
-                let worlds2 = sample_worlds_with_weights(view, w2, &self.search_weights, &mut rng);
+                let worlds2 = self.sample_worlds_for_view(view, w2, &mut rng);
                 let n2 = worlds2.len();
                 let r2_scores = self.rollout_moves_on_worlds(
                     view,
@@ -764,7 +914,7 @@ impl GrandmasterBot {
             if !done {
                 let rem_budget = total_rollout_budget.saturating_sub(spent_rollouts);
                 let w3 = (rem_budget / active.len().max(1)).clamp(8, adaptive_worlds * 2);
-                let worlds3 = sample_worlds_with_weights(view, w3, &self.search_weights, &mut rng);
+                let worlds3 = self.sample_worlds_for_view(view, w3, &mut rng);
                 let n3 = worlds3.len();
                 let r3_scores = self.rollout_moves_on_worlds(
                     view,
@@ -962,53 +1112,46 @@ impl GrandmasterBot {
         world_deals: &[(Deal, [[Card; 3]; 4])],
         base_world_idx: usize,
     ) -> Vec<(f64, f64)> {
-        let eval_one = |(local_idx, (deal, opp_passes)): (usize, &(Deal, [[Card; 3]; 4]))| -> (f64, f64) {
-            let w_idx = base_world_idx + local_idx;
-            let mut passes = *opp_passes;
-            passes[seat] = triple;
-            let mut st = HandState::new(*deal, pass_dir, match_scores, target_score);
-            st.apply_passes(passes);
-            while !st.is_finished() {
-                if st.trick_len == 0 {
-                    if (st.played.0 & POINTS_BITS) == POINTS_BITS {
-                        break;
-                    }
-                    // 2-Trick Exact DD Leaf Cutoff (8 cards left): eliminates endgame noise in pass eval!
-                    if st.trick_idx == 11 {
-                        let pv = st.view_for(seat);
-                        let eg = EndgameState::from_determinized(&pv, st.hands);
-                        if let Some(vals) = with_thread_local_solver(3_000, |solver| {
-                            solver.solve_value_fast(&eg, 3_000)
-                        }) {
-                            let (scored, _) = score_hand(st.hand_points);
-                            return (vals[seat] as f64, scored[seat] as f64);
+        let eval_one =
+            |(local_idx, (deal, opp_passes)): (usize, &(Deal, [[Card; 3]; 4]))| -> (f64, f64) {
+                let w_idx = base_world_idx + local_idx;
+                let mut passes = *opp_passes;
+                passes[seat] = triple;
+                let mut st = HandState::new(*deal, pass_dir, match_scores, target_score);
+                st.apply_passes(passes);
+                while !st.is_finished() {
+                    if st.trick_len == 0 {
+                        if (st.played.0 & POINTS_BITS) == POINTS_BITS {
+                            break;
+                        }
+                        // 2-Trick Exact DD Leaf Cutoff (8 cards left): eliminates endgame noise in pass eval!
+                        if st.trick_idx == 11 {
+                            let pv = st.view_for(seat);
+                            let eg = EndgameState::from_determinized(&pv, st.hands);
+                            if let Some(vals) = with_thread_local_solver(3_000, |solver| {
+                                solver.solve_value_fast(&eg, 3_000)
+                            }) {
+                                let (scored, _) = score_hand(st.hand_points);
+                                return (vals[seat] as f64, scored[seat] as f64);
+                            }
                         }
                     }
+                    let p = st.current_player();
+                    let mv = self
+                        .bot_for_seat(p, seat, w_idx)
+                        .choose_play_from_state(&st, p);
+                    st.play_card(mv);
                 }
-                let p = st.current_player();
-                let mv = self
-                    .bot_for_seat(p, seat, w_idx)
-                    .choose_play_from_state(&st, p);
-                st.play_card(mv);
-            }
-            let (scored, _) = score_hand(st.hand_points);
-            let u = hand_outcome_utility(match_scores, st.hand_points, target_score);
-            (u[seat] as f64, scored[seat] as f64)
-        };
+                let (scored, _) = score_hand(st.hand_points);
+                let u = hand_outcome_utility(match_scores, st.hand_points, target_score);
+                (u[seat] as f64, scored[seat] as f64)
+            };
 
         #[cfg(feature = "native")]
         if self.cfg.parallel_worlds && world_deals.len() >= 12 {
-            return world_deals
-                .par_iter()
-                .enumerate()
-                .map(eval_one)
-                .collect();
+            return world_deals.par_iter().enumerate().map(eval_one).collect();
         }
-        world_deals
-            .iter()
-            .enumerate()
-            .map(eval_one)
-            .collect()
+        world_deals.iter().enumerate().map(eval_one).collect()
     }
 
     /// Evaluate diverse archetype candidate passes (plus an optional `extra_cand` for teacher-regret
@@ -1022,8 +1165,28 @@ impl GrandmasterBot {
         target_score: u16,
         extra_cand: Option<CardSet>,
     ) -> Vec<PassEval> {
-        if self.cfg.pass_top_k <= 1 || self.cfg.pass_worlds == 0 || pass_dir == PassDirection::Hold
-        {
+        // Fast neural pass: pass_top_k <= 1 with a pass net attached uses the
+        // ranker directly (no MC-Passer).
+        if self.cfg.pass_top_k <= 1 {
+            if let Some(triple) = self.neural_pass(seat, hand, pass_dir, match_scores, target_score)
+            {
+                return vec![PassEval {
+                    cards: triple,
+                    score: 0.0,
+                    reason: "NeuralPass (pass_net direct, pass_top_k<=1)".to_string(),
+                }];
+            }
+        }
+        if self.cfg.pass_worlds == 0 || pass_dir == PassDirection::Hold {
+            // Hold / no MC budget: prefer the neural direct pass if attached.
+            if let Some(triple) = self.neural_pass(seat, hand, pass_dir, match_scores, target_score)
+            {
+                return vec![PassEval {
+                    cards: triple,
+                    score: 0.0,
+                    reason: "NeuralPass (pass_net direct)".to_string(),
+                }];
+            }
             return self
                 .rollout_bot
                 .explain_pass(seat, hand, pass_dir, match_scores, target_score);
@@ -1040,6 +1203,30 @@ impl GrandmasterBot {
 
         let mut shortlist: Vec<([Card; 3], CardSet, f64, &'static str)> =
             Vec::with_capacity(self.cfg.pass_top_k + 1);
+        // Neural top-K triples first (unioned with heuristic archetypes below).
+        // The heuristic best archetype is guaranteed a slot afterwards.
+        let mut neural_masks: Vec<CardSet> = Vec::new();
+        if let Some(net) = &self.pass_net {
+            let obs = encode_prepass(hand, seat, pass_dir, match_scores, target_score);
+            for (cards, score) in net.top_k(&obs, self.cfg.pass_top_k) {
+                let mut mask = CardSet::EMPTY;
+                for &c in &cards {
+                    mask.insert(Card(c));
+                }
+                if mask.len() == 3
+                    && mask.difference(hand).is_empty()
+                    && !neural_masks.contains(&mask)
+                {
+                    neural_masks.push(mask);
+                    shortlist.push((
+                        [Card(cards[0]), Card(cards[1]), Card(cards[2])],
+                        mask,
+                        score as f64,
+                        "neural",
+                    ));
+                }
+            }
+        }
         for (mask, kind, h_score) in &archetypes {
             if shortlist.len() >= self.cfg.pass_top_k {
                 break;
@@ -1048,6 +1235,18 @@ impl GrandmasterBot {
                 && mask.difference(hand).is_empty()
                 && !shortlist.iter().any(|x| x.1 == *mask)
             {
+                shortlist.push((cardset_to_triple(*mask), *mask, *h_score as f64, *kind));
+            }
+        }
+        // Guarantee the heuristic best archetype is in the union.
+        if let Some((mask, kind, h_score)) = archetypes.first() {
+            if mask.len() == 3
+                && mask.difference(hand).is_empty()
+                && !shortlist.iter().any(|x| x.1 == *mask)
+            {
+                if shortlist.len() >= self.cfg.pass_top_k && !shortlist.is_empty() {
+                    shortlist.pop();
+                }
                 shortlist.push((cardset_to_triple(*mask), *mask, *h_score as f64, *kind));
             }
         }
@@ -1062,12 +1261,7 @@ impl GrandmasterBot {
                     .iter()
                     .find(|(m, _, _)| *m == ec)
                     .map(|(_, _, s)| *s as f64)
-                    .unwrap_or_else(|| {
-                        shortlist
-                            .last()
-                            .map(|x| x.2 - 1.0)
-                            .unwrap_or(-10.0)
-                    });
+                    .unwrap_or_else(|| shortlist.last().map(|x| x.2 - 1.0).unwrap_or(-10.0));
                 shortlist.push((cardset_to_triple(ec), ec, h_score, "extra"));
             }
         }
@@ -1316,11 +1510,7 @@ fn weighted_mean(vals: &[f64], weights: &[f64]) -> f64 {
         num += v * w;
         den += w;
     }
-    if den > 0.0 {
-        num / den
-    } else {
-        0.0
-    }
+    if den > 0.0 { num / den } else { 0.0 }
 }
 
 /// Exact paired standard error of `mean(a - b)` across shared weighted CRN worlds.

@@ -332,6 +332,11 @@ impl IhbnModel {
     pub fn parse(bytes: &[u8]) -> IhbnResult<Self> {
         Self::load(bytes)
     }
+    /// Alias for [`Self::load`] (canonical Wave 2 name, mirrors
+    /// `PlayPolicyValueNet::from_ihbn_bytes` / `PassRankerNet::from_ihbn_bytes`).
+    pub fn from_ihbn_bytes(bytes: &[u8]) -> IhbnResult<Self> {
+        Self::load(bytes)
+    }
     /// Parse and validate a container. Rejects bad magic/version/kind/quant,
     /// schema mismatch, arch mismatch, descriptor/payload bound violations,
     /// overlapping payloads, non-zero padding, non-finite biases and

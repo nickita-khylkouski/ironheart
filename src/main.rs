@@ -1,22 +1,25 @@
 use clap::{Parser, Subcommand};
 use ironheart::arena::{
-    collect_empirical_outcomes, run_challenger_benchmark, run_diagnostics, run_move_diff,
-    run_single_hand_benchmark,
+    collect_empirical_outcomes, run_challenger_benchmark_with_objective, run_diagnostics,
+    run_move_diff, run_single_hand_benchmark,
 };
+use ironheart::bots::nnue::{NnueBot, PassRankerNet, PlayPolicyValueNet};
 use ironheart::bots::{GreedyBot, HeuristicBot, HeuristicWeights, RandomBot};
 use ironheart::cli::{run_interactive_play, run_live_advisor, run_local_server};
-use ironheart::core::utility::calibrate_utility_table_with_objective;
 use ironheart::core::MatchObjective;
-use ironheart::core::{play_hand, Bot, Deal, PassDirection, DEFAULT_TARGET_SCORE};
+use ironheart::core::utility::calibrate_utility_table_with_objective;
+use ironheart::core::{Bot, DEFAULT_TARGET_SCORE, Deal, PassDirection, play_hand};
+use ironheart::ml::ihbn::IhbnModel;
 use ironheart::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use ironheart::tuner::{
-    run_cma_es_search_weights, run_cma_es_self_play, run_spsa_self_play, TuneConfig,
+    TuneConfig, run_cma_es_search_weights, run_cma_es_self_play, run_spsa_self_play,
 };
-use rand::rngs::SmallRng;
 use rand::SeedableRng;
+use rand::rngs::SmallRng;
 use rayon::prelude::*;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -104,6 +107,21 @@ enum Commands {
         /// Optional path to write JSON report
         #[arg(long)]
         json_out: Option<PathBuf>,
+        /// Optional neural belief model (.ihbn) for the challenger (gm / gm+neural)
+        #[arg(long)]
+        belief_model: Option<PathBuf>,
+        /// Optional neural play policy/value model (.ihbn) for the challenger
+        #[arg(long)]
+        play_model: Option<PathBuf>,
+        /// Optional neural pass ranker model (.ihbn) for the challenger
+        #[arg(long)]
+        pass_model: Option<PathBuf>,
+        /// Match objective: wta | playok (playok defaults target to 75)
+        #[arg(long, default_value = "wta")]
+        objective: String,
+        /// Allow PlayOK -26 moon choice (with --objective playok)
+        #[arg(long)]
+        allow_moon_minus_26: bool,
     },
 
     /// Run deep diagnostic analysis (Q♠ rate, moon defense, endgame blunders, worst hands)
@@ -275,6 +293,84 @@ fn load_search_weights(path: &Option<PathBuf>) -> SearchWeights {
     }
 }
 
+/// Optional neural models loaded from `.ihbn` files (shared via `Arc`).
+#[derive(Default, Clone)]
+struct NeuralModels {
+    belief: Option<Arc<IhbnModel>>,
+    play: Option<Arc<PlayPolicyValueNet>>,
+    pass: Option<Arc<PassRankerNet>>,
+}
+
+fn load_neural_models(
+    belief_model: &Option<PathBuf>,
+    play_model: &Option<PathBuf>,
+    pass_model: &Option<PathBuf>,
+) -> NeuralModels {
+    let load = |p: &PathBuf, what: &str| -> Vec<u8> {
+        fs::read(p).unwrap_or_else(|e| panic!("Failed to read {what} model {}: {}", p.display(), e))
+    };
+    NeuralModels {
+        belief: belief_model.as_ref().map(|p| {
+            Arc::new(
+                IhbnModel::from_ihbn_bytes(&load(p, "belief")).unwrap_or_else(|e| {
+                    panic!("Failed to load belief model {}: {}", p.display(), e)
+                }),
+            )
+        }),
+        play: play_model.as_ref().map(|p| {
+            Arc::new(
+                PlayPolicyValueNet::from_ihbn_bytes(&load(p, "play"))
+                    .unwrap_or_else(|e| panic!("Failed to load play model {}: {}", p.display(), e)),
+            )
+        }),
+        pass: pass_model.as_ref().map(|p| {
+            Arc::new(
+                PassRankerNet::from_ihbn_bytes(&load(p, "pass"))
+                    .unwrap_or_else(|e| panic!("Failed to load pass model {}: {}", p.display(), e)),
+            )
+        }),
+    }
+}
+
+/// Build a bot, attaching neural models to gm / nnue challengers.
+/// Benchmarks this enables: `gm` vs `gm + neural_belief` (pass only
+/// `--belief-model`), `gm + neural_belief + pass_net` (add `--pass-model`),
+/// and `nnue` (pure neural bot, `--play-model` / `--pass-model`) vs gen7/gen8.
+fn build_bot_with_neural(
+    spec: &str,
+    weights: &HeuristicWeights,
+    sw: &SearchWeights,
+    seed: u64,
+    neural: &NeuralModels,
+) -> Box<dyn Bot> {
+    match spec.to_ascii_lowercase().as_str() {
+        "nnue" => Box::new(NnueBot::new(
+            neural.play.clone().map(|a| (*a).clone()),
+            neural.pass.clone().map(|a| (*a).clone()),
+        )),
+        "gm-fast" | "gm" | "grandmaster" | "gm-deep" | "gm-ultra" => {
+            let mut gm = GrandmasterBot::with_search_weights(
+                spec,
+                weights.clone(),
+                sw.clone(),
+                match spec.to_ascii_lowercase().as_str() {
+                    "gm-fast" => PimcConfig::fast(),
+                    "gm-deep" => PimcConfig::deep(),
+                    "gm-ultra" => PimcConfig::ultra(),
+                    _ => PimcConfig::standard(),
+                },
+            );
+            gm = gm.with_neural_models(
+                neural.belief.clone(),
+                neural.play.clone(),
+                neural.pass.clone(),
+            );
+            Box::new(gm)
+        }
+        other => build_bot_with_sw(other, weights, sw, seed),
+    }
+}
+
 fn build_bot_with_sw(
     spec: &str,
     weights: &HeuristicWeights,
@@ -315,8 +411,9 @@ fn build_bot_with_sw(
             sw.clone(),
             PimcConfig::ultra(),
         )),
+        "nnue" => Box::new(NnueBot::empty()),
         other => panic!(
-            "Unknown bot '{}'. Expected: random | greedy | gen1 | gen2 | gen5 | gen6 | gen7 | heuristic | gm-fast | gm | gm-deep | gm-ultra",
+            "Unknown bot '{}'. Expected: random | greedy | gen1 | gen2 | gen5 | gen6 | gen7 | heuristic | gm-fast | gm | gm-deep | gm-ultra | nnue",
             other
         ),
     }
@@ -421,16 +518,48 @@ fn main() {
             target,
             seed,
             json_out,
+            belief_model,
+            play_model,
+            pass_model,
+            objective,
+            allow_moon_minus_26,
         } => {
             let cw = load_weights(&weights);
             let dw = load_weights(&defender_weights);
             let csw = load_search_weights(&search_weights);
             let dsw = load_search_weights(&defender_search_weights);
-            let c_bot = build_bot_with_sw(&challenger, &cw, &csw, seed);
+            let neural = load_neural_models(&belief_model, &play_model, &pass_model);
+            let c_bot = build_bot_with_neural(&challenger, &cw, &csw, seed, &neural);
             let d_bot = build_bot_with_sw(&defender, &dw, &dsw, seed + 100);
 
+            let objective_parsed = MatchObjective::parse(&objective);
+            // PlayOK benchmark defaults to the 75pt target when --target is
+            // left at the CardGames.io default (100).
+            let target = if objective_parsed == MatchObjective::PlayOkPairwise
+                && target == DEFAULT_TARGET_SCORE
+            {
+                println!("PlayOK objective: using target 75 (pass --target to override)");
+                75
+            } else {
+                target
+            };
+            println!(
+                "Arena objective: {} (allow_moon_minus_26={}) target={}",
+                objective_parsed.as_str(),
+                allow_moon_minus_26,
+                target
+            );
+
             let t0 = Instant::now();
-            let report = run_challenger_benchmark(c_bot.as_ref(), d_bot.as_ref(), sets, target, seed);
+            let report = run_challenger_benchmark_with_objective(
+                c_bot.as_ref(),
+                d_bot.as_ref(),
+                sets,
+                target,
+                seed,
+                objective_parsed,
+                allow_moon_minus_26,
+            );
             report.print_report();
             println!("Elapsed: {:.2}s", t0.elapsed().as_secs_f64());
 
@@ -534,7 +663,10 @@ fn main() {
                 moon_rate * 100.0
             );
             let t1 = Instant::now();
-            let bytes = calibrate_utility_table_with_objective(&outcomes, MatchObjective::parse(&objective));
+            let bytes = calibrate_utility_table_with_objective(
+                &outcomes,
+                MatchObjective::parse(&objective),
+            );
             if let Some(parent) = out.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = fs::create_dir_all(parent);
@@ -605,7 +737,11 @@ fn main() {
             }
         }
 
-        Commands::Bench { hands, bot, weights } => {
+        Commands::Bench {
+            hands,
+            bot,
+            weights,
+        } => {
             let w = load_weights(&weights);
             let sw = SearchWeights::default();
             let b = build_bot_with_sw(&bot, &w, &sw, 99);
@@ -667,8 +803,16 @@ fn main() {
             };
             let summary = ironheart::dataset::run_gen_data(&cfg)
                 .unwrap_or_else(|e| panic!("gen-data failed: {e}"));
-            println!("gen-data kind={} generation={} records={}", kind.as_str(), generation, summary.records);
-            println!("wall_clock={:.3}s records_per_sec={:.3} cpu_hours={:.6}", summary.elapsed_secs, summary.records_per_sec, summary.cpu_hours);
+            println!(
+                "gen-data kind={} generation={} records={}",
+                kind.as_str(),
+                generation,
+                summary.records
+            );
+            println!(
+                "wall_clock={:.3}s records_per_sec={:.3} cpu_hours={:.6}",
+                summary.elapsed_secs, summary.records_per_sec, summary.cpu_hours
+            );
             for p in &summary.shards {
                 println!("shard={}", p.display());
             }
