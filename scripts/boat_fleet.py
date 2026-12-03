@@ -78,7 +78,7 @@ class ReusableServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    def do_POST(self):
+    def _handle_upload(self):
         if self.headers.get("X-Token") != TOKEN:
             self.send_response(403); self.end_headers(); return
         rel = self.path.lstrip("/")
@@ -100,6 +100,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(f"OK {{n}}\\n".encode())
+    def do_PUT(self):
+        self._handle_upload()
+    def do_POST(self):
+        self._handle_upload()
     def do_GET(self):
         if self.headers.get("X-Token") == TOKEN:
             self.send_response(200); self.end_headers(); self.wfile.write(b"TOKEN_OK\\n")
@@ -111,14 +115,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
 ReusableServer(("0.0.0.0", {port}), Handler).serve_forever()
 """
     b64 = base64.b64encode(receiver_py.encode()).decode()
-    cmd = (
-        f"pkill -9 -f '[i]ronheart_shard_receiver.py' 2>/dev/null || true; "
-        f"sleep 0.5; "
-        f"echo {b64} | base64 -d > /tmp/ironheart_shard_receiver.py; "
-        f"nohup python3 /tmp/ironheart_shard_receiver.py > /tmp/ironheart_receiver.log 2>&1 </dev/null & "
-        f"sleep 0.8 && curl -sf -H 'X-Token: {token}' http://127.0.0.1:{port}/ | grep -q TOKEN_OK"
-    )
-    run_box(["exec", "--timeout", "60", master_id, "--", "bash", "-lc", cmd], timeout=90)
+    launcher = f"""set -e
+if [ -f /tmp/ironheart_receiver.pid ]; then kill -9 $(cat /tmp/ironheart_receiver.pid) 2>/dev/null || true; fi
+pkill -9 -f '[i]ronheart_shard_receiver.py' 2>/dev/null || true
+fuser -k {port}/tcp 2>/dev/null || true
+sleep 0.5
+echo {b64} | base64 -d > /tmp/ironheart_shard_receiver.py
+nohup python3 /tmp/ironheart_shard_receiver.py > /tmp/ironheart_receiver.log 2>&1 </dev/null &
+echo $! > /tmp/ironheart_receiver.pid
+sleep 0.8
+curl -sf -H 'X-Token: {token}' http://127.0.0.1:{port}/ | grep -q TOKEN_OK
+"""
+    lb64 = base64.b64encode(launcher.encode()).decode()
+    run_box(["exec", "--timeout", "60", master_id, "--", "sh", "-c", f"echo {lb64} | base64 -d | bash"], timeout=90)
     host_out = run_box(["host", "--public", "--json", master_id, str(port)], timeout=60)
     events = parse_json_lines(host_out)
     for ev in reversed(events):
@@ -168,7 +177,8 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 for f in "$OUT"/*.bin; do
   [ -f "$f" ] || continue
   bn=$(basename "$f")
-  curl -sfS --retry 5 --retry-delay 2 -X POST \\
+  curl -sfS --retry 5 --retry-delay 2 -X PUT \\
+    -H "Content-Type: application/octet-stream" \\
     -H "X-Token: {token}" \\
     --data-binary @"$f" \\
     "{upload_url}/{subdir}/$bn" > /dev/null
