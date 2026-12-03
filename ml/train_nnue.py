@@ -892,42 +892,64 @@ def value_nll(value_logits: torch.Tensor, batch: dict) -> torch.Tensor:
     class_allowed = torch.zeros(B, 5, dtype=torch.bool, device=dev)
     class_allowed[:, 0] = any_comp
     class_allowed[:, 1:] = moon_elig
+    # Guard against empty class_allowed (unreachable for valid records, safe for backward)
+    any_class = class_allowed.any(dim=1)
+    safe_class_allowed = class_allowed.clone()
+    safe_class_allowed[~any_class, 0] = True
     log_class_probs = torch.log_softmax(
-        class_logits.masked_fill(~class_allowed, float("-inf")), dim=1)
+        class_logits.masked_fill(~safe_class_allowed, float("-inf")), dim=1)
+
+    # Guard against all-false comp_allowed (happens on deterministic/already-moon states!)
+    safe_comp_allowed = comp_allowed_flat.clone()
+    safe_comp_allowed[~any_comp, 0] = True
     log_comp_norm = torch.logsumexp(
-        comp.masked_fill(~comp_allowed, float("-inf")).reshape(B, 144), dim=1)
+        comp.reshape(B, 144).masked_fill(~safe_comp_allowed, float("-inf")), dim=1)
 
     # logPMF for residual d = hearts - b_w, per (w,k)
     d = hearts[:, None, None, :] - b[:, :, None, :]  # [B,w,1,4]
     lf = torch.tensor(LOGFACT, dtype=torch.float32, device=dev)
     valid = (d >= 0).all(dim=3) & (d.sum(dim=3) == R[:, :, None])
     dclamped = d.clamp_min(0)
-    logpmf = (lf[R.long()[:, :, None, None]] - lf[dclamped.long()].sum(dim=3, keepdim=True)
-        + torch.einsum("bwqd,kd->bwqk", dclamped.float(), logp))
-    logpmf = logpmf.reshape(B, 4, 1, 9).expand(B, 4, 4, 9)
-    logpmf = torch.where(valid.reshape(B, 4, 1, 1).expand(B, 4, 4, 9), logpmf,
-                         torch.tensor(float("-inf"), device=dev))
+    logpmf_raw = (lf[R.long()[:, :, None, None]] - lf[dclamped.long()].sum(dim=3, keepdim=True)
+                  + torch.einsum("bwqd,kd->bwqk", dclamped.float(), logp))
+    logpmf_raw = logpmf_raw.reshape(B, 4, 1, 9).expand(B, 4, 4, 9)
+    valid_exp = valid.reshape(B, 4, 1, 1).expand(B, 4, 4, 9)
     logM = torch.log(M.clamp_min(1e-30))
     # select q = queen*
-    comp_q = comp.gather(2, queen[:, None, None, None].expand(B, 4, 1, 9)).squeeze(2)  # [B,w,k]
-    allowed_q = comp_allowed.gather(2, queen[:, None, None, None].expand(B, 4, 1, 9)).squeeze(2)
-    logpmf_q = logpmf.gather(2, queen[:, None, None, None].expand(B, 4, 1, 9)).squeeze(2)
-    logM_q = logM.gather(2, queen[:, None, None, None].expand(B, 4, 1, 9)).squeeze(2)
-    terms = comp_q - log_comp_norm[:, None, None] + logpmf_q - logM_q
-    terms = terms.masked_fill(~allowed_q, float("-inf"))
-    log_normal_component = torch.logsumexp(terms.reshape(B, 36), dim=1)
-    logp_normal = log_class_probs[:, 0] + log_normal_component
+    q_idx = queen[:, None, None, None].expand(B, 4, 1, 9)
+    comp_q = comp.gather(2, q_idx).squeeze(2)  # [B,w,k]
+    allowed_q = (comp_allowed & valid_exp).gather(2, q_idx).squeeze(2)
+    logpmf_q = torch.where(valid_exp.gather(2, q_idx).squeeze(2),
+                           logpmf_raw.gather(2, q_idx).squeeze(2),
+                           torch.zeros_like(comp_q))
+    logM_q = logM.gather(2, q_idx).squeeze(2)
+    terms_flat = (comp_q - log_comp_norm[:, None, None] + logpmf_q - logM_q).reshape(B, 36)
+    allowed_q_flat = allowed_q.reshape(B, 36)
+    has_normal_term = allowed_q_flat.any(dim=1) & any_comp
+    safe_allowed_q = allowed_q_flat.clone()
+    safe_allowed_q[~has_normal_term, 0] = True
+    log_normal_component = torch.logsumexp(
+        terms_flat.masked_fill(~safe_allowed_q, float("-inf")), dim=1)
+    logp_normal = torch.where(
+        has_normal_term,
+        log_class_probs[:, 0] + log_normal_component,
+        torch.zeros_like(log_normal_component),
+    )
 
-    # moon label?
+    # moon label? (parenthesize (raw == 0).sum == 3 because & binds tighter than ==!)
     raw = hearts.clone()
     raw.scatter_add_(1, queen[:, None], torch.tensor([13.0], device=dev).expand(B, 1))
-    is_moon = (raw == 26).any(dim=1) & (raw == 0).sum(dim=1) == 3
+    is_moon = (raw == 26).any(dim=1) & ((raw == 0).sum(dim=1) == 3)
     moon_seat = raw.argmax(dim=1)
-    logp_moon = log_class_probs.gather(1, (1 + moon_seat)[:, None]).squeeze(1)
+    moon_valid = is_moon & class_allowed.gather(1, (1 + moon_seat)[:, None]).squeeze(1)
+    logp_moon = torch.where(
+        moon_valid,
+        log_class_probs.gather(1, (1 + moon_seat)[:, None]).squeeze(1),
+        torch.zeros_like(log_normal_component),
+    )
     logp = torch.where(is_moon, logp_moon, logp_normal)
     # deterministic shortcut: R==0 and queen known/bundled and single (w,q) -> prob 1
     det = (R[:, 0] == 0) & ((queen_done >= 0) | queen_bundled)
-    # count allowed (w,q)
     n_wq = allowed_wq.reshape(B, 16).sum(dim=1)
     det = det & (n_wq == 1)
     logp = torch.where(det, torch.zeros_like(logp), logp)
@@ -966,10 +988,15 @@ def policy_ce(policy_logits: torch.Tensor, batch: dict) -> torch.Tensor:
     device = legal.device
     allowed = ((legal[:, None] >> torch.arange(52, device=device)[None, :]) & 1).bool()
     target = batch["play_target"]  # mean U01 [B,52]
-    logits = policy_logits.masked_fill(~allowed, float("-inf"))
+    safe_allowed = allowed.clone()
+    empty = ~allowed.any(dim=1)
+    if empty.any():
+        safe_allowed[empty, 0] = True
+    logits = policy_logits.masked_fill(~safe_allowed, float("-inf"))
     logp = torch.log_softmax(logits, dim=1)
-    t = torch.softmax((target / TEMPERATURE).masked_fill(~allowed, float("-inf")), dim=1)
-    ce = -(torch.where(allowed, t * logp, torch.zeros_like(logp))).sum(dim=1)
+    logp_safe = torch.where(safe_allowed, logp, torch.zeros_like(logp))
+    t = torch.softmax((target / TEMPERATURE).masked_fill(~safe_allowed, float("-inf")), dim=1)
+    ce = -(t * logp_safe).sum(dim=1)
     forced = allowed.sum(dim=1) <= 1
     if forced.all():
         return torch.zeros((), device=device)

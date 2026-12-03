@@ -653,17 +653,14 @@ def evaluate_fast(model, dataset, device, hoisted_cache, eval_records=None, batc
     model.eval()
     total_nll, total_cards, total_tricks = 0.0, 0, 0.0
     brier_sum, brier_n = 0.0, 0
-    # Deterministic cap: take val records in bucket order up to eval_records.
-    budgets = {}
-    remaining = None if eval_records is None else int(eval_records)
+    # Stratified proportional cap across all val buckets so all trick depths are scored fairly.
+    total_val = sum(len(v) for v in dataset.val_buckets.values())
+    frac = 1.0 if (eval_records is None or eval_records <= 0 or total_val <= eval_records) else (eval_records / total_val)
     with torch.no_grad():
         for caps, idxs in dataset.val_buckets.items():
-            if remaining is not None:
-                if remaining <= 0:
-                    break
-                idxs = idxs[:remaining]
-                remaining -= len(idxs)
-            budgets[caps] = idxs
+            if frac < 1.0:
+                take = max(1, int(round(len(idxs) * frac)))
+                idxs = idxs[:take]
             hoisted = hoisted_cache.setdefault(caps, HoistedMasks(caps, device))
             for s in range(0, len(idxs), batch):
                 bidx = idxs[s:s + batch]
@@ -902,36 +899,39 @@ def main(argv=None):
         epoch_loss, epoch_batches, epoch_recs = 0.0, 0, 0
         t_epoch = time.time()
         done = False
+        # Build full (caps, bidx) batch schedule across all buckets and shuffle for true IID trick-depth gradients!
+        batch_plan = []
         for caps, idxs in dataset.train_buckets.items():
-            hoisted = hoisted_cache.setdefault(caps, HoistedMasks(caps, device))
             shuffled = idxs[rng.permutation(len(idxs))] if len(idxs) > 1 else idxs
             for s in range(0, len(shuffled), args.batch):
-                if args.max_steps and step >= args.max_steps:
-                    done = True
-                    break
-                bidx = shuffled[s:s + args.batch]
-                flat, offsets, allowed, owner, free = dataset.get_batch(bidx, device)
-                logits = model.forward_bag(flat, offsets, device).reshape(len(bidx), 52, 3)
-                fl = torch.gather(logits, 1, free.unsqueeze(-1).expand(-1, -1, 3))
-                loss = constrained_nll(fl, allowed, owner, hoisted)
-                opt.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
-                for g in opt.param_groups:
-                    g["lr"] = lr_at(step)
-                opt.step()
-                epoch_loss += float(loss.detach())
-                epoch_batches += 1
-                epoch_recs += len(bidx)
-                step += 1
-                if args.log_every and step % args.log_every == 0:
-                    dt = time.time() - t_epoch
-                    rps = epoch_recs / max(dt, 1e-9)
-                    eta = (total_steps - step) / max(step / max(dt, 1e-9) if dt else 0, 1e-9) if dt else float("inf")
-                    print(f"[train_belief] epoch {epoch+1}/{args.epochs} step {step}/{total_steps} "
-                          f"loss={epoch_loss / max(1, epoch_batches):.4f} rec/s={rps:.0f} ETA={eta:.0f}s", flush=True)
-            if done:
+                batch_plan.append((caps, shuffled[s:s + args.batch]))
+        order = rng.permutation(len(batch_plan))
+        for bi in order:
+            if args.max_steps and step >= args.max_steps:
+                done = True
                 break
+            caps, bidx = batch_plan[int(bi)]
+            hoisted = hoisted_cache.setdefault(caps, HoistedMasks(caps, device))
+            flat, offsets, allowed, owner, free = dataset.get_batch(bidx, device)
+            logits = model.forward_bag(flat, offsets, device).reshape(len(bidx), 52, 3)
+            fl = torch.gather(logits, 1, free.unsqueeze(-1).expand(-1, -1, 3))
+            loss = constrained_nll(fl, allowed, owner, hoisted)
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+            for g in opt.param_groups:
+                g["lr"] = lr_at(step)
+            opt.step()
+            epoch_loss += float(loss.detach())
+            epoch_batches += 1
+            epoch_recs += len(bidx)
+            step += 1
+            if args.log_every and step % args.log_every == 0:
+                dt = time.time() - t_epoch
+                rps = epoch_recs / max(dt, 1e-9)
+                eta = (total_steps - step) / max(epoch_batches / max(dt, 1e-9), 1e-9)
+                print(f"[train_belief] epoch {epoch+1}/{args.epochs} step {step}/{total_steps} "
+                      f"loss={epoch_loss / max(1, epoch_batches):.4f} rec/s={rps:.0f} ETA={eta:.0f}s", flush=True)
         msg = f"[train_belief] epoch {epoch + 1}/{args.epochs} loss={epoch_loss / max(1, epoch_batches):.4f} step={step}"
         if dataset.n_val:
             metrics = evaluate_fast(model, dataset, device, hoisted_cache,
