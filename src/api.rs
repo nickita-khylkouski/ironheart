@@ -388,46 +388,53 @@ fn attach_neural_models(bot: GrandmasterBot) -> GrandmasterBot {
     bot.with_neural_models(belief, play, pass)
 }
 
-fn build_bot(tier: &str, objective: MatchObjective, allow_moon_minus_26: bool) -> (Box<dyn Bot>, u8) {
-    let w = HeuristicWeights::gen8_champion();
-    let sw = SearchWeights::v4_champion();
+pub(crate) fn production_gm(
+    tier: &str,
+    objective: MatchObjective,
+    minus: bool,
+    qs_breaks_hearts: bool,
+) -> GrandmasterBot {
+    let (label, cfg) = match tier {
+        "gm-fast" => ("gm-fast", PimcConfig::fast()),
+        "gm-deep" | "deep" => ("gm-deep", PimcConfig::deep()),
+        "gm-ultra" | "ultra" | "max" => ("gm-ultra", PimcConfig::ultra()),
+        _ => ("gm", PimcConfig::standard()),
+    };
+    let mut bot = GrandmasterBot::with_search_weights(
+        label,
+        HeuristicWeights::gen8_champion(),
+        SearchWeights::v4_champion(),
+        cfg,
+    )
+    .with_pass_rules(objective, minus);
+    if cfg!(feature = "native")
+        && !cfg!(target_arch = "wasm32")
+        && matches!(label, "gm" | "gm-ultra")
+        && objective == MatchObjective::WinnerTakeAll
+        && minus
+        && qs_breaks_hearts
+    {
+        bot.dd_lut = true;
+        bot.dd_budget_ms = Some(108);
+    }
+    attach_neural_models(bot)
+}
+
+fn build_bot(
+    tier: &str,
+    objective: MatchObjective,
+    minus: bool,
+    qs_breaks_hearts: bool,
+) -> (Box<dyn Bot>, u8) {
     match tier.trim().to_ascii_lowercase().as_str() {
         "gen7" => (Box::new(HeuristicBot::gen7()), 0),
-        "gen8" | "heuristic" | "fast" => (Box::new(HeuristicBot::new("gen8", w)), 0),
-        "gm-fast" => {
-            let cfg = PimcConfig::fast();
-            let dd = cfg.endgame_exact_cards;
-            let bot = attach_neural_models(
-                GrandmasterBot::with_search_weights("gm-fast", w, sw, cfg)
-                    .with_pass_rules(objective, allow_moon_minus_26),
-            );
-            (Box::new(bot), dd)
-        }
-        "gm-deep" | "deep" => {
-            let cfg = PimcConfig::deep();
-            let dd = cfg.endgame_exact_cards;
-            let bot = attach_neural_models(
-                GrandmasterBot::with_search_weights("gm-deep", w, sw, cfg)
-                    .with_pass_rules(objective, allow_moon_minus_26),
-            );
-            (Box::new(bot), dd)
-        }
-        "gm-ultra" | "ultra" | "max" => {
-            let cfg = PimcConfig::ultra();
-            let dd = cfg.endgame_exact_cards;
-            let bot = attach_neural_models(
-                GrandmasterBot::with_search_weights("gm-ultra", w, sw, cfg)
-                    .with_pass_rules(objective, allow_moon_minus_26),
-            );
-            (Box::new(bot), dd)
-        }
-        _ => {
-            let cfg = PimcConfig::standard();
-            let dd = cfg.endgame_exact_cards;
-            let bot = attach_neural_models(
-                GrandmasterBot::with_search_weights("gm", w, sw, cfg)
-                    .with_pass_rules(objective, allow_moon_minus_26),
-            );
+        "gen8" | "heuristic" | "fast" => (
+            Box::new(HeuristicBot::new("gen8", HeuristicWeights::gen8_champion())),
+            0,
+        ),
+        name => {
+            let bot = production_gm(name, objective, minus, qs_breaks_hearts);
+            let dd = bot.cfg.endgame_exact_cards;
             (Box::new(bot), dd)
         }
     }
@@ -489,7 +496,12 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         Err(e) => return EvalResponse::err(mode, bot_name, e),
     };
 
-    let (bot, dd_cards_thresh) = build_bot(&bot_name, objective, allow_moon_minus_26);
+    let (bot, dd_cards_thresh) = build_bot(
+        &bot_name,
+        objective,
+        allow_moon_minus_26,
+        req.qs_breaks_hearts.unwrap_or(allow_moon_minus_26),
+    );
 
     if mode == "pass" {
         if hand.len() != 13 {
@@ -968,6 +980,24 @@ pub fn evaluate_json(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clocked_gm_requires_the_native_playok_rules() {
+        for (objective, minus, queen, playok) in [
+            (MatchObjective::WinnerTakeAll, true, true, true),
+            (MatchObjective::WinnerTakeAll, false, true, false),
+            (MatchObjective::WinnerTakeAll, true, false, false),
+            (MatchObjective::PlayOkPairwise, true, true, false),
+        ] {
+            for tier in ["gm", "gm-ultra", "gm-fast", "gm-deep"] {
+                let bot = production_gm(tier, objective, minus, queen);
+                let enabled = playok && matches!(tier, "gm" | "gm-ultra")
+                    && cfg!(feature = "native") && !cfg!(target_arch = "wasm32");
+                assert_eq!(bot.dd_budget_ms, enabled.then_some(108));
+                assert_eq!(bot.dd_lut, enabled);
+            }
+        }
+    }
 
     #[test]
     fn negative_match_scores_deserialize_and_evaluate() {

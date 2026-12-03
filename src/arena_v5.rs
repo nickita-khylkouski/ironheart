@@ -1,5 +1,7 @@
 //! Single-threaded, matched-clock duplicate matches. The statistical unit is
 //! one family of four focal seat rotations, with its own sequence of deals.
+pub mod wta;
+
 use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet, UtilityExpectationCache};
 use crate::bots::{HeuristicBot, HeuristicWeights};
 use crate::core::*;

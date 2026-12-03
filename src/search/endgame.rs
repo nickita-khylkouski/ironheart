@@ -206,9 +206,52 @@ impl EndgameState {
     }
 }
 
+/// Four possible queen recipients times the 560 ways to allocate 13 hearts.
+/// Sorted stars-and-bars indices pack the vectors into exactly 35 KiB.
+pub(crate) struct TerminalLut(Vec<[f32; 4]>);
+
+impl TerminalLut {
+    fn index(q: usize, h: [u8; 4]) -> usize {
+        let a = h[0] as usize;
+        let b = a + h[1] as usize;
+        let c = b + h[2] as usize;
+        q * 560 + c * (c + 1) * (c + 2) / 6 + b * (b + 1) / 2 + a
+    }
+
+    pub(crate) fn new(scores: [i16; 4], target: u16, obj: MatchObjective, minus: bool) -> Self {
+        let mut values = vec![[0.; 4]; 2240];
+        for a in 0..=13 {
+            for b in 0..=13 - a {
+                for c in 0..=13 - a - b {
+                    let hearts = [a, b, c, 13 - a - b - c];
+                    for q in 0..4 {
+                        let mut pts = hearts;
+                        pts[q] += 13;
+                        values[Self::index(q, hearts)] =
+                            hand_outcome_utility_with_rules(scores, pts, target, obj, minus);
+                    }
+                }
+            }
+        }
+        Self(values)
+    }
+
+    #[inline]
+    fn get(&self, mut points: [u8; 4]) -> Option<[f32; 4]> {
+        // Relaxed bound queries and unfinished nodes can include nonterminal tuples.
+        let q = points.iter().position(|&p| p >= 13)?;
+        if points.iter().map(|&p| u16::from(p)).sum::<u16>() != 26 {
+            return None;
+        }
+        points[q] -= 13;
+        Some(self.0[Self::index(q, points)])
+    }
+}
+
 /// Precomputed per-solve context invariant throughout one search tree.
 #[derive(Copy, Clone)]
-struct SearchCtx {
+struct SearchCtx<'a> {
+    lut: Option<&'a TerminalLut>,
     match_scores: [i16; 4],
     target_score: u16,
     objective: MatchObjective,
@@ -219,7 +262,18 @@ struct SearchCtx {
     moon_utils: [[f32; 4]; 4],
 }
 
-impl SearchCtx {
+impl SearchCtx<'_> {
+    fn terminal(&self, points: [u8; 4]) -> [f32; 4] {
+        self.lut.and_then(|lut| lut.get(points)).unwrap_or_else(|| {
+            hand_outcome_utility_with_rules(
+                self.match_scores,
+                points,
+                self.target_score,
+                self.objective,
+                self.allow_moon_minus_26,
+            )
+        })
+    }
     #[allow(dead_code)]
     #[inline]
     fn new(match_scores: [i16; 4], target_score: u16) -> Self {
@@ -272,6 +326,7 @@ impl SearchCtx {
             qs_breaks_hearts,
             scores_hash,
             moon_utils,
+            lut: None,
         }
     }
 }
@@ -1086,14 +1141,24 @@ impl EndgameSolver {
         hand_points: [u8; 4],
         rem_pts: u8,
         qs_lump: bool,
+        queen_mask: u8,
         moon_mask: u8,
     ) -> BoundsCacheEntry {
+        // Each hand total fits in five bits. Use spare bits in the first two
+        // bytes for recipient restrictions and keep the unrestricted cache key.
+        let restricted = if qs_lump && queen_mask != 15 {
+            u64::from(queen_mask)
+        } else {
+            0
+        };
         let key: u64 = (hand_points[0] as u64)
             | ((hand_points[1] as u64) << 8)
             | ((hand_points[2] as u64) << 16)
             | ((hand_points[3] as u64) << 24)
             | ((rem_pts as u64) << 32)
             | ((qs_lump as u64) << 40)
+            | ((restricted & 7) << 5)
+            | ((restricted >> 3) << 13)
             | ((moon_mask as u64) << 41)
             | ((self.bounds_gen as u64) << 48);
         let idx = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> (64 - 12)) as usize;
@@ -1109,7 +1174,7 @@ impl EndgameSolver {
         {
             self.prof.bounds_miss += 1;
         }
-        let (ub, lb, pair_ub) = compute_bounds(ctx, hand_points, rem_pts, qs_lump, moon_mask);
+        let (ub, lb, pair_ub) = compute_bounds(ctx, hand_points, rem_pts, qs_lump, queen_mask, moon_mask);
         let new_entry = BoundsCacheEntry {
             key,
             ub,
@@ -1201,6 +1266,16 @@ impl EndgameSolver {
         active_moves: CardSet,
         expired: &impl Fn() -> bool,
     ) -> Option<[f32; 52]> {
+        self.solve_root_with_lut(state, active_moves, None, expired)
+    }
+
+    pub(crate) fn solve_root_with_lut(
+        &mut self,
+        state: &EndgameState,
+        active_moves: CardSet,
+        lut: Option<&TerminalLut>,
+        expired: &impl Fn() -> bool,
+    ) -> Option<[f32;52]> {
         let player = state.current_player();
         if state.hands[player].is_empty() {
             return Some([0.0f32; 52]);
@@ -1221,13 +1296,14 @@ impl EndgameSolver {
         let pruned = prune_equivalent_moves(target, blockers);
         let move_count = pruned.len() as usize;
 
-        let ctx = SearchCtx::new_full(
+        let mut ctx = SearchCtx::new_full(
             state.match_scores,
             state.target_score,
             state.objective,
             state.allow_moon_minus_26,
             state.qs_breaks_hearts,
         );
+        ctx.lut = lut;
         self.prepare_solve(&ctx);
         let root_node = NodeState::from_endgame(state);
         let tt_move = if root_node.trick_len == 0 {
@@ -1379,7 +1455,7 @@ impl EndgameSolver {
             // 1. Terminal: no cards anywhere and no trick in progress.
             if node.all_hands.is_empty() && node.trick_len == 0 {
                 return (
-                    hand_outcome_utility_with_rules(ctx.match_scores, node.hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
+                    ctx.terminal(node.hand_points),
                     true,
                     false,
                 );
@@ -1391,7 +1467,7 @@ impl EndgameSolver {
                 #[cfg(test)]
                 { self.prof.zero_pts += 1; }
                 return (
-                    hand_outcome_utility_with_rules(ctx.match_scores, node.hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
+                    ctx.terminal(node.hand_points),
                     true,
                     false,
                 );
@@ -1417,7 +1493,7 @@ impl EndgameSolver {
                     let mut final_pts = node.hand_points;
                     final_pts[winner] += pts;
                     return (
-                        hand_outcome_utility_with_rules(ctx.match_scores, final_pts, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
+                        ctx.terminal(final_pts),
                         true,
                         false,
                     );
@@ -1454,13 +1530,7 @@ impl EndgameSolver {
                     let mut final_pts = node.hand_points;
                     final_pts[win_seat] += pts;
                     return (
-                        hand_outcome_utility_with_rules(
-                            ctx.match_scores,
-                            final_pts,
-                            ctx.target_score,
-                            ctx.objective,
-                            ctx.allow_moon_minus_26,
-                        ),
+                        ctx.terminal(final_pts),
                         true,
                         false,
                     );
@@ -1470,7 +1540,7 @@ impl EndgameSolver {
             // 4. Node budget check.
             if self.node_count > self.node_limit {
                 return (
-                    hand_outcome_utility_with_rules(ctx.match_scores, node.hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
+                    ctx.terminal(node.hand_points),
                     false,
                     false,
                 );
@@ -1480,7 +1550,7 @@ impl EndgameSolver {
             let hand = node.hands[player];
             if hand.is_empty() {
                 return (
-                    hand_outcome_utility_with_rules(ctx.match_scores, node.hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
+                    ctx.terminal(node.hand_points),
                     true,
                     false,
                 );
@@ -1496,7 +1566,7 @@ impl EndgameSolver {
                 let mut pts_cur_winner = node.hand_points;
                 pts_cur_winner[node.trick_win_seat as usize] += node.trick_pts;
                 let u_duck =
-                    hand_outcome_utility_with_rules(ctx.match_scores, pts_cur_winner, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26);
+                    ctx.terminal(pts_cur_winner);
 
                 if follow.is_empty() {
                     return (u_duck, true, false);
@@ -1509,7 +1579,7 @@ impl EndgameSolver {
                 }
                 let mut pts_me = node.hand_points;
                 pts_me[player] += node.trick_pts;
-                let u_win = hand_outcome_utility_with_rules(ctx.match_scores, pts_me, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26);
+                let u_win = ctx.terminal(pts_me);
                 if min_follow_rank > node.trick_win_rank {
                     return (u_win, true, false);
                 }
@@ -1525,7 +1595,7 @@ impl EndgameSolver {
             let legal = legal_moves(hand, lead_suit, node.trick_idx, node.hearts_broken);
             if legal.is_empty() {
                 return (
-                    hand_outcome_utility_with_rules(ctx.match_scores, node.hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
+                    ctx.terminal(node.hand_points),
                     true,
                     false,
                 );
@@ -1584,7 +1654,21 @@ impl EndgameSolver {
             //    trick's points are already mathematically locked onto one seat!
             let (eff_hp, eff_rem_pts, eff_qs_lump, eff_moon_mask) =
                 effective_bounds_key(&node, player);
-            let bounds = self.get_bounds(ctx, eff_hp, eff_rem_pts, eff_qs_lump, eff_moon_mask);
+            let queen_mask = if !eff_qs_lump {
+                0
+            } else if ctx.lut.is_some() {
+                feasible_queen_winners(&node)
+            } else {
+                0b1111
+            };
+            let bounds = self.get_bounds(
+                ctx,
+                eff_hp,
+                eff_rem_pts,
+                eff_qs_lump,
+                queen_mask,
+                eff_moon_mask,
+            );
             let ub = bounds.ub;
             let lb = bounds.lb;
 
@@ -1843,6 +1927,23 @@ fn effective_bounds_key(node: &NodeState, player: usize) -> ([u8; 4], u8, bool, 
     (node.hand_points, rem_pts, qs_lump, mask)
 }
 
+/// When the queen is on the table, a seat that has already lost the
+/// trick or cannot follow above its current winner cannot receive her.
+fn feasible_queen_winners(node: &NodeState) -> u8 {
+    if node.trick_pts < 13 {
+        return 0b1111;
+    }
+    let lead = Suit::from_u8(node.trick_lead_suit);
+    let mut mask = 1 << node.trick_win_seat;
+    for offset in node.trick_len as usize..4 {
+        let seat = (node.trick_leader as usize + offset) % 4;
+        if node.hands[seat].suit_bits(lead) >> (node.trick_win_rank + 1) != 0 {
+            mask |= 1 << seat;
+        }
+    }
+    mask
+}
+
 /// Compute 100.000% mathematically exact 4-seat `(ub[4], lb[4], pair_ub[6])` bounds
 /// over all feasible allocations of `rem_pts` remaining penalty points, accounting for:
 /// * Live moon possibilities (`moon_mask`).
@@ -1854,16 +1955,11 @@ fn compute_bounds(
     hand_points: [u8; 4],
     rem_pts: u8,
     qs_lump: bool,
+    queen_mask: u8,
     moon_mask: u8,
 ) -> ([f32; 4], [f32; 4], [f32; 6]) {
     if rem_pts == 0 {
-        let u = hand_outcome_utility_with_rules(
-            ctx.match_scores,
-            hand_points,
-            ctx.target_score,
-            ctx.objective,
-            ctx.allow_moon_minus_26,
-        );
+        let u = ctx.terminal(hand_points);
         let pair_ub = [
             u[0] + u[1],
             u[0] + u[2],
@@ -1883,6 +1979,7 @@ fn compute_bounds(
         let h = rem_pts - 13;
         let mut q_seat = 0usize;
         while q_seat < 4 {
+            if queen_mask & (1 << q_seat)==0 {q_seat+=1;continue;}
             let mut hp_q = hand_points;
             hp_q[q_seat] = hp_q[q_seat].saturating_add(13);
             enumerate_exact_bounds(
@@ -1947,7 +2044,15 @@ fn enumerate_exact_bounds(
             let mut d2 = 0i16;
             while d2 <= r2 {
                 let d3 = r2 - d2;
-                let u = if check_moon {
+                let pts = [hp[0]+d0 as u8,hp[1]+d1 as u8,hp[2]+d2 as u8,hp[3]+d3 as u8];
+                let cached = ctx.lut.and_then(|l| l.get(pts));
+                let u = if let Some(v) = cached {
+                    if check_moon && pts.iter().enumerate().any(|(s,&p)| p==26 && moon_mask & (1<<s)==0) {
+                        d2+=1;
+                        continue;
+                    }
+                    v
+                } else if check_moon {
                     let p0 = hp[0].saturating_add(d0 as u8);
                     let p1 = hp[1].saturating_add(d1 as u8);
                     let p2 = hp[2].saturating_add(d2 as u8);
@@ -2028,7 +2133,7 @@ fn upper_bound_for(
     rem_pts: u8,
 ) -> f32 {
     let moon_mask = moon_mask_from_pts(hand_points, rem_pts);
-    compute_bounds(ctx, hand_points, rem_pts, false, moon_mask).0[player]
+    compute_bounds(ctx, hand_points, rem_pts, false, 15, moon_mask).0[player]
 }
 
 // ---------------------------------------------------------------------------
@@ -2967,6 +3072,137 @@ mod tests {
     }
 
     #[test]
+    fn queen_recipient_mask_covers_every_legal_finish() {
+        fn check(st: EndgameState, mask: u8, start_trick: u8) {
+            if st.trick_idx != start_trick {
+                assert_ne!(mask & (1 << st.trick_leader), 0);
+                return;
+            }
+            let p = st.current_player();
+            for card in
+                legal_moves(st.hands[p], st.lead_suit(), st.trick_idx, st.hearts_broken).iter()
+            {
+                check(st.apply(card), mask, start_trick);
+            }
+        }
+        let mut rng = SmallRng::seed_from_u64(0x5fade);
+        let mut restricted = 0;
+        for i in 0..500 {
+            let mut st = gen_random_endgame(&mut rng, 4, i);
+            while st.trick_idx == 9 {
+                let p = st.current_player();
+                let legal =
+                    legal_moves(st.hands[p], st.lead_suit(), st.trick_idx, st.hearts_broken);
+                let card = if legal.has_qs() {
+                    Card::QUEEN_SPADES
+                } else {
+                    legal.first().unwrap()
+                };
+                st = st.apply(card);
+                let node = NodeState::from_endgame(&st);
+                if st.trick_len > 0 && node.trick_pts >= 13 {
+                    let mask = feasible_queen_winners(&node);
+                    check(st, mask, st.trick_idx);
+                    restricted += usize::from(mask != 15);
+                }
+            }
+        }
+        assert!(restricted > 10);
+    }
+
+    #[test]
+    fn timed_root_discards_partial_action_vectors() {
+        let mut rng = SmallRng::seed_from_u64(0x17dd);
+        let state = gen_random_endgame(&mut rng, 5, 0);
+        let player = state.current_player();
+        let legal = legal_moves(
+            state.hands[player],
+            None,
+            state.trick_idx,
+            state.hearts_broken,
+        );
+        let mut solver = EndgameSolver::new();
+        let polls = std::cell::Cell::new(0);
+        let result = solver.solve_root_until(&state, legal, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 2
+        });
+        assert!(result.is_none());
+        solver.reset_nodes();
+        assert!(solver.solve_root_for_moves(&state, legal).is_some());
+    }
+
+    #[test]
+    fn terminal_lut_matches_all_physical_outcomes() {
+        for (scores, target) in [
+            ([0; 4], 75),
+            ([-24, 32, 78, 32], 75),
+            ([96, 3, 22, 55], 100),
+        ] {
+            for obj in [
+                MatchObjective::WinnerTakeAll,
+                MatchObjective::PlayOkPairwise,
+            ] {
+                for minus in [false, true] {
+                    let lut = TerminalLut::new(scores, target, obj, minus);
+                    for a in 0..=26 {
+                        for b in 0..=26 - a {
+                            for c in 0..=26 - a - b {
+                                let pts = [a, b, c, 26 - a - b - c];
+                                let u = lut.get(pts);
+                                if pts.iter().any(|&p| p >= 13) {
+                                    assert_eq!(
+                                        u.unwrap().map(f32::to_bits),
+                                        hand_outcome_utility_with_rules(
+                                            scores, pts, target, obj, minus
+                                        )
+                                        .map(f32::to_bits)
+                                    );
+                                } else {
+                                    assert!(u.is_none());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lut_root_matches_oracle_two_to_five_tricks() {
+        let mut rng = SmallRng::seed_from_u64(0x1705);
+        let mut solver = EndgameSolver::new();
+        for tricks in 2..=5 {
+            let mut tested = 0;
+            for trial in 0..16 {
+                let mut state = gen_random_endgame(&mut rng, tricks, trial);
+                state.target_score = 75;
+                state.allow_moon_minus_26 = true;
+                state.qs_breaks_hearts = true;
+                let p = state.current_player();
+                let legal = legal_moves(state.hands[p], None, state.trick_idx, state.hearts_broken);
+                let lut = TerminalLut::new(state.match_scores, 75, state.objective, true);
+                solver.clear();
+                let vals = solver
+                    .solve_root_with_lut(&state, legal, Some(&lut), &|| false)
+                    .unwrap();
+                for c in legal.iter() {
+                    let (v, unique) = oracle_search(&state.apply(c));
+                    if unique {
+                        assert!(
+                            (vals[c.index()] - v[p]).abs() < 1e-3,
+                            "tricks {tricks} trial {trial} card {c:?}"
+                        );
+                        tested += 1;
+                    }
+                }
+            }
+            assert!(tested > 0, "no unique oracle actions with {tricks} tricks");
+        }
+    }
+
+    #[test]
     #[ignore]
     fn bench_endgame_6_and_7_tricks() {
         use std::time::Instant;
@@ -3056,7 +3292,7 @@ mod tests {
             let allow_minus = case % 4 == 0;
             let ctx = SearchCtx::new_full(ms, target, obj, allow_minus, allow_minus);
             let moon_mask = moon_mask_from_pts(hp, rem_pts);
-            let (ub, lb, pair_ub) = compute_bounds(&ctx, hp, rem_pts, qs_lump, moon_mask);
+            let (ub, lb, pair_ub) = compute_bounds(&ctx, hp, rem_pts, qs_lump, 15, moon_mask);
 
             // Independently verify over all feasible allocations via hand_outcome_utility_with_rules.
             let mut true_max = [0.0f32; 4];

@@ -54,7 +54,6 @@ _base_image = (
             ".pytest_cache",
         ],
     )
-    .add_local_file(str(REPO_ROOT / "models_v6" / "play_best.ihbn"), remote_path="/app/anchors/v6.ihbn")
     .add_local_file(
         str(REPO_ROOT / "src" / "core" / "utility_table.bin"),
         remote_path="/app/src/core/utility_table.bin",
@@ -178,7 +177,7 @@ def train_h100(
         arch=arch,
         rules_id=3,
         v5_anchor_path=str(v5_path),
-        v6_anchor_path="/app/anchors/v6.ihbn",
+        v6_anchor_path="/app/models/play.ihbn",
         gate_every=gate_every, gate_games=gate_games,
         qat_frac=.25,
         exact_belief_every=2 if iters <= 3 else 8,

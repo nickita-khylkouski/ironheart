@@ -1136,7 +1136,7 @@ def run_training(
             if not (wdir / fname).is_file():
                 raise ValueError(f"v7 promotion requires frozen anchor {wdir / fname}")
         if v6_raw is None:
-            v6_raw = (Path(__file__).resolve().parent.parent / "models_v6/play_best.ihbn").read_bytes()
+            v6_raw = (wdir / "play.ihbn").read_bytes()
     if cfg.warm_start_dir:
         wdir = Path(cfg.warm_start_dir)
         if (wdir / "play.ihbn").exists():

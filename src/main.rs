@@ -69,6 +69,8 @@ impl MatchArgs {
 enum Commands {
     /// Run the matched-clock, four-rotation Wave 3 ablation arena
     ArenaV5(ironheart::arena_v5::ArenaArgs),
+    /// Benchmark production GM in paired four-seat PlayOK WTA matches
+    ArenaWta(ironheart::arena_v5::wta::WtaArgs),
     /// Play interactive Hearts in the terminal against 3 bots
     Play {
         /// Opponent bot tier: random | greedy | gen1 | gen2 | gen5 | gen6 | heuristic | gm-fast | gm | gm-deep
@@ -525,6 +527,12 @@ fn main() {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::ArenaWta(args) => {
+            if let Err(err) = ironheart::arena_v5::wta::cli(args) {
+                eprintln!("arena-wta: {err}");
+                std::process::exit(2);
+            }
+        }
         Commands::ArenaV5(args) => {
             if let Err(err) = ironheart::arena_v5::cli(args) {
                 eprintln!("arena-v5: {err}");

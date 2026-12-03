@@ -217,6 +217,8 @@ pub struct GrandmasterBot {
     pub search_weights: SearchWeights,
     pub cfg: PimcConfig,
     pass_rules: (MatchObjective, bool),
+    pub(crate) dd_lut: bool,
+    pub(crate) dd_budget_ms: Option<u64>,
     seed_counter: AtomicU64,
     /// Optional neural belief model (`.ihbn` belief). When `Some`, play /
     /// endgame worlds are drawn from the exact-DP neural sampler
@@ -273,6 +275,8 @@ impl GrandmasterBot {
             search_weights,
             cfg,
             pass_rules: (MatchObjective::WinnerTakeAll, false),
+            dd_lut: false,
+            dd_budget_ms: None,
             seed_counter: AtomicU64::new(0x517CC1B727220A95),
             belief_net: None,
             play_net: None,
@@ -760,6 +764,9 @@ impl GrandmasterBot {
     /// Evaluate every legal play via Exact Endgame DD-PIMC (with world dedup, pre-screening,
     /// strategy-fusion rollout blending & rollout fallback) or 3-Stage CRN Paired Racing PIMC.
     fn evaluate_plays(&self, view: &PlayerView) -> Vec<MoveEval> {
+        let deadline = self
+            .dd_budget_ms
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
         let legal = view.legal_moves();
         if legal.len() == 1 {
             let c = legal.first().unwrap();
@@ -879,61 +886,108 @@ impl GrandmasterBot {
                     || matches!(mode, PlayMode::ShootMoon | PlayMode::StopMoon(_)));
             let dd_alpha = self.search_weights.dd_uncertain_blend.clamp(0.0, 1.0);
 
-            let solve_one_world = |w_idx: usize, w: &SampledWorld| -> ([f64; 52], f64, usize) {
-                let eg = EndgameState::from_determinized(view, w.hands);
-                // Important: drop thread-local solver borrow BEFORE any fallback/blend rollout_move!
-                let dd_res = with_thread_local_solver(self.cfg.endgame_node_limit, |solver| {
-                    solver.reset_nodes();
-                    solver.solve_root_for_moves(&eg, active_moves)
-                });
+            let lut = (self.dd_lut && cards_left >= 17).then(|| {
+                super::endgame::TerminalLut::new(
+                    view.match_scores,
+                    view.target_score,
+                    view.objective,
+                    view.allow_moon_minus_26,
+                )
+            });
+            let solve_one_world =
+                |w_idx: usize, w: &SampledWorld| -> Option<([f64; 52], f64, usize)> {
+                    let expired = || deadline.is_some_and(|t| std::time::Instant::now() >= t);
+                    if expired() {
+                        return None;
+                    }
+                    let eg = EndgameState::from_determinized(view, w.hands);
+                    // Important: drop thread-local solver borrow BEFORE any fallback/blend rollout_move!
+                    let dd_res = with_thread_local_solver(self.cfg.endgame_node_limit, |solver| {
+                        solver.reset_nodes();
+                        if deadline.is_some() {
+                            solver.solve_root_with_lut(&eg, active_moves, lut.as_ref(), &expired)
+                        } else {
+                            solver.solve_root_with_lut(&eg, active_moves, lut.as_ref(), &|| false)
+                        }
+                    });
 
-                let mut local = [0.0f64; 52];
-                match dd_res {
-                    Some(dd_vals) => {
-                        if blend_rollout && dd_alpha < 0.999 {
+                    let mut local = [0.0f64; 52];
+                    Some(match dd_res {
+                        Some(dd_vals) => {
+                            if blend_rollout && dd_alpha < 0.999 {
+                                let base_state = Self::build_determinized_state(view, w.hands);
+                                for &m_idx in &active_indices {
+                                    let c = moves[m_idx];
+                                    if expired() {
+                                        return None;
+                                    }
+                                    let r_val = self.rollout_move(&base_state, my, c, w_idx);
+                                    let blended = dd_alpha * (dd_vals[c.index()] as f64)
+                                        + (1.0 - dd_alpha) * r_val;
+                                    local[c.index()] = blended * w.weight;
+                                }
+                            } else {
+                                for &m_idx in &active_indices {
+                                    let c = moves[m_idx];
+                                    local[c.index()] = (dd_vals[c.index()] as f64) * w.weight;
+                                }
+                            }
+                            (local, w.weight, 1usize)
+                        }
+                        None => {
                             let base_state = Self::build_determinized_state(view, w.hands);
                             for &m_idx in &active_indices {
                                 let c = moves[m_idx];
-                                let r_val = self.rollout_move(&base_state, my, c, w_idx);
-                                let blended = dd_alpha * (dd_vals[c.index()] as f64)
-                                    + (1.0 - dd_alpha) * r_val;
-                                local[c.index()] = blended * w.weight;
+                                if expired() {
+                                    return None;
+                                }
+                                local[c.index()] =
+                                    self.rollout_move(&base_state, my, c, w_idx) * w.weight;
                             }
-                        } else {
-                            for &m_idx in &active_indices {
-                                let c = moves[m_idx];
-                                local[c.index()] = (dd_vals[c.index()] as f64) * w.weight;
-                            }
+                            (local, w.weight, 0usize)
                         }
-                        (local, w.weight, 1usize)
-                    }
-                    None => {
-                        let base_state = Self::build_determinized_state(view, w.hands);
-                        for &m_idx in &active_indices {
-                            let c = moves[m_idx];
-                            local[c.index()] =
-                                self.rollout_move(&base_state, my, c, w_idx) * w.weight;
-                        }
-                        (local, w.weight, 0usize)
-                    }
-                }
-            };
+                    })
+                };
 
             let mut rep_sum = [0.0f64; 52];
             let mut total_w = 0.0f64;
             let mut exact_worlds_count = 0usize;
 
-            #[allow(unused_mut)]
-            let mut used_parallel = false;
-            #[cfg(feature = "native")]
-            if self.cfg.parallel_worlds && worlds.len() >= 8 {
-                used_parallel = true;
-                let partial: Vec<([f64; 52], f64, usize)> = worlds
-                    .par_iter()
-                    .enumerate()
-                    .map(|(w_idx, w)| solve_one_world(w_idx, w))
+            let mut order: Vec<_> = (0..worlds.len()).collect();
+            if deadline.is_some() {
+                // Dedup sorts worlds by bitboard. A timed prefix of that order is biased.
+                use rand::seq::SliceRandom;
+                order.shuffle(&mut rng);
+            }
+            let block_size = if deadline.is_none() {
+                order.len()
+            } else if self.cfg.parallel_worlds {
+                4
+            } else {
+                1
+            };
+            let mut completed = 0;
+            for block in order.chunks(block_size.max(1)) {
+                #[cfg(feature = "native")]
+                let results: Option<Vec<_>> = if self.cfg.parallel_worlds && worlds.len() >= 8 {
+                    block
+                        .par_iter()
+                        .map(|&i| solve_one_world(i, &worlds[i]))
+                        .collect()
+                } else {
+                    block
+                        .iter()
+                        .map(|&i| solve_one_world(i, &worlds[i]))
+                        .collect()
+                };
+                #[cfg(not(feature = "native"))]
+                let results: Option<Vec<_>> = block
+                    .iter()
+                    .map(|&i| solve_one_world(i, &worlds[i]))
                     .collect();
-                for (loc, ww, ex) in partial {
+                let Some(results) = results else { break };
+                completed += block.len();
+                for (loc, ww, ex) in results {
                     for &m_idx in &active_indices {
                         let idx = moves[m_idx].index();
                         rep_sum[idx] += loc[idx];
@@ -942,16 +996,12 @@ impl GrandmasterBot {
                     exact_worlds_count += ex;
                 }
             }
-            if !used_parallel {
-                for (w_idx, w) in worlds.iter().enumerate() {
-                    let (loc, ww, ex) = solve_one_world(w_idx, w);
-                    for &m_idx in &active_indices {
-                        let idx = moves[m_idx].index();
-                        rep_sum[idx] += loc[idx];
-                    }
-                    total_w += ww;
-                    exact_worlds_count += ex;
+            if completed == 0 {
+                let mut fallback = self.rollout_bot.explain_play(view);
+                for m in &mut fallback {
+                    m.reason.push_str(" | DD deadline (0 complete blocks)");
                 }
+                return fallback;
             }
 
             let inv_w = if total_w > 0.0 { 1.0 / total_w } else { 1.0 };
@@ -982,7 +1032,7 @@ impl GrandmasterBot {
             is_pure_exact_dd = exact_worlds_count == uniq_count
                 && !uses_rollout
                 && active_indices.len() == num_moves;
-            eff_worlds_used = raw_count as f64;
+            eff_worlds_used = if completed == uniq_count { raw_count } else { completed } as f64;
             let method = if is_pure_exact_dd {
                 "DD-Exact"
             } else if uses_rollout {
@@ -990,7 +1040,7 @@ impl GrandmasterBot {
             } else {
                 "DD-Mixed"
             };
-            method_tag = format!("{method} ({exact_worlds_count}/{uniq_count}u, {raw_count}w)");
+            method_tag = format!("{method} ({exact_worlds_count}/{completed}u, {eff_worlds_used}w)");
         } else {
             // 3-Stage CRN Paired Racing (Successive Halving) PIMC
             let prepared_belief = self.prepare_belief_for_view(view);
