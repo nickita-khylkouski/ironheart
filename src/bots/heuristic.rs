@@ -2398,8 +2398,8 @@ impl HeuristicBot {
                     };
 
                     let low_pass_tell = ctx.received_from == Some(candidate)
-                        && !ctx.received.is_empty()
-                        && ctx.received.iter().all(|c| c.rank_u8() <= 5);
+                        && ctx.received.len() == 3
+                        && ctx.received.iter().all(|c| c.rank_u8() <= 7);
 
                     // Monotone once opp_pts >= 15: never drop out of StopMoon if won_last_two flipped on a 0-pt trick!
                     let monotone_high_pts = opp_pts >= 15.0
@@ -2412,7 +2412,7 @@ impl HeuristicBot {
                         || hearts_taken >= w.moon_stop_early_hearts
                         || (has_qs_taken && (won_last_two || vol_spade_grab))
                         || (won_last_two && hearts_taken >= 2.0)
-                        || (low_pass_tell && won_last_two && opp_pts >= 2.0)
+                        || (low_pass_tell && (won_last_two || opp_pts >= 2.0))
                     {
                         ctx.stop_moon_scale.set(sm_scale);
                         return PlayMode::StopMoon(candidate);
@@ -2424,6 +2424,22 @@ impl HeuristicBot {
                         || (low_pass_tell && opp_pts >= 1.0)
                     {
                         return PlayMode::WatchMoon(candidate);
+                    }
+                }
+            }
+        } else if ctx.moon_possible {
+            // Even before any points are scored, a blatant 3-low-card moon pass (all <= 9, e.g. 5C 7H 9H
+            // or 3C 2D 6S) combined with the passer winning tricks warrants WatchMoon caution!
+            if let Some(passer) = ctx.received_from {
+                if passer != my
+                    && ctx.received.len() == 3
+                    && ctx.received.iter().all(|c| c.rank_u8() <= 7)
+                {
+                    let h_len = ctx.history.len();
+                    let passer_won_recent = h_len >= 1
+                        && ctx.history[h_len - 1].winner as usize == passer;
+                    if passer_won_recent || h_len >= 2 {
+                        return PlayMode::WatchMoon(passer);
                     }
                 }
             }
@@ -3371,7 +3387,19 @@ impl HeuristicBot {
                     return (-32.0 - rank * 1.5, "avoid-feed-shooter-heart");
                 }
             }
-            s += rank * 1.2;
+            // Non-penalty slough in StopMoon: PROTECT boss stoppers (unseen_higher == 0, e.g. A♦/A♠/A♣/boss K)
+            // and guarded 2nd-highest stoppers so we never hand the shooter a free run-out!
+            let unseen_higher = ctx.unseen.count_above(suit, card.rank_u8());
+            let suit_len = ctx.hand.suit_len(suit);
+            if !ctx.is_void(shooter, suit) {
+                if unseen_higher == 0 {
+                    return (-38.0 - rank * 0.5, "stop-moon-keep-boss-stopper");
+                }
+                if unseen_higher == 1 && suit_len >= 2 {
+                    return (-18.0 - rank * 0.3, "stop-moon-keep-guard-stopper");
+                }
+            }
+            s -= rank * 0.8;
             return (s, "stop-moon-slough");
         }
 
@@ -3438,7 +3466,7 @@ impl HeuristicBot {
                 _ => false,
             };
             let streak_threat =
-                cur_winner_streak && (ctx.hand_points[cur_winner] as u16 + trick_pts as u16) >= 2;
+                cur_winner_streak && (ctx.hand_points[cur_winner] as u16 + trick_pts as u16) >= 1;
             let threat_on_trick = ctx.moon_possible && (live_cand_threat || streak_threat);
 
             let unseen_hearts_above = ctx.unseen_hearts.count_above(Suit::Hearts, card.rank_u8());

@@ -462,4 +462,75 @@ function encodeCardRaw(rankIdx, suitIdx) {
   console.log("PASS Test 7: Active-game protection verified — zero room switches mid-game");
 }
 
-console.log("\nALL 7 PLAYOK BRIDGE SIMULATION TESTS PASSED!");
+// =========================================================================
+// TEST 8: Post-pass 13 -> 10 -> 13 hand update MUST NOT resetHandState or wipe pass info!
+// =========================================================================
+{
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [73, 137] });
+  h.serverSend({ i: [88, 137, 4, 1, 0] }); // seat 0, in-game
+
+  // Suit encoding in PlayOK: 0=H, 1=D, 2=C, 3=S; rank 2..14
+  const pre13 = [
+    encodeCardRaw(13, 0), // KH
+    encodeCardRaw(12, 0), // QH
+    encodeCardRaw(9, 0),  // 9H
+    encodeCardRaw(7, 0),  // 7H
+    encodeCardRaw(13, 2), // KC
+    encodeCardRaw(11, 2), // JC
+    encodeCardRaw(10, 2), // TC
+    encodeCardRaw(5, 2),  // 5C
+    encodeCardRaw(2, 2),  // 2C
+    encodeCardRaw(13, 1), // KD
+    encodeCardRaw(13, 3), // KS
+    encodeCardRaw(11, 3), // JS
+    encodeCardRaw(9, 3),  // 9S
+  ];
+  // Pass prompt: tag 14 sub 0, pc=3 (targetAbs=1 -> delta=1 -> "left"), reqCount=3 (header=3)
+  const tlvPass = [13, 0, 0, 13, ...pre13, 14, 0, 3, 0, 6, 1, 0, 1, 3, 0];
+  h.serverSend({ i: [90, 137, 2 + tlvPass.length, 0, 8, ...tlvPass, 0] });
+  assert.equal(h.latestState.phase, "pass");
+  assert.equal(h.latestState.pass_dir, "left");
+  const serialBeforePass = h.latestState.handSerial;
+
+  // Step 2: We pass 5C, 7H, 9H -> PlayOK sends our remaining 10 cards (prevHandLen becomes 10!)
+  const rem10 = pre13.filter(
+    (x) => x !== encodeCardRaw(5, 2) && x !== encodeCardRaw(7, 0) && x !== encodeCardRaw(9, 0)
+  );
+  assert.equal(rem10.length, 10);
+  const tlv10 = [13, 0, 0, 10, ...rem10];
+  h.serverSend({ i: [90, 137, 2 + tlv10.length, 0, 8, ...tlv10, 0] });
+  assert.equal(h.latestState.hand.length, 10);
+
+  // Step 3: All 4 players finish passing -> PlayOK sends post-pass 13 cards (+ AC, AD, QS) & play prompt
+  const post13 = [...rem10, encodeCardRaw(14, 2), encodeCardRaw(14, 1), encodeCardRaw(12, 3)];
+  const tlvPlay = [13, 0, 0, 13, ...post13, 14, 0, 0, 0, 6, 1, 0, 1, 1, 0];
+  h.serverSend({ i: [90, 137, 2 + tlvPlay.length, 0, 8, ...tlvPlay, 0] });
+
+  assert.equal(h.latestState.phase, "play");
+  assert.equal(
+    h.latestState.handSerial,
+    serialBeforePass,
+    "Post-pass 10->13 hand update MUST keep the same handSerial (no resetHandState!)"
+  );
+  assert.equal(
+    h.latestState.pass_dir,
+    "left",
+    "Post-pass 10->13 hand update MUST preserve pass_dir='left' (not wipe to 'hold'!)"
+  );
+  assert.deepEqual(
+    Array.from(h.latestState.passed_out).sort(),
+    ["5C", "7H", "9H"].sort(),
+    "passed_out must contain exact 3 passed cards"
+  );
+  assert.deepEqual(
+    Array.from(h.latestState.received).sort(),
+    ["AC", "AD", "QS"].sort(),
+    "received must contain exact 3 received cards"
+  );
+  console.log("PASS Test 8: Post-pass 13->10->13 transition preserves handSerial, pass_dir, passed_out, and received");
+}
+
+console.log("\nALL 8 PLAYOK BRIDGE SIMULATION TESTS PASSED!");
+

@@ -472,6 +472,43 @@ impl GrandmasterBot {
         }
     }
 
+    /// True ONLY when opponent `p` faces a real active moon threat (sole scorer has >= 8 pts,
+    /// OR `p` received a blatant 3-low-card moon pass all <= 9 while moon is still unbroken).
+    /// Surgical so normal non-moon tricks keep full neural opponent rollouts.
+    #[inline(always)]
+    fn opp_moon_alert(st: &HandState, p: usize) -> bool {
+        let mut scorers = 0u32;
+        let mut sole = 0usize;
+        for s in 0..4 {
+            if st.hand_points[s] > 0 {
+                scorers += 1;
+                sole = s;
+            }
+        }
+        if scorers >= 2 {
+            return false;
+        }
+        if scorers == 1 && sole != p && st.hand_points[sole] >= 8 {
+            return true;
+        }
+        let recv = st.received[p];
+        recv.len() == 3 && recv.iter().all(|c| c.rank_u8() <= 7)
+    }
+
+    /// True when exactly one seat holds >= 12 points (active moon run at trick 8+).
+    #[inline(always)]
+    fn has_active_moon_run(st: &HandState) -> bool {
+        let mut scorers = 0u32;
+        let mut total = 0u8;
+        for s in 0..4 {
+            if st.hand_points[s] > 0 {
+                scorers += 1;
+                total += st.hand_points[s];
+            }
+        }
+        scorers == 1 && total >= 12
+    }
+
     /// Build a determinized `HandState` from an imperfect-information `PlayerView` and sampled `hands`.
     pub(crate) fn build_determinized_state(view: &PlayerView, hands: [CardSet; 4]) -> HandState {
         let mut initial_hands = [CardSet::EMPTY; 4];
@@ -560,8 +597,9 @@ impl GrandmasterBot {
                 if (st.played.0 & POINTS_BITS) == POINTS_BITS {
                     break;
                 }
-                // Optional neural factored-value leaf cutoff / blend (trick_idx in [t, 11))
-                if leaf_val.is_none() && leaf_blend > 0.0 {
+                // Optional neural factored-value leaf cutoff / blend (trick_idx in [t, 11)).
+                // Skip on active >=12pt moon runs so exact determinized stopper placement decides.
+                if leaf_val.is_none() && leaf_blend > 0.0 && !Self::has_active_moon_run(&st) {
                     if let (Some(t), Some(net)) =
                         (self.cfg.neural_value_leaf_trick, self.play_net.as_ref())
                     {
@@ -591,17 +629,24 @@ impl GrandmasterBot {
                 }
             }
             let p = st.current_player();
+            let moon_alert = p != my && Self::opp_moon_alert(&st, p);
             // Fast neural rollout: my decisions use the play net policy when
             // attached and `neural_rollout_policy` is enabled; when
             // `neural_opp_rollout` is enabled, 50% of opponent rollout seats
-            // also use the neural policy for realistic strong defense.
+            // also use the neural policy — except under active moon threats
+            // (`moon_alert`), where sharp stopper-preserving defense is used.
             let use_neural = (p == my && self.cfg.neural_rollout_policy)
-                || (p != my && self.cfg.neural_opp_rollout && ((world_idx + p) & 1 == 0));
+                || (p != my
+                    && !moon_alert
+                    && self.cfg.neural_opp_rollout
+                    && ((world_idx + p) & 1 == 0));
             let mv = if use_neural {
                 self.neural_play_from_state(&st, p).unwrap_or_else(|| {
                     self.bot_for_seat(p, my, world_idx)
                         .choose_play_from_state(&st, p)
                 })
+            } else if moon_alert {
+                self.opp_bots[1].choose_play_from_state(&st, p)
             } else {
                 self.bot_for_seat(p, my, world_idx)
                     .choose_play_from_state(&st, p)
@@ -1320,7 +1365,11 @@ impl GrandmasterBot {
                         if (st.played.0 & POINTS_BITS) == POINTS_BITS {
                             break;
                         }
-                        if self.cfg.neural_pass_rollout && leaf_val.is_none() && leaf_blend > 0.0 {
+                        if self.cfg.neural_pass_rollout
+                            && leaf_val.is_none()
+                            && leaf_blend > 0.0
+                            && !Self::has_active_moon_run(&st)
+                        {
                             if let (Some(t), Some(net)) =
                                 (self.cfg.neural_value_leaf_trick, self.play_net.as_ref())
                             {
@@ -1353,9 +1402,11 @@ impl GrandmasterBot {
                         }
                     }
                     let p = st.current_player();
+                    let moon_alert = p != seat && Self::opp_moon_alert(&st, p);
                     let use_neural = self.cfg.neural_pass_rollout
                         && ((p == seat && self.cfg.neural_rollout_policy)
                             || (p != seat
+                                && !moon_alert
                                 && self.cfg.neural_opp_rollout
                                 && ((w_idx + p) & 1 == 0)));
                     let mv = if use_neural {
@@ -1363,6 +1414,8 @@ impl GrandmasterBot {
                             self.bot_for_seat(p, seat, w_idx)
                                 .choose_play_from_state(&st, p)
                         })
+                    } else if moon_alert {
+                        self.opp_bots[1].choose_play_from_state(&st, p)
                     } else {
                         self.bot_for_seat(p, seat, w_idx)
                             .choose_play_from_state(&st, p)
@@ -1464,8 +1517,10 @@ impl GrandmasterBot {
 
         let mut shortlist: Vec<([Card; 3], CardSet, f64, &'static str)> =
             Vec::with_capacity(self.cfg.pass_top_k + 1);
-        // Neural top-K triples first (unioned with heuristic archetypes below).
-        // The heuristic best archetype is guaranteed a slot afterwards.
+        // Neural top-K/2 triples first, leaving half the shortlist for diverse heuristic
+        // archetypes (defensive, void, Q♠-dump, moon) so PassRankerNet can never crowd out
+        // normal defensive passes when it fixates on a single archetype.
+        let neural_cap = (self.cfg.pass_top_k + 1) / 2;
         let mut neural_masks: Vec<CardSet> = Vec::new();
         if let Some(net) = &self.pass_net {
             let obs = CanonicalObs::from_pass_hand(
@@ -1476,7 +1531,7 @@ impl GrandmasterBot {
                 target_score,
                 net.rules,
             );
-            for (cards, score) in net.top_k(&obs, self.cfg.pass_top_k) {
+            for (cards, score) in net.top_k(&obs, neural_cap) {
                 let mut mask = CardSet::EMPTY;
                 for &c in &cards {
                     mask.insert(Card(c));

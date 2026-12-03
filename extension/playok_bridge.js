@@ -1085,9 +1085,25 @@
         }
       }
 
+      // When we pass 3 cards, PlayOK first sends a 10-card hand (`prevHandLen = 10`) and
+      // then sends the 13-card post-pass hand once all 4 players have passed. Never treat
+      // that 10 -> 13 (or 13 -> 13 with 10 shared cards) post-pass hand as a new deal!
+      const isPostPassHand =
+        myHandUpdate !== null &&
+        myHandUpdate.codes.length === 13 &&
+        t.completedTricks.length === 0 &&
+        t.seenPlayedCodes.size === 0 &&
+        ((t.prePassHand &&
+          t.prePassHand.length === 13 &&
+          myHandUpdate.codes.filter((c) => t.prePassHand.includes(c)).length === 10) ||
+          (t.prevHandLen === 10 &&
+            t.myHandCodes.length === 10 &&
+            t.myHandCodes.every((c) => myHandUpdate.codes.includes(c))));
+
       const isNewDeal =
         myHandUpdate !== null &&
         myHandUpdate.codes.length === 13 &&
+        !isPostPassHand &&
         (t.completedTricks.length > 0 ||
           t.seenPlayedCodes.size > 0 ||
           (t.prevHandLen > 0 && t.prevHandLen < 13));
@@ -1145,6 +1161,9 @@
                 t.passDir = inferred;
                 t.lastPassDir = inferred;
                 t.lastPassHandSerial = t.handSerial;
+              }
+              if (!t.prePassHand && t.myHandCodes.length === 13) {
+                t.prePassHand = t.myHandCodes.slice();
               }
             }
           }
