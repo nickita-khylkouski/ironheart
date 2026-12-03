@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use ironheart::arena::{
-    collect_empirical_outcomes, run_challenger_benchmark_with_objective, run_diagnostics,
-    run_move_diff, run_single_hand_benchmark,
+    collect_empirical_outcomes, run_challenger_benchmark_with_rules, run_diagnostics, run_move_diff,
+    run_single_hand_benchmark_with_rules,
 };
 use ironheart::bots::nnue::{NnueBot, PassRankerNet, PlayPolicyValueNet};
 use ironheart::bots::{GreedyBot, HeuristicBot, HeuristicWeights, RandomBot};
@@ -31,6 +31,32 @@ use std::time::Instant;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(clap::Args)]
+struct MatchArgs {
+    /// Match objective. PlayOK defaults to a 75-point target, WTA to 100.
+    #[arg(long, default_value = "wta", value_parser = ["wta", "playok"])]
+    objective: String,
+    /// Let a moon shooter choose between subtracting 26 and giving opponents 26.
+    #[arg(long)]
+    allow_moon_minus_26: bool,
+    /// Override the match target for this objective.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=32767))]
+    target: Option<u16>,
+}
+
+impl MatchArgs {
+    fn objective(&self) -> MatchObjective {
+        MatchObjective::parse(&self.objective)
+    }
+
+    fn target(&self) -> u16 {
+        self.target.unwrap_or(match self.objective() {
+            MatchObjective::WinnerTakeAll => DEFAULT_TARGET_SCORE,
+            MatchObjective::PlayOkPairwise => 75,
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -96,14 +122,14 @@ enum Commands {
         /// Optional JSON search weights file for defender
         #[arg(long)]
         defender_search_weights: Option<PathBuf>,
-        /// Number of duplicate sets (each set = 4 seat-rotated 100-pt matches)
+        /// Number of duplicate sets (each set = 4 seat-rotated matches)
         #[arg(long, default_value_t = 250)]
         sets: usize,
         /// Also run single-hand duplicate benchmark across all 4 pass directions
         #[arg(long)]
         single_hand: bool,
-        #[arg(long, default_value_t = DEFAULT_TARGET_SCORE)]
-        target: u16,
+        #[command(flatten)]
+        rules: MatchArgs,
         #[arg(long, default_value_t = 1337)]
         seed: u64,
         /// Optional path to write JSON report
@@ -118,12 +144,6 @@ enum Commands {
         /// Optional neural pass ranker model (.ihbn) for the challenger
         #[arg(long)]
         pass_model: Option<PathBuf>,
-        /// Match objective: wta | playok (playok defaults target to 75)
-        #[arg(long, default_value = "wta")]
-        objective: String,
-        /// Allow PlayOK -26 moon choice (with --objective playok)
-        #[arg(long)]
-        allow_moon_minus_26: bool,
     },
 
     /// Run deep diagnostic analysis (Q♠ rate, moon defense, endgame blunders, worst hands)
@@ -189,6 +209,8 @@ enum Commands {
 
     /// Run parallel Self-Play weight optimization (Mirrored sep-CMA-ES, Pattern Polish, or SearchWeights)
     Tune {
+        #[command(flatten)]
+        rules: MatchArgs,
         /// Tuning mode: cma (default Mirrored sep-CMA-ES) | pattern | search
         #[arg(long, default_value = "cma")]
         mode: String,
@@ -523,14 +545,12 @@ fn main() {
             defender_search_weights,
             sets,
             single_hand,
-            target,
+            rules,
             seed,
             json_out,
             belief_model,
             play_model,
             pass_model,
-            objective,
-            allow_moon_minus_26,
         } => {
             let cw = load_weights(&weights);
             let dw = load_weights(&defender_weights);
@@ -540,43 +560,33 @@ fn main() {
             let c_bot = build_bot_with_neural(&challenger, &cw, &csw, seed, &neural);
             let d_bot = build_bot_with_sw(&defender, &dw, &dsw, seed + 100);
 
-            let objective_parsed = MatchObjective::parse(&objective);
-            // PlayOK benchmark defaults to the 75pt target when --target is
-            // left at the CardGames.io default (100).
-            let target = if objective_parsed == MatchObjective::PlayOkPairwise
-                && target == DEFAULT_TARGET_SCORE
-            {
-                println!("PlayOK objective: using target 75 (pass --target to override)");
-                75
-            } else {
-                target
-            };
             println!(
                 "Arena objective: {} (allow_moon_minus_26={}) target={}",
-                objective_parsed.as_str(),
-                allow_moon_minus_26,
-                target
+                rules.objective().as_str(),
+                rules.allow_moon_minus_26,
+                rules.target()
             );
 
             let t0 = Instant::now();
-            let report = run_challenger_benchmark_with_objective(
+            let report = run_challenger_benchmark_with_rules(
                 c_bot.as_ref(),
                 d_bot.as_ref(),
                 sets,
-                target,
+                rules.target(),
                 seed,
-                objective_parsed,
-                allow_moon_minus_26,
+                rules.objective(),
+                rules.allow_moon_minus_26,
             );
             report.print_report();
             println!("Elapsed: {:.2}s", t0.elapsed().as_secs_f64());
 
             if single_hand {
-                let sh = run_single_hand_benchmark(
+                let sh = run_single_hand_benchmark_with_rules(
                     c_bot.as_ref(),
                     d_bot.as_ref(),
                     sets * 4,
                     seed ^ 0xBEEF,
+                    rules.target(), rules.objective(), rules.allow_moon_minus_26,
                 );
                 sh.print_report();
             }
@@ -690,6 +700,7 @@ fn main() {
         }
 
         Commands::Tune {
+            rules,
             mode,
             iters,
             sets,
@@ -713,12 +724,18 @@ fn main() {
                 spsa_c,
                 spsa_a,
                 seed,
-                target_score: DEFAULT_TARGET_SCORE,
+                target_score: rules.target(),
+                objective: rules.objective(),
+                allow_moon_minus_26: rules.allow_moon_minus_26,
                 fine,
                 league: !no_league,
                 checkpoint_path: Some(out_weights.clone()),
             };
 
+            println!(
+                "Tuning {:?} at {} points (moon -26: {}). Percentages are shares of total terminal utility.",
+                cfg.objective, cfg.target_score, cfg.allow_moon_minus_26
+            );
             match mode.to_ascii_lowercase().as_str() {
                 "search" => {
                     let init_sw = load_search_weights(&init_search_weights);

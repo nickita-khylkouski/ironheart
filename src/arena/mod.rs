@@ -22,12 +22,12 @@
 //!   baseline: `400 * log10(3p / (1 - p))`, where `p` is the challenger's
 //!   win rate. It is 0 at `p = 0.25`, positive above, negative below.
 
+use crate::core::{match_winner, play_hand, Bot, CardSet, Deal, PassDirection, DEFAULT_TARGET_SCORE};
 use crate::core::{
-    Bot, CardSet, DEFAULT_TARGET_SCORE, Deal, MatchObjective, PassDirection, match_winner,
-    play_hand,
+    choose_moon_option, match_is_terminal, pairwise_payoff, HandState, MatchObjective,
 };
-use rand::SeedableRng;
 use rand::rngs::SmallRng;
+use rand::SeedableRng;
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -43,7 +43,7 @@ const SEED_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 ///
 /// Returns `(mean, se, ci_low, ci_high)`. Empty input yields all zeros;
 /// a single observation yields `se = 0` and a degenerate interval.
-fn mean_se_ci(values: &[f64]) -> (f64, f64, f64, f64) {
+pub(crate) fn mean_se_ci(values: &[f64]) -> (f64, f64, f64, f64) {
     if values.is_empty() {
         return (0.0, 0.0, 0.0, 0.0);
     }
@@ -61,16 +61,16 @@ fn mean_se_ci(values: &[f64]) -> (f64, f64, f64, f64) {
 ///
 /// `elo = 400 * log10(3p / (1 - p))`. Perfect / winless records are
 /// smoothed with a half-match correction so the result stays finite.
-fn elo_delta(wins: usize, total: usize) -> f64 {
+fn elo_delta(wins: f64, total: usize) -> f64 {
     if total == 0 {
         return 0.0;
     }
-    let p = if wins == 0 {
+    let p = if wins == 0.0 {
         0.5 / total as f64
-    } else if wins == total {
+    } else if wins == total as f64 {
         1.0 - 0.5 / total as f64
     } else {
-        wins as f64 / total as f64
+        wins / total as f64
     };
     400.0 * (3.0 * p / (1.0 - p)).log10()
 }
@@ -97,13 +97,164 @@ fn pass_dir_index(dir: PassDirection) -> usize {
 // 1. Duplicate-match challenger benchmark
 // ---------------------------------------------------------------------------
 
+/// Rules shared by duplicate arena and tuner matches.
+#[derive(Clone, Copy)]
+pub(crate) struct MatchRules {
+    pub target_score: u16,
+    pub objective: MatchObjective,
+    pub allow_moon_minus_26: bool,
+}
+
+impl MatchRules {
+    pub(crate) fn classic(target_score: u16) -> Self {
+        Self {
+            target_score,
+            objective: MatchObjective::WinnerTakeAll,
+            allow_moon_minus_26: false,
+        }
+    }
+
+    fn play_hand(
+        self,
+        bots: [&dyn Bot; 4],
+        deal: Deal,
+        dir: PassDirection,
+        scores: [i16; 4],
+    ) -> ([i16; 4], Option<usize>, usize) {
+        let mut state = HandState::new_with_objective(
+            deal,
+            dir,
+            scores,
+            self.target_score,
+            self.objective,
+            self.allow_moon_minus_26,
+        );
+        if dir != PassDirection::Hold {
+            state.apply_passes(std::array::from_fn(|p| {
+                bots[p].choose_pass(p, state.hands[p], dir, scores, self.target_score)
+            }));
+        }
+        let mut qs_taker = 0;
+        while !state.is_finished() {
+            let p = state.current_player();
+            let card = bots[p].choose_play(&state.view_for(p));
+            if let Some(trick) = state.play_card(card) {
+                if trick.cards.iter().any(|c| c.is_queen_spades()) {
+                    qs_taker = trick.winner as usize;
+                }
+            }
+        }
+        let (points, shooter) = state.final_hand_scores();
+        let mut delta = points.map(i16::from);
+        if let Some(p) = shooter {
+            if self.allow_moon_minus_26
+                && choose_moon_option(scores, p, self.target_score, self.objective) < 0
+            {
+                delta = [0; 4];
+                delta[p] = -26;
+            }
+        }
+        (delta, shooter, qs_taker)
+    }
+
+    pub(crate) fn play_match(
+        self,
+        bots: [&dyn Bot; 4],
+        deals: &[Deal],
+        rotation: usize,
+        rng: &mut SmallRng,
+    ) -> ArenaMatch {
+        assert!(
+            self.target_score <= i16::MAX as u16,
+            "target must fit signed match scores"
+        );
+        assert!(
+            self.target_score > 0 || self.objective == MatchObjective::WinnerTakeAll,
+            "PlayOK needs a positive match target"
+        );
+        let mut out = ArenaMatch::default();
+        loop {
+            let index = out.hands_played;
+            let deal = deals
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| Deal::random(rng));
+            let (delta, shooter, qs) = self.play_hand(
+                bots,
+                deal.rotated(rotation),
+                PassDirection::from_hand_index(index),
+                out.final_scores,
+            );
+            out.final_scores =
+                std::array::from_fn(|p| out.final_scores[p].saturating_add(delta[p]));
+            if let Some(p) = shooter {
+                out.moons_shot[p] += 1;
+            }
+            out.qs_taken[qs] += 1;
+            out.hands_played += 1;
+            if match_is_terminal(out.final_scores, self.target_score, self.objective) {
+                return out;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ArenaMatch {
+    pub final_scores: [i16; 4],
+    hands_played: usize,
+    moons_shot: [u32; 4],
+    qs_taken: [u32; 4],
+}
+
+impl ArenaMatch {
+    /// Divide first-place credit equally among tied leaders.
+    fn first_place_credit(&self) -> f64 {
+        let challenger = self.final_scores[0];
+        if self.final_scores[1..]
+            .iter()
+            .any(|&score| score < challenger)
+        {
+            return 0.0;
+        }
+        1.0 / self
+            .final_scores
+            .iter()
+            .filter(|&&s| s == challenger)
+            .count() as f64
+    }
+
+    pub(crate) fn objective_share(&self, objective: MatchObjective) -> f64 {
+        match objective {
+            MatchObjective::WinnerTakeAll => self.first_place_credit(),
+            MatchObjective::PlayOkPairwise => self.pairwise_score() / 100.0,
+        }
+    }
+
+    fn pairwise_score(&self) -> f64 {
+        pairwise_payoff(self.final_scores)[0] as f64
+    }
+
+    pub(crate) fn defender_mean(&self) -> f64 {
+        self.final_scores[1..]
+            .iter()
+            .map(|&s| f64::from(s))
+            .sum::<f64>()
+            / 3.0
+    }
+}
+
 /// Result of one duplicate match set (one fixed stream of 24 deals played
 /// in all four seat rotations).
 #[derive(Clone, Debug, Serialize)]
 pub struct DuplicateMatchResult {
     pub set_idx: usize,
     pub matches: usize,
+    /// Outright first places. Win rate also includes split credit for tied firsts.
     pub challenger_wins: usize,
+    pub tied_first_matches: usize,
+    /// Mean realized PlayOK payoff per match, on the 0–50 scale.
+    pub pairwise_score: f64,
     pub win_rate: f64,
     pub avg_final_score_challenger: f64,
     pub avg_final_score_defenders: f64,
@@ -122,8 +273,15 @@ pub struct DuplicateMatchResult {
 #[derive(Clone, Debug, Serialize)]
 pub struct ChallengerStats {
     pub total_matches: usize,
+    /// Outright first places. Win rate also includes split credit for tied firsts.
     pub challenger_wins: usize,
+    pub tied_first_matches: usize,
+    /// Mean realized PlayOK payoff per match, on the 0–50 scale.
+    pub pairwise_score: f64,
+    /// Matches in which the challenger finished below first place.
     pub defender_wins: usize,
+    pub pairwise_ci_low: f64,
+    pub pairwise_ci_high: f64,
     /// Win rate as a fraction in `[0, 1]`.
     pub win_rate: f64,
     pub win_rate_pct: f64,
@@ -153,6 +311,8 @@ pub struct ChallengerReport {
     pub challenger_name: String,
     pub defender_name: String,
     pub target_score: u16,
+    pub objective: MatchObjective,
+    pub allow_moon_minus_26: bool,
     pub num_sets: usize,
     pub matches_per_set: usize,
     pub stats: ChallengerStats,
@@ -162,23 +322,26 @@ pub struct ChallengerReport {
 impl ChallengerReport {
     pub fn print_report(&self) {
         let s = &self.stats;
-        println!(
-            "=== Challenger benchmark: {} vs {} ===",
-            self.challenger_name, self.defender_name
-        );
+        println!("=== Challenger benchmark: {} vs {} ===", self.challenger_name, self.defender_name);
         println!(
             "Sets: {}  Matches: {} ({} per set, {} deals per set)  Target: {}",
             self.num_sets, s.total_matches, self.matches_per_set, DEALS_PER_SET, self.target_score
         );
+        println!("Objective: {:?}  Moon -26: {}", self.objective, self.allow_moon_minus_26);
         println!(
-            "Challenger wins: {} / {}  =  {:.2}%  (95% CI {:.2}% .. {:.2}%)",
+            "First places: {} outright, {} tied / {} matches. Split-credit rate {:.2}%  (95% CI {:.2}% .. {:.2}%)",
             s.challenger_wins,
+            s.tied_first_matches,
             s.total_matches,
             s.win_rate_pct,
             (s.ci_low * 100.0).clamp(0.0, 100.0),
             (s.ci_high * 100.0).clamp(0.0, 100.0)
         );
-        println!("Elo delta vs 25% baseline: {:+.1}", s.elo_delta);
+        if self.objective == MatchObjective::PlayOkPairwise {
+            println!("Pairwise score: {:.4} / 50 (95% set CI {:.4} .. {:.4}; equal-seat baseline 25)",
+                s.pairwise_score, s.pairwise_ci_low, s.pairwise_ci_high);
+        }
+        println!("First-place Elo delta vs 25% baseline: {:+.1}", s.elo_delta);
         println!(
             "Avg final score: challenger {:.2}  vs  defenders {:.2}",
             s.avg_final_score_challenger, s.avg_final_score_defenders
@@ -193,62 +356,34 @@ impl ChallengerReport {
         );
         println!(
             "Moons shot per 1000 hands/seat: challenger {:.2}  vs  defenders {:.2}  (conceded {:.2})",
-            s.moons_shot_per_1000_challenger,
-            s.moons_shot_per_1000_defenders,
-            s.moons_conceded_per_1000
+            s.moons_shot_per_1000_challenger, s.moons_shot_per_1000_defenders, s.moons_conceded_per_1000
         );
         println!("Avg hands per match: {:.2}", s.avg_hands_per_match);
         if !self.sets.is_empty() {
-            println!(
-                "Per-set win rates: {:?}",
-                self.sets.iter().map(|r| r.win_rate).collect::<Vec<_>>()
-            );
+            println!("Per-set win rates: {:?}", self.sets.iter().map(|r| r.win_rate).collect::<Vec<_>>());
         }
     }
 }
 
 /// Play one duplicate set: a fixed stream of 24 deals, all 4 rotations.
-#[allow(dead_code)]
 fn run_one_set(
     set_idx: usize,
     challenger: &dyn Bot,
     defender: &dyn Bot,
-    target_score: u16,
+    rules: MatchRules,
     seed: u64,
 ) -> DuplicateMatchResult {
-    run_one_set_with_objective(
-        set_idx,
-        challenger,
-        defender,
-        target_score,
-        seed,
-        MatchObjective::WinnerTakeAll,
-        false,
-    )
-}
-
-/// Like [`run_one_set`] with an explicit objective / PlayOK moon rule.
-fn run_one_set_with_objective(
-    set_idx: usize,
-    challenger: &dyn Bot,
-    defender: &dyn Bot,
-    target_score: u16,
-    seed: u64,
-    objective: MatchObjective,
-    allow_moon_minus_26: bool,
-) -> DuplicateMatchResult {
-    let mut rng = SmallRng::seed_from_u64(
-        seed ^ (set_idx as u64).wrapping_mul(SEED_MIX).wrapping_add(0xA53A),
-    );
+    let mut rng = SmallRng::seed_from_u64(seed ^ (set_idx as u64).wrapping_mul(SEED_MIX).wrapping_add(0xA53A));
     let deals: Vec<Deal> = (0..DEALS_PER_SET).map(|_| Deal::random(&mut rng)).collect();
 
     let bots: [&dyn Bot; 4] = [challenger, defender, defender, defender];
 
     let mut challenger_wins = 0usize;
+    let mut first_credit = 0.0;
+    let mut tied_first_matches = 0;
+    let mut pairwise_sum = 0.0;
     let mut final_chal_sum = 0f64;
     let mut final_def_sum = 0f64; // sum of per-match per-defender-seat means
-    let mut pts_chal_sum = 0f64;
-    let mut pts_def_sum = 0f64; // sum of per-match per-defender-seat totals
     let mut qs_chal = 0f64;
     let mut qs_def = 0f64; // total defender Q♠ takes
     let mut moons_chal = 0u32;
@@ -256,31 +391,24 @@ fn run_one_set_with_objective(
     let mut total_hands = 0usize;
 
     for rotation in 0..MATCHES_PER_SET {
-        let mut rng_match = SmallRng::seed_from_u64(
-            seed ^ ((set_idx * MATCHES_PER_SET + rotation) as u64)
-                .wrapping_mul(SEED_MIX)
-                .wrapping_add(0x51ED),
-        );
-        let out = crate::core::play_match_with_objective(
-            bots,
-            target_score,
-            &deals,
-            rotation,
-            &mut rng_match,
-            objective,
-            allow_moon_minus_26,
-        );
-
-        if out.winner == 0 {
-            challenger_wins += 1;
-        }
-        final_chal_sum += out.final_scores[0] as f64;
-        final_def_sum +=
-            (out.final_scores[1] + out.final_scores[2] + out.final_scores[3]) as f64 / 3.0;
-        pts_chal_sum += out.total_hand_points[0] as f64;
-        pts_def_sum +=
-            (out.total_hand_points[1] + out.total_hand_points[2] + out.total_hand_points[3]) as f64
-                / 3.0;
+        // PlayOK uses the same continued stream if a match outlasts the 24 deals.
+        // Retain the historical rotation seeds for classic benchmarks.
+        let mut rng_match = match rules.objective {
+            MatchObjective::PlayOkPairwise => rng.clone(),
+            MatchObjective::WinnerTakeAll => SmallRng::seed_from_u64(
+                seed ^ ((set_idx * MATCHES_PER_SET + rotation) as u64)
+                    .wrapping_mul(SEED_MIX)
+                    .wrapping_add(0x51ED),
+            ),
+        };
+        let out = rules.play_match(bots, &deals, rotation, &mut rng_match);
+        let credit = out.first_place_credit();
+        challenger_wins += usize::from(credit == 1.0);
+        tied_first_matches += usize::from(credit > 0.0 && credit < 1.0);
+        first_credit += credit;
+        pairwise_sum += out.pairwise_score();
+        final_chal_sum += f64::from(out.final_scores[0]);
+        final_def_sum += out.defender_mean();
         qs_chal += out.qs_taken[0] as f64;
         qs_def += (out.qs_taken[1] + out.qs_taken[2] + out.qs_taken[3]) as f64;
         moons_chal += out.moons_shot[0];
@@ -294,11 +422,13 @@ fn run_one_set_with_objective(
         set_idx,
         matches: MATCHES_PER_SET,
         challenger_wins,
-        win_rate: challenger_wins as f64 / matches,
+        tied_first_matches,
+        pairwise_score: pairwise_sum / matches,
+        win_rate: first_credit / matches,
         avg_final_score_challenger: final_chal_sum / matches,
         avg_final_score_defenders: final_def_sum / matches,
-        avg_points_per_hand_challenger: pts_chal_sum / hands_f,
-        avg_points_per_hand_defenders: pts_def_sum / hands_f,
+        avg_points_per_hand_challenger: final_chal_sum / hands_f,
+        avg_points_per_hand_defenders: final_def_sum / hands_f,
         qs_rate_challenger: qs_chal / hands_f,
         qs_rate_defenders: qs_def / (3.0 * hands_f),
         moons_shot_challenger: moons_chal,
@@ -321,22 +451,12 @@ pub fn run_challenger_benchmark(
     target_score: u16,
     seed: u64,
 ) -> ChallengerReport {
-    run_challenger_benchmark_with_objective(
-        challenger,
-        defender,
-        num_sets,
-        target_score,
-        seed,
-        MatchObjective::WinnerTakeAll,
-        false,
-    )
+    run_challenger_benchmark_with_rules(challenger, defender, num_sets, target_score, seed,
+        MatchObjective::WinnerTakeAll, false)
 }
 
-/// Like [`run_challenger_benchmark`] with an explicit objective. PlayOK
-/// (`MatchObjective::PlayOkPairwise`, target typically 75) is benchmarked
-/// directly: bots see the objective in every view and `-26` moons are
-/// applied when `allow_moon_minus_26` is set.
-pub fn run_challenger_benchmark_with_objective(
+/// Evaluate realized terminal outcomes under explicit match and moon rules.
+pub fn run_challenger_benchmark_with_rules(
     challenger: &dyn Bot,
     defender: &dyn Bot,
     num_sets: usize,
@@ -345,19 +465,10 @@ pub fn run_challenger_benchmark_with_objective(
     objective: MatchObjective,
     allow_moon_minus_26: bool,
 ) -> ChallengerReport {
+    let rules = MatchRules { target_score, objective, allow_moon_minus_26 };
     let sets: Vec<DuplicateMatchResult> = (0..num_sets)
         .into_par_iter()
-        .map(|set_idx| {
-            run_one_set_with_objective(
-                set_idx,
-                challenger,
-                defender,
-                target_score,
-                seed,
-                objective,
-                allow_moon_minus_26,
-            )
-        })
+        .map(|set_idx| run_one_set(set_idx, challenger, defender, rules, seed))
         .collect();
 
     let total_matches: usize = sets.iter().map(|s| s.matches).sum();
@@ -369,93 +480,50 @@ pub fn run_challenger_benchmark_with_objective(
     // Weighted aggregates (matches / hands differ slightly between sets).
     let matches_f = total_matches.max(1) as f64;
     let hands_f = total_hands.max(1) as f64;
-    let avg_final_chal = sets
-        .iter()
-        .map(|s| s.avg_final_score_challenger * s.matches as f64)
-        .sum::<f64>()
-        / matches_f;
-    let avg_final_def = sets
-        .iter()
-        .map(|s| s.avg_final_score_defenders * s.matches as f64)
-        .sum::<f64>()
-        / matches_f;
-    let avg_pts_chal = sets
-        .iter()
-        .map(|s| s.avg_points_per_hand_challenger * s.total_hands as f64)
-        .sum::<f64>()
-        / hands_f;
-    let avg_pts_def = sets
-        .iter()
-        .map(|s| s.avg_points_per_hand_defenders * s.total_hands as f64)
-        .sum::<f64>()
-        / hands_f;
-    let qs_chal = sets
-        .iter()
-        .map(|s| s.qs_rate_challenger * s.total_hands as f64)
-        .sum::<f64>();
-    let qs_def = sets
-        .iter()
-        .map(|s| s.qs_rate_defenders * 3.0 * s.total_hands as f64)
-        .sum::<f64>();
+    let avg_final_chal = sets.iter().map(|s| s.avg_final_score_challenger * s.matches as f64).sum::<f64>() / matches_f;
+    let avg_final_def = sets.iter().map(|s| s.avg_final_score_defenders * s.matches as f64).sum::<f64>() / matches_f;
+    let avg_pts_chal = sets.iter().map(|s| s.avg_points_per_hand_challenger * s.total_hands as f64).sum::<f64>() / hands_f;
+    let avg_pts_def = sets.iter().map(|s| s.avg_points_per_hand_defenders * s.total_hands as f64).sum::<f64>() / hands_f;
+    let qs_chal = sets.iter().map(|s| s.qs_rate_challenger * s.total_hands as f64).sum::<f64>();
+    let qs_def = sets.iter().map(|s| s.qs_rate_defenders * 3.0 * s.total_hands as f64).sum::<f64>();
 
     // Paired set-level CI for the win rate (variance-reduced).
     let set_rates: Vec<f64> = sets.iter().map(|s| s.win_rate).collect();
-    let (_set_mean, _se, ci_low, ci_high) = mean_se_ci(&set_rates);
-    let win_rate = if total_matches == 0 {
-        0.0
-    } else {
-        challenger_wins as f64 / total_matches as f64
-    };
-
+    let (win_rate, _se, ci_low, ci_high) = mean_se_ci(&set_rates);
+    let pairwise_scores: Vec<_> = sets.iter().map(|s| s.pairwise_score).collect();
+    let (pairwise_score, _, pairwise_ci_low, pairwise_ci_high) = mean_se_ci(&pairwise_scores);
+    let tied_first_matches: usize = sets.iter().map(|s| s.tied_first_matches).sum();
     let stats = ChallengerStats {
         total_matches,
         challenger_wins,
-        defender_wins: total_matches.saturating_sub(challenger_wins),
+        tied_first_matches,
+        defender_wins: total_matches - challenger_wins - tied_first_matches,
+        pairwise_score,
+        pairwise_ci_low: pairwise_ci_low.max(0.0),
+        pairwise_ci_high: pairwise_ci_high.min(50.0),
         win_rate,
         win_rate_pct: win_rate * 100.0,
         ci_low: ci_low.clamp(0.0, 1.0),
         ci_high: ci_high.clamp(0.0, 1.0),
-        elo_delta: elo_delta(challenger_wins, total_matches),
+        elo_delta: elo_delta(win_rate * total_matches as f64, total_matches),
         avg_final_score_challenger: avg_final_chal,
         avg_final_score_defenders: avg_final_def,
         avg_points_per_hand_challenger: avg_pts_chal,
         avg_points_per_hand_defenders: avg_pts_def,
-        qs_rate_challenger: if total_hands == 0 {
-            0.0
-        } else {
-            qs_chal / hands_f
-        },
-        qs_rate_defenders: if total_hands == 0 {
-            0.0
-        } else {
-            qs_def / (3.0 * hands_f)
-        },
-        moons_shot_per_1000_challenger: if total_hands == 0 {
-            0.0
-        } else {
-            moons_chal as f64 * 1000.0 / hands_f
-        },
-        moons_shot_per_1000_defenders: if total_hands == 0 {
-            0.0
-        } else {
-            moons_def as f64 * 1000.0 / (3.0 * hands_f)
-        },
-        moons_conceded_per_1000: if total_hands == 0 {
-            0.0
-        } else {
-            moons_def as f64 * 1000.0 / hands_f
-        },
-        avg_hands_per_match: if total_matches == 0 {
-            0.0
-        } else {
-            total_hands as f64 / matches_f
-        },
+        qs_rate_challenger: if total_hands == 0 { 0.0 } else { qs_chal / hands_f },
+        qs_rate_defenders: if total_hands == 0 { 0.0 } else { qs_def / (3.0 * hands_f) },
+        moons_shot_per_1000_challenger: if total_hands == 0 { 0.0 } else { moons_chal as f64 * 1000.0 / hands_f },
+        moons_shot_per_1000_defenders: if total_hands == 0 { 0.0 } else { moons_def as f64 * 1000.0 / (3.0 * hands_f) },
+        moons_conceded_per_1000: if total_hands == 0 { 0.0 } else { moons_def as f64 * 1000.0 / hands_f },
+        avg_hands_per_match: if total_matches == 0 { 0.0 } else { total_hands as f64 / matches_f },
     };
 
     ChallengerReport {
         challenger_name: challenger.name().to_string(),
         defender_name: defender.name().to_string(),
         target_score,
+        objective,
+        allow_moon_minus_26,
         num_sets,
         matches_per_set: MATCHES_PER_SET,
         stats,
@@ -513,10 +581,7 @@ impl SingleHandReport {
             "=== Single-hand benchmark: {} vs {} ===",
             self.challenger_name, self.defender_name
         );
-        println!(
-            "Deals: {}  Hands: {} ({} rotations x pass dirs per deal)",
-            self.num_deals, self.total_hands, 4
-        );
+        println!("Deals: {}  Hands: {} ({} rotations x pass dirs per deal)", self.num_deals, self.total_hands, 4);
         println!(
             "Paired mean diff/hand (challenger - defender mean): {:+.3}  (SE {:.3}, 95% CI {:+.3} .. {:+.3})",
             self.mean_diff, self.se, self.ci_low, self.ci_high
@@ -529,10 +594,7 @@ impl SingleHandReport {
             "Q♠ rate/hand/seat: challenger {:.3}  vs  defenders {:.3}",
             self.challenger_qs_rate, self.defender_qs_rate
         );
-        println!(
-            "Moons shot: challenger {}  vs  defenders {}",
-            self.moons_challenger, self.moons_defenders
-        );
+        println!("Moons shot: challenger {}  vs  defenders {}", self.moons_challenger, self.moons_defenders);
         println!("By pass direction:");
         for b in &self.by_pass_dir {
             println!(
@@ -573,9 +635,7 @@ fn summarise_hands(aggs: &[HandAgg]) -> (f64, f64, f64, f64, f64, f64, f64, f64,
     let def_qs = aggs.iter().map(|a| a.def_qs_count).sum::<f64>() / (3.0 * n);
     let chal_moons: u32 = aggs.iter().map(|a| a.chal_moon).sum();
     let def_moons: u32 = aggs.iter().map(|a| a.def_moons).sum();
-    (
-        mean_diff, se, ci_low, ci_high, chal_avg, def_avg, chal_qs, def_qs, chal_moons, def_moons,
-    )
+    (mean_diff, se, ci_low, ci_high, chal_avg, def_avg, chal_qs, def_qs, chal_moons, def_moons)
 }
 
 /// Play `num_deals` random deals across all 4 rotations and all 4 pass
@@ -592,6 +652,15 @@ pub fn run_single_hand_benchmark(
     num_deals: usize,
     seed: u64,
 ) -> SingleHandReport {
+    run_single_hand_benchmark_with_rules(challenger, defender, num_deals, seed,
+        DEFAULT_TARGET_SCORE, MatchObjective::WinnerTakeAll, false)
+}
+
+pub fn run_single_hand_benchmark_with_rules(
+    challenger: &dyn Bot, defender: &dyn Bot, num_deals: usize, seed: u64,
+    target_score: u16, objective: MatchObjective, allow_moon_minus_26: bool,
+) -> SingleHandReport {
+    let rules = MatchRules { target_score, objective, allow_moon_minus_26 };
     let mut rng = SmallRng::seed_from_u64(seed ^ 0x51A6_1E5);
     let deals: Vec<Deal> = (0..num_deals).map(|_| Deal::random(&mut rng)).collect();
 
@@ -611,28 +680,17 @@ pub fn run_single_hand_benchmark(
                 _ => PassDirection::Hold,
             };
             let bots: [&dyn Bot; 4] = [challenger, defender, defender, defender];
-            let (_state, outcome) = play_hand(deal, pass_dir, [0; 4], DEFAULT_TARGET_SCORE, bots);
-            let chal = outcome.scored_points[0] as f64;
-            let def_mean = (outcome.scored_points[1]
-                + outcome.scored_points[2]
-                + outcome.scored_points[3]) as f64
-                / 3.0;
-            let def_moons = outcome
-                .moon_shooter
-                .map(|m| if m == 0 { 0 } else { 1 })
-                .unwrap_or(0);
+            let (delta, moon_shooter, qs_taker) = rules.play_hand(bots, deal, pass_dir, [0; 4]);
+            let chal = f64::from(delta[0]);
+            let def_mean = delta[1..].iter().map(|&s| f64::from(s)).sum::<f64>() / 3.0;
             let agg = HandAgg {
                 diff: chal - def_mean,
                 chal_pts: chal,
                 def_pts_mean: def_mean,
-                chal_qs: if outcome.qs_taker == 0 { 1.0 } else { 0.0 },
-                def_qs_count: if outcome.qs_taker == 0 { 0.0 } else { 1.0 },
-                chal_moon: if outcome.moon_shooter == Some(0) {
-                    1
-                } else {
-                    0
-                },
-                def_moons,
+                chal_qs: f64::from(qs_taker == 0),
+                def_qs_count: f64::from(qs_taker != 0),
+                chal_moon: u32::from(moon_shooter == Some(0)),
+                def_moons: u32::from(moon_shooter.is_some_and(|p| p != 0)),
             };
             (pass_dir, agg)
         })
@@ -771,10 +829,7 @@ impl DiagnosticsReport {
             "Moons made: {}  suffered: {}  failed attempts (18-25 pts): {}",
             self.moons_made, self.moons_suffered, self.failed_moon_attempts
         );
-        println!(
-            "Avg scored pts by pass dir [L/R/A/H]: {:?}",
-            self.avg_pts_by_pass_dir
-        );
+        println!("Avg scored pts by pass dir [L/R/A/H]: {:?}", self.avg_pts_by_pass_dir);
         println!("Endgame close losses: {}", self.endgame_close_losses);
         println!("Endgame bust helps: {}", self.endgame_bust_helps);
         println!(
@@ -826,14 +881,7 @@ fn trick_log(state: &crate::core::HandState) -> String {
     for i in 0..state.history_len as usize {
         let t = &state.history[i];
         let cards: Vec<String> = t.cards.iter().map(|c| c.to_string()).collect();
-        parts.push(format!(
-            "T{}: {}>{} {} (+{})",
-            i,
-            t.leader,
-            t.winner,
-            cards.join(" "),
-            t.points
-        ));
+        parts.push(format!("T{}: {}>{} {} (+{})", i, t.leader, t.winner, cards.join(" "), t.points));
     }
     parts.join("; ")
 }
@@ -847,11 +895,7 @@ fn run_one_diagnostic_match(
     seed: u64,
 ) -> MatchDiag {
     let rotation = match_idx % 4;
-    let mut rng = SmallRng::seed_from_u64(
-        seed ^ (match_idx as u64)
-            .wrapping_mul(SEED_MIX)
-            .wrapping_add(0xD1A6),
-    );
+    let mut rng = SmallRng::seed_from_u64(seed ^ (match_idx as u64).wrapping_mul(SEED_MIX).wrapping_add(0xD1A6));
     let bots: [&dyn Bot; 4] = [target, opponents, opponents, opponents];
 
     let mut scores = [0i16; 4];
@@ -870,8 +914,9 @@ fn run_one_diagnostic_match(
 
         // --- Q♠ diagnostics (holding = held after the pass, i.e. at trick 0).
         if outcome.qs_taker == 0 {
-            let post_pass =
-                CardSet((state.initial_hands[0].0 & !state.passed[0].0) | state.received[0].0);
+            let post_pass = CardSet(
+                (state.initial_hands[0].0 & !state.passed[0].0) | state.received[0].0,
+            );
             if post_pass.has_qs() {
                 diag.qs_holding += 1;
             } else {
@@ -910,9 +955,7 @@ fn run_one_diagnostic_match(
             let target_is_first = pre_scores[0] == min_pre;
             if !target_is_first {
                 let max_pre = pre_scores.iter().copied().max().unwrap_or(0);
-                let fourth: Vec<usize> = (0..4)
-                    .filter(|&s| s != 0 && pre_scores[s] == max_pre)
-                    .collect();
+                let fourth: Vec<usize> = (0..4).filter(|&s| s != 0 && pre_scores[s] == max_pre).collect();
                 if fourth.len() == 1 {
                     let seat = fourth[0];
                     let gained = outcome.scored_points[seat] as i16;
@@ -1018,11 +1061,7 @@ pub fn run_diagnostics(
     worst.truncate(10);
 
     let avg_pts_by_pass_dir = std::array::from_fn(|i| {
-        if pts_count[i] == 0 {
-            0.0
-        } else {
-            pts_sum[i] / pts_count[i] as f64
-        }
+        if pts_count[i] == 0 { 0.0 } else { pts_sum[i] / pts_count[i] as f64 }
     });
 
     DiagnosticsReport {
@@ -1031,11 +1070,7 @@ pub fn run_diagnostics(
         num_matches,
         total_hands,
         target_wins,
-        win_rate: if num_matches == 0 {
-            0.0
-        } else {
-            target_wins as f64 / num_matches as f64
-        },
+        win_rate: if num_matches == 0 { 0.0 } else { target_wins as f64 / num_matches as f64 },
         qs_taken_when_holding_qs: qs_holding,
         qs_taken_when_not_holding_qs: qs_not_holding,
         qs_taken_by_pass_dir: qs_by_pass,
@@ -1050,11 +1085,7 @@ pub fn run_diagnostics(
         } else {
             trick0_pts_sum / trick0_wins as f64
         },
-        trick0_win_rate: if total_hands == 0 {
-            0.0
-        } else {
-            trick0_wins as f64 / total_hands as f64
-        },
+        trick0_win_rate: if total_hands == 0 { 0.0 } else { trick0_wins as f64 / total_hands as f64 },
         worst_hands: worst,
     }
 }
@@ -1076,8 +1107,9 @@ pub fn collect_empirical_outcomes(
     let counts = (0..num_hands)
         .into_par_iter()
         .fold(HashMap::<[u8; 4], u64>::new, |mut acc, idx| {
-            let mut rng =
-                SmallRng::seed_from_u64(seed.wrapping_add((idx as u64).wrapping_mul(SEED_MIX)));
+            let mut rng = SmallRng::seed_from_u64(
+                seed.wrapping_add((idx as u64).wrapping_mul(SEED_MIX)),
+            );
             let deal = Deal::random(&mut rng);
             let pass_dir = PassDirection::from_hand_index(idx);
             let (_st, out) = play_hand(deal, pass_dir, [0, 0, 0, 0], DEFAULT_TARGET_SCORE, bots);
@@ -1275,8 +1307,9 @@ pub fn run_move_diff(
                             DEFAULT_TARGET_SCORE,
                         );
                     }
-                    let stu_pass_set =
-                        CardSet(stu_pass[0].bit() | stu_pass[1].bit() | stu_pass[2].bit());
+                    let stu_pass_set = CardSet(
+                        stu_pass[0].bit() | stu_pass[1].bit() | stu_pass[2].bit(),
+                    );
 
                     let evals = if let Some(gm) = teacher_gm {
                         gm.evaluate_pass_candidates(
@@ -1313,8 +1346,9 @@ pub fn run_move_diff(
                             let stu_ev = evals
                                 .iter()
                                 .find(|e| {
-                                    CardSet(e.cards[0].bit() | e.cards[1].bit() | e.cards[2].bit())
-                                        == stu_pass_set
+                                    CardSet(
+                                        e.cards[0].bit() | e.cards[1].bit() | e.cards[2].bit(),
+                                    ) == stu_pass_set
                                 })
                                 .map(|e| e.score)
                                 .unwrap_or_else(|| {
@@ -1516,12 +1550,12 @@ mod tests {
 
     #[test]
     fn elo_is_zero_at_baseline_and_monotone() {
-        assert!(elo_delta(25, 100).abs() < 1e-9);
-        assert!(elo_delta(50, 100) > 0.0);
-        assert!(elo_delta(10, 100) < 0.0);
-        assert!(elo_delta(100, 100).is_finite());
-        assert!(elo_delta(0, 100).is_finite());
-        assert_eq!(elo_delta(0, 0), 0.0);
+        assert!(elo_delta(25.0, 100).abs() < 1e-9);
+        assert!(elo_delta(50.0, 100) > 0.0);
+        assert!(elo_delta(10.0, 100) < 0.0);
+        assert!(elo_delta(100.0, 100).is_finite());
+        assert!(elo_delta(0.0, 100).is_finite());
+        assert_eq!(elo_delta(0.0, 0), 0.0);
     }
 
     #[test]
@@ -1532,6 +1566,67 @@ mod tests {
         assert!(lo < mean && mean < hi);
         assert_eq!(mean_se_ci(&[]), (0.0, 0.0, 0.0, 0.0));
         assert_eq!(mean_se_ci(&[7.0]), (7.0, 0.0, 7.0, 7.0));
+    }
+
+    #[test]
+    fn playok_split_first_and_pairwise_utility() {
+        let tied = ArenaMatch {
+            final_scores: [-8, -8, 20, 75],
+            ..Default::default()
+        };
+        assert_eq!(tied.first_place_credit(), 0.5);
+        assert!((tied.pairwise_score() - 125.0 / 3.0).abs() < 1e-5);
+        let second = ArenaMatch {
+            final_scores: [10, 0, 20, 75],
+            ..Default::default()
+        };
+        assert_eq!(second.first_place_credit(), 0.0);
+        assert!((second.objective_share(MatchObjective::PlayOkPairwise) - 1.0 / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn arena_scores_both_moon_choices() {
+        use crate::core::Suit;
+        let deal = Deal {
+            hands: Suit::ALL.map(|s| CardSet(s.mask_bits())),
+        };
+        let rules = MatchRules {
+            target_score: 75,
+            objective: MatchObjective::PlayOkPairwise,
+            allow_moon_minus_26: true,
+        };
+        // Seat zero has every club and takes all 13 tricks.
+        let hand = |scores| rules.play_hand([&GreedyBot; 4], deal, PassDirection::Hold, scores);
+        assert_eq!(hand([50, 60, 65, 70]), ([0, 26, 26, 26], Some(0), 0));
+        let scores = [28, 0, 35, 0];
+        assert_eq!(hand(scores), ([-26, 0, 0, 0], Some(0), 0));
+        let plus_only = MatchRules {
+            allow_moon_minus_26: false,
+            ..rules
+        };
+        assert_eq!(
+            plus_only
+                .play_hand([&GreedyBot; 4], deal, PassDirection::Hold, scores)
+                .0,
+            [0, 26, 26, 26]
+        );
+    }
+
+    #[test]
+    fn classic_arena_matches_core_in_all_four_rotations() {
+        let rules = MatchRules::classic(100);
+        let mut rng = SmallRng::seed_from_u64(123);
+        let deals: Vec<_> = (0..24).map(|_| Deal::random(&mut rng)).collect();
+        for rotation in 0..4 {
+            let bots: [&dyn Bot; 4] = [&GreedyBot; 4];
+            let expected = crate::core::play_match(bots, 100, &deals, rotation, &mut rng.clone());
+            let actual = rules.play_match(bots, &deals, rotation, &mut rng.clone());
+            assert_eq!(actual.final_scores, expected.final_scores);
+            assert_eq!(actual.hands_played, expected.hands_played);
+            assert_eq!(actual.moons_shot, expected.moons_shot);
+            assert_eq!(actual.qs_taken, expected.qs_taken);
+            assert_eq!(actual.first_place_credit(), f64::from(expected.winner == 0));
+        }
     }
 
     #[test]
@@ -1570,10 +1665,7 @@ mod tests {
         let random = RandomBot::new(3);
         let report = run_single_hand_benchmark(&greedy, &random, 8, 99);
         assert_eq!(report.total_hands, 32);
-        assert_eq!(
-            report.by_pass_dir.iter().map(|b| b.hands).sum::<usize>(),
-            32
-        );
+        assert_eq!(report.by_pass_dir.iter().map(|b| b.hands).sum::<usize>(), 32);
         assert!(report.by_pass_dir.iter().all(|b| b.hands == 8));
         assert!(report.ci_low <= report.mean_diff && report.mean_diff <= report.ci_high);
         assert!(report.se >= 0.0);
@@ -1582,10 +1674,7 @@ mod tests {
         let expected_avg = 26.0
             + 52.0 * ((report.moons_challenger + report.moons_defenders) as f64)
                 / (report.total_hands as f64);
-        assert!(
-            (total_avg - expected_avg).abs() < 1e-9,
-            "avg total {total_avg} vs {expected_avg}"
-        );
+        assert!((total_avg - expected_avg).abs() < 1e-9, "avg total {total_avg} vs {expected_avg}");
         let json = serde_json::to_string(&report).expect("report serialises");
         assert!(json.contains("mean_diff"));
     }
@@ -1599,10 +1688,7 @@ mod tests {
         assert!(report.total_hands > 0);
         assert!((0.0..=1.0).contains(&report.win_rate));
         // Every hand has exactly one Q♠ taker; target split must not exceed hands.
-        assert!(
-            report.qs_taken_when_holding_qs + report.qs_taken_when_not_holding_qs
-                <= report.total_hands as u32
-        );
+        assert!(report.qs_taken_when_holding_qs + report.qs_taken_when_not_holding_qs <= report.total_hands as u32);
         assert_eq!(
             report.qs_taken_by_pass_dir.iter().sum::<u32>(),
             report.qs_taken_when_holding_qs + report.qs_taken_when_not_holding_qs
