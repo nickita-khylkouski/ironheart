@@ -97,8 +97,8 @@ impl PimcConfig {
             neural_prior_blend: 0.75,
             neural_value_leaf_trick: Some(8),
             neural_value_leaf_blend: 0.35,
-            neural_opp_rollout: false,
-            neural_pass_rollout: false,
+            neural_opp_rollout: true,
+            neural_pass_rollout: true,
         }
     }
 
@@ -116,8 +116,8 @@ impl PimcConfig {
             neural_prior_blend: 0.75,
             neural_value_leaf_trick: Some(8),
             neural_value_leaf_blend: 0.35,
-            neural_opp_rollout: false,
-            neural_pass_rollout: false,
+            neural_opp_rollout: true,
+            neural_pass_rollout: true,
         }
     }
 
@@ -135,8 +135,8 @@ impl PimcConfig {
             neural_prior_blend: 0.75,
             neural_value_leaf_trick: Some(8),
             neural_value_leaf_blend: 0.35,
-            neural_opp_rollout: false,
-            neural_pass_rollout: false,
+            neural_opp_rollout: true,
+            neural_pass_rollout: true,
         }
     }
 
@@ -156,8 +156,8 @@ impl PimcConfig {
                 neural_prior_blend: 0.75,
                 neural_value_leaf_trick: Some(8),
                 neural_value_leaf_blend: 0.35,
-                neural_opp_rollout: false,
-                neural_pass_rollout: false,
+                neural_opp_rollout: true,
+                neural_pass_rollout: true,
             }
         }
         #[cfg(not(feature = "native"))]
@@ -174,8 +174,8 @@ impl PimcConfig {
                 neural_prior_blend: 0.75,
                 neural_value_leaf_trick: Some(8),
                 neural_value_leaf_blend: 0.35,
-                neural_opp_rollout: false,
-                neural_pass_rollout: false,
+                neural_opp_rollout: true,
+                neural_pass_rollout: true,
             }
         }
     }
@@ -371,11 +371,15 @@ impl GrandmasterBot {
 
     /// Fast neural play choice directly from a view (pure neural bot path).
     pub fn neural_play(&self, view: &PlayerView) -> Option<Card> {
+        let legal = view.legal_moves();
+        if legal.len() == 1 {
+            return legal.first();
+        }
         let net = self.play_net.as_ref()?;
         let obs = rollout_observation(view);
         let out = net.policy_only(&obs);
         let c = Card(out.best_card? as u8);
-        if view.legal_moves().contains(c) {
+        if legal.contains(c) {
             Some(c)
         } else {
             None
@@ -1998,8 +2002,8 @@ mod pass_tests {
             assert_eq!(cfg.neural_prior_blend, 0.75);
             assert_eq!(cfg.neural_value_leaf_trick, Some(8));
             assert_eq!(cfg.neural_value_leaf_blend, 0.35);
-            assert!(!cfg.neural_opp_rollout);
-            assert!(!cfg.neural_pass_rollout);
+            assert!(cfg.neural_opp_rollout);
+            assert!(cfg.neural_pass_rollout);
         }
     }
 
