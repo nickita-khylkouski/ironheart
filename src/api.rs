@@ -1,11 +1,14 @@
+use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet};
 use crate::bots::{HeuristicBot, HeuristicWeights};
 use crate::core::utility::{choose_moon_option, moon_choice_utilities};
 use crate::core::{
-    resolve_trick, Bot, Card, CardSet, CompletedTrick, PassDirection, PlayerView, Rank, Suit,
-    MatchObjective, DEFAULT_TARGET_SCORE,
+    Bot, Card, CardSet, CompletedTrick, DEFAULT_TARGET_SCORE, MatchObjective, PassDirection,
+    PlayerView, Rank, Suit, resolve_trick,
 };
+use crate::ml::ihbn::{IhbnModel, MODEL_KIND_BELIEF};
 use crate::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
 /// Format a `Card` as canonical ASCII code (e.g. `"QS"`, `"TH"`, `"2C"`, `"AS"`).
 pub fn card_to_ascii(c: Card) -> String {
@@ -230,6 +233,143 @@ impl EvalResponse {
     }
 }
 
+// ==========================================================================
+// Optional neural (`.ihbn`) model registry
+//
+// The WASM browser engine (`src/wasm.rs`) and the native local server
+// (`src/cli/server.rs`) both hot-load trained models through the three
+// `load_*_model` functions below, which validate the bytes with the
+// canonical loaders (`IhbnModel::from_ihbn_bytes` /
+// `PlayPolicyValueNet::from_ihbn_bytes` / `PassRankerNet::from_ihbn_bytes`)
+// and store the result in process-global slots. `build_bot` snapshots the
+// slots (cheap `Arc` clones) and attaches any that are present to the
+// `GrandmasterBot` via `with_neural_models`. When nothing is loaded every
+// slot is `None`, `build_bot` skips the call entirely, and behavior is
+// byte-for-byte the pre-neural heuristic/PIMC engine.
+//
+// Signatures return `Result<String, String>` rather than
+// `Result<String, JsValue>`: this crate has no wasm-bindgen dependency
+// (the extension instantiates the module with an empty import object, so
+// raw C-ABI exports in `wasm.rs` are the JS surface). The `String` is a
+// JSON object (`{"ok":true,...}` / on error the `Err` string).
+// ==========================================================================
+
+static BELIEF_MODEL: Mutex<Option<Arc<IhbnModel>>> = Mutex::new(None);
+static PLAY_MODEL: Mutex<Option<Arc<PlayPolicyValueNet>>> = Mutex::new(None);
+static PASS_MODEL: Mutex<Option<Arc<PassRankerNet>>> = Mutex::new(None);
+
+/// Which optional neural models are currently loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadedModels {
+    pub belief: bool,
+    pub play: bool,
+    pub pass: bool,
+}
+
+fn slot_is_some<T>(slot: &Mutex<Option<T>>) -> bool {
+    slot.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+/// Snapshot of which neural models are currently loaded.
+pub fn loaded_models() -> LoadedModels {
+    LoadedModels {
+        belief: slot_is_some(&BELIEF_MODEL),
+        play: slot_is_some(&PLAY_MODEL),
+        pass: slot_is_some(&PASS_MODEL),
+    }
+}
+
+/// JSON status of the loaded neural models: `{"belief":bool,"play":bool,"pass":bool}`.
+pub fn loaded_models_json() -> String {
+    let m = loaded_models();
+    format!(
+        "{{\"belief\":{},\"play\":{},\"pass\":{}}}",
+        m.belief, m.play, m.pass
+    )
+}
+
+/// Unload all neural models (tests / engine reset). Evaluations after this
+/// call use the plain heuristic/PIMC bot again.
+pub fn clear_loaded_models() {
+    if let Ok(mut g) = BELIEF_MODEL.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = PLAY_MODEL.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = PASS_MODEL.lock() {
+        *g = None;
+    }
+}
+
+fn load_ok_json(kind: &str, bytes_len: usize) -> String {
+    format!(
+        "{{\"ok\":true,\"model\":\"{}\",\"bytes\":{},\"loaded_models\":{}}}",
+        kind,
+        bytes_len,
+        loaded_models_json()
+    )
+}
+
+/// Validate `.ihbn` bytes as a belief model and hot-load them. Replaces
+/// any previously loaded belief model.
+pub fn load_belief_model(bytes: &[u8]) -> Result<String, String> {
+    let model = IhbnModel::from_ihbn_bytes(bytes).map_err(|e| e.0)?;
+    if model.model_kind != MODEL_KIND_BELIEF {
+        return Err(format!(
+            "ihbn: model_kind {} != belief ({MODEL_KIND_BELIEF})",
+            model.model_kind
+        ));
+    }
+    *BELIEF_MODEL
+        .lock()
+        .map_err(|_| "belief model registry poisoned".to_string())? = Some(Arc::new(model));
+    Ok(load_ok_json("belief", bytes.len()))
+}
+
+/// Validate `.ihbn` bytes as a play policy/value model and hot-load them.
+/// Replaces any previously loaded play model.
+pub fn load_play_model(bytes: &[u8]) -> Result<String, String> {
+    let net = PlayPolicyValueNet::from_ihbn_bytes(bytes)?;
+    *PLAY_MODEL
+        .lock()
+        .map_err(|_| "play model registry poisoned".to_string())? = Some(Arc::new(net));
+    Ok(load_ok_json("play", bytes.len()))
+}
+
+/// Validate `.ihbn` bytes as a pass ranker model and hot-load them.
+/// Replaces any previously loaded pass model.
+pub fn load_pass_model(bytes: &[u8]) -> Result<String, String> {
+    let net = PassRankerNet::from_ihbn_bytes(bytes)?;
+    *PASS_MODEL
+        .lock()
+        .map_err(|_| "pass model registry poisoned".to_string())? = Some(Arc::new(net));
+    Ok(load_ok_json("pass", bytes.len()))
+}
+
+/// Cheap snapshot of the currently loaded neural models for `build_bot`.
+fn neural_models_snapshot() -> (
+    Option<Arc<IhbnModel>>,
+    Option<Arc<PlayPolicyValueNet>>,
+    Option<Arc<PassRankerNet>>,
+) {
+    (
+        BELIEF_MODEL.lock().ok().and_then(|g| g.clone()),
+        PLAY_MODEL.lock().ok().and_then(|g| g.clone()),
+        PASS_MODEL.lock().ok().and_then(|g| g.clone()),
+    )
+}
+
+/// Attach any loaded neural models to a `GrandmasterBot`. No-op (same bot,
+/// zero extra work beyond three uncontended lock checks) when none loaded.
+fn attach_neural_models(bot: GrandmasterBot) -> GrandmasterBot {
+    let (belief, play, pass) = neural_models_snapshot();
+    if belief.is_none() && play.is_none() && pass.is_none() {
+        return bot;
+    }
+    bot.with_neural_models(belief, play, pass)
+}
+
 fn build_bot(tier: &str) -> (Box<dyn Bot>, u8) {
     let w = HeuristicWeights::gen8_champion();
     let sw = SearchWeights::v4_champion();
@@ -239,22 +379,29 @@ fn build_bot(tier: &str) -> (Box<dyn Bot>, u8) {
         "gm-fast" => {
             let cfg = PimcConfig::fast();
             let dd = cfg.endgame_exact_cards;
-            (Box::new(GrandmasterBot::with_search_weights("gm-fast", w, sw, cfg)), dd)
+            let bot =
+                attach_neural_models(GrandmasterBot::with_search_weights("gm-fast", w, sw, cfg));
+            (Box::new(bot), dd)
         }
         "gm-deep" | "deep" => {
             let cfg = PimcConfig::deep();
             let dd = cfg.endgame_exact_cards;
-            (Box::new(GrandmasterBot::with_search_weights("gm-deep", w, sw, cfg)), dd)
+            let bot =
+                attach_neural_models(GrandmasterBot::with_search_weights("gm-deep", w, sw, cfg));
+            (Box::new(bot), dd)
         }
         "gm-ultra" | "ultra" | "max" => {
             let cfg = PimcConfig::ultra();
             let dd = cfg.endgame_exact_cards;
-            (Box::new(GrandmasterBot::with_search_weights("gm-ultra", w, sw, cfg)), dd)
+            let bot =
+                attach_neural_models(GrandmasterBot::with_search_weights("gm-ultra", w, sw, cfg));
+            (Box::new(bot), dd)
         }
         _ => {
             let cfg = PimcConfig::standard();
             let dd = cfg.endgame_exact_cards;
-            (Box::new(GrandmasterBot::with_search_weights("gm", w, sw, cfg)), dd)
+            let bot = attach_neural_models(GrandmasterBot::with_search_weights("gm", w, sw, cfg));
+            (Box::new(bot), dd)
         }
     }
 }
@@ -290,8 +437,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
 
     if mode == "moon_choice" || mode == "moon" {
         let shooter = 0usize;
-        let (minus_u, plus_u) =
-            moon_choice_utilities(req.match_scores, shooter, target, objective);
+        let (minus_u, plus_u) = moon_choice_utilities(req.match_scores, shooter, target, objective);
         let choice = choose_moon_option(req.match_scores, shooter, target, objective);
         return EvalResponse {
             ok: true,
@@ -471,7 +617,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                 let c = match parse_card_flexible(raw) {
                     Some(c) => c,
                     None => {
-                        return EvalResponse::err(mode, bot_name, format!("Bad card '{}'", raw))
+                        return EvalResponse::err(mode, bot_name, format!("Bad card '{}'", raw));
                     }
                 };
                 let p = (trick_leader + i) & 3;
@@ -541,7 +687,11 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
     let legal = view.legal_moves();
     let legal_list: Vec<String> = legal.iter().map(card_to_ascii).collect();
     if legal.is_empty() {
-        return EvalResponse::err(mode, bot_name, "No legal moves found for reconstructed view");
+        return EvalResponse::err(
+            mode,
+            bot_name,
+            "No legal moves found for reconstructed view",
+        );
     }
 
     let unplayed_cards: u8 = hand_sizes.iter().sum();
@@ -599,7 +749,11 @@ pub fn evaluate_moon_choice(req: &MoonChoiceRequest) -> MoonChoiceResponse {
         ok: true,
         error: None,
         choice,
-        choice_name: if choice == 1 { "plus_26".to_string() } else { "minus_26".to_string() },
+        choice_name: if choice == 1 {
+            "plus_26".to_string()
+        } else {
+            "minus_26".to_string()
+        },
         objective: objective.as_str().to_string(),
         shooter,
         minus_26_utility: minus_u,
@@ -613,9 +767,8 @@ pub fn evaluate_moon_choice_json(input: &str) -> String {
     match serde_json::from_str::<MoonChoiceRequest>(input) {
         Ok(req) => {
             let resp = evaluate_moon_choice(&req);
-            serde_json::to_string(&resp).unwrap_or_else(|e| {
-                format!("{{\"ok\":false,\"error\":\"{}\"}}", e)
-            })
+            serde_json::to_string(&resp)
+                .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e))
         }
         Err(e) => {
             let resp = MoonChoiceResponse {
@@ -644,7 +797,11 @@ pub fn evaluate_json(input: &str) -> String {
                 .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e))
         }
         Err(e) => {
-            let resp = EvalResponse::err("unknown".into(), "unknown".into(), format!("Bad JSON: {}", e));
+            let resp = EvalResponse::err(
+                "unknown".into(),
+                "unknown".into(),
+                format!("Bad JSON: {}", e),
+            );
             serde_json::to_string(&resp)
                 .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Serialization error\"}".into())
         }
@@ -663,7 +820,10 @@ mod tests {
                 scores
             );
             let out = evaluate_json(&json);
-            assert!(out.contains("\"ok\":true"), "negative scores must evaluate cleanly: {out}");
+            assert!(
+                out.contains("\"ok\":true"),
+                "negative scores must evaluate cleanly: {out}"
+            );
             assert!(out.contains("playok_pairwise"), "{out}");
         }
     }
@@ -676,6 +836,42 @@ mod tests {
         assert!(out.contains("\"ok\":true"), "{out}");
         assert!(out.contains("\"choice\""), "{out}");
         assert!(out.contains("minus_26_utility"), "{out}");
+    }
+
+    #[test]
+    fn neural_model_loaders_validate_and_report_status() {
+        // Serialize against any other test that touches the global registry.
+        clear_loaded_models();
+        assert_eq!(
+            loaded_models_json(),
+            r#"{"belief":false,"play":false,"pass":false}"#
+        );
+        // Invalid bytes are rejected and do not change the registry.
+        assert!(load_belief_model(b"not an ihbn").is_err());
+        assert!(load_play_model(b"not an ihbn").is_err());
+        assert!(load_pass_model(&[0u8; 64]).is_err());
+        assert_eq!(
+            loaded_models_json(),
+            r#"{"belief":false,"play":false,"pass":false}"#
+        );
+        // The golden belief fixture loads and flips only the belief flag.
+        let golden = include_bytes!("../tests/fixtures/v5_belief_golden.ihbn");
+        let ok = load_belief_model(golden).expect("golden belief model must load");
+        assert!(ok.contains("\"ok\":true"), "{ok}");
+        assert!(ok.contains("\"model\":\"belief\""), "{ok}");
+        assert_eq!(
+            loaded_models_json(),
+            r#"{"belief":true,"play":false,"pass":false}"#
+        );
+        assert!(loaded_models().belief);
+        // A known-valid belief model is rejected by the play/pass loaders.
+        assert!(load_play_model(golden).is_err());
+        assert!(load_pass_model(golden).is_err());
+        clear_loaded_models();
+        assert_eq!(
+            loaded_models_json(),
+            r#"{"belief":false,"play":false,"pass":false}"#
+        );
     }
 
     #[test]
