@@ -1,0 +1,125 @@
+{
+  "captured": "2026-12-03",
+  "artifacts": [
+    {
+      "path": "models/belief.ihbn",
+      "bytes": 974720,
+      "sha256": "8aaac0a2c3e9a4c3500caa55166b4ba04aa0f19cf4901b188acf3517f720ee12",
+      "storage": "git production payload"
+    },
+    {
+      "path": "models/pass.ihbn",
+      "bytes": 748088,
+      "sha256": "aaaffd727fc6f0d3f4df60a80fce6c2ce48e57d133aae17b3836c9fcb4d3614e",
+      "storage": "git production payload"
+    },
+    {
+      "path": "models/play.ihbn",
+      "bytes": 3762816,
+      "sha256": "654196632d0d3a44c1b50311ce961fbf5c2cf003cac277170c650d835f33e7b7",
+      "storage": "git production payload"
+    },
+    {
+      "path": "models_v6/belief_best.ihbn",
+      "bytes": 974720,
+      "sha256": "f2eb054feaba578ce884b8201aa26ae5589b9dd647ac0ae6d4d724c07fa06b23",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v6/belief_latest.ihbn",
+      "bytes": 974720,
+      "sha256": "669f7ab93d9a8f24bc00fd62e7d6a99b7f90e4942e0813fa7585bb6655bcb553",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v6/metrics.jsonl",
+      "bytes": 100288,
+      "sha256": "bb21077e2aae98122ad6da943406b051cd3fc60217305574087b307b730df880",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v6/pass_best.ihbn",
+      "bytes": 748088,
+      "sha256": "778a24d53a50f20cece249e189670cf65f54ffe45b86f32a564db86006ab6906",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v6/pass_latest.ihbn",
+      "bytes": 748088,
+      "sha256": "98ec4531b49f347aabdcf71074d4edcb3b35d15474a53afd7d9bd17de721b880",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v6/play_best.ihbn",
+      "bytes": 3762816,
+      "sha256": "83749cf21f6f7fdbc5529d985adbef983ff955598d6c227fea2cfaf278d3485b",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v6/play_latest.ihbn",
+      "bytes": 3762816,
+      "sha256": "654196632d0d3a44c1b50311ce961fbf5c2cf003cac277170c650d835f33e7b7",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v7/belief_latest.ihbn",
+      "bytes": 974720,
+      "sha256": "8aaac0a2c3e9a4c3500caa55166b4ba04aa0f19cf4901b188acf3517f720ee12",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v7/h100_checkpoint_latest.pt",
+      "bytes": 175138586,
+      "sha256": "2e9b50a4e224a792ffd53b689b5e90a241f406207a0ff387a6b01ea740740f8c",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v7/pass_latest.ihbn",
+      "bytes": 748088,
+      "sha256": "324a9923cbd3794bd9f4ec1a580ace41c98b6fcbad6e64cdd6d00e7cb82e84ed",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v7/play_best.ihbn",
+      "bytes": 3762816,
+      "sha256": "83bd80aece3f25d668cad43ef43bad18c73e382e0b07fd36e5b01ecf74d4c1b5",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v7/play_latest.ihbn",
+      "bytes": 3762816,
+      "sha256": "a22b6e6ff13f7bb8f28f9f7e1334e5e7521ae935ffe91319833c1cf93302e638",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v7/train_summary.json",
+      "bytes": 2500,
+      "sha256": "68608b0f34f3c013207e71a6a98fe96d3d201205d208112bb23f033504c1b3f2",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v8/belief_latest.ihbn",
+      "bytes": 974720,
+      "sha256": "f140d8d5c17852828a6a9388679a0f99a6538bc2dd5b288357c494b00bd50a3e",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v8/pass_latest.ihbn",
+      "bytes": 748088,
+      "sha256": "b77defabe842aeeb15a94b9b7f7ef26821f37fdb18522edffc90ce27d8a5cc6f",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v8/play_latest.ihbn",
+      "bytes": 3762816,
+      "sha256": "cc19855741e0a614f5af8b5484ece36f50c995d21483846db3754ae73e374e67",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    },
+    {
+      "path": "models_v8/train_summary.json",
+      "bytes": 2839,
+      "sha256": "204bffec3419cddce8f0d05cbbee6fb2eb9cbef382ee8f3ccfbd9bba350a8acf",
+      "storage": "local candidate artifact; not uploaded by this documentation commit"
+    }
+  ]
+}

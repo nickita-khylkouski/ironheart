@@ -1,0 +1,1100 @@
+diff --git a/src/arena_v5/wta.rs b/src/arena_v5/wta.rs
+index bd01847..bc36bc2 100644
+--- a/src/arena_v5/wta.rs
++++ b/src/arena_v5/wta.rs
+@@ -2,6 +2,7 @@
+ use super::{BOOTSTRAPS, Pool, family_indices, mix};
+ use crate::api::{load_belief_model, load_pass_model, load_play_model, production_gm};
+ use crate::core::*;
++use crate::search::pimc::RolloutProfile;
+ use crate::search::{GrandmasterBot, endgame::with_thread_local_solver};
+ use clap::Args;
+ use rand::{Rng, SeedableRng, rngs::SmallRng};
+@@ -25,6 +26,12 @@ pub struct WtaArgs {
+     pool: Pool,
+     #[arg(long, default_value = "models")]
+     models: PathBuf,
++    /// Compare continuations on the frozen production GM configuration.
++    #[arg(long, value_enum)]
++    research_profile: Option<RolloutProfile>,
++    /// Comparator continuation for a research run. Defaults to production.
++    #[arg(long, value_enum)]
++    control_profile: Option<RolloutProfile>,
+     /// Candidate DD weight at uncertain roots. Omit for the production value.
+     #[arg(long)]
+     dd_blend: Option<f64>,
+@@ -58,6 +65,8 @@ struct Stats {
+     conceded: usize,
+     queens: usize,
+     moons: usize,
++    ordinary_qs_takes: usize,
++    ordinary_hands: usize,
+     play: Vec<u64>,
+     pass: Vec<u64>,
+     deep_dd: Vec<u64>,
+@@ -71,6 +80,8 @@ impl Stats {
+         self.conceded += other.conceded;
+         self.queens += other.queens;
+         self.moons += other.moons;
++        self.ordinary_hands += other.ordinary_hands;
++        self.ordinary_qs_takes += other.ordinary_qs_takes;
+         self.play.extend(other.play);
+         self.pass.extend(other.pass);
+         self.deep_dd.extend(other.deep_dd);
+@@ -92,6 +103,8 @@ impl Stats {
+             "matches": matches,
+             "p_first": self.wins / matches as f64,
+             "hands": self.hands,
++            "ordinary_qs_takes": self.ordinary_qs_takes,
++            "ordinary_hands": self.ordinary_hands,
+             "conceded_moons_per_100": self.conceded as f64 * scale,
+             "qs_takes_per_100": self.queens as f64 * scale,
+             "own_moons_per_100": self.moons as f64 * scale,
+@@ -133,6 +146,7 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
+             });
+             st.apply_passes(passes);
+         }
++        let mut hero_took_queen = false;
+         while !st.is_finished() {
+             let seat = st.current_player();
+             let view = st.view_for(seat);
+@@ -148,10 +162,11 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
+                 }
+             }
+             if let Some(t) = st.play_card(card) {
+-                stats.queens += usize::from(t.winner == 0 && t.cards.contains(&Card::QUEEN_SPADES));
++                hero_took_queen |= t.winner == 0 && t.cards.contains(&Card::QUEEN_SPADES);
+             }
+         }
+         stats.hands += 1;
++        stats.queens += usize::from(hero_took_queen);
+         let (delta, shooter) = score_hand(st.hand_points);
+         if let Some(s) = shooter {
+             stats.moons += usize::from(s == 0);
+@@ -163,6 +178,8 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
+                 plus
+             };
+         } else {
++            stats.ordinary_hands += 1;
++            stats.ordinary_qs_takes += usize::from(hero_took_queen);
+             scores = std::array::from_fn(|s| scores[s].saturating_add(delta[s] as i16));
+         }
+         if match_is_terminal(scores, target, WTA) {
+@@ -257,10 +274,13 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
+         || args.candidate_pass.is_some()
+         || args.candidate_belief.is_some();
+     let mut control = baseline();
+-    if !has_candidate_models {
++    let research = args.research_profile.is_some() || args.control_profile.is_some();
++    let defender = baseline();
++    if !has_candidate_models && !research {
+         control.engine.dd_lut = false;
+         control.engine.dd_budget_ms = None;
+     }
++    control.engine.profile = args.control_profile.unwrap_or_default();
+     let cand_belief_crc = match &args.candidate_belief {
+         Some(p) => load_path(p, load_belief_model)?,
+         None => belief_crc.clone(),
+@@ -283,7 +303,14 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
+         || args.dd_budget_ms.is_some()
+         || args.dd_blend.is_some()
+         || args.pass_k.is_some();
+-    if args.aa || custom {
++    candidate.engine.profile = args.research_profile.unwrap_or_default();
++    if research && (custom || (args.aa && candidate.engine.profile != control.engine.profile)) {
++        return Err(
++            "research profiles require production search settings and matching profiles for --aa"
++                .into(),
++        );
++    }
++    if !research && (args.aa || custom) {
+         candidate.engine.dd_budget_ms = args.dd_budget_ms;
+         candidate.engine.dd_lut = args.dd_lut;
+     }
+@@ -295,6 +322,16 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
+     if let Some(v) = args.pass_k {
+         candidate.engine.cfg.pass_top_k = v;
+     }
++    let defenders = if research { &defender } else { &control };
++    let config = |arm: &Arm, crc: &Value| {
++        json!({
++            "profile": arm.engine.profile, "dd_lut": arm.engine.dd_lut,
++            "dd_budget_ms": arm.engine.dd_budget_ms, "pass_k": arm.engine.cfg.pass_top_k,
++            "dd_blend": arm.engine.search_weights.dd_uncertain_blend, "checkpoint_crc32": crc
++        })
++    };
++    let configs = json!({"candidate": config(&candidate, &candidate_checkpoints),
++        "control": config(&control, &checkpoints), "defenders": config(defenders, &checkpoints)});
+     let run = |(family, r): (usize, usize)| {
+         let mut stats = [Stats::default(), Stats::default()];
+         for offset in 0..2 {
+@@ -310,7 +347,7 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
+                 r,
+                 args.target,
+                 if arm == 0 { &candidate } else { &control },
+-                &control,
++                defenders,
+             );
+         }
+         stats
+@@ -342,8 +379,9 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
+         "qs_breaks_hearts": true,
+         "allow_moon_minus_26": true,
+         "tie_at_target": "share_first",
+-        "control_configuration": if has_candidate_models { "production" } else { "80e5dac" },
+-        "defenders": "three control-tier copies",
++        "control_configuration": if research { "profile-on-production" } else if has_candidate_models { "production" } else { "80e5dac" },
++        "defenders": if research { "three frozen production GM copies" } else { "three control-tier copies" },
++        "effective_configurations": configs,
+         "family_wins_order": ["candidate", "control"],
+         "pool": args.pool,
+         "first_family": args.first_family,
+diff --git a/src/bots/heuristic.rs b/src/bots/heuristic.rs
+index 9553e7b..946e984 100644
+--- a/src/bots/heuristic.rs
++++ b/src/bots/heuristic.rs
+@@ -1,7 +1,7 @@
+ use crate::core::{
+-    legal_moves, marginal_point_value_for, match_scores_utility_for, Bot, Card, CardSet,
+-    CompletedTrick, HandState, MatchObjective, MoveEval, PassDirection, PassEval, PassView,
+-    PlayerView, Suit, HEARTS_BITS, QS_BIT,
++    Bot, Card, CardSet, CompletedTrick, HEARTS_BITS, HandState, MatchObjective, MoveEval,
++    PassDirection, PassEval, PassView, PlayerView, QS_BIT, Rank, Suit, legal_moves,
++    marginal_point_value_for, match_scores_utility_for,
+ };
+ use serde::{Deserialize, Serialize};
+ use std::cell::Cell;
+@@ -2689,9 +2689,100 @@ impl HeuristicBot {
+         self.choose_play_with_ctx(&ctx, legal)
+     }
+ 
++    /// Conditional research policy. Reads public tricks/scores and the acting
++    /// hand. An isolated small point is enough to reserve a cheap stopper,
++    /// but taking a point trick requires corroborating control and board value.
++    pub(crate) fn moon_continuation(
++        &self,
++        state: &HandState,
++        seat: usize,
++        ordinary: Card,
++        guard: bool,
++        shooter: bool,
++    ) -> Card {
++        let history = &state.history[..state.history_len as usize];
++        let streak = history
++            .last_chunk::<2>()
++            .and_then(|[a, b]| (a.winner == b.winner).then_some(b.winner as usize));
++        let mut scorers = (0..4).filter(|&s| state.hand_points[s] > 0);
++        let Some(candidate) = scorers.next().or(streak) else {
++            return ordinary;
++        };
++        if scorers.next().is_some()
++            || (candidate == seat && !shooter)
++            || (candidate != seat && !guard)
++        {
++            return ordinary;
++        }
++        let points = state.hand_points[candidate];
++        let credible = points >= 5 || streak == Some(candidate);
++        let legal = state.legal_moves_for_current();
++        if legal.len() <= 1 {
++            return ordinary;
++        }
++        let ctx = PlayCtx::from_state(state, seat, &self.w);
++        let moon_delta = || {
++            let mut hp = [0; 4];
++            hp[candidate] = 26;
++            let u = crate::core::hand_outcome_utility_with_rules(
++                ctx.match_scores,
++                hp,
++                ctx.target_score,
++                ctx.objective,
++                ctx.allow_moon_minus_26,
++            )[seat];
++            u as f64 * ctx.obj_scale - ctx.u_before_100()
++        };
++        if seat == candidate {
++            if credible && Self::unavoidable_losers(&ctx) <= 1 && moon_delta() > 1.5 {
++                return self.best_in_mode(&ctx, legal, PlayMode::ShootMoon);
++            }
++            return ordinary;
++        }
++        let Some((winner, rank, table_points)) = ctx.trick_status else {
++            return ordinary;
++        };
++        let lead = ctx.lead_suit.unwrap();
++        // Only force a split if the sole scorer has already played and a
++        // legal overtake leaves no way for that scorer to take this trick.
++        if points > 0 && credible && winner == candidate && table_points > 0 {
++            if let Some(take) = legal
++                .iter()
++                .find(|c| c.suit() == lead && c.rank_u8() > rank)
++            {
++                let cost = -ctx.marginal_100(seat, table_points + take.points());
++                if -moon_delta() * 0.25 > cost.max(1.5) {
++                    return take;
++                }
++            }
++        }
++        // Reserve the highest heart when following underneath a winner or
++        // discarding. If shorter than its outstanding superiors it is no stopper.
++        if ordinary.suit() == Suit::Hearts
++            && ordinary.rank_u8() >= Rank::Queen as u8
++            && ctx.hand.highest_in_suit(Suit::Hearts) == Some(ordinary)
++            && (lead != Suit::Hearts || rank > ordinary.rank_u8())
++            && winner == candidate
++        {
++            let lower = ctx.hand.count_below(Suit::Hearts, ordinary.rank_u8());
++            if lower > 0
++                && lower >= ctx.unseen.count_above(Suit::Hearts, ordinary.rank_u8())
++                && moon_delta() < -1.5
++            {
++                let mut alternatives = legal;
++                alternatives.remove(ordinary);
++                return self.choose_play_with_ctx(&ctx, alternatives);
++            }
++        }
++        ordinary
++    }
++
+     #[inline]
+     fn choose_play_with_ctx(&self, ctx: &PlayCtx, legal: CardSet) -> Card {
+-        let mode = self.detect_mode_ctx(ctx);
++        self.best_in_mode(ctx, legal, self.detect_mode_ctx(ctx))
++    }
++
++    fn best_in_mode(&self, ctx: &PlayCtx, legal: CardSet, mode: PlayMode) -> Card {
+         let mut best_card = legal.first().unwrap();
+         let mut best_score = f64::NEG_INFINITY;
+         for c in legal.iter() {
+diff --git a/src/search/pimc.rs b/src/search/pimc.rs
+index 26393ef..035b4a0 100644
+--- a/src/search/pimc.rs
++++ b/src/search/pimc.rs
+@@ -202,6 +202,18 @@ pub(crate) fn rollout_observation(
+     )
+ }
+ 
++/// Research continuations sampled inside a focal engine's determinizations.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
++#[serde(rename_all = "kebab-case")]
++#[cfg_attr(feature = "native", derive(clap::ValueEnum))]
++pub enum RolloutProfile {
++    #[default]
++    Production,
++    Guard,
++    Shooter,
++    GuardShooter,
++}
++
+ /// Non-NN Grandmaster Hearts Engine (v5) combining:
+ /// 1. Exact Posterior Bitboard MH-Sampler with O(52) Bayesian clues & constraint propagation
+ /// 2. Heterogeneous CRN-Safe Opponent Rollout Ensemble with direct `&HandState` rollouts,
+@@ -217,6 +229,7 @@ pub struct GrandmasterBot {
+     pub search_weights: SearchWeights,
+     pub cfg: PimcConfig,
+     pass_rules: (MatchObjective, bool),
++    pub(crate) profile: RolloutProfile,
+     pub(crate) dd_lut: bool,
+     pub(crate) dd_budget_ms: Option<u64>,
+     seed_counter: AtomicU64,
+@@ -275,6 +288,7 @@ impl GrandmasterBot {
+             search_weights,
+             cfg,
+             pass_rules: (MatchObjective::WinnerTakeAll, false),
++            profile: RolloutProfile::Production,
+             dd_lut: false,
+             dd_budget_ms: None,
+             seed_counter: AtomicU64::new(0x517CC1B727220A95),
+@@ -478,6 +492,62 @@ impl GrandmasterBot {
+         }
+     }
+ 
++    /// Seat-relative common random numbers. The draw is independent of the
++    /// candidate card/triple and of the parity selecting the ordinary policy.
++    fn rollout_profiles(&self, world: usize, focal: usize) -> [RolloutProfile; 4] {
++        if self.profile == RolloutProfile::Production {
++            return [RolloutProfile::Production; 4];
++        }
++        std::array::from_fn(|seat| {
++            let relative = (seat + 4 - focal) % 4;
++            let key = (world as u64).wrapping_mul(4).wrapping_add(relative as u64);
++            if splitmix64(key ^ 0xda96_51b4_4c3a_700d) & 3 == 0 {
++                self.profile
++            } else {
++                RolloutProfile::Production
++            }
++        })
++    }
++
++    fn rollout_actor(
++        &self,
++        st: &HandState,
++        focal: usize,
++        world: usize,
++        profiles: &[RolloutProfile; 4],
++        enable_neural: bool,
++    ) -> Card {
++        let seat = st.current_player();
++        let alert = seat != focal && Self::opp_moon_alert(st, seat);
++        let bot = if alert {
++            &self.opp_bots[1]
++        } else {
++            self.bot_for_seat(seat, focal, world)
++        };
++        let neural = enable_neural
++            && if seat == focal {
++                self.cfg.neural_rollout_policy
++            } else {
++                !alert && self.cfg.neural_opp_rollout && (world + seat) & 1 == 0
++            };
++        let ordinary = if neural {
++            self.neural_play_from_state(st, seat)
++        } else {
++            None
++        }
++        .unwrap_or_else(|| bot.choose_play_from_state(st, seat));
++        match profiles[seat] {
++            RolloutProfile::Production => ordinary,
++            profile => bot.moon_continuation(
++                st,
++                seat,
++                ordinary,
++                profile != RolloutProfile::Shooter,
++                profile != RolloutProfile::Guard,
++            ),
++        }
++    }
++
+     /// True ONLY when opponent `p` faces a real active moon threat (sole scorer has >= 8 pts,
+     /// OR `p` received a blatant 3-low-card moon pass all <= 9 while moon is still unbroken).
+     /// Surgical so normal non-moon tricks keep full neural opponent rollouts.
+@@ -596,6 +666,7 @@ impl GrandmasterBot {
+         world_idx: usize,
+         expired: impl Fn() -> bool,
+     ) -> Option<f64> {
++        let profiles = self.rollout_profiles(world_idx, my);
+         let mut st = *base_state;
+         st.play_card(card);
+         let mut leaf_val: Option<f64> = None;
+@@ -640,29 +711,7 @@ impl GrandmasterBot {
+                     }
+                 }
+             }
+-            let p = st.current_player();
+-            let moon_alert = p != my && Self::opp_moon_alert(&st, p);
+-            // Fast neural rollout: my decisions use the play net policy when
+-            // attached and `neural_rollout_policy` is enabled; when
+-            // `neural_opp_rollout` is enabled, 50% of opponent rollout seats
+-            // also use the neural policy — except under active moon threats
+-            // (`moon_alert`), where sharp stopper-preserving defense is used.
+-            let use_neural = (p == my && self.cfg.neural_rollout_policy)
+-                || (p != my
+-                    && !moon_alert
+-                    && self.cfg.neural_opp_rollout
+-                    && ((world_idx + p) & 1 == 0));
+-            let mv = if use_neural {
+-                self.neural_play_from_state(&st, p).unwrap_or_else(|| {
+-                    self.bot_for_seat(p, my, world_idx)
+-                        .choose_play_from_state(&st, p)
+-                })
+-            } else if moon_alert {
+-                self.opp_bots[1].choose_play_from_state(&st, p)
+-            } else {
+-                self.bot_for_seat(p, my, world_idx)
+-                    .choose_play_from_state(&st, p)
+-            };
++            let mv = self.rollout_actor(&st, my, world_idx, &profiles, true);
+             st.play_card(mv);
+         }
+         let rollout_u = crate::core::utility::hand_outcome_utility_with_rules(
+@@ -1464,6 +1513,7 @@ impl GrandmasterBot {
+                 );
+                 st.qs_breaks_hearts = view.qs_breaks_hearts;
+                 st.apply_passes(passes);
++                let profiles = self.rollout_profiles(w_idx, seat);
+                 let mut leaf_val: Option<f64> = None;
+                 let leaf_blend = self.cfg.neural_value_leaf_blend.clamp(0.0, 1.0);
+                 while !st.is_finished() {
+@@ -1505,25 +1555,7 @@ impl GrandmasterBot {
+                             }
+                         }
+                     }
+-                    let p = st.current_player();
+-                    let moon_alert = p != seat && Self::opp_moon_alert(&st, p);
+-                    let use_neural = self.cfg.neural_pass_rollout
+-                        && ((p == seat && self.cfg.neural_rollout_policy)
+-                            || (p != seat
+-                                && !moon_alert
+-                                && self.cfg.neural_opp_rollout
+-                                && ((w_idx + p) & 1 == 0)));
+-                    let mv = if use_neural {
+-                        self.neural_play_from_state(&st, p).unwrap_or_else(|| {
+-                            self.bot_for_seat(p, seat, w_idx)
+-                                .choose_play_from_state(&st, p)
+-                        })
+-                    } else if moon_alert {
+-                        self.opp_bots[1].choose_play_from_state(&st, p)
+-                    } else {
+-                        self.bot_for_seat(p, seat, w_idx)
+-                            .choose_play_from_state(&st, p)
+-                    };
++                    let mv = self.rollout_actor(&st, seat, w_idx, &profiles, self.cfg.neural_pass_rollout);
+                     st.play_card(mv);
+                 }
+                 let (scored, _) = scored_points_with_rules(
+@@ -2386,3 +2418,96 @@ mod pass_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod wave3_tests {
++    use super::*;
++
++    fn b24_defender() -> HandState {
++        fn cards(codes: &str) -> CardSet {
++            let mut set = CardSet::EMPTY;
++            for code in codes.split_whitespace() {
++                set.insert(Card::parse(code).unwrap());
++            }
++            set
++        }
++        let hands = [
++            cards("2C 3D 6C 3S 9D 8D KH 6H 3H AH 9H TH JH"),
++            cards("9C AD TC 5C 8S KC AC JS AS 6S 5S 4S 2S"),
++            cards("4C TD JD 7D 6D 5D 7H QH 5H 4H 2H QD 4D"),
++            cards("QC KD 8C JC 2D 8H QS KS TS 9S 7S 7C 3C"),
++        ];
++        let mut st = HandState::new_with_objective(
++            Deal { hands },
++            PassDirection::Left,
++            [16, 14, 24, 50],
++            100,
++            MatchObjective::PlayOkSharedFirst,
++            true,
++        );
++        st.passed[0] = cards("AC TC AD");
++        st.received[1] = st.passed[0];
++        st.received[0] = cards("KH JH TH");
++        st.passed[3] = st.received[0];
++        for code in "2C 9C 4C QC KD 3D AD TD TC JD 8C 6C 5C 7D JC 3S 2D 9D 8S 6D 8D KC 5D 8H KH AC"
++            .split_whitespace()
++        {
++            st.play_card(Card::parse(code).unwrap());
++        }
++        assert_eq!(st.current_player(), 2);
++        st
++    }
++
++    #[test]
++    fn rollout_profiles_rotate_with_focal_and_pair_across_arms() {
++        let mut bot = GrandmasterBot::new(
++            "profiles",
++            HeuristicWeights::gen8_champion(),
++            PimcConfig::standard(),
++        );
++        for world in 0..64 {
++            bot.profile = RolloutProfile::Guard;
++            let guard = bot.rollout_profiles(world, 0);
++            let mut rotated = guard;
++            rotated.rotate_right(1);
++            assert_eq!(bot.rollout_profiles(world, 1), rotated);
++            for arm in [RolloutProfile::Shooter, RolloutProfile::GuardShooter] {
++                bot.profile = arm;
++                assert_eq!(
++                    bot.rollout_profiles(world, 0),
++                    guard.map(|profile| {
++                        if profile == RolloutProfile::Production {
++                            profile
++                        } else {
++                            arm
++                        }
++                    })
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn b24_heuristic_pitches_guarded_queen_and_neural_keeps_it() {
++        let st = b24_defender();
++        let mut bot = GrandmasterBot::new(
++            "B24",
++            HeuristicWeights::gen8_champion(),
++            PimcConfig::standard(),
++        );
++        let bytes = std::fs::read("models/play.ihbn").unwrap();
++        bot.play_net = Some(Arc::new(
++            PlayPolicyValueNet::from_ihbn_bytes(&bytes).unwrap(),
++        ));
++        assert_eq!(
++            bot.bot_for_seat(2, 0, 1).choose_play_from_state(&st, 2),
++            Card::parse("QH").unwrap()
++        );
++        assert_eq!(bot.neural_play_from_state(&st, 2), Card::parse("5H"));
++        let guarded = bot.rollout_actor(&st, 0, 1, &[RolloutProfile::Guard; 4], true);
++        assert_eq!(guarded, Card::parse("7H").unwrap());
++    }
++}
++
++#[cfg(all(test, feature = "native"))]
++mod wave3_replay;
+diff --git a/src/search/pimc/wave3_replay.rs b/src/search/pimc/wave3_replay.rs
+new file mode 100644
+index 0000000..f1301b7
+--- /dev/null
++++ b/src/search/pimc/wave3_replay.rs
+@@ -0,0 +1,553 @@
++//! Opt-in local forensic replay. The JSONL corpus is not part of the repository.
++use super::*;
++use crate::api::card_to_ascii;
++use serde_json::{Value, json};
++
++fn cards(value: &Value) -> CardSet {
++    let mut set = CardSet::EMPTY;
++    for code in value.as_array().unwrap() {
++        set.insert(Card::parse(code.as_str().unwrap()).unwrap());
++    }
++    set
++}
++
++fn prefix(record: &Value, decision: &Value) -> PlayerView {
++    let dir = match record["pass_dir"].as_str().unwrap() {
++        "left" => PassDirection::Left,
++        "right" => PassDirection::Right,
++        "across" => PassDirection::Across,
++        "hold" => PassDirection::Hold,
++        _ => unreachable!(),
++    };
++    // Reconstruct from the hero rack and public prefix only. Opponent sizes
++    // are determined by public plays; no future replies or hidden cards enter.
++    let mut hands = [CardSet::EMPTY; 4];
++    hands[0] = cards(&decision["hand"]);
++    let completed = &record["completed_tricks"].as_array().unwrap()
++        [..decision["trick_idx"].as_u64().unwrap() as usize];
++    let mut order = Vec::new();
++    for trick in completed
++        .iter()
++        .chain(Some(&decision["current_trick"]).filter(|v| !v.is_null()))
++    {
++        let leader = trick["leader"].as_u64().unwrap() as usize;
++        for (i, v) in trick["cards"].as_array().unwrap().iter().enumerate() {
++            let card = Card::parse(v.as_str().unwrap()).unwrap();
++            hands[(leader + i) % 4].insert(card);
++            order.push(card);
++        }
++    }
++    let mut st = HandState::new_with_objective(
++        Deal { hands },
++        dir,
++        serde_json::from_value(record["start_match_scores"].clone()).unwrap(),
++        record["target_score"].as_u64().unwrap() as u16,
++        MatchObjective::PlayOkSharedFirst,
++        true,
++    );
++    st.initial_hands[0] = cards(&record["initial_hand"]);
++    st.passed[0] = cards(&record["passed_out"]);
++    st.received[0] = cards(&record["received"]);
++    for card in order {
++        st.play_card(card);
++    }
++    assert_eq!(st.current_player(), 0);
++    let mut view = st.view_for(0);
++    view.hand_sizes = view.played_by.map(|played| 13 - played.len() as u8);
++    assert_eq!(view.hand, cards(&decision["hand"]));
++    assert_eq!(view.legal_moves(), cards(&decision["legal_moves"]));
++    view
++}
++
++fn finish(
++    bot: &GrandmasterBot,
++    mut st: HandState,
++    world: usize,
++    root: Card,
++) -> (usize, f64, usize, [u32; 4]) {
++    let profiles = bot.rollout_profiles(world, 0);
++    let mut changed = [0; 4];
++    st.play_card(root);
++    while !st.is_finished() {
++        let seat = st.current_player();
++        let play = bot.rollout_actor(&st, 0, world, &profiles, true);
++        if profiles[seat] != RolloutProfile::Production
++            && play != bot.rollout_actor(&st, 0, world, &[RolloutProfile::Production; 4], true)
++        {
++            changed[seat] += 1;
++        }
++        st.play_card(play);
++    }
++    let value = hand_outcome_utility_with_rules(
++        st.match_scores,
++        st.hand_points,
++        st.target_score,
++        st.objective,
++        true,
++    )[0] as f64;
++    let queen = st
++        .history
++        .iter()
++        .find(|t| t.cards.contains(&Card::QUEEN_SPADES))
++        .unwrap()
++        .winner as usize;
++    (
++        st.hand_points.iter().position(|&p| p == 26).unwrap_or(4),
++        value,
++        queen,
++        changed,
++    )
++}
++
++fn play_replay(bot: &mut GrandmasterBot, view: &PlayerView, id: &str) {
++    let prepared = bot
++        .prepare_belief_for_view(view)
++        .expect("expected neural DP");
++    let mut rng = bot.decision_rng_for_view(view);
++    let worlds = prepared.sample_worlds(128, &mut rng);
++    for profile in [
++        RolloutProfile::Production,
++        RolloutProfile::Guard,
++        RolloutProfile::Shooter,
++        RolloutProfile::GuardShooter,
++    ] {
++        bot.profile = profile;
++        let clear =
++            || with_thread_local_solver(bot.cfg.endgame_node_limit, |solver| solver.clear());
++        clear();
++        rayon::broadcast(|_| clear());
++        let moves: Vec<_> = bot
++            .explain_play(view)
++            .iter()
++            .map(|m| json!([card_to_ascii(m.card), m.score, m.reason]))
++            .collect();
++        for card in view.legal_moves().iter() {
++            let mut ev = 0.;
++            let mut values = [0.; 5];
++            let mut counts = [0; 5];
++            let mut queens = [0; 4];
++            let mut changes = [0; 4];
++            let mut strata = [[0.; 4]; 2]; // N, leaf-on sum, leaf-off sum, terminal own moons
++            for (i, w) in worlds.iter().enumerate() {
++                let st = GrandmasterBot::build_determinized_state(view, w.hands);
++                let value = bot.rollout_move(&st, 0, card, i);
++                ev += value;
++                let (s, u, q, changed) = finish(bot, st, i, card);
++                values[s] += u;
++                counts[s] += 1;
++                queens[q] += 1;
++                for p in 0..4 {
++                    changes[p] += changed[p];
++                }
++                if id == "B24 T7" {
++                    let holder = w
++                        .hands
++                        .iter()
++                        .find(|h| h.contains(Card::parse("QH").unwrap()))
++                        .unwrap();
++                    let row = &mut strata[usize::from(holder.suit_len(Suit::Hearts) >= 3)];
++                    let blend = bot.cfg.neural_value_leaf_blend;
++                    bot.cfg.neural_value_leaf_blend = 0.;
++                    let off = bot.rollout_move(&st, 0, card, i);
++                    bot.cfg.neural_value_leaf_blend = blend;
++                    row[0] += 1.;
++                    row[1] += value;
++                    row[2] += off;
++                    row[3] += f64::from(s == 0);
++                }
++            }
++            println!(
++                "REPLAY {}",
++                json!({"id":id,"card":card_to_ascii(card),"profile":profile,
++                "native":moves,"n":worlds.len(),"rollout_ev":ev/worlds.len() as f64,
++                "terminal_counts":counts,"terminal_utility_sums":values,"queen_seats":queens,
++                "decision_changes":changes,"b24_strata":strata})
++            );
++        }
++    }
++}
++
++fn replay_engine() -> GrandmasterBot {
++    let mut bot =
++        crate::api::production_gm("gm-ultra", MatchObjective::PlayOkSharedFirst, true, true);
++    bot.play_net = Some(Arc::new(
++        PlayPolicyValueNet::from_ihbn_bytes(&std::fs::read("models/play.ihbn").unwrap()).unwrap(),
++    ));
++    bot.belief_net = Some(Arc::new(
++        IhbnModel::from_ihbn_bytes(&std::fs::read("models/belief.ihbn").unwrap()).unwrap(),
++    ));
++    bot.pass_net = Some(Arc::new(
++        PassRankerNet::from_ihbn_bytes(&std::fs::read("models/pass.ihbn").unwrap()).unwrap(),
++    ));
++    bot
++}
++
++#[test]
++#[ignore = "requires the local live_v7 JSONL corpus and shipped checkpoints"]
++fn replay_wave3() {
++    let mut bot = replay_engine();
++    for (id, tricks) in [
++        ("B24", &[7][..]),
++        ("A515", &[5, 6]),
++        ("A533", &[2]),
++        ("A548", &[2, 3]),
++        ("A551", &[7]),
++        ("A542", &[6]),
++        ("B6", &[7]),
++        ("B18", &[0, 3, 9]),
++        ("B2", &[0, 2, 3, 7, 8]),
++        ("B16", &[3]),
++        ("B26", &[7]),
++        ("A384", &[2]),
++        ("A409", &[7]),
++        ("A552", &[3]),
++        ("B13", &[5]),
++        ("A555", &[0]),
++    ] {
++        let dir = if id.starts_with('A') {
++            "earlier_today/"
++        } else {
++            ""
++        };
++        let lines = std::fs::read_to_string(format!("logs/live_v7/{dir}live_hands.jsonl")).unwrap();
++        let record: Value = serde_json::from_str(
++            lines
++                .lines()
++                .nth(id[1..].parse::<usize>().unwrap() - 1)
++                .unwrap(),
++        )
++        .unwrap();
++        for &t in tricks {
++            let d = record["decisions"]
++                .as_array()
++                .unwrap()
++                .iter()
++                .find(|d| d["mode"] == "play" && d["trick_idx"].as_u64() == Some(t.max(1) - 1))
++                .unwrap();
++            let view = prefix(&record, d);
++            if t > 0 {
++                play_replay(&mut bot, &view, &format!("{id} T{t}"));
++            } else {
++                let pv = PassView {
++                    seat: 0,
++                    hand: view.initial_hand,
++                    pass_dir: view.pass_dir,
++                    match_scores: view.match_scores,
++                    target_score: view.target_score,
++                    objective: view.objective,
++                    allow_moon_minus_26: true,
++                    qs_breaks_hearts: true,
++                };
++                for profile in [
++                    RolloutProfile::Production,
++                    RolloutProfile::Guard,
++                    RolloutProfile::Shooter,
++                    RolloutProfile::GuardShooter,
++                ] {
++                    bot.profile = profile;
++                    let ranked = bot.evaluate_pass_view(pv, None);
++                    let passes: Vec<_> = ranked
++                        .iter()
++                        .map(|p| json!([p.cards.map(card_to_ascii), p.score, p.reason]))
++                        .collect();
++                    let anchors = match id {
++                        "A555" => ["9C", "5S", "6S"],
++                        "B18" => ["QC", "KC", "AC"],
++                        "B2" => ["QC", "AC", "KD"],
++                        _ => unreachable!(),
++                    }
++                    .map(|c| Card::parse(c).unwrap());
++                    let mut rng = SmallRng::seed_from_u64(0xb18a555);
++                    let fresh = bot.sample_pass_worlds(pv, 192, 3000, &mut rng);
++                    let evs = |triple| -> Vec<_> {
++                        bot.eval_pass_on_worlds(pv, triple, &fresh, 3000)
++                            .into_iter()
++                            .map(|r| r.0)
++                            .collect()
++                    };
++                    let leader = evs(ranked[0].cards);
++                    let anchor = evs(anchors);
++                    println!(
++                        "PASS {}",
++                        json!({"id":id,"profile":profile,"passes":passes,
++                        "anchor":anchors.map(card_to_ascii),"leader_fresh":mean_unweighted(&leader),
++                        "anchor_fresh":mean_unweighted(&anchor),"paired_se":paired_se_unweighted(&leader,&anchor)})
++                    );
++                }
++            }
++        }
++    }
++}
++
++/// Sum the 3^5 possible heart assignments with the native partition function.
++/// Diagnostic only, using the same capacities, locks and restrictions as sampling.
++fn b24_guard_mass(prep: &PreparedBelief) -> f64 {
++    let hearts: Vec<_> = prep
++        .free_cards
++        .iter()
++        .enumerate()
++        .filter(|(_, c)| Card(**c).suit() == Suit::Hearts)
++        .map(|(i, &c)| (i, Card(c)))
++        .collect();
++    assert_eq!(hearts.len(), 5);
++    let mut mass = 0.;
++    let mut total = 0.;
++    for mut assignment in 0..3usize.pow(5) {
++        let mut allowed: Vec<[bool; 3]> = prep
++            .allowed_masks
++            .iter()
++            .map(|mask| std::array::from_fn(|s| mask & (1 << s) != 0))
++            .collect();
++        let mut lengths = [0; 3];
++        let mut queen = 0;
++        for &(i, c) in &hearts {
++            let owner = assignment % 3;
++            assignment /= 3;
++            lengths[owner] += 1;
++            if c.rank() == Rank::Queen {
++                queen = owner;
++            }
++            for s in 0..3 {
++                allowed[i][s] &= s == owner;
++            }
++        }
++        let log_mass =
++            crate::search::dp_log_z(&prep.logits, &allowed, prep.capacities_rel) - prep.log_z;
++        let probability = (log_mass as f64).exp();
++        total += probability;
++        if lengths[queen] >= 3 {
++            mass += probability;
++        }
++    }
++    assert!((total - 1.).abs() < 0.0001);
++    mass / total
++}
++
++#[test]
++#[ignore = "requires local corpus; WAVE3_PREVIOUS_BELIEF optionally supplies the historical checkpoint"]
++fn b24_bound() {
++    let lines = std::fs::read_to_string("logs/live_v7/live_hands.jsonl").unwrap();
++    let record: Value = serde_json::from_str(lines.lines().nth(23).unwrap()).unwrap();
++    let decision = record["decisions"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .find(|d| d["mode"] == "play" && d["trick_idx"] == 6)
++        .unwrap();
++    let view = prefix(&record, decision);
++    let payout = |hp, objective| {
++        hand_outcome_utility_with_rules(view.match_scores, hp, 100, objective, true)[0] as f64
++    };
++    let old_moon = payout([26, 0, 0, 0], MatchObjective::WinnerTakeAll);
++    let moon = payout([26, 0, 0, 0], view.objective);
++    let mut ordinary = 0.0_f64;
++    for a in 1..=13 {
++        for b in 0..=13 - a {
++            for c in 0..=13 - a - b {
++                for q in 0..4 {
++                    let mut points = [a, b, c, 13 - a - b - c];
++                    points[q] += 13;
++                    if points[0] < 26 {
++                        ordinary = ordinary.max(payout(points, view.objective));
++                    }
++                }
++            }
++        }
++    }
++    for path in Some("models/belief.ihbn".to_owned())
++        .into_iter()
++        .chain(std::env::var("WAVE3_PREVIOUS_BELIEF").ok())
++    {
++        let net = IhbnModel::from_ihbn_bytes(&std::fs::read(&path).unwrap()).unwrap();
++        let prep = PreparedBelief::prepare_with_model(
++            &view,
++            &net,
++            crate::ml::obs::ModelRules::from_u32(net.rules_id).unwrap(),
++        )
++        .unwrap();
++        let p = b24_guard_mass(&prep);
++        println!(
++            "B24_BOUND path={path} mass={p} old_moon={old_moon} shared_moon={moon} ordinary_max={ordinary} bound={}",
++            p * ordinary + (1. - p) * moon
++        );
++    }
++}
++
++// One prospective prediction per completed hand: the first nonforced hero
++// play from T3 onward with a sole opposing scorer. Score the observed action
++// against the actual settlement. Future cards only verify the record and label.
++fn calibration_root(record: &Value) -> Option<(PlayerView, Card, bool)> {
++    let tricks = record["completed_tricks"].as_array()?;
++    if tricks.len() != 13
++        || record["jack_minus_10"] != false
++        || record["allow_moon_minus_26"] != true
++    {
++        return None;
++    }
++    let mut hands = [CardSet::EMPTY; 4];
++    let mut plays = Vec::new();
++    for trick in tricks {
++        let leader = trick["leader"].as_u64()? as usize;
++        let cs = trick["cards"].as_array()?;
++        if leader >= 4 || cs.len() != 4 {
++            return None;
++        }
++        for (i, code) in cs.iter().enumerate() {
++            let card = Card::parse(code.as_str()?)?;
++            let seat = (leader + i) % 4;
++            hands[seat].insert(card);
++            plays.push((seat, card));
++        }
++    }
++    if hands.iter().fold(CardSet::EMPTY, |acc, h| acc.union(*h)) != CardSet::FULL {
++        return None;
++    }
++    let dir = match record["pass_dir"].as_str()? {
++        "left" => PassDirection::Left,
++        "across" => PassDirection::Across,
++        "right" => PassDirection::Right,
++        "hold" => PassDirection::Hold,
++        _ => return None,
++    };
++    let initial = cards(&record["initial_hand"]);
++    let outgoing = cards(&record["passed_out"]);
++    let incoming = cards(&record["received"]);
++    let count = if dir == PassDirection::Hold { 0 } else { 3 };
++    if outgoing.len() != count
++        || incoming.len() != count
++        || initial.len() != 13
++        || initial.difference(outgoing).union(incoming) != hands[0]
++    {
++        return None;
++    }
++    let target = record["target_score"].as_u64()? as u16;
++    if ![75, 100].contains(&target) {
++        return None;
++    }
++    let mut st = HandState::new_with_objective(
++        Deal { hands },
++        dir,
++        serde_json::from_value(record["start_match_scores"].clone()).ok()?,
++        target,
++        MatchObjective::PlayOkSharedFirst,
++        true,
++    );
++    st.initial_hands[0] = initial;
++    st.passed[0] = outgoing;
++    st.received[0] = incoming;
++    let mut root = None;
++    for (seat, card) in plays {
++        let legal = st.legal_moves_for_current();
++        if st.current_player() != seat || !legal.contains(card) {
++            return None;
++        }
++        if root.is_none()
++            && seat == 0
++            && st.trick_idx >= 2
++            && legal.len() > 1
++            && st.hand_points[0] == 0
++            && st.hand_points.iter().filter(|&&p| p > 0).count() == 1
++        {
++            root = Some((st.view_for(0), card));
++        }
++        st.play_card(card);
++    }
++    root.map(|(view, card)| (view, card, st.hand_points[1..].contains(&26)))
++}
++
++#[test]
++#[ignore = "requires local live_v7 corpus and shipped checkpoints"]
++fn calibration_wave3() {
++    use std::collections::HashSet;
++    let records = |path: &str| {
++        std::fs::read_to_string(path)
++            .unwrap()
++            .lines()
++            .map(|l| serde_json::from_str(l).unwrap())
++            .collect::<Vec<Value>>()
++    };
++    let a = records("logs/live_v7/earlier_today/live_hands.jsonl");
++    let b = records("logs/live_v7/live_hands.jsonl");
++    let names = |r: &Value| -> Vec<String> {
++        r["opponents"]
++            .as_array()
++            .into_iter()
++            .flatten()
++            .filter_map(|s| s["username"].as_str())
++            .filter(|s| !s.is_empty())
++            .map(str::to_lowercase)
++            .collect()
++    };
++    let mut excluded = HashSet::new();
++    for (rows, indices) in [
++        (&a, &[384, 409, 515, 533, 542, 548, 551, 552, 555][..]),
++        (&b, &[2, 6, 13, 16, 18, 24, 26][..]),
++    ] {
++        for &i in indices {
++            excluded.extend(names(&rows[i - 1]));
++        }
++    }
++    let mut bot = replay_engine();
++    let mut brier = [0.; 4];
++    let mut predicted = [0.; 4];
++    let mut observed = 0;
++    let mut count = 0;
++    let mut deals = HashSet::new();
++    let mut players = HashSet::new();
++    for record in &a {
++        let seats = names(record);
++        if seats.len() != 3 || seats.iter().any(|s| excluded.contains(s)) {
++            continue;
++        }
++        if ["initial_hand", "passed_out", "received"]
++            .iter()
++            .any(|k| !record[k].is_array())
++        {
++            continue;
++        }
++        let Some((view, root, outcome)) = calibration_root(record) else {
++            continue;
++        };
++        let Some(prepared) = bot.prepare_belief_for_view(&view) else {
++            continue;
++        };
++        if !deals.insert(record["completed_tricks"].to_string()) {
++            continue;
++        }
++        players.extend(seats);
++        count += 1;
++        observed += usize::from(outcome);
++        let worlds = prepared.sample_worlds(96, &mut bot.decision_rng_for_view(&view));
++        for (k, profile) in [
++            RolloutProfile::Production,
++            RolloutProfile::Guard,
++            RolloutProfile::Shooter,
++            RolloutProfile::GuardShooter,
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            bot.profile = profile;
++            let mut moons = 0;
++            for (w, layout) in worlds.iter().enumerate() {
++                let mut st = GrandmasterBot::build_determinized_state(&view, layout.hands);
++                let profiles = bot.rollout_profiles(w, 0);
++                st.play_card(root);
++                while !st.is_finished() {
++                    let action = bot.rollout_actor(&st, 0, w, &profiles, true);
++                    st.play_card(action);
++                }
++                moons += usize::from(st.hand_points[1..].contains(&26));
++            }
++            let prob = moons as f64 / worlds.len() as f64;
++            predicted[k] += prob;
++            brier[k] += (prob - f64::from(outcome)).powi(2);
++        }
++    }
++    assert!(count > 0);
++    println!(
++        "CAL {}",
++        json!({"hands":count,"players":players.len(),"observed":observed,
++        "mean_p":predicted.map(|v|v/count as f64),"brier":brier.map(|v|v/count as f64)})
++    );
++}

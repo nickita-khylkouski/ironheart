@@ -1,6 +1,8 @@
 # IronHeart ♠️♥️
 
-**An ultra-fast, zero-neural-network Hearts engine in Rust built for exact [CardGames.io Hearts](https://cardgames.io/hearts/) rules.**
+**A Rust Hearts engine combining heuristics, learned models and search, with CardGames.io and PlayOK rule profiles.**
+
+Current production uses v6 play, v7 belief and v5 pass. See the [training and experiment guide](docs/TRAINING.md) for the current architecture, training rationale, evidence, candidate status and artifact inventory. The v4 description and benchmark sections below are historical; their non-neural architecture and results do not describe the current PlayOK deployment.
 
 IronHeart v4 combines zero-allocation 64-bit bitboard simulation (**~215k–294k hands/sec**, ~2.8M+ tricks/sec), an **80-parameter `Gen 7 Champion`** heuristic evolved across 1.08M+ distributed Mirrored sep-CMA-ES self-play matches, an exact **4D Markov DP Match-Win Utility Table** calibrated on 500,000 self-play hands, a tuned **21-parameter Posterior Bitboard Metropolis-Hastings PIMC** engine (`SearchWeights::v4_champion()`), a 3-Stage CRN Paired-Racing MC-Passer with 1/3 stratified Q♠ placement, and an **exact 7-trick Double-Dummy $\text{Max}^n$ endgame solver** with canonical rank-squashed transposition table and zero-point early cutoff.
 

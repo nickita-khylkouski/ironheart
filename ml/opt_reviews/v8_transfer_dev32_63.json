@@ -1,0 +1,244 @@
+{
+  "allow_moon_minus_26": true,
+  "candidate": {
+    "conceded_moons_per_100": 11.598440545808966,
+    "dd_seven_ms_p50_p95_p99": [
+      108.022875,
+      128.499667,
+      135.399417
+    ],
+    "dd_six_ms_p50_p95_p99": [
+      75.131292,
+      128.2925,
+      186.204791
+    ],
+    "deep_dd_ms_p50_p95_p99": [
+      77.683542,
+      128.2925,
+      164.221417
+    ],
+    "hands": 1026,
+    "matches": 128,
+    "own_moons_per_100": 4.678362573099415,
+    "p_first": 0.3125,
+    "pass_ms_p50_p95_p99": [
+      188.787,
+      348.282125,
+      446.863375
+    ],
+    "play_ms_p50_p95_p99": [
+      1.957041,
+      115.105625,
+      166.493542
+    ],
+    "qs_takes_per_100": 25.048732943469783,
+    "wins": 40
+  },
+  "candidate_checkpoint_crc32": {
+    "belief": "cf606d89",
+    "pass": "d8ba5ee5",
+    "play": "63ae9e80"
+  },
+  "checkpoint_crc32": {
+    "belief": "cf606d89",
+    "pass": "d8ba5ee5",
+    "play": "6732393e"
+  },
+  "control": {
+    "conceded_moons_per_100": 11.996251171508904,
+    "dd_seven_ms_p50_p95_p99": [
+      108.01125,
+      140.2255,
+      376.573542
+    ],
+    "dd_six_ms_p50_p95_p99": [
+      75.741334,
+      128.614208,
+      147.6025
+    ],
+    "deep_dd_ms_p50_p95_p99": [
+      78.776625,
+      128.617208,
+      150.730875
+    ],
+    "hands": 1067,
+    "matches": 128,
+    "own_moons_per_100": 3.936269915651359,
+    "p_first": 0.2890625,
+    "pass_ms_p50_p95_p99": [
+      190.703625,
+      331.350583,
+      406.737583
+    ],
+    "play_ms_p50_p95_p99": [
+      2.3385,
+      118.747417,
+      167.971291
+    ],
+    "qs_takes_per_100": 23.2427366447985,
+    "wins": 37
+  },
+  "control_configuration": "production",
+  "dd_blend": null,
+  "dd_budget_ms": 108,
+  "dd_lut": true,
+  "defenders": "three control-tier copies",
+  "families": 32,
+  "family_wins": [
+    [
+      1,
+      2
+    ],
+    [
+      2,
+      0
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      0,
+      1
+    ],
+    [
+      1,
+      0
+    ],
+    [
+      2,
+      2
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      2,
+      1
+    ],
+    [
+      1,
+      2
+    ],
+    [
+      2,
+      3
+    ],
+    [
+      1,
+      0
+    ],
+    [
+      2,
+      2
+    ],
+    [
+      1,
+      0
+    ],
+    [
+      2,
+      1
+    ],
+    [
+      3,
+      2
+    ],
+    [
+      2,
+      1
+    ],
+    [
+      0,
+      1
+    ],
+    [
+      0,
+      0
+    ],
+    [
+      0,
+      1
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      2,
+      3
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      1,
+      3
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      3,
+      1
+    ],
+    [
+      1,
+      0
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      1,
+      1
+    ]
+  ],
+  "family_wins_order": [
+    "candidate",
+    "control"
+  ],
+  "first_family": 32,
+  "objective": "winner_take_all",
+  "paired": {
+    "bootstrap_replicates": 10000,
+    "delta_elo": 19.36679497275696,
+    "delta_elo_ci95": [
+      -44.613942577424716,
+      85.85288400209667
+    ],
+    "delta_p": 0.0234375,
+    "delta_p_ci95": [
+      -0.0546875,
+      0.1015625
+    ],
+    "undefined_elo_resamples": 0
+  },
+  "pass_k": null,
+  "pool": "Development",
+  "qs_breaks_hearts": true,
+  "target": 75,
+  "tie_at_target": "play_until_unique_low_score",
+  "tier": "gm",
+  "workers": 12
+}
