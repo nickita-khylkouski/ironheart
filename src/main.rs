@@ -160,12 +160,12 @@ enum Commands {
         /// Blend weight for neural value leaf vs rollout (1.0 = return leaf immediately)
         #[arg(long, default_value_t = 0.35)]
         neural_value_leaf_blend: f64,
-        /// Enable mixed neural opponent rollouts (50% play_net + 50% heuristic ensemble)
+        /// Disable mixed neural opponent rollouts (default: enabled when play_net is loaded)
         #[arg(long)]
-        neural_opp_rollout: bool,
-        /// Enable neural rollouts + value leaf inside MC-Passer world evaluation
+        no_neural_opp_rollout: bool,
+        /// Disable neural rollouts + value leaf inside MC-Passer (default: enabled when play_net is loaded)
         #[arg(long)]
-        neural_pass_rollout: bool,
+        no_neural_pass_rollout: bool,
     },
 
     /// Run deep diagnostic analysis (Q♠ rate, moon defense, endgame blunders, worst hands)
@@ -371,8 +371,8 @@ impl Default for NeuralSearchOpts {
             neural_prior_blend: 0.75,
             neural_value_leaf_trick: Some(8),
             neural_value_leaf_blend: 0.35,
-            neural_opp_rollout: false,
-            neural_pass_rollout: false,
+            neural_opp_rollout: true,
+            neural_pass_rollout: true,
         }
     }
 }
@@ -582,8 +582,8 @@ fn main() {
             neural_value_leaf_trick,
             no_neural_value_leaf,
             neural_value_leaf_blend,
-            neural_opp_rollout,
-            neural_pass_rollout,
+            no_neural_opp_rollout,
+            no_neural_pass_rollout,
         } => {
             let cw = load_weights(&weights);
             let dw = load_weights(&defender_weights);
@@ -609,8 +609,8 @@ fn main() {
                 neural_prior_blend,
                 neural_value_leaf_trick: leaf_trick,
                 neural_value_leaf_blend,
-                neural_opp_rollout,
-                neural_pass_rollout,
+                neural_opp_rollout: !no_neural_opp_rollout,
+                neural_pass_rollout: !no_neural_pass_rollout,
             };
             let c_bot =
                 build_bot_with_neural(&challenger, &cw, &csw, seed, &neural, &rules, neural_opts);
