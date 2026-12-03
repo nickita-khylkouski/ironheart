@@ -1,5 +1,5 @@
 use crate::core::card::{Card, CardSet, PassDirection, Suit, HEARTS_BITS, QS_BIT};
-use crate::core::rules::legal_moves;
+use crate::core::rules::{legal_moves, MatchObjective};
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct CompletedTrick {
@@ -36,8 +36,12 @@ pub struct PlayerView {
     pub hearts_broken: bool,
 
     pub hand_points: [u8; 4],
-    pub match_scores: [u16; 4],
+    pub match_scores: [i16; 4],
     pub target_score: u16,
+    /// Match objective (`WinnerTakeAll` by default for backward compatibility).
+    pub objective: MatchObjective,
+    /// PlayOK moon rule: shooter may choose `-26` from self vs `+26` to opponents.
+    pub allow_moon_minus_26: bool,
 
     pub history: [CompletedTrick; 13],
     pub history_len: u8,

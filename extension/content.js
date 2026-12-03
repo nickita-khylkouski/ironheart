@@ -89,20 +89,91 @@
     }
   }
 
-  // Optimal Shoot-the-Moon choice for PlayOK (-1 = -26 to self, +1 = +26 to opponents)
-  function chooseOptimalMoonOption(scores, targetScore) {
-    const target = targetScore || 100;
+  // Optimal Shoot-the-Moon choice for PlayOK (-1 = -26 to self, +1 = +26 to opponents).
+  // Exact decision comes from the Rust DP via background (IRONHEART_MOON_CHOICE,
+  // `ironheart_eval_moon_choice`); the synchronous fallback below is the exact
+  // terminal pairwise analysis plus a rank/r-distance heuristic, used only
+  // until the WASM answer lands (and cached per score vector thereafter).
+  const moonChoiceCache = new Map();
+  const moonChoicePending = new Set();
+
+  function pairwisePayoff(scoresArr) {
+    return scoresArr.map((s, i) => {
+      let acc = 0;
+      scoresArr.forEach((o, j) => {
+        if (i === j) return;
+        if (s < o) acc += 1;
+        else if (s === o) acc += 0.5;
+      });
+      return (50 / 3) * acc;
+    });
+  }
+
+  function moonFallback(scores, target) {
     const me = scores[0] || 0;
     const opps = [scores[1] || 0, scores[2] || 0, scores[3] || 0];
-    const oppPlus = opps.map((s) => s + 26);
-    const someoneBusts = oppPlus.some((s) => s >= target);
-    const minOppPlus = Math.min(...oppPlus);
-    if (someoneBusts) {
-      if (me < minOppPlus) return 1;
-      return -1;
+    const minusScores = [me - 26, ...opps];
+    const plusScores = [me, ...opps.map((s) => s + 26)];
+    const minusTerm = Math.max(...minusScores) >= target;
+    const plusTerm = Math.max(...plusScores) >= target;
+    if (minusTerm || plusTerm) {
+      const minusPay = minusTerm ? pairwisePayoff(minusScores)[0] : null;
+      const plusPay = plusTerm ? pairwisePayoff(plusScores)[0] : null;
+      // Exact terminal payoff of 50 (me strictly lowest: me < minOpp + 26) is
+      // the global maximum, so it always wins.
+      if (plusPay === 50) return 1;
+      if (minusPay === 50) return -1;
+      if (minusTerm && plusTerm) return plusPay >= minusPay ? 1 : -1;
+      if (plusTerm) return plusPay >= 25 ? 1 : -1;
+      return minusPay >= 25 ? -1 : 1;
     }
+    // Neither branch ends the match. Both branches shift my relative gap by
+    // the same 26; they differ only in r (distance to target): +26 brings the
+    // match 26pt closer to ending, -26 pushes it 26pt further away. A leader
+    // wants the match to end sooner (+26), a trailer wants more hands (-26).
     const minOpp = Math.min(...opps);
-    return me <= minOpp ? 1 : -1;
+    if (me <= minOpp) return 1;
+    return -1;
+  }
+
+  function queryMoonChoiceWasm(scores, target, objective) {
+    const key = `${scores.join(",")}@${target}:${objective}`;
+    if (moonChoiceCache.has(key) || moonChoicePending.has(key)) return;
+    if (!chrome.runtime || !chrome.runtime.sendMessage) return;
+    moonChoicePending.add(key);
+    chrome.runtime.sendMessage(
+      {
+        type: "IRONHEART_MOON_CHOICE",
+        engine: settings.engine,
+        nativeUrl: settings.nativeUrl,
+        payload: {
+          match_scores: scores,
+          target_score: target,
+          objective,
+          shooter: 0,
+        },
+      },
+      (resp) => {
+        moonChoicePending.delete(key);
+        if (chrome.runtime.lastError) return;
+        if (resp && resp.ok && (resp.choice === 1 || resp.choice === -1)) {
+          moonChoiceCache.set(key, resp.choice);
+          // Refresh the moon UI / autoplay with the exact choice if still relevant.
+          if (latestState && latestState.phase === "moon_choice") {
+            handleState(latestState);
+          }
+        }
+      }
+    );
+  }
+
+  function chooseOptimalMoonOption(scores, targetScore, objective) {
+    const target = targetScore || 100;
+    const obj = objective || "playok_pairwise";
+    const key = `${scores.join(",")}@${target}:${obj}`;
+    if (moonChoiceCache.has(key)) return moonChoiceCache.get(key);
+    queryMoonChoiceWasm(scores, target, obj);
+    return moonFallback(scores, target);
   }
 
   function pickLegalBestCard(ev, state) {
@@ -415,7 +486,7 @@
       return;
     }
     if (latestState.phase === "moon_choice") {
-      const opt = chooseOptimalMoonOption(latestState.match_scores, latestState.target_score);
+      const opt = chooseOptimalMoonOption(latestState.match_scores, latestState.target_score, latestState.site === "playok" ? "playok_pairwise" : latestState.objective);
       sendToPage("MOON_CHOICE", { choice: opt });
       return;
     }
@@ -521,7 +592,7 @@
     timeEl.textContent = `${tag} · ${ev.elapsed_ms ?? 0}ms (${ev.backend || "wasm"})`;
 
     if (ev.mode === "pass" && ev.pass_candidates) {
-      phaseEl.textContent = `Pass 3 (${(latestState.pass_dir || "left").toUpperCase()})`;
+      phaseEl.textContent = `Pass 3 (${(latestState.pass_dir || "hold").toUpperCase()})`;
       candsEl.innerHTML = "";
       ev.pass_candidates.slice(0, 3).forEach((p, idx) => {
         const row = document.createElement("div");
@@ -655,7 +726,7 @@
     if (state.phase === "moon_choice") {
       latestEval = null;
       lastEvalKey = "";
-      const opt = chooseOptimalMoonOption(state.match_scores, state.target_score);
+      const opt = chooseOptimalMoonOption(state.match_scores, state.target_score, state.site === "playok" ? "playok_pairwise" : state.objective);
       if (phaseEl) phaseEl.textContent = "Shoot the Moon!";
       if (candsEl) {
         candsEl.innerHTML = "";
@@ -707,6 +778,9 @@
       pd: state.pass_dir,
       po: state.passed_out,
       ts: state.target_score,
+      ms: state.match_scores,
+      obj: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
+      moon: state.site === "playok" ? true : Boolean(state.allow_moon_minus_26),
     });
     if (evalKey === lastEvalKey) return;
     clearAutoTimers();
@@ -725,6 +799,8 @@
       mode: state.phase,
       match_scores: state.match_scores,
       target_score: state.target_score || 100,
+      objective: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
+      allow_moon_minus_26: state.site === "playok" ? true : Boolean(state.allow_moon_minus_26),
       pass_dir: state.pass_dir || "hold",
       hand: state.hand,
       passed_out: state.passed_out || [],

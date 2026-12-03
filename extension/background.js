@@ -47,6 +47,33 @@ async function evalViaWasm(payload) {
   }
 }
 
+async function evalMoonViaWasm(payload) {
+  const t0 = performance.now();
+  const exports = await getWasm();
+  const jsonStr = JSON.stringify(payload);
+  const encoded = textEncoder.encode(jsonStr);
+  const inPtr = exports.ironheart_alloc(encoded.length);
+  try {
+    const memIn = new Uint8Array(exports.memory.buffer, inPtr, encoded.length);
+    memIn.set(encoded);
+    // Prefer the dedicated moon-choice export; fall back to the generic eval
+    // entry point with mode="moon_choice" on older WASM builds.
+    const outLen =
+      typeof exports.ironheart_eval_moon_choice === "function"
+        ? exports.ironheart_eval_moon_choice(inPtr, encoded.length)
+        : exports.ironheart_eval(inPtr, encoded.length);
+    const outPtr = exports.ironheart_result_ptr();
+    const memOut = new Uint8Array(exports.memory.buffer, outPtr, outLen);
+    const outStr = textDecoder.decode(memOut);
+    const parsed = JSON.parse(outStr);
+    parsed.elapsed_ms = Math.round(performance.now() - t0);
+    parsed.backend = "wasm";
+    return parsed;
+  } finally {
+    exports.ironheart_free(inPtr, encoded.length);
+  }
+}
+
 async function evalViaNative(nativeUrl, payload) {
   const t0 = performance.now();
   const ctrl = new AbortController();
@@ -92,6 +119,37 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === "IRONHEART_PING_NATIVE") {
     pingNative(msg.nativeUrl).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "IRONHEART_MOON_CHOICE") {
+    (async () => {
+      try {
+        if (msg.engine === "native") {
+          try {
+            const res = await evalViaNative(msg.nativeUrl, {
+              mode: "moon_choice",
+              ...msg.payload,
+            });
+            sendResponse(res);
+            return;
+          } catch (nativeErr) {
+            const fallback = await evalMoonViaWasm(msg.payload);
+            fallback.native_fallback_reason = String(nativeErr.message || nativeErr);
+            sendResponse(fallback);
+            return;
+          }
+        }
+        const res = await evalMoonViaWasm(msg.payload);
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: String(err && err.message ? err.message : err),
+          backend: msg.engine || "wasm",
+        });
+      }
+    })();
     return true;
   }
 

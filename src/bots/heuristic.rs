@@ -1,6 +1,7 @@
 use crate::core::{
-    legal_moves, marginal_point_value, match_scores_utility, Bot, Card, CardSet, CompletedTrick,
-    HandState, MoveEval, PassDirection, PassEval, PlayerView, Suit, HEARTS_BITS, QS_BIT,
+    legal_moves, marginal_point_value, match_scores_utility_for, Bot, Card, CardSet,
+    CompletedTrick, HandState, MatchObjective, MoveEval, PassDirection, PassEval, PlayerView,
+    Suit, HEARTS_BITS, QS_BIT,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -841,7 +842,7 @@ struct PlayCtx<'a> {
     lead_suit: Option<Suit>,
     hearts_broken: bool,
     hand_points: [u8; 4],
-    match_scores: [u16; 4],
+    match_scores: [i16; 4],
     target_score: u16,
     history: &'a [CompletedTrick],
 
@@ -855,9 +856,12 @@ struct PlayCtx<'a> {
     behind: [usize; 3],
     n_behind: usize,
 
-    base_scores: [u16; 4],
-    max_live: u16,
-    min_live: u16,
+    base_scores: [i16; 4],
+    max_live: i16,
+    min_live: i16,
+    objective: MatchObjective,
+    #[allow(dead_code)]
+    allow_moon_minus_26: bool,
     eg_mult: f64,
 
     // Lazy utility cache (f32::NAN sentinel => zero exp() calls on 0-pt tricks!)
@@ -883,9 +887,11 @@ impl<'a> PlayCtx<'a> {
         trick_len: u8,
         hearts_broken: bool,
         hand_points: [u8; 4],
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
         history: &'a [CompletedTrick],
+        objective: MatchObjective,
+        allow_moon_minus_26: bool,
         w: &HeuristicWeights,
     ) -> Self {
         let unseen = CardSet::FULL.difference(played.union(hand));
@@ -950,11 +956,11 @@ impl<'a> PlayCtx<'a> {
             i += 1;
         }
 
-        let mut base_scores = [0u16; 4];
-        let mut max_live = 0u16;
-        let mut min_live = u16::MAX;
+        let mut base_scores = [0i16; 4];
+        let mut max_live = i16::MIN;
+        let mut min_live = i16::MAX;
         for p in 0..4 {
-            let s = match_scores[p] + hand_points[p] as u16;
+            let s = match_scores[p].saturating_add(hand_points[p] as i16);
             base_scores[p] = s;
             if s > max_live {
                 max_live = s;
@@ -964,7 +970,7 @@ impl<'a> PlayCtx<'a> {
             }
         }
 
-        let thresh = target_score.saturating_sub(24);
+        let thresh = target_score.saturating_sub(24) as i16;
         let eg_mult = if max_live >= thresh {
             let frac = ((max_live - thresh) as f64 / 24.0).clamp(0.0, 1.0);
             1.0 + frac * (w.endgame_utility_boost - 1.0)
@@ -1000,6 +1006,8 @@ impl<'a> PlayCtx<'a> {
             base_scores,
             max_live,
             min_live,
+            objective,
+            allow_moon_minus_26,
             eg_mult,
             u_before: Cell::new(f32::NAN),
             marg1: [
@@ -1037,6 +1045,8 @@ impl<'a> PlayCtx<'a> {
             view.match_scores,
             view.target_score,
             &view.history[..view.history_len as usize],
+            view.objective,
+            view.allow_moon_minus_26,
             w,
         )
     }
@@ -1061,6 +1071,8 @@ impl<'a> PlayCtx<'a> {
             state.match_scores,
             state.target_score,
             &state.history[..state.history_len as usize],
+            state.objective,
+            state.allow_moon_minus_26,
             w,
         )
     }
@@ -1085,7 +1097,7 @@ impl<'a> PlayCtx<'a> {
         if !cached.is_nan() {
             return cached;
         }
-        let u = match_scores_utility(self.base_scores, self.target_score)[self.seat];
+        let u = match_scores_utility_for(self.base_scores, self.target_score, self.objective)[self.seat];
         self.u_before.set(u);
         u
     }
@@ -1103,7 +1115,7 @@ impl<'a> PlayCtx<'a> {
             let u0 = self.u_before();
             let mut after = self.base_scores;
             after[target_seat] += 1;
-            let val = match_scores_utility(after, self.target_score)[self.seat] - u0;
+            let val = match_scores_utility_for(after, self.target_score, self.objective)[self.seat] - u0;
             self.marg1[target_seat].set(val);
             return val;
         }
@@ -1115,14 +1127,14 @@ impl<'a> PlayCtx<'a> {
             let u0 = self.u_before();
             let mut after = self.base_scores;
             after[target_seat] += 13;
-            let val = match_scores_utility(after, self.target_score)[self.seat] - u0;
+            let val = match_scores_utility_for(after, self.target_score, self.objective)[self.seat] - u0;
             self.marg13[target_seat].set(val);
             return val;
         }
         let u0 = self.u_before();
         let mut after = self.base_scores;
-        after[target_seat] += delta_pts as u16;
-        match_scores_utility(after, self.target_score)[self.seat] - u0
+        after[target_seat] = after[target_seat].saturating_add(delta_pts as i16);
+        match_scores_utility_for(after, self.target_score, self.objective)[self.seat] - u0
     }
 }
 
@@ -1161,7 +1173,7 @@ impl HeuristicBot {
     }
 
     #[inline]
-    fn desperation(seat: usize, match_scores: [u16; 4], target_score: u16) -> f64 {
+    fn desperation(seat: usize, match_scores: [i16; 4], target_score: u16) -> f64 {
         let my = match_scores[seat] as f64;
         let min_s = *match_scores.iter().min().unwrap() as f64;
         let max_s = *match_scores.iter().max().unwrap() as f64;
@@ -1171,11 +1183,11 @@ impl HeuristicBot {
     }
 
     #[inline]
-    fn is_protecting_lead(seat: usize, match_scores: [u16; 4], target_score: u16) -> bool {
+    fn is_protecting_lead(seat: usize, match_scores: [i16; 4], target_score: u16) -> bool {
         let my = match_scores[seat];
         let min_s = *match_scores.iter().min().unwrap();
         let max_s = *match_scores.iter().max().unwrap();
-        my == min_s && max_s >= (target_score * 65 / 100)
+        my == min_s && max_s >= (target_score * 65 / 100) as i16
     }
 
     #[inline]
@@ -1329,14 +1341,14 @@ impl HeuristicBot {
     fn endgame_pass_marginals(
         seat: usize,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> (f64, f64, f64) {
         let max_s = match_scores[0]
             .max(match_scores[1])
             .max(match_scores[2])
             .max(match_scores[3]);
-        let thresh = target_score.saturating_sub(28);
+        let thresh = target_score.saturating_sub(28) as i16;
         if max_s < thresh {
             return (0.0, 0.0, 0.0);
         }
@@ -1358,7 +1370,7 @@ impl HeuristicBot {
         kept: CardSet,
         passed: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> (f64, f64, f64) {
         let w = &self.w;
@@ -1389,7 +1401,7 @@ impl HeuristicBot {
         kept: CardSet,
         passed: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> (f64, bool) {
         let desp = Self::desperation(seat, match_scores, target_score);
@@ -1687,7 +1699,7 @@ impl HeuristicBot {
         &self,
         hand: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         seat: usize,
         target_score: u16,
     ) -> Vec<(CardSet, &'static str, f32)> {
@@ -1714,7 +1726,7 @@ impl HeuristicBot {
             .max(match_scores[1])
             .max(match_scores[2])
             .max(match_scores[3]);
-        let in_endgame = max_s >= target_score.saturating_sub(30) && pass_dir.recipient(seat).is_some();
+        let in_endgame = max_s >= target_score.saturating_sub(30) as i16 && pass_dir.recipient(seat).is_some();
         let eg_extra_u_qs = if in_endgame {
             let recip = pass_dir.recipient(seat).unwrap();
             marginal_point_value(seat, recip, 13, match_scores, [0; 4], target_score) as f64
@@ -2676,7 +2688,7 @@ impl HeuristicBot {
                     "flush-hearts-void"
                 };
 
-                if ctx.max_live >= ctx.target_score.saturating_sub(18) {
+                if ctx.max_live >= ctx.target_score.saturating_sub(18) as i16 {
                     let flush_pts: u8 = if qs_void_threat { 13 } else { 3 };
                     let i_am_first = ctx.base_scores[ctx.seat] == ctx.min_live;
                     let mut nv_cnt = 0u32;
@@ -3386,7 +3398,7 @@ impl Bot for HeuristicBot {
         seat: usize,
         hand: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> [Card; 3] {
         let mut cards = [Card::TWO_CLUBS; 13];
@@ -3443,7 +3455,7 @@ impl Bot for HeuristicBot {
         seat: usize,
         hand: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> Vec<PassEval> {
         let mut cards = [Card::TWO_CLUBS; 13];

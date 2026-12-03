@@ -774,7 +774,7 @@ impl PlayClues {
         trick_idx: u8,
         leader: usize,
         cards: &[Card],
-        min_match_score: u16,
+        min_match_score: i16,
         run_pts: &[u8; 4],
         run_hearts: &[u8; 4],
         run_qs: &[bool; 4],
@@ -908,8 +908,8 @@ impl PlayClues {
                 // Bust-guard: if seat is NOT in 1st place and dumping Q♠ on `best_seat` would end the match,
                 // seat may rationally hold Q♠ back.
                 let bust_guard = view.match_scores[seat] > min_match_score
-                    && view.match_scores[best_seat] + (run_pts[best_seat] as u16) + 13
-                        >= view.target_score;
+                    && view.match_scores[best_seat].saturating_add(run_pts[best_seat] as i16) + 13
+                        >= view.target_score as i16;
 
                 if !card.is_penalty() {
                     // Non-point slough: players shed higher ranks before lower ranks in the same suit

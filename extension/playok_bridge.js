@@ -996,6 +996,8 @@
         phase: "lobby",
         handSerial: 0,
         pass_dir: "hold",
+        objective: "playok_pairwise",
+        allow_moon_minus_26: true,
         match_scores: [0, 0, 0, 0],
         target_score: 100,
         jack_minus_10: false,
@@ -1045,9 +1047,14 @@
           if (t.pc >= 2 && t.pc <= 5) {
             const targetAbs = t.pc - 2;
             const delta = (targetAbs - t.mySeat + 4) % 4;
-            t.passDir = delta === 1 ? "left" : delta === 2 ? "across" : delta === 3 ? "right" : "left";
-          } else if (t.passDir === "hold") {
-            t.passDir = "left";
+            // delta 0 (self) is not a real pass direction: leave as "hold"
+            // (unknown) instead of guessing "left", which would lock 3 passed
+            // cards onto the wrong seat in the engine's pass clues.
+            t.passDir = delta === 1 ? "left" : delta === 2 ? "across" : delta === 3 ? "right" : "hold";
+          } else if (t.passDir !== "left" && t.passDir !== "right" && t.passDir !== "across") {
+            // Unknown/unobserved pass direction: keep "hold" so the engine
+            // infers no pass clues and locks no cards. Never default to "left".
+            t.passDir = "hold";
           }
           if (!t.prePassHand) {
             t.prePassHand = t.myHandCodes.slice();
@@ -1101,6 +1108,8 @@
       phase,
       handSerial: t.handSerial,
       pass_dir: t.passDir,
+      objective: "playok_pairwise",
+      allow_moon_minus_26: true,
       match_scores: matchScores,
       target_score: t.targetScore || 100,
       jack_minus_10: Boolean(t.jackMinus10),
@@ -1213,6 +1222,8 @@
       ct: snap.completed_tricks.length,
       cur: snap.current_trick,
       pd: snap.pass_dir,
+      obj: snap.objective,
+      moon: snap.allow_moon_minus_26,
       sc: snap.match_scores,
       ts: snap.target_score,
       jr: snap.jack_minus_10,

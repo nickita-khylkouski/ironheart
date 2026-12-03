@@ -566,7 +566,7 @@ pub struct BlunderHand {
     /// Target's scored points in this hand (after moon adjustment).
     pub scored_points_target: u8,
     /// Match scores before this hand.
-    pub match_scores: [u16; 4],
+    pub match_scores: [i16; 4],
     /// Compact trick-by-trick log, e.g. `T0: 0>2 2C 5C 9C KC (+0); ...`.
     pub log: String,
 }
@@ -696,7 +696,7 @@ fn run_one_diagnostic_match(
     let mut rng = SmallRng::seed_from_u64(seed ^ (match_idx as u64).wrapping_mul(SEED_MIX).wrapping_add(0xD1A6));
     let bots: [&dyn Bot; 4] = [target, opponents, opponents, opponents];
 
-    let mut scores = [0u16; 4];
+    let mut scores = [0i16; 4];
     let mut hand_idx = 0usize;
     let mut diag = MatchDiag::default();
 
@@ -756,8 +756,8 @@ fn run_one_diagnostic_match(
                 let fourth: Vec<usize> = (0..4).filter(|&s| s != 0 && pre_scores[s] == max_pre).collect();
                 if fourth.len() == 1 {
                     let seat = fourth[0];
-                    let gained = outcome.scored_points[seat] as u16;
-                    if gained > 0 && pre_scores[seat] + gained >= DEFAULT_TARGET_SCORE {
+                    let gained = outcome.scored_points[seat] as i16;
+                    if gained > 0 && pre_scores[seat] + gained >= DEFAULT_TARGET_SCORE as i16 {
                         diag.bust_helps += 1;
                     }
                 }
@@ -780,7 +780,7 @@ fn run_one_diagnostic_match(
         }
 
         for p in 0..4 {
-            scores[p] += outcome.scored_points[p] as u16;
+            scores[p] = scores[p].saturating_add(outcome.scored_points[p] as i16);
         }
         hand_idx += 1;
 
@@ -952,7 +952,7 @@ pub struct RegretEvent {
     pub hand_idx: usize,
     pub bucket: String,
     pub trick_idx: u8,
-    pub pre_scores: [u16; 4],
+    pub pre_scores: [i16; 4],
     pub hand_pts: [u8; 4],
     pub hand: String,
     pub trick: String,
@@ -1069,7 +1069,7 @@ pub fn run_move_diff(
             let mut rng = SmallRng::seed_from_u64(
                 seed.wrapping_add((m_idx as u64).wrapping_mul(SEED_MIX)) ^ 0xD1FF_BEEF,
             );
-            let mut scores = [0u16; 4];
+            let mut scores = [0i16; 4];
             let mut hand_idx = 0usize;
             let mut acc = MatchAcc {
                 dec: [0; 8],
@@ -1262,7 +1262,7 @@ pub fn run_move_diff(
 
                 let (scored, _) = crate::core::score_hand(state.hand_points);
                 for p in 0..4 {
-                    scores[p] += scored[p] as u16;
+                    scores[p] = scores[p].saturating_add(scored[p] as i16);
                 }
                 hand_idx += 1;
             }
