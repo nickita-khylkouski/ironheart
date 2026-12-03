@@ -1,3 +1,6 @@
 /target
 *.log
 .DS_Store
+ml/.venv/
+ml/data/
+ml/checkpoints/
