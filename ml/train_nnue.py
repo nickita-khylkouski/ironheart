@@ -326,6 +326,241 @@ def split_family(family: int, master_seed: int = 0) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Fast columnar loader: compact numpy arrays + uint16 CSR, no per-record
+# Example/dict objects retained. 750k play+value records are a few hundred MB.
+# ---------------------------------------------------------------------------
+
+import time as _time  # noqa: E402
+
+
+def _expand_all(paths):
+    out = []
+    for p in paths:
+        if any(ch in p for ch in "*?["):
+            out.extend(sorted(glob.glob(p, recursive=True)))
+        elif Path(p).is_dir():
+            out.extend(sorted(str(x) for x in Path(p).rglob("*.bin")))
+        else:
+            out.append(p)
+    return out
+
+
+def _outcome_ctx_batch(d):
+    """Vectorized outcome_context (see outcome_context) from decode_batch."""
+    np_ = np
+    B = d['cards'].shape[0]
+    h = d['h_hearts'].astype(np_.int64)
+    queen_completed = d['queen_captor'].astype(np_.int64)
+    tl, ti = d['trick_len'], d['trick_idx']
+    cur_trick = d['cur_trick']
+    mask_pos = (np_.arange(4)[None, :] < tl[:, None])
+    table_hearts_raw = np_.where(mask_pos, cur_trick >= 39, False).sum(axis=1).astype(np_.int64)
+    table_qs = np_.where(mask_pos, cur_trick == 36, False).any(axis=1)
+    is_final = (ti == 12) & (d['phase'] == 1)
+    uncaptured = 13 - h.sum(axis=1)
+    cand = np_.zeros((B, 4), dtype=bool)
+    cur_winner = d['cur_winner']
+    rows = np_.arange(B)
+    m = cur_winner < 4
+    if m.any():
+        cand[rows[m], cur_winner[m]] = True
+    for p in range(4):
+        sel = tl <= p
+        if sel.any():
+            cand[rows[sel], (d['current_leader'][sel] + p) & 3] = True
+    eff = table_hearts_raw.copy()
+    bundled = table_qs.copy()
+    elif_mask = (table_hearts_raw == 0) & (~table_qs) & (~is_final)
+    eff[elif_mask] = 0
+    bundled[elif_mask] = False
+    cand[elif_mask] = False
+    cand[elif_mask, 0] = True
+    fin0 = is_final & (tl == 0)
+    cand[fin0] = True
+    eff[is_final] = uncaptured[is_final]
+    bundled[is_final] = queen_completed[is_final] < 0
+    return {'h': h.astype(np_.uint8), 'table_hearts': eff.astype(np_.uint8),
+            'candidate_w': cand, 'queen_completed': queen_completed.astype(np_.int8),
+            'queen_bundled': bundled}
+
+
+class ColumnarDataset:
+    """One kind (play/value/pass) in compact arrays + uint16 CSR sparse bag."""
+
+    def __init__(self, kind, sparse_flat, sparse_offsets, family, extra=None):
+        self.kind = kind
+        self.sparse_flat = sparse_flat
+        self.sparse_offsets = sparse_offsets
+        self.family = family
+        self.n = int(family.shape[0])
+        self.extra = extra or {}
+        for k, v in self.extra.items():
+            setattr(self, k, v)
+        self.train_idx = np.zeros(0, dtype=np.int64)
+        self.val_idx = np.zeros(0, dtype=np.int64)
+
+    def _split(self, seed=0):
+        train, val = [], []
+        for i, fam in enumerate(self.family.tolist()):
+            s = split_family(int(fam), seed)
+            if s == 'train':
+                train.append(i)
+            elif s == 'val':
+                val.append(i)
+        self.train_idx = np.asarray(train, dtype=np.int64)
+        self.val_idx = np.asarray(val, dtype=np.int64)
+        if not self.train_idx.size and self.n:
+            self.train_idx = np.arange(self.n, dtype=np.int64)
+            self.val_idx = np.arange(self.n, dtype=np.int64)
+
+    def get_batch(self, idx, device):
+        idx = np.asarray(idx, dtype=np.int64)
+        flat, offs = obs_mod.gather_csr(self.sparse_flat, self.sparse_offsets, idx)
+        batch = {'flat': torch.from_numpy(flat.astype(np.int64).copy()).to(device),
+                 'offsets': torch.from_numpy(offs.copy()).to(device)}
+        def take(name, dtype=None, shape_tail=()):
+            arr = getattr(self, name)[idx]
+            t = torch.from_numpy(np.array(arr, copy=True))
+            if dtype is not None:
+                t = t.to(dtype)
+            return t.to(device)
+        if self.kind == 'play':
+            batch['legal'] = take('legal_mask', torch.long)
+            batch['play_target'] = take('play_target', torch.float32)
+        elif self.kind == 'value':
+            batch['hearts'] = take('hearts', torch.float32)
+            batch['queen'] = take('queen', torch.long)
+            batch['h'] = take('ctx_h', torch.float32)
+            batch['table_hearts'] = take('ctx_table_hearts', torch.float32)
+            batch['candidate_w'] = take('ctx_candidate_w')
+            batch['queen_completed'] = take('ctx_queen_completed', torch.long)
+            batch['queen_bundled'] = take('ctx_queen_bundled')
+        elif self.kind == 'pass':
+            batch['pass_target'] = take('pass_target', torch.float32)
+            batch['hand_cards'] = take('hand_cards', torch.long)
+            batch['pass_dir'] = take('pass_dir', torch.long)
+        return batch
+
+
+def load_columnar(paths, seed=0, chunk=8192):
+    """Load IHDS dirs/files/globs into {kind_name: ColumnarDataset}.
+
+    Streams shards via memmap in bounded chunks; validates header + CRC
+    (streaming) exactly like read_shards, decodes with obs.decode_batch
+    (vectorized), and keeps only compact arrays. Sys time for 750k records
+    is seconds, RAM a few hundred MB (vs GBs for list[Example] float64).
+    """
+    t0 = _time.time()
+    files = _expand_all(list(paths))
+    if not files:
+        raise ValueError('no IHDS shards found')
+    bufs = {}  # kind int -> dict of lists
+    running_total = {}
+    for fp in files:
+        path = Path(fp)
+        data_len = path.stat().st_size
+        with open(path, 'rb') as f:
+            hdr = f.read(64)
+        if len(hdr) < 64:
+            raise ValueError(f'{fp}: truncated IHDS header')
+        magic, ver, kind, endian, schema, rules, stride, gen, nrec, _seed, _dig, crc, _res = IHDS_HDR.unpack_from(hdr, 0)
+        if magic != b'IHDS' or ver != 1 or endian != 1:
+            raise ValueError(f'{fp}: bad IHDS header')
+        if stride not in STRIDE_TO_KIND or STRIDE_TO_KIND[stride] != kind:
+            raise ValueError(f'{fp}: kind/stride mismatch')
+        if data_len != 64 + nrec * stride:
+            raise ValueError(f'{fp}: length mismatch')
+        crc_calc = 0; remaining = nrec * stride
+        with open(path, 'rb') as f:
+            f.seek(64)
+            while remaining > 0:
+                blk = f.read(min(8 << 20, remaining))
+                if not blk:
+                    break
+                crc_calc = zlib.crc32(blk, crc_calc); remaining -= len(blk)
+        if crc_calc & 0xFFFFFFFF != crc:
+            raise ValueError(f'{fp}: payload CRC mismatch')
+        mm = np.memmap(path, dtype=np.uint8, mode='r', offset=64, shape=(int(nrec), int(stride))) if nrec else np.zeros((0, int(stride)), dtype=np.uint8)
+        buf = bufs.setdefault(int(kind), {'sparse_parts': [], 'sparse_offs': [], 'family': [],
+                                          'legal_mask': [], 'play_target': [], 'hearts': [], 'queen': [],
+                                          'ctx_h': [], 'ctx_table_hearts': [], 'ctx_candidate_w': [],
+                                          'ctx_queen_completed': [], 'ctx_queen_bundled': [],
+                                          'pass_target': [], 'hand_cards': [], 'pass_dir': []})
+        s_total = int(running_total.get(int(kind), 0))
+        for s in range(0, int(nrec), chunk):
+            e = min(int(nrec), s + chunk)
+            recs = np.array(mm[s:e])
+            d = obs_mod.decode_batch(recs, int(rules))
+            sparse_flat, sparse_off = obs_mod.sparse_csr(d['cards'], d['globals'], 'pass' if kind == 4 else 'play')
+            buf['sparse_parts'].append(sparse_flat)
+            buf['sparse_offs'].append(sparse_off[:-1] + s_total)
+            s_total += int(sparse_off[-1])
+            buf['family'].append(d['family'])
+            if kind == 3:
+                buf['legal_mask'].append(recs[:, 128:136].copy().view(np.dtype('<u8')).ravel())
+                buf['play_target'].append(recs[:, 140:140 + 208].copy().view(np.dtype('<f4')).reshape(-1, 52))
+            elif kind == 2:
+                buf['hearts'].append(recs[:, 128:132].copy())
+                buf['queen'].append(recs[:, 132].copy())
+                ctx = _outcome_ctx_batch(d)
+                buf['ctx_h'].append(ctx['h']); buf['ctx_table_hearts'].append(ctx['table_hearts'])
+                buf['ctx_candidate_w'].append(ctx['candidate_w']); buf['ctx_queen_completed'].append(ctx['queen_completed'])
+                buf['ctx_queen_bundled'].append(ctx['queen_bundled'])
+            elif kind == 4:
+                buf['pass_target'].append(recs[:, 132:132 + 1144].copy().view(np.dtype('<f4')).reshape(-1, 286))
+                # hand cards ascending (valid pass rows have exactly 13)
+                bb, cc = np.nonzero(d['cards'][:, :, 0] > 0)
+                hc = np.zeros((e - s, 13), dtype=np.uint8)
+                if bb.size:
+                    counts = np.bincount(bb, minlength=e - s)
+                    if (counts != 13).any():
+                        raise ValueError(f'{fp}: pass record hand != 13 cards')
+                    hc = cc.astype(np.uint8).reshape(e - s, 13)
+                buf['hand_cards'].append(hc)
+                buf['pass_dir'].append(d['pass_dir'].astype(np.uint8))
+        running_total[int(kind)] = s_total
+        del mm
+    out = {}
+    kind_names = {3: 'play', 2: 'value', 4: 'pass'}
+    for kind, buf in bufs.items():
+        name = kind_names.get(kind)
+        if name is None:
+            continue
+        n = int(sum(len(x) for x in buf['family']))
+        sparse_flat = np.concatenate(buf['sparse_parts']) if len(buf['sparse_parts']) > 1 else (buf['sparse_parts'][0] if buf['sparse_parts'] else np.zeros(0, dtype=np.uint16))
+        family = np.concatenate(buf['family']) if buf['family'] else np.zeros(0, dtype=np.int64)
+        offsets = np.empty(n + 1, dtype=np.int64)
+        if n:
+            offsets[:n] = np.concatenate(buf['sparse_offs'])
+            offsets[n] = int(sparse_flat.shape[0])
+        extra = {}
+        def cat(key, dtype=None):
+            parts = buf[key]
+            if not parts:
+                return None
+            arr = np.concatenate(parts) if len(parts) > 1 else parts[0]
+            return arr.astype(dtype) if dtype else arr
+        if kind == 3:
+            extra['legal_mask'] = cat('legal_mask', np.uint64)
+            extra['play_target'] = cat('play_target', np.float32)
+        elif kind == 2:
+            extra['hearts'] = cat('hearts', np.uint8); extra['queen'] = cat('queen', np.uint8)
+            extra['ctx_h'] = cat('ctx_h', np.uint8); extra['ctx_table_hearts'] = cat('ctx_table_hearts', np.uint8)
+            extra['ctx_candidate_w'] = cat('ctx_candidate_w', bool); extra['ctx_queen_completed'] = cat('ctx_queen_completed', np.int8)
+            extra['ctx_queen_bundled'] = cat('ctx_queen_bundled', bool)
+        elif kind == 4:
+            extra['pass_target'] = cat('pass_target', np.float32)
+            extra['hand_cards'] = cat('hand_cards', np.uint8); extra['pass_dir'] = cat('pass_dir', np.uint8)
+        ds = ColumnarDataset(name, sparse_flat, offsets, family, extra)
+        ds._split(seed)
+        out[name] = ds
+    total = sum(ds.n for ds in out.values())
+    print(f"[train_nnue] columnar load: {total} records in {_time.time()-t0:.1f}s "
+          + ", ".join(f"{k}={v.n}" for k, v in sorted(out.items())), flush=True)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Bag row construction (torch, mirrors Rust play_bag_rows / pass_bag_rows)
 # ---------------------------------------------------------------------------
 
@@ -364,6 +599,53 @@ def bag_rows_torch(cards: torch.Tensor, globals_: torch.Tensor, kind: str) -> tu
         rows.append((52 + grows).reshape(-1))
         batch.append(torch.arange(B, device=dev).repeat_interleave(54))
     return torch.cat(rows), torch.cat(batch)
+
+
+def bag_flat_offsets_torch(cards: torch.Tensor, globals_: torch.Tensor, kind: str):
+    """Vectorized CSR (flat indices, offsets [B+1]) from cards/globals tensors.
+
+    Same rows/order as bag_rows_torch, but packed for F.embedding_bag
+    (offsets[:-1] are the per-example starts). No per-example Python loop.
+    """
+    B = cards.shape[0]
+    dev = cards.device
+    sections = []  # (rows, ex, counts_per_ex)
+    if kind == "play":
+        for pi, plane in enumerate((0, 1, 2, 5)):
+            m = cards[:, :, plane] > 0
+            bb, cc = torch.nonzero(m, as_tuple=True)
+            sections.append((BIN_PLANE_OFFSETS[pi] + cc, bb, m.sum(dim=1)))
+        m = cards[:, :, 6] > 0
+        bb, cc = torch.nonzero(m, as_tuple=True)
+        sections.append((DOMAIN_OFFSET + cc * 7 + (cards[bb, cc, 6] - 1), bb, m.sum(dim=1)))
+        m = cards[:, :, 3] > 0
+        bb, cc = torch.nonzero(m, as_tuple=True)
+        sections.append((JOINT_OFFSET + ((cc * 52 + (cards[bb, cc, 3] - 1)) * 4 + (cards[bb, cc, 4] - 1)), bb, m.sum(dim=1)))
+        grows = torch.from_numpy(GLOBAL_OFFSETS).to(dev)[None, :] + globals_
+        sections.append(((GLOBAL_BASE + grows).reshape(-1),
+                         torch.arange(B, device=dev).repeat_interleave(54),
+                         torch.full((B,), 54, dtype=torch.long, device=dev)))
+    else:
+        m = cards[:, :, 0] > 0
+        bb, cc = torch.nonzero(m, as_tuple=True)
+        sections.append((cc, bb, m.sum(dim=1)))
+        grows = torch.from_numpy(GLOBAL_OFFSETS).to(dev)[None, :] + globals_
+        sections.append(((52 + grows).reshape(-1),
+                         torch.arange(B, device=dev).repeat_interleave(54),
+                         torch.full((B,), 54, dtype=torch.long, device=dev)))
+    counts = torch.stack([s[2] for s in sections], dim=1) if sections else torch.zeros(B, 0, dtype=torch.long, device=dev)
+    offsets = torch.zeros(B + 1, dtype=torch.long, device=dev)
+    offsets[1:] = torch.cumsum(counts.sum(dim=1), dim=0)
+    flat = torch.zeros(int(offsets[-1]) if B else 0, dtype=torch.long, device=dev)
+    running = torch.zeros(B, dtype=torch.long, device=dev)
+    for rows, ex, cnt in sections:
+        if rows.numel():
+            start_in = torch.cumsum(cnt, dim=0) - cnt
+            within = torch.arange(rows.numel(), device=dev) - start_in[ex]
+            pos = offsets[:-1][ex] + running[ex] + within
+            flat[pos] = rows
+        running = running + cnt
+    return flat, offsets
 
 
 def bag_rows_numpy(cards: np.ndarray, globals_: np.ndarray, kind: str) -> list[int]:
@@ -410,11 +692,9 @@ class PlayNet(nn.Module):
     def _w(self, lin: nn.Linear) -> torch.Tensor:
         return fake_quant_weight(lin.weight, True) if self.qat else lin.weight
 
-    def trunk(self, cards, globals_):
-        rows, batch = bag_rows_torch(cards, globals_, "play")
-        h = torch.zeros(cards.shape[0], PLAY_BAG_D, device=cards.device, dtype=self.bag.weight.dtype)
-        h.index_add_(0, batch, self.bag(rows))
-        h = h + self.bag_bias
+    def trunk_bag(self, flat, offsets):
+        """EmbeddingBag trunk from CSR flat/offsets ([B+1] offsets)."""
+        h = F.embedding_bag(flat, self.bag.weight, offsets[:-1], mode="sum") + self.bag_bias
         h = crelu(h)
         if self.qat:
             h = fake_quant_activation(h)
@@ -424,6 +704,14 @@ class PlayNet(nn.Module):
             h = fake_quant_activation(h)
         h = F.linear(h, self._w(self.l2), self.l2.bias)
         return crelu(h)
+
+    def trunk(self, cards, globals_):
+        flat, offsets = bag_flat_offsets_torch(cards, globals_, "play")
+        return self.trunk_bag(flat, offsets)
+
+    def forward_bag(self, flat, offsets):
+        z = self.trunk_bag(flat, offsets)
+        return self.policy(z), self.value(z)
 
     def forward(self, cards, globals_):
         z = self.trunk(cards, globals_)
@@ -447,25 +735,27 @@ class PassNet(nn.Module):
     def _w(self, lin: nn.Linear) -> torch.Tensor:
         return fake_quant_weight(lin.weight, True) if self.qat else lin.weight
 
-    def trunk(self, cards, globals_):
-        rows, batch = bag_rows_torch(cards, globals_, "pass")
-        h = torch.zeros(cards.shape[0], PASS_BAG_D, device=cards.device, dtype=self.bag.weight.dtype)
-        h.index_add_(0, batch, self.bag(rows))
-        h = crelu(h + self.bag_bias)
+    def trunk_bag(self, flat, offsets):
+        h = F.embedding_bag(flat, self.bag.weight, offsets[:-1], mode="sum") + self.bag_bias
+        h = crelu(h)
         if self.qat:
             h = fake_quant_activation(h)
         return crelu(F.linear(h, self._w(self.context), self.context.bias))
 
+    def trunk(self, cards, globals_):
+        flat, offsets = bag_flat_offsets_torch(cards, globals_, "pass")
+        return self.trunk_bag(flat, offsets)
+
+_PAIR_I_T = None  # lazily materialised per-device in pair_row_tensor
+
+
 def pair_row_tensor(hand_cards: torch.Tensor, dir_: torch.Tensor) -> torch.Tensor:
     """[B,78] pair-matrix rows for hand-position pairs (i<j), §3 ordering."""
-    B = hand_cards.shape[0]
-    rows = []
-    for i in range(13):
-        for j in range(i + 1, 13):
-            ci, cj = hand_cards[:, i], hand_cards[:, j]
-            pid = cj * (cj - 1) // 2 + ci
-            rows.append(dir_ * 1326 + pid)
-    return torch.stack(rows, dim=1)
+    pi = torch.from_numpy(_PAIR_I).to(hand_cards.device)
+    pj = torch.from_numpy(_PAIR_J).to(hand_cards.device)
+    ci, cj = hand_cards[:, pi], hand_cards[:, pj]
+    pid = cj * (cj - 1) // 2 + ci
+    return dir_.unsqueeze(1) * 1326 + pid
 
 
 def interaction_features_torch(hand_cards: torch.Tensor, triples: torch.Tensor) -> torch.Tensor:
@@ -502,17 +792,18 @@ def interaction_features_torch(hand_cards: torch.Tensor, triples: torch.Tensor) 
     return f
 
 
+_PAIR_I = np.array([i for i in range(13) for j in range(i + 1, 13)], dtype=np.int64)
+_PAIR_J = np.array([j for i in range(13) for j in range(i + 1, 13)], dtype=np.int64)
+
+
 def pass_scores_full(a, g, pair_scores, hand_cards, triples):
     """Correct triple scoring incorporating interaction features."""
     B = a.shape[0]
     dev = a.device
     pair_of = torch.zeros(B, 13, 13, device=dev, dtype=a.dtype)
-    idx = 0
-    for i in range(13):
-        for j in range(i + 1, 13):
-            pair_of[:, i, j] = pair_scores[:, idx]
-            pair_of[:, j, i] = pair_scores[:, idx]
-            idx += 1
+    pi = torch.from_numpy(_PAIR_I).to(dev); pj = torch.from_numpy(_PAIR_J).to(dev)
+    pair_of[:, pi, pj] = pair_scores
+    pair_of[:, pj, pi] = pair_scores
     tri = triples.to(dev)
     i, j, k = tri[:, 0], tri[:, 1], tri[:, 2]
     s = (a.gather(1, hand_cards[:, i]) + a.gather(1, hand_cards[:, j])
@@ -523,19 +814,27 @@ def pass_scores_full(a, g, pair_scores, hand_cards, triples):
     return s
 
 
-# Patch PassNet.forward to use the correct scorer.
-def _pass_forward(self, cards, globals_):
-    B = cards.shape[0]
-    z = self.trunk(cards, globals_)
+def _pass_forward_bag(self, flat, offsets, hand_cards, dir_):
+    z = self.trunk_bag(flat, offsets)
     a = F.linear(z, self._w(self.single), self.single.bias)
     g = F.linear(z, self._w(self.interaction), self.interaction.bias)
-    nz = torch.nonzero(cards[:, :, 0] > 0, as_tuple=False)
-    hand_cards = nz[:, 1].reshape(B, 13)
-    dir_ = globals_[:, 43].long()
     pair_rows = pair_row_tensor(hand_cards, dir_)
     w = self._w(self.pair)
     pair_scores = torch.einsum("bd,bpd->bp", z, w[pair_rows]) + self.pair.bias[pair_rows]
     return pass_scores_full(a, g, pair_scores, hand_cards, self.triples)
+
+
+PassNet.forward_bag = _pass_forward_bag
+
+
+# Patch PassNet.forward to use the correct scorer.
+def _pass_forward(self, cards, globals_):
+    B = cards.shape[0]
+    flat, offsets = bag_flat_offsets_torch(cards, globals_, "pass")
+    nz = torch.nonzero(cards[:, :, 0] > 0, as_tuple=False)
+    hand_cards = nz[:, 1].reshape(B, 13)
+    dir_ = globals_[:, 43].long()
+    return self.forward_bag(flat, offsets, hand_cards, dir_)
 
 
 PassNet.forward = _pass_forward
@@ -580,23 +879,16 @@ def value_nll(value_logits: torch.Tensor, batch: dict) -> torch.Tensor:
     # M[b,q,k]: 1 - p_k[q]^R if b concentrated on q else 1
     logp = torch.tensor(np.log(HEART_P), dtype=torch.float32, device=dev)  # [9,4]
     p = torch.tensor(HEART_P, dtype=torch.float32, device=dev)
-    # b_conc [B,w,q]: all b_s==0 for s!=q
-    conc = torch.ones(B, 4, 4, dtype=torch.bool, device=dev)
-    for s in range(4):
-        for q in range(4):
-            if s != q:
-                conc[:, :, q] &= b[:, :, s] == 0
+    # b_conc [B,w,q]: all b_s==0 for s!=q  <=>  sum_s b_s - b_q == 0 (b>=0)
+    conc = (b.sum(dim=2, keepdim=True) - b) == 0
     Rexp = R[:, :, None]  # [B,w,1]
     moon_prob = p.T[None, None, :, :] ** Rexp[:, :, None, :]  # [B,w,q,k] p_k[q]^R
     M = torch.where(conc[:, :, :, None], 1.0 - moon_prob, torch.ones_like(moon_prob))
     comp_allowed = allowed_wq[:, :, :, None] & (M > 1e-12)  # [B,w,q,k]
     comp_allowed_flat = comp_allowed.reshape(B, 144)
     any_comp = comp_allowed_flat.any(dim=1)
-    # moon eligibility
-    moon_elig = torch.zeros(B, 4, dtype=torch.bool, device=dev)
-    for s in range(4):
-        # exists w: cand[w] and allowed q==s and b_w concentrated on s
-        moon_elig[:, s] = (cand & allowed_wq[:, :, s] & conc[:, :, s]).any(dim=1)
+    # moon eligibility: exists w with cand[w] & allowed (w,s) & conc (w,s)
+    moon_elig = (cand[:, :, None] & allowed_wq & conc).any(dim=1)  # [B,4] over s=q
     class_allowed = torch.zeros(B, 5, dtype=torch.bool, device=dev)
     class_allowed[:, 0] = any_comp
     class_allowed[:, 1:] = moon_elig
@@ -966,6 +1258,113 @@ def evaluate(kind: str, model: nn.Module, val_ex, device) -> dict:
                 top8_recall=float(np.mean(top8)))
 
 
+@torch.no_grad()
+def evaluate_fast(kind, model, datasets, device, eval_records=None, batch=256):
+    """Validation over ColumnarDataset splits (capped at eval_records each)."""
+    model.eval()
+    def cap(idx):
+        return idx[:int(eval_records)] if eval_records else idx
+    if kind == 'play':
+        reg_sum = reg_n = nll_sum = nll_n = 0.0
+        pds, vds = datasets.get('play'), datasets.get('value')
+        if pds is not None and pds.val_idx.size:
+            idx = cap(pds.val_idx)
+            for s in range(0, len(idx), batch):
+                b = pds.get_batch(idx[s:s+batch], device)
+                plog, _ = model.forward_bag(b['flat'], b['offsets'])
+                allowed = ((b['legal'][:, None] >> torch.arange(52, device=device)[None, :]) & 1).bool()
+                probs = torch.softmax(plog.masked_fill(~allowed, float('-inf')), dim=1)
+                t = b['play_target']
+                expected = (probs * t).sum(dim=1)
+                best = t.masked_fill(~allowed, float('-inf')).amax(dim=1)
+                reg_sum += float((best - expected).sum()); reg_n += len(idx[s:s+batch])
+        if vds is not None and vds.val_idx.size:
+            idx = cap(vds.val_idx)
+            for s in range(0, len(idx), batch):
+                b = vds.get_batch(idx[s:s+batch], device)
+                _, vlog = model.forward_bag(b['flat'], b['offsets'])
+                vals = value_nll(vlog, b)
+                nll_sum += float(vals.sum()); nll_n += len(vals)
+        return dict(outcome_nll=(nll_sum / nll_n if nll_n else None),
+                    policy_teacher_regret=(reg_sum / reg_n if reg_n else None))
+    reg_sum = reg_n = top8_sum = 0.0
+    ds = datasets.get('pass')
+    if ds is not None and ds.val_idx.size:
+        idx = cap(ds.val_idx)
+        for s in range(0, len(idx), batch):
+            b = ds.get_batch(idx[s:s+batch], device)
+            scores = model.forward_bag(b['flat'], b['offsets'], b['hand_cards'], b['pass_dir'])
+            t = b['pass_target']
+            top1 = scores.argmax(dim=1); teacher_best = t.argmax(dim=1)
+            chosen = t.gather(1, top1[:, None]).squeeze(1); best = t.gather(1, teacher_best[:, None]).squeeze(1)
+            reg_sum += float((best - chosen).sum())
+            top8_sum += float((scores.topk(8, dim=1).indices == teacher_best[:, None]).any(dim=1).float().sum())
+            reg_n += len(idx[s:s+batch])
+    return dict(top1_teacher_regret=(reg_sum / reg_n if reg_n else None),
+                top8_recall=(top8_sum / reg_n if reg_n else None))
+
+
+def train_one_fast(kind, datasets, args, device=None):
+    """Fast trainer over ColumnarDataset(s). Returns (model, ihbn_bytes)."""
+    device = device or get_device()
+    log_every = int(getattr(args, 'log_every', 200) or 0)
+    eval_records = int(getattr(args, 'eval_records', 20000) or 0)
+    model = PlayNet().to(device) if kind == 'play' else PassNet().to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
+    rng = np.random.default_rng(args.seed)
+    if kind == 'play':
+        pds, vds = datasets['play'], datasets['value']
+        steps_per_epoch = max(1, math.ceil(len(pds.train_idx) / args.batch))
+    else:
+        pds = datasets['pass']
+        steps_per_epoch = max(1, math.ceil(len(pds.train_idx) / args.batch))
+    total_steps = max(1, steps_per_epoch * args.epochs)
+    warmup = max(1, int(0.02 * total_steps))
+    def lr_at(step):
+        return args.lr * (step + 1) / warmup if step < warmup else 1e-4 + 0.5 * (args.lr - 1e-4) * (1 + math.cos(math.pi * ((step - warmup) / max(1, total_steps - warmup))))
+    step = 0
+    for epoch in range(args.epochs):
+        model.qat = epoch == args.epochs - 1
+        model.train()
+        t_epoch = _time.time(); epoch_loss = 0.0; epoch_recs = 0; epoch_steps = 0
+        if kind == 'play':
+            p_idx = pds.train_idx[rng.permutation(len(pds.train_idx))] if len(pds.train_idx) > 1 else pds.train_idx
+            v_order = vds.train_idx[rng.permutation(len(vds.train_idx))] if len(vds.train_idx) > 1 else vds.train_idx
+            vi = 0
+            for s in range(0, len(p_idx), args.batch):
+                pb_idx = p_idx[s:s+args.batch]
+                vb_idx = v_order[(vi + np.arange(len(pb_idx))) % len(v_order)]; vi += len(pb_idx)
+                pb, vb = pds.get_batch(pb_idx, device), vds.get_batch(vb_idx, device)
+                plog, _ = model.forward_bag(pb['flat'], pb['offsets'])
+                _, vlog = model.forward_bag(vb['flat'], vb['offsets'])
+                loss = policy_ce(plog, pb) + value_nll(vlog, vb).mean()
+                opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                for g_ in opt.param_groups: g_['lr'] = lr_at(step)
+                opt.step(); step += 1; epoch_steps += 1; epoch_loss += float(loss.detach()); epoch_recs += len(pb_idx) + len(vb_idx)
+                if log_every and step % log_every == 0:
+                    dt = _time.time() - t_epoch
+                    print(f"  epoch {epoch} step {step}/{total_steps} loss={epoch_loss/max(1,epoch_steps):.4f} rec/s={epoch_recs/max(dt,1e-9):.0f} ETA={(total_steps-step)/max(step/max(dt,1e-9) if dt else 0,1e-9):.0f}s qat={model.qat} lr={lr_at(step):.2e}", flush=True)
+        else:
+            idx = pds.train_idx[rng.permutation(len(pds.train_idx))] if len(pds.train_idx) > 1 else pds.train_idx
+            for s in range(0, len(idx), args.batch):
+                b = pds.get_batch(idx[s:s+args.batch], device)
+                scores = model.forward_bag(b['flat'], b['offsets'], b['hand_cards'], b['pass_dir'])
+                loss = pass_ce(scores, b)
+                opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                for g_ in opt.param_groups: g_['lr'] = lr_at(step)
+                opt.step(); step += 1; epoch_steps += 1; epoch_loss += float(loss.detach()); epoch_recs += len(idx[s:s+args.batch])
+                if log_every and step % log_every == 0:
+                    dt = _time.time() - t_epoch
+                    print(f"  epoch {epoch} step {step}/{total_steps} loss={epoch_loss/max(1,epoch_steps):.4f} rec/s={epoch_recs/max(dt,1e-9):.0f} ETA={(total_steps-step)/max(step/max(dt,1e-9) if dt else 0,1e-9):.0f}s qat={model.qat} lr={lr_at(step):.2e}", flush=True)
+        print(f"[train_nnue] epoch {epoch+1}/{args.epochs} loss={epoch_loss/max(1,epoch_steps):.4f} step={step}", flush=True)
+    metrics = evaluate_fast(kind, model, datasets, device, eval_records=eval_records or None)
+    print(f"[train_nnue] validation metrics ({kind}): {metrics}", flush=True)
+    model.eval()
+    blob = export_play(model, args.rules_id) if kind == 'play' else export_pass(model, args.rules_id)
+    print(f"[train_nnue] exported {kind} .ihbn: {len(blob)} bytes", flush=True)
+    return model, blob
+
+
 # ---------------------------------------------------------------------------
 # Synthetic data + smoke test (§6)
 # ---------------------------------------------------------------------------
@@ -1182,29 +1581,41 @@ def main() -> int:
     ap.add_argument("--smoke-test", action="store_true")
     ap.add_argument("--smoke-out", default=None)
     ap.add_argument("--cwd", default=str(Path(__file__).resolve().parent.parent))
+    ap.add_argument("--num-threads", type=int, default=0, help="torch threads (0 = default)")
+    ap.add_argument("--max-train-records", type=int, default=0, help="cap train records per dataset (0 = all)")
+    ap.add_argument("--log-every", type=int, default=200, help="log every N steps (0 = epoch only)")
+    ap.add_argument("--eval-records", type=int, default=20000, help="max val records for final eval (0 = all)")
+    ap.add_argument("--device", default=None, help="e.g. cpu/mps (default: mps if available)")
     args = ap.parse_args()
 
     if args.smoke_test:
         return run_smoke(args)
+    if args.num_threads:
+        torch.set_num_threads(int(args.num_threads))
+        try:
+            torch.set_num_interop_threads(int(args.num_threads))
+        except Exception:
+            pass
     # Merge the per-kind data flags into --data (dirs, files, or globs).
     args.data = list(args.data) + list(args.play_data) + list(args.value_data) + list(args.pass_data)
     if not args.kind or not args.data:
         ap.error("--kind and --data/--play-data/--value-data/--pass-data are required (or use --smoke-test)")
     if args.rules_id not in (RULES_CARDGAMES100, RULES_PLAYOK75):
         ap.error(f"--rules-id must be 1 (CardGamesIo100) or 2 (PlayOk75Pairwise), got {args.rules_id}")
-    examples = read_shards(args.data)
-    # Filter to the requested kind when a data directory holds mixed shards.
-    if args.kind == "pass":
-        examples = [e for e in examples if e.pass_target is not None]
+    datasets = load_columnar(args.data, seed=args.seed)
+    if args.kind == 'pass':
+        if 'pass' not in datasets or not datasets['pass'].n:
+            ap.error(f"no usable pass examples in {args.data}")
     else:
-        examples = [e for e in examples if e.play_target is not None or e.hearts is not None]
-    if not examples:
-        ap.error(f"no usable examples for --kind {args.kind} in {args.data}")
-    train = [e for e in examples if split_family(e.family) == "train"]
-    val = [e for e in examples if split_family(e.family) == "val"]
-    if not train:
-        train, val = examples, examples
-    model, blob = train_one(args.kind, train, val, args)
+        if 'play' not in datasets or 'value' not in datasets or not datasets['play'].n or not datasets['value'].n:
+            ap.error("--kind play requires BOTH play (352B) and value (136B) IHDS shards in --data")
+    if args.max_train_records:
+        for ds in datasets.values():
+            ds.train_idx = ds.train_idx[:int(args.max_train_records)]
+    device = torch.device(args.device) if args.device else get_device()
+    print(f"[train_nnue] kind={args.kind} device={device} "
+          + ", ".join(f"{k}: train={len(v.train_idx)} val={len(v.val_idx)}/{v.n}" for k, v in sorted(datasets.items())), flush=True)
+    model, blob = train_one_fast(args.kind, datasets, args, device=device)
     if args.out:
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)

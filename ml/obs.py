@@ -10,6 +10,8 @@ import struct
 from dataclasses import dataclass, field
 from enum import IntEnum
 
+import numpy as _np
+
 OBS_SCHEMA = 0x0005_0001
 FULL_DECK_BITS = (1 << 52) - 1
 QS_INDEX = 36
@@ -514,3 +516,316 @@ def sparse_indices_pass(obs: CanonicalObs):
     for gi in range(54):
         out.append(52 + GLOBAL_OFFSETS[gi] + obs.globals[gi])
     return out
+
+
+# ---------------------------------------------------------------------------
+# Fast vectorized batch helpers (additive; existing APIs above are unchanged).
+# These let the trainers decode / bag millions of records in numpy chunks
+# instead of materialising one CanonicalObs / dict per record.
+# ---------------------------------------------------------------------------
+
+_CARD_POINTS = _np.array(
+    [13 if c == QS_INDEX else (1 if c >= 39 else 0) for c in range(52)], dtype=_np.int64)
+_PENALTY_CARD = _np.array([c >= 39 or c == QS_INDEX for c in range(52)])
+_SUIT = _np.arange(52) // 13
+_RANK = _np.arange(52) % 13
+_RECIP = _np.array([1, 3, 2, -1], dtype=_np.int64)  # pass_dir -> recipient rel (3: none)
+
+
+def _u64(rec, lo):
+    return rec[:, lo:lo + 8].copy().view(_np.dtype('<u8')).ravel()
+
+
+def decode_batch(records, rules_id):
+    """Vectorized decode of a chunk of >=128-byte IHDS observation records.
+
+    ``records``: uint8 ndarray [B, stride>=128] (label suffix ignored).
+    Returns a dict of compact numpy arrays (cards/globals as uint8, the rest
+    as small int arrays). Field-for-field identical to
+    ``record_to_canonical(parse_record_128(...), rules)`` for valid records;
+    see test_parity parity checks in the trainers' sanity scripts.
+    """
+    np = _np
+    rec = np.asarray(records, dtype=np.uint8)
+    if rec.ndim != 2 or rec.shape[1] < 128:
+        raise ValueError('decode_batch expects [B, >=128] uint8 records')
+    B = rec.shape[0]
+    family = _u64(rec, 0).astype(np.int64)
+    phase = rec[:, 12].astype(np.int64)
+    pass_dir = rec[:, 14].astype(np.int64)
+    flags = rec[:, 15].astype(np.int64)
+    out_known = (flags & 1) != 0
+    in_known = (flags & 2) != 0
+    scores = rec[:, 16:24].copy().view(np.dtype('<i2')).reshape(B, 4).astype(np.int64)
+    target = rec[:, 24:26].copy().view(np.dtype('<u2')).ravel().astype(np.int64)
+    opening_raw = rec[:, 26].astype(np.int64)
+    opening = np.where(opening_raw == 255, -1, opening_raw).astype(np.int64)
+    L = rec[:, 27].astype(np.int64)
+    voids_stored = rec[:, 28:32].astype(np.int64)
+    penalty_packed = rec[:, 32].astype(np.int64)
+    hand_bits = _u64(rec, 40)
+    out_bits = _u64(rec, 48)
+    in_bits = _u64(rec, 56)
+    played = rec[:, 64:116].astype(np.int64)  # 255 padded
+    arange52 = np.arange(52)
+    arangeB = np.arange(B)
+
+    def bits_of(u64arr):
+        return ((u64arr[:, None] >> arange52[None, :].astype(np.uint64)) & 1).astype(np.uint8)
+
+    hand_b = bits_of(hand_bits)
+    out_b = bits_of(out_bits)
+    in_b = bits_of(in_bits)
+    # ---- replay (vectorized over the batch, step-by-step over 52 plays) ----
+    voids = np.zeros((B, 4), dtype=np.int64)
+    penalty = np.zeros((B, 4), dtype=bool)
+    hand_points = np.zeros((B, 4), dtype=np.int64)
+    h_hearts = np.zeros((B, 4), dtype=np.int64)
+    queen_captor = np.full(B, -1, dtype=np.int64)
+    play_counts = np.zeros((B, 4), dtype=np.int64)
+    hearts = np.zeros(B, dtype=bool)
+    ordinal = np.zeros((B, 52), dtype=np.uint8)
+    actor_of = np.full((B, 52), -1, dtype=np.int64)
+    cur_trick = np.full((B, 4), -1, dtype=np.int64)
+    prev_winner = np.zeros(B, dtype=np.int64)
+    current_leader = np.where(opening >= 0, opening, 0).astype(np.int64)
+    max_l = int(L.max()) if B else 0
+    for idx in range(min(52, max_l)):
+        pos = idx % 4
+        trick_idx = idx // 4
+        active = idx < L
+        if not active.any():
+            break
+        c = played[:, idx]
+        rows = arangeB[active]
+        c_act = c[active]
+        if pos == 0:
+            leader = opening if trick_idx == 0 else prev_winner
+            leader = np.where(active, leader, current_leader) if trick_idx != 0 else np.where(active, opening, current_leader)
+            current_leader = np.where(active, leader, current_leader)
+        else:
+            leader = current_leader
+        actor = (leader + pos) & 3
+        actor_act = actor[active]
+        ordinal[rows, c_act] = idx + 1
+        actor_of[rows, c_act] = actor_act
+        play_counts += np.bincount(rows * 4 + actor_act, minlength=B * 4).reshape(B, 4)
+        cur_trick[rows, pos] = c_act
+        suit_c = c_act // 13
+        hearts_before = hearts[rows].copy()
+        if pos > 0:
+            lead_suit = cur_trick[rows, 0] // 13
+            off = suit_c != lead_suit
+            if off.any():
+                orows, oactor, osuit = rows[off], actor_act[off], lead_suit[off]
+                for r in range(4):
+                    m = oactor == r
+                    if m.any():
+                        voids[orows[m], r] |= (1 << osuit[m])
+                        if trick_idx == 0:
+                            pen = _PENALTY_CARD[c_act[off][m]]
+                            sel = orows[m][pen]
+                            penalty[sel, r] = True
+        elif trick_idx >= 1:
+            m = (~hearts_before) & (suit_c == 3)
+            if m.any():
+                mrows, mactor = rows[m], actor_act[m]
+                for r in range(4):
+                    sel = mrows[mactor == r]
+                    voids[sel, r] |= 0b0111
+        # hearts update (full batch, active only)
+        hearts = np.where(active & (played[:, idx] >= 39), True, hearts)
+        if pos == 3:
+            lead_suit_all = cur_trick[:, 0] // 13
+            lead_mask = (_SUIT[None, :] == lead_suit_all[:, None]) if False else ((cur_trick // 13) == lead_suit_all[:, None])
+            rank_masked = np.where(lead_mask, cur_trick % 13, -1)
+            best_pos = rank_masked.argmax(axis=1)
+            winner = (current_leader + best_pos) & 3
+            pts = _CARD_POINTS[cur_trick].sum(axis=1)
+            hcnt = (cur_trick >= 39).sum(axis=1)
+            wrows = arangeB[active]
+            winn = winner[active]
+            hand_points += np.bincount(wrows * 4 + winn, weights=pts[active].astype(np.float64), minlength=B * 4).reshape(B, 4).astype(np.int64)
+            h_hearts += np.bincount(wrows * 4 + winn, weights=hcnt[active].astype(np.float64), minlength=B * 4).reshape(B, 4).astype(np.int64)
+            has_q = (cur_trick == QS_INDEX).any(axis=1)
+            qrows = arangeB[active & has_q]
+            queen_captor[qrows] = winner[active & has_q]
+            prev_winner = np.where(active, winner, prev_winner)
+            current_leader = np.where(active, winner, current_leader)
+    trick_idx_arr = (L // 4).astype(np.int64)
+    trick_len_arr = (L % 4).astype(np.int64)
+    hand_sizes = (13 - play_counts).astype(np.int64)
+    played_present = ordinal > 0
+    # ---- legal mask ----
+    hand_bool = hand_b > 0
+    lead_card = np.where(trick_len_arr > 0, cur_trick[:, 0], -1)
+    lead_suit = np.where(trick_len_arr > 0, lead_card // 13, -1)
+    legal = np.zeros((B, 52), dtype=bool)
+    if B:
+        lead_none = trick_len_arr == 0
+        follow = hand_bool & (_SUIT[None, :] == np.where(lead_suit >= 0, lead_suit, 0)[:, None])
+        has_follow = follow.any(axis=1)
+        nonhearts = hand_bool & (_SUIT[None, :] != 3)
+        has_nonhearts = nonhearts.any(axis=1)
+        nonpen = hand_bool & (~_PENALTY_CARD[None, :])
+        has_nonpen = nonpen.any(axis=1)
+        card0 = (arange52[None, :] == 0)
+        sel = lead_none & (trick_idx_arr == 0)
+        legal[sel] = (hand_bool & card0)[sel]
+        sel = lead_none & (trick_idx_arr > 0) & hearts
+        legal[sel] = hand_bool[sel]
+        sel = lead_none & (trick_idx_arr > 0) & (~hearts)
+        legal[sel] = np.where(has_nonhearts[sel][:, None], nonhearts[sel], hand_bool[sel])
+        sel = (~lead_none) & has_follow
+        legal[sel] = follow[sel]
+        sel = (~lead_none) & (~has_follow) & (trick_idx_arr == 0)
+        legal[sel] = np.where(has_nonpen[sel][:, None], nonpen[sel], hand_bool[sel])
+        sel = (~lead_none) & (~has_follow) & (trick_idx_arr > 0)
+        legal[sel] = hand_bool[sel]
+        legal = legal & (phase[:, None] == 1) & (hand_bits[:, None] != 0)
+    legal_u8 = legal.astype(np.uint8)
+    # ---- domain masks ----
+    unseen = (~hand_bool) & (~played_present) & (phase[:, None] == 1)
+    out_recip = np.where((phase == 1) & out_known & (out_bits != 0), _RECIP[pass_dir], -1)
+    is_out = unseen & (out_recip[:, None] >= 0) & (out_b > 0)
+    domain = np.zeros((B, 52), dtype=np.int64)
+    for r in (1, 2, 3):
+        elig = (unseen & (hand_sizes[:, r] > 0)[:, None]
+                & (((voids[:, r][:, None] >> _SUIT[None, :]) & 1) == 0)
+                & ~(penalty[:, r][:, None] & (~_PENALTY_CARD[None, :])))
+        domain += elig.astype(np.int64) * (1 << (r - 1))
+    _rm1 = np.where(out_recip[:, None] >= 0, out_recip[:, None] - 1, 0)
+    out_mask = np.where(out_recip[:, None] >= 0, (1 << _rm1), 0)
+    domain = np.where(is_out, out_mask, np.where(unseen, domain, 0)).astype(np.uint8)
+    cards = np.stack([hand_b,
+                      (out_b & out_known[:, None].astype(np.uint8)).astype(np.uint8),
+                      (in_b & in_known[:, None].astype(np.uint8)).astype(np.uint8),
+                      ordinal,
+                      np.where(played_present, actor_of + 1, 0).astype(np.uint8),
+                      legal_u8, domain], axis=2)
+    # ---- globals ----
+    g = np.zeros((B, 54), dtype=np.uint8)
+    u = (scores + 32768).astype(np.int64)
+    for r in range(4):
+        g[:, r * 2] = (u[:, r] & 0xFF).astype(np.uint8)
+        g[:, r * 2 + 1] = ((u[:, r] >> 8) & 0xFF).astype(np.uint8)
+    g[:, 8] = (target & 0xFF).astype(np.uint8)
+    g[:, 9] = ((target >> 8) & 0xFF).astype(np.uint8)
+    for r in range(4):
+        for s in range(4):
+            g[:, 10 + r * 4 + s] = ((voids[:, r] >> s) & 1).astype(np.uint8)
+        g[:, 26 + r] = penalty[:, r].astype(np.uint8)
+        g[:, 30 + r] = hand_sizes[:, r].astype(np.uint8)
+        g[:, 34 + r] = hand_points[:, r].astype(np.uint8)
+    g[:, 38:42] = hand_b.reshape(B, 4, 13).sum(axis=2).astype(np.uint8)
+    g[:, 42] = phase.astype(np.uint8)
+    g[:, 43] = pass_dir.astype(np.uint8)
+    g[:, 50] = int(rules_id)
+    # phase 0 defaults
+    p0 = phase == 0
+    g[p0, 44] = 4; g[p0, 51] = 4; g[p0, 52] = 4
+    # partial-trick winner / points (phase 1)
+    cur_winner = np.full(B, 4, dtype=np.int64)
+    cur_pts = np.zeros(B, dtype=np.int64)
+    if B:
+        tl = trick_len_arr
+        mask_pos = arange52[:4][None, :] < tl[:, None]
+        safe_trick = np.where(mask_pos, cur_trick, 0)
+        lead_suit_p = np.where(tl > 0, cur_trick[:, 0] // 13, 0)
+        lead_mask_p = mask_pos & ((safe_trick // 13) == lead_suit_p[:, None])
+        rank_p = np.where(lead_mask_p, safe_trick % 13, -1)
+        best_p = rank_p.argmax(axis=1)
+        cur_winner = np.where(tl > 0, (current_leader + best_p) & 3, 4)
+        cur_pts = np.where(mask_pos, _CARD_POINTS[safe_trick], 0).sum(axis=1)
+    p1 = phase == 1
+    g[p1, 44] = current_leader[p1].astype(np.uint8)
+    g[p1, 45] = trick_idx_arr[p1].astype(np.uint8)
+    g[p1, 46] = trick_len_arr[p1].astype(np.uint8)
+    g[p1, 47] = hearts[p1].astype(np.uint8)
+    g[p1, 48] = out_known[p1].astype(np.uint8)
+    g[p1, 49] = in_known[p1].astype(np.uint8)
+    g[p1, 51] = opening[p1].astype(np.uint8)
+    nz = p1 & (trick_len_arr > 0)
+    g[nz, 52] = cur_winner[nz].astype(np.uint8)
+    g[nz, 53] = cur_pts[nz].astype(np.uint8)
+    z = p1 & (trick_len_arr == 0)
+    g[z, 52] = 4; g[z, 53] = 0
+    return {
+        'cards': cards, 'globals': g, 'family': family, 'phase': phase,
+        'pass_dir': pass_dir, 'out_known': out_known, 'in_known': in_known,
+        'hand_bits': hand_bits, 'out_bits': out_bits, 'in_bits': in_bits,
+        'played': played, 'L': L, 'opening': opening,
+        'hand_sizes': hand_sizes, 'trick_idx': trick_idx_arr, 'trick_len': trick_len_arr,
+        'current_leader': current_leader, 'hearts': hearts, 'h_hearts': h_hearts,
+        'queen_captor': queen_captor, 'hand_points': hand_points,
+        'voids': voids, 'penalty': penalty, 'play_counts': play_counts,
+        'cur_trick': cur_trick, 'cur_winner': cur_winner, 'cur_pts': cur_pts,
+        'legal': legal_u8,
+    }
+
+
+def sparse_csr(cards, globals_, kind='play'):
+    """Vectorized CSR sparse bag rows for a batch.
+
+    cards [B,52,7] uint8, globals_ [B,54] uint8 -> (indices uint16 [total],
+    offsets int64 [B+1]). Order per example matches sparse_indices_play /
+    sparse_indices_pass exactly. kind: 'play' or 'pass'.
+    """
+    np = _np
+    cards = np.asarray(cards); globals_ = np.asarray(globals_)
+    B = cards.shape[0]
+    sections = []  # (counts [B], values [n], ex [n])
+    if kind == 'play':
+        for pi, plane in enumerate((0, 1, 2, 5)):
+            m = cards[:, :, plane] > 0
+            bb, cc = np.nonzero(m)
+            sections.append((m.sum(axis=1).astype(np.int64),
+                             (BIN_PLANE_OFFSETS[pi] + cc).astype(np.int64), bb.astype(np.int64)))
+        m = cards[:, :, 6] > 0
+        bb, cc = np.nonzero(m)
+        vals = DOMAIN_OFFSET + cc * 7 + (cards[bb, cc, 6].astype(np.int64) - 1)
+        sections.append((m.sum(axis=1).astype(np.int64), vals.astype(np.int64), bb.astype(np.int64)))
+        m = cards[:, :, 3] > 0
+        bb, cc = np.nonzero(m)
+        vals = JOINT_OFFSET + ((cc * 52 + (cards[bb, cc, 3].astype(np.int64) - 1)) * 4 + (cards[bb, cc, 4].astype(np.int64) - 1))
+        sections.append((m.sum(axis=1).astype(np.int64), vals.astype(np.int64), bb.astype(np.int64)))
+        grow = np.array(GLOBAL_OFFSETS, dtype=np.int64)[None, :] + globals_.astype(np.int64)
+        sections.append((np.full(B, 54, dtype=np.int64),
+                         (GLOBAL_BASE + grow).ravel(), np.repeat(np.arange(B, dtype=np.int64), 54)))
+    else:
+        m = cards[:, :, 0] > 0
+        bb, cc = np.nonzero(m)
+        sections.append((m.sum(axis=1).astype(np.int64), cc.astype(np.int64), bb.astype(np.int64)))
+        grow = np.array(GLOBAL_OFFSETS, dtype=np.int64)[None, :] + globals_.astype(np.int64)
+        sections.append((np.full(B, 54, dtype=np.int64),
+                         (52 + grow).ravel(), np.repeat(np.arange(B, dtype=np.int64), 54)))
+    counts = np.stack([s[0] for s in sections], axis=1) if sections else np.zeros((B, 0), dtype=np.int64)
+    offsets = np.zeros(B + 1, dtype=np.int64)
+    np.cumsum(counts.sum(axis=1), out=offsets[1:])
+    total = int(offsets[-1]) if B else 0
+    flat = np.zeros(total, dtype=np.int64)
+    running = np.zeros(B, dtype=np.int64)
+    for si, (cnt, vals, ex) in enumerate(sections):
+        if vals.size:
+            start_in = np.cumsum(cnt) - cnt
+            within = np.arange(vals.size, dtype=np.int64) - start_in[ex]
+            pos = offsets[:-1][ex] + running[ex] + within
+            flat[pos] = vals
+        running = running + cnt
+    return flat.astype(np.uint16), offsets
+
+
+def gather_csr(flat, offsets, idx):
+    """Gather CSR rows for record indices idx -> (flat_sub, offsets_sub int64
+    [len(idx)+1]). Fully vectorized (no per-record Python loop)."""
+    np = _np
+    idx = np.asarray(idx, dtype=np.int64)
+    starts = offsets[idx]
+    lens = offsets[idx + 1] - offsets[idx]
+    total = int(lens.sum()) if idx.size else 0
+    if total == 0:
+        return flat[:0], np.zeros(idx.size + 1, dtype=np.int64)
+    src = np.arange(total, dtype=np.int64) - np.repeat(np.cumsum(lens) - lens, lens) + np.repeat(starts, lens)
+    offs = np.zeros(idx.size + 1, dtype=np.int64)
+    np.cumsum(lens, out=offs[1:])
+    return flat[src], offs

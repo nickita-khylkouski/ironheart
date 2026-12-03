@@ -20,6 +20,7 @@ import os
 import struct
 import sys
 import tempfile
+import time
 
 import numpy as np
 
@@ -54,9 +55,18 @@ def read_ihds_header(path):
     size = os.path.getsize(path)
     if size != IHDS_HEADER + records * stride:
         raise ValueError("IHDS exact length mismatch")
+    # Streaming CRC (never materialise a whole shard payload in RAM).
+    crc_calc = 0
+    remaining = records * stride
     with open(path, "rb") as f:
-        payload = f.read()
-    if (binascii.crc32(payload[IHDS_HEADER:]) & 0xFFFFFFFF) != crc:
+        f.seek(IHDS_HEADER)
+        while remaining > 0:
+            chunk = f.read(min(8 << 20, remaining))
+            if not chunk:
+                break
+            crc_calc = binascii.crc32(chunk, crc_calc)
+            remaining -= len(chunk)
+    if (crc_calc & 0xFFFFFFFF) != crc:
         raise ValueError("IHDS payload CRC mismatch")
     return {"version": version, "kind": kind, "schema": schema, "rules_id": rules_id,
             "stride": stride, "generation": generation, "records": records,
@@ -86,6 +96,202 @@ def write_ihds(path, records: bytes, rules_id: int, generation: int = 0, run_see
     with open(path, "wb") as f:
         f.write(bytes(h))
         f.write(records)
+
+
+def expand_data_paths(paths):
+    """Expand --data entries: directories (recursive *.bin, sorted), globs, files."""
+    out = []
+    for p in paths:
+        if any(ch in p for ch in "*?["):
+            out.extend(sorted(glob.glob(p, recursive=True)))
+        elif os.path.isdir(p):
+            found = []
+            for root, _dirs, files in os.walk(p):
+                found.extend(os.path.join(root, f) for f in files if f.endswith(".bin"))
+            out.extend(sorted(found))
+        else:
+            out.append(p)
+    return out
+
+
+# ------------------------------------------- memory-mapped compact dataset
+def belief_chunk_arrays(recs, rules_id):
+    """Vectorized decode of one uint8 [B,152] chunk into compact arrays.
+
+    Returns dict with CSR sparse indices (uint16 + int64 offsets), free-card /
+    owner / allowed-mask CSR (uint8), caps [B,3] uint8 and tricks [B] uint8.
+    Mathematically identical to record_to_example + sparse_indices_play on
+    valid shards, without ever materialising a CanonicalObs or dict.
+    """
+    recs = np.asarray(recs, dtype=np.uint8)
+    B = recs.shape[0]
+    d = obs_mod.decode_batch(recs, int(rules_id))
+    sparse_flat, sparse_off = obs_mod.sparse_csr(d['cards'], d['globals'], 'play')
+    cards = d['cards']
+    hand_bool = cards[:, :, 0] > 0
+    played_present = cards[:, :, 3] > 0
+    unseen = (~hand_bool) & (~played_present)
+    mask = cards[:, :, 6].astype(np.int64)
+    arange52_u64 = np.arange(52, dtype=np.uint64)[None, :]
+    out_bit = ((d['out_bits'][:, None] >> arange52_u64) & 1) > 0
+    singleton = (mask == 1) | (mask == 2) | (mask == 4)
+    locked_bool = unseen & singleton & out_bit
+    lut = np.array([-1, 0, 1, -1, 2, -1, -1, -1], dtype=np.int64)
+    locked_owner = lut[mask]
+    if B:
+        base = np.bincount(
+            (np.arange(B)[:, None] * 3 + np.where(locked_bool, locked_owner, 0))[locked_bool],
+            minlength=B * 3).reshape(B, 3)
+    else:
+        base = np.zeros((0, 3), dtype=np.int64)
+    caps = (d['hand_sizes'][:, 1:] - base).astype(np.int64)
+    if B and (caps < 0).any():
+        raise ValueError('negative residual capacity')
+    free_bool = unseen & (~locked_bool)
+    opp_bits = recs[:, 128:152].copy().view(np.dtype('<u8')).reshape(B, 3) if B else np.zeros((0, 3), dtype=np.uint64)
+    owner = np.zeros((B, 52), dtype=np.int64)
+    owner_tot = np.zeros((B, 52), dtype=np.int64)
+    for j in range(3):
+        bit = ((opp_bits[:, j:j+1] >> arange52_u64) & 1).astype(np.int64)
+        owner_tot += bit
+        owner += j * bit
+    if B and free_bool.any():
+        if (owner_tot[free_bool] != 1).any():
+            raise ValueError('label boards do not partition unseen cards')
+        lrows, lcols = np.nonzero(locked_bool)
+        if lrows.size:
+            lown = locked_owner[lrows, lcols]
+            lab = (opp_bits[lrows, lown] >> lcols.astype(np.uint64)) & 1
+            if not lab.all():
+                raise ValueError('locked card not in label board')
+    frows, fcols = np.nonzero(free_bool)
+    free_cards = fcols.astype(np.uint8)
+    free_owner = owner[frows, fcols].astype(np.uint8) if frows.size else np.zeros(0, dtype=np.uint8)
+    free_off = np.zeros(B + 1, dtype=np.int64)
+    if B:
+        np.cumsum(free_bool.sum(axis=1), out=free_off[1:])
+        counts = np.bincount(frows * 3 + free_owner.astype(np.int64), minlength=B * 3).reshape(B, 3)
+        if not np.array_equal(counts, caps):
+            raise ValueError('owner counts != caps')
+    # allowed mask per free card (bit j = opponent j may hold the card)
+    suit = np.arange(52) // 13
+    allowed_mask = np.zeros((B, 52), dtype=np.uint8)
+    for j in range(3):
+        r = j + 1
+        ok = ((caps[:, j] > 0)[:, None]
+              & (((d['voids'][:, r][:, None] >> suit[None, :]) & 1) == 0)
+              & ~(d['penalty'][:, r][:, None] & (~obs_mod._PENALTY_CARD[None, :])))
+        allowed_mask |= (ok.astype(np.uint8) << j)
+    if frows.size:
+        am = allowed_mask[frows, fcols]
+        own_bit = (am >> free_owner.astype(np.uint8)) & 1
+        if not own_bit.all():
+            raise ValueError('true owner forbidden by allowed mask')
+    allowed_free = allowed_mask[frows, fcols] if frows.size else np.zeros(0, dtype=np.uint8)
+    return {'sparse_flat': sparse_flat, 'sparse_off': sparse_off,
+            'free_flat': free_cards, 'free_off': free_off,
+            'owner_flat': free_owner, 'allowed_flat': allowed_free,
+            'caps': caps.astype(np.uint8),
+            'tricks': d['hand_sizes'][:, 0].astype(np.uint8)}
+
+
+class MmapBeliefDataset:
+    """Compact mmap-backed belief dataset for multi-million-record training.
+
+    Keeps ONLY: uint16 CSR sparse indices + offsets, uint8 free/owner/allowed
+    CSR, uint8 caps/tricks, and int64 bucket index arrays. Shard payloads are
+    streamed through numpy.memmap in bounded chunks at load time and never
+    retained. For 5.2M records this is ~ (120*2 + ~20*3 + small) bytes/record,
+    i.e. ~1.5 GB, versus >30 GB for a list[dict] of CanonicalObs.
+    """
+
+    def __init__(self, paths, rules, val_frac=0.2, seed=0, max_train_records=None,
+                 chunk=8192):
+        t0 = time.time()
+        rules_id = int(rules) if not hasattr(rules, 'target_score') else int(getattr(rules, 'value', rules))
+        # rules may be a RulesId enum: int() works on IntEnum.
+        rules_id = int(rules)
+        files = expand_data_paths(list(paths))
+        if not files:
+            raise ValueError('no belief shards found')
+        s_parts, s_offs, f_parts, o_parts, a_parts, f_offs = [], [], [], [], [], []
+        caps_parts, tricks_parts = [], []
+        s_total = f_total = 0
+        n = 0
+        for path in files:
+            meta, mm = shard_records(path)
+            total = int(mm.shape[0])
+            for s in range(0, total, chunk):
+                e = min(total, s + chunk)
+                arr = belief_chunk_arrays(np.array(mm[s:e]), rules_id)
+                s_parts.append(arr['sparse_flat'])
+                s_offs.append(arr['sparse_off'][:-1] + s_total)
+                s_total += int(arr['sparse_off'][-1])
+                f_parts.append(arr['free_flat']); o_parts.append(arr['owner_flat']); a_parts.append(arr['allowed_flat'])
+                f_offs.append(arr['free_off'][:-1] + f_total)
+                f_total += int(arr['free_off'][-1])
+                caps_parts.append(arr['caps']); tricks_parts.append(arr['tricks'])
+                n += e - s
+            del mm
+        self.sparse_flat = np.concatenate(s_parts) if len(s_parts) > 1 else (s_parts[0] if s_parts else np.zeros(0, dtype=np.uint16))
+        self.free_flat = np.concatenate(f_parts) if len(f_parts) > 1 else (f_parts[0] if f_parts else np.zeros(0, dtype=np.uint8))
+        self.owner_flat = np.concatenate(o_parts) if len(o_parts) > 1 else (o_parts[0] if o_parts else np.zeros(0, dtype=np.uint8))
+        self.allowed_flat = np.concatenate(a_parts) if len(a_parts) > 1 else (a_parts[0] if a_parts else np.zeros(0, dtype=np.uint8))
+        self.caps = np.concatenate(caps_parts) if len(caps_parts) > 1 else (caps_parts[0] if caps_parts else np.zeros((0, 3), dtype=np.uint8))
+        self.tricks = np.concatenate(tricks_parts) if len(tricks_parts) > 1 else (tricks_parts[0] if tricks_parts else np.zeros(0, dtype=np.uint8))
+        self.sparse_offsets = np.empty(n + 1, dtype=np.int64)
+        self.free_offsets = np.empty(n + 1, dtype=np.int64)
+        if n:
+            self.sparse_offsets[:n] = np.concatenate(s_offs)
+            self.sparse_offsets[n] = s_total
+            self.free_offsets[:n] = np.concatenate(f_offs)
+            self.free_offsets[n] = f_total
+        self.n = n
+        self.load_seconds = time.time() - t0
+        rng = np.random.default_rng(seed)
+        order = rng.permutation(n) if n else np.zeros(0, dtype=np.int64)
+        n_val = int(n * val_frac)
+        val_idx, train_idx = order[:n_val], order[n_val:]
+        if not train_idx.size and n:
+            train_idx, val_idx = order, np.zeros(0, dtype=np.int64)
+        if max_train_records is not None and train_idx.size > int(max_train_records):
+            train_idx = train_idx[:int(max_train_records)]
+        self.train_idx, self.val_idx = train_idx, val_idx
+        self.train_buckets = self._bucketize(train_idx)
+        self.val_buckets = self._bucketize(val_idx)
+        self.n_train, self.n_val = int(train_idx.size), int(val_idx.size)
+
+    def _bucketize(self, idx):
+        if not idx.size:
+            return {}
+        caps = self.caps[idx]
+        key = (caps[:, 0].astype(np.int64) * 256 + caps[:, 1].astype(np.int64)) * 256 + caps[:, 2].astype(np.int64)
+        order = np.argsort(key, kind='stable')
+        sorted_idx = idx[order]; sorted_key = key[order]
+        uniq, start, counts = np.unique(sorted_key, return_index=True, return_counts=True)
+        out = {}
+        for k, st, cnt in zip(uniq.tolist(), start.tolist(), counts.tolist()):
+            c = (k >> 16, (k >> 8) & 255, k & 255)
+            out[tuple(int(x) for x in c)] = sorted_idx[st:st + cnt]
+        return out
+
+    def get_batch(self, idx, device):
+        """Vectorized batch -> (flat long, offsets long, allowed bool, owner long, free long)."""
+        idx = np.asarray(idx, dtype=np.int64)
+        sparse_flat, sparse_off = obs_mod.gather_csr(self.sparse_flat, self.sparse_offsets, idx)
+        free_sub, _free_off = obs_mod.gather_csr(self.free_flat, self.free_offsets, idx)
+        owner_sub, _ = obs_mod.gather_csr(self.owner_flat, self.free_offsets, idx)
+        allowed_sub, _ = obs_mod.gather_csr(self.allowed_flat, self.free_offsets, idx)
+        B = idx.size
+        N = int((self.free_offsets[idx[0] + 1] - self.free_offsets[idx[0]])) if B else 0
+        # Within a bucket N is uniform (= sum(caps)); reshape defensively.
+        free_t = torch.from_numpy(free_sub.reshape(B, N).astype(np.int64)) if B else torch.zeros(0, 0, dtype=torch.long)
+        owner_t = torch.from_numpy(owner_sub.reshape(B, N).astype(np.int64)) if B else torch.zeros(0, 0, dtype=torch.long)
+        allowed_np = allowed_sub.reshape(B, N) if B else np.zeros((0, 0), dtype=np.uint8)
+        allowed_t = torch.from_numpy(((allowed_np[:, :, None] >> np.arange(3, dtype=np.uint8)[None, None, :]) & 1).astype(bool)) if B else torch.zeros(0, 0, 3, dtype=torch.bool)
+        return (torch.from_numpy(sparse_flat.astype(np.int64).copy()),
+                torch.from_numpy(sparse_off.copy()),
+                allowed_t.to(device), owner_t.to(device), free_t.to(device))
 
 
 # ------------------------------------------------- record -> training example
@@ -179,28 +385,46 @@ class BeliefNet(nn.Module):
             nn.init.xavier_uniform_(lin.weight)
             nn.init.zeros_(lin.bias)
 
+    def sparse_bag_flat(self, flat, offsets, device):
+        """Vectorized EmbeddingBag sum over CSR (flat int64 + offsets int64)."""
+        _dev = device if device is not None else self.emb.weight.device
+        flat = flat.to(_dev) if isinstance(flat, torch.Tensor) else torch.tensor(flat, dtype=torch.long, device=_dev)
+        offsets = offsets.to(_dev) if isinstance(offsets, torch.Tensor) else torch.tensor(offsets, dtype=torch.long, device=_dev)
+        B = int(offsets.shape[0] - 1) if offsets.numel() else 0
+        if flat.numel() == 0:
+            return self.emb_bias.unsqueeze(0).expand(B, -1).contiguous()
+        w = fake_quant_cols(self.emb.weight) if getattr(self, "qat", False) else self.emb.weight
+        # F.embedding_bag with mode='sum' is exactly sum of rows per segment,
+        # mathematically identical to the old index_add loop (bias added once).
+        # Our CSR offsets are [B+1] (final sentinel); EmbeddingBag wants the
+        # B segment starts only, i.e. offsets[:-1].
+        return F.embedding_bag(flat, w, offsets[:-1], mode="sum") + self.emb_bias
+
     def sparse_bag(self, indices_list, device):
         """Sum embedding rows per example. indices_list: list of int lists."""
-        B = len(indices_list)
-        flat = []
-        batch_ids = []
-        for b, idxs in enumerate(indices_list):
-            flat.extend(idxs)
-            batch_ids.extend([b] * len(idxs))
-        if not flat:
-            return self.emb_bias.unsqueeze(0).expand(B, -1).contiguous()
-        idx_t = torch.tensor(flat, dtype=torch.long, device=device)
-        bid_t = torch.tensor(batch_ids, dtype=torch.long, device=device)
-        if getattr(self, "qat", False):
-            rows = F.embedding(idx_t, fake_quant_cols(self.emb.weight))
-        else:
-            rows = self.emb(idx_t)
-        out = self.emb_bias.unsqueeze(0).expand(B, -1).contiguous()
-        out = out.index_add(0, bid_t, rows)
-        # NOTE: bias counted once via the expand above; index_add adds rows only.
-        return out
+        offsets = [0]
+        for idxs in indices_list:
+            offsets.append(offsets[-1] + len(idxs))
+        flat = [i for idxs in indices_list for i in idxs]
+        return self.sparse_bag_flat(torch.tensor(flat, dtype=torch.long),
+                                    torch.tensor(offsets, dtype=torch.long), device)
 
-    def forward(self, indices_list, device):
+    def forward_bag(self, flat, offsets, device=None):
+        """Fast path: CSR flat indices + offsets -> logits [B,156]."""
+        bag = _crelu(self.sparse_bag_flat(flat, offsets, device))
+        if getattr(self, "qat", False):
+            h1 = _crelu(F.linear(bag, fake_quant_rows(self.l1.weight), self.l1.bias))
+            h2 = _crelu(F.linear(h1, fake_quant_rows(self.l2.weight), self.l2.bias))
+            return F.linear(h2, fake_quant_rows(self.head.weight), self.head.bias)
+        h1 = _crelu(self.l1(bag))
+        h2 = _crelu(self.l2(h1))
+        return self.head(h2)
+
+    def forward(self, indices_list, device=None, *args):
+        # Backwards-compatible: forward(list_of_lists, device) or
+        # forward(flat_tensor, offsets_tensor, device).
+        if isinstance(indices_list, torch.Tensor):
+            return self.forward_bag(indices_list, device, args[0] if args else None)
         bag = _crelu(self.sparse_bag(indices_list, device))
         if getattr(self, "qat", False):
             h1 = _crelu(F.linear(bag, fake_quant_rows(self.l1.weight), self.l1.bias))
@@ -401,7 +625,7 @@ def evaluate(model, buckets, device, hoisted_cache):
                     free_logits.append(logits[b, e["free"]])
                 fl = torch.stack(free_logits)
                 loss = constrained_nll(fl, allowed, owner, hoisted)
-                total_nll += float(loss) * len(batch)
+                total_nll += float(loss.detach()) * len(batch)
                 total_cards += len(batch) * fl.shape[1]
                 for e in batch:
                     tricks = max(1, e["obs"].globals[30])  # my hand size = tricks left
@@ -421,6 +645,49 @@ def evaluate(model, buckets, device, hoisted_cache):
     brier = brier_sum / max(1, brier_n)
     return {"joint_nll_per_card": per_card, "joint_nll_per_trick": per_trick,
             "qs_brier": brier, "qs_brier_n": brier_n}
+
+
+def evaluate_fast(model, dataset, device, hoisted_cache, eval_records=None, batch=256):
+    """Fast validation over MmapBeliefDataset (vectorized gather, no dicts).
+    eval_records caps the number of val records scored (default set by caller)."""
+    model.eval()
+    total_nll, total_cards, total_tricks = 0.0, 0, 0.0
+    brier_sum, brier_n = 0.0, 0
+    # Deterministic cap: take val records in bucket order up to eval_records.
+    budgets = {}
+    remaining = None if eval_records is None else int(eval_records)
+    with torch.no_grad():
+        for caps, idxs in dataset.val_buckets.items():
+            if remaining is not None:
+                if remaining <= 0:
+                    break
+                idxs = idxs[:remaining]
+                remaining -= len(idxs)
+            budgets[caps] = idxs
+            hoisted = hoisted_cache.setdefault(caps, HoistedMasks(caps, device))
+            for s in range(0, len(idxs), batch):
+                bidx = idxs[s:s + batch]
+                flat, offsets, allowed, owner, free = dataset.get_batch(bidx, device)
+                logits = model.forward_bag(flat, offsets, device).reshape(len(bidx), 52, 3)
+                fl = torch.gather(logits, 1, free.unsqueeze(-1).expand(-1, -1, 3))
+                loss = constrained_nll(fl, allowed, owner, hoisted)
+                total_nll += float(loss.detach()) * len(bidx)
+                total_cards += len(bidx) * fl.shape[1]
+                total_tricks += float(np.maximum(1, dataset.tricks[bidx].astype(np.int64)).sum())
+                if fl.shape[1]:
+                    marg = exact_marginals(fl, allowed, caps)
+                    qs_mask = free == QS
+                    if bool(qs_mask.any()):
+                        bi, ti = torch.nonzero(qs_mask, as_tuple=True)
+                        p = marg[bi, ti]
+                        y = torch.zeros_like(p)
+                        y[torch.arange(len(bi), device=p.device), owner[bi, ti]] = 1.0
+                        brier_sum += float(((p - y) ** 2).sum())
+                        brier_n += int(len(bi))
+    model.train()
+    return {"joint_nll_per_card": total_nll / max(1, total_cards),
+            "joint_nll_per_trick": total_nll / max(1, total_tricks),
+            "qs_brier": brier_sum / max(1, brier_n), "qs_brier_n": brier_n}
 
 
 def export_ihbn(model, rules_id, path):
@@ -553,7 +820,7 @@ def synthetic_shard(path, n_records=64, rules=obs_mod.RulesId.PlayOk75Pairwise, 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Train the V5 belief net (MPS).")
-    ap.add_argument("--data", nargs="*", default=[])
+    ap.add_argument("--data", nargs="*", default=[], help="IHDS dirs (recursive *.bin), files, or globs")
     ap.add_argument("--out", default="belief.ihbn")
     ap.add_argument("--epochs", type=int, default=5)
     ap.add_argument("--batch", type=int, default=256)
@@ -566,10 +833,35 @@ def main(argv=None):
     ap.add_argument("--synthetic-records", type=int, default=64)
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--val-frac", type=float, default=0.2)
+    ap.add_argument("--num-threads", type=int, default=0, help="torch threads (0 = default)")
+    ap.add_argument("--max-train-records", type=int, default=0, help="cap train records (0 = all)")
+    ap.add_argument("--eval-records", type=int, default=20000, help="max val records per epoch eval (0 = all)")
+    ap.add_argument("--log-every", type=int, default=200, help="log every N steps (0 = epoch only)")
+    ap.add_argument("--save-best", action="store_true", help="export to --out whenever val NLL improves")
+    ap.add_argument("--save-every", type=int, default=0, help="export to --out every N epochs (0 = off)")
+    ap.add_argument("--device", default=None, help="e.g. cpu/mps (default: mps if available)")
+    ap.add_argument("--smoke-test", action="store_true")
+    ap.add_argument("--smoke-out", default=None)
     args = ap.parse_args(argv)
+    if args.smoke_test:
+        args.synthetic = True
+        args.synthetic_records = args.synthetic_records or 64
+        args.epochs = 1
+        if not args.max_steps:
+            args.max_steps = 8
+        if args.out == "belief.ihbn" and not args.smoke_out:
+            args.out = os.path.join(tempfile.mkdtemp(prefix="belief-smoke-"), "belief.ihbn")
+        elif args.smoke_out:
+            args.out = args.smoke_out
+    if args.num_threads:
+        torch.set_num_threads(int(args.num_threads))
+        try:
+            torch.set_num_interop_threads(int(args.num_threads))
+        except Exception:
+            pass
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    device = torch.device(args.device) if args.device else torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     rules = obs_mod.RulesId.from_u32(args.rules)
     paths = list(args.data)
     tmpdir = None
@@ -580,26 +872,15 @@ def main(argv=None):
         paths.append(p)
     if not paths:
         ap.error("no data shards (use --data or --synthetic)")
-    examples = load_examples(paths, rules, seed=args.seed)
-    # split by family order after shuffle (trainer-level split; production
-    # splits by family hash before extraction, per spec §4.2)
-    n_val = int(len(examples) * args.val_frac)
-    val_ex, train_ex = examples[:n_val], examples[n_val:]
-    if not train_ex:
-        train_ex, val_ex = examples, []
-    print(f"[train_belief] {len(train_ex)} train / {len(val_ex)} val on {device}")
-
-    def bucketize(exs):
-        b = {}
-        for e in exs:
-            b.setdefault(e["caps"], []).append(e)
-        return b
-
-    train_buckets, val_buckets = bucketize(train_ex), bucketize(val_ex)
+    dataset = MmapBeliefDataset(paths, rules, val_frac=args.val_frac, seed=args.seed,
+                                max_train_records=args.max_train_records or None)
+    sparse_mb = dataset.sparse_flat.nbytes / 1e6
+    print(f"[train_belief] loaded {dataset.n} records in {dataset.load_seconds:.1f}s "
+          f"({dataset.n_train} train / {dataset.n_val} val, sparse CSR {sparse_mb:.0f} MB, "
+          f"{len(dataset.train_buckets)} train buckets) on {device}", flush=True)
     model = BeliefNet().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
-    # step count for schedule
-    steps_per_epoch = max(1, sum(math.ceil(len(v) / args.batch) for v in train_buckets.values()))
+    steps_per_epoch = max(1, sum(math.ceil(len(v) / args.batch) for v in dataset.train_buckets.values()))
     total_steps = steps_per_epoch * args.epochs
     if args.max_steps:
         total_steps = min(total_steps, args.max_steps)
@@ -614,19 +895,24 @@ def main(argv=None):
     hoisted_cache = {}
     step = 0
     best = None
+    rng = np.random.default_rng(args.seed)
     for epoch in range(args.epochs):
         model.qat = epoch == args.epochs - 1
         model.train()
-        epoch_loss, epoch_batches = 0.0, 0
-        for caps, exs in train_buckets.items():
+        epoch_loss, epoch_batches, epoch_recs = 0.0, 0, 0
+        t_epoch = time.time()
+        done = False
+        for caps, idxs in dataset.train_buckets.items():
             hoisted = hoisted_cache.setdefault(caps, HoistedMasks(caps, device))
-            for s in range(0, len(exs), args.batch):
+            shuffled = idxs[rng.permutation(len(idxs))] if len(idxs) > 1 else idxs
+            for s in range(0, len(shuffled), args.batch):
                 if args.max_steps and step >= args.max_steps:
+                    done = True
                     break
-                batch = exs[s:s + args.batch]
-                indices, allowed, owner = batch_tensors(batch, device)
-                logits_all = model(indices, device).reshape(len(batch), 52, 3)
-                fl = torch.stack([logits_all[b, e["free"]] for b, e in enumerate(batch)])
+                bidx = shuffled[s:s + args.batch]
+                flat, offsets, allowed, owner, free = dataset.get_batch(bidx, device)
+                logits = model.forward_bag(flat, offsets, device).reshape(len(bidx), 52, 3)
+                fl = torch.gather(logits, 1, free.unsqueeze(-1).expand(-1, -1, 3))
                 loss = constrained_nll(fl, allowed, owner, hoisted)
                 opt.zero_grad()
                 loss.backward()
@@ -634,26 +920,36 @@ def main(argv=None):
                 for g in opt.param_groups:
                     g["lr"] = lr_at(step)
                 opt.step()
-                epoch_loss += float(loss)
+                epoch_loss += float(loss.detach())
                 epoch_batches += 1
+                epoch_recs += len(bidx)
                 step += 1
-                if args.max_steps and step >= args.max_steps:
-                    break
-            if args.max_steps and step >= args.max_steps:
+                if args.log_every and step % args.log_every == 0:
+                    dt = time.time() - t_epoch
+                    rps = epoch_recs / max(dt, 1e-9)
+                    eta = (total_steps - step) / max(step / max(dt, 1e-9) if dt else 0, 1e-9) if dt else float("inf")
+                    print(f"[train_belief] epoch {epoch+1}/{args.epochs} step {step}/{total_steps} "
+                          f"loss={epoch_loss / max(1, epoch_batches):.4f} rec/s={rps:.0f} ETA={eta:.0f}s", flush=True)
+            if done:
                 break
         msg = f"[train_belief] epoch {epoch + 1}/{args.epochs} loss={epoch_loss / max(1, epoch_batches):.4f} step={step}"
-        if val_ex:
-            metrics = evaluate(model, val_buckets, device, hoisted_cache)
+        if dataset.n_val:
+            metrics = evaluate_fast(model, dataset, device, hoisted_cache,
+                                    eval_records=args.eval_records or None)
             msg += f" val_nll/card={metrics['joint_nll_per_card']:.4f} val_nll/trick={metrics['joint_nll_per_trick']:.4f} qs_brier={metrics['qs_brier']:.4f} (n={metrics['qs_brier_n']})"
             if best is None or metrics["joint_nll_per_card"] < best:
                 best = metrics["joint_nll_per_card"]
+                if args.save_best:
+                    export_ihbn(model, args.rules, args.out)
+                    msg += f" saved_best={args.out}"
         print(msg, flush=True)
-        if args.max_steps and step >= args.max_steps:
+        if args.save_every and (epoch + 1) % args.save_every == 0:
+            export_ihbn(model, args.rules, args.out)
+            print(f"[train_belief] checkpoint exported {args.out}", flush=True)
+        if done:
             break
     size = export_ihbn(model, args.rules, args.out)
-    print(f"[train_belief] exported {args.out} ({size} bytes)")
-    if tmpdir:
-        pass
+    print(f"[train_belief] exported {args.out} ({size} bytes)" + (" (smoke OK)" if args.smoke_test else ""), flush=True)
     return 0
 
 
