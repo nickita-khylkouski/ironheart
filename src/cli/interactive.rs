@@ -123,15 +123,15 @@ fn parse_pass_dir_input(line: &str) -> Option<PassDirection> {
     }
 }
 
-/// Parse exactly four `u16` scores.
-fn parse_scores_line(line: &str) -> Option<[u16; 4]> {
-    let mut vals = [0u16; 4];
+/// Parse exactly four signed `i16` scores (negative PlayOK scores allowed).
+fn parse_scores_line(line: &str) -> Option<[i16; 4]> {
+    let mut vals = [0i16; 4];
     let mut count = 0usize;
     for tok in line.split_whitespace() {
         if count >= 4 {
             return None;
         }
-        match tok.parse::<u16>() {
+        match tok.parse::<i16>() {
             Ok(v) => {
                 vals[count] = v;
                 count += 1;
@@ -155,7 +155,7 @@ fn grouped_hand(hand: CardSet) -> String {
 }
 
 /// Print cumulative match scores (You / West / North / East).
-fn print_match_scores(scores: [u16; 4]) {
+fn print_match_scores(scores: [i16; 4]) {
     println!(
         "  Scores: {}You={} {DIM}West={} North={} East={}{RESET}",
         BOLD, scores[0], scores[1], scores[2], scores[3]
@@ -282,7 +282,7 @@ pub fn run_interactive_play(
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin);
 
-    let mut match_scores = [0u16; 4];
+    let mut match_scores = [0i16; 4];
     let mut hand_number = 1usize;
 
     println!(
@@ -515,7 +515,7 @@ pub fn run_interactive_play(
             );
         }
         for seat in 0usize..4 {
-            match_scores[seat] += scored[seat] as u16;
+            match_scores[seat] = match_scores[seat].saturating_add(scored[seat] as i16);
         }
         println!("  Match scores now:");
         print_match_scores(match_scores);
@@ -556,7 +556,7 @@ fn build_live_view(
     trick_len: u8,
     hearts_broken: bool,
     hand_points: [u8; 4],
-    match_scores: [u16; 4],
+    match_scores: [i16; 4],
     target_score: u16,
     history: [CompletedTrick; 13],
     history_len: u8,
@@ -588,6 +588,8 @@ fn build_live_view(
         hand_points,
         match_scores,
         target_score,
+        objective: crate::core::MatchObjective::WinnerTakeAll,
+        allow_moon_minus_26: false,
         history,
         history_len,
     }
@@ -641,7 +643,7 @@ pub fn run_live_advisor(advisor: &dyn Bot, target_score: u16) {
     println!("  Seat 0 is You; West=Left, North=Across, East=Right.");
     println!("  Commands at any card prompt: 'status' (unseen/voids), 'next' (next hand), 'quit'.\n");
 
-    let mut match_scores = [0u16; 4];
+    let mut match_scores = [0i16; 4];
     let mut prev_pass_dir: Option<PassDirection> = None;
     let mut first_hand = true;
     let mut hand_count = 1usize;
@@ -1302,7 +1304,7 @@ pub fn run_live_advisor(advisor: &dyn Bot, target_score: u16) {
                 println!("  {MAGENTA}{BOLD}*** MOON by {} ***{RESET}", seat_label(shooter));
             }
             for seat in 0usize..4 {
-                match_scores[seat] += scored[seat] as u16;
+                match_scores[seat] = match_scores[seat].saturating_add(scored[seat] as i16);
             }
             print_match_scores(match_scores);
             if let Some(winner) = match_winner(match_scores, target_score) {
@@ -1333,7 +1335,7 @@ pub fn run_live_advisor(advisor: &dyn Bot, target_score: u16) {
             );
         }
         for seat in 0usize..4 {
-            match_scores[seat] += scored[seat] as u16;
+            match_scores[seat] = match_scores[seat].saturating_add(scored[seat] as i16);
         }
         println!("  Match scores now:");
         print_match_scores(match_scores);

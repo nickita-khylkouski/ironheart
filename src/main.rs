@@ -5,7 +5,8 @@ use ironheart::arena::{
 };
 use ironheart::bots::{GreedyBot, HeuristicBot, HeuristicWeights, RandomBot};
 use ironheart::cli::{run_interactive_play, run_live_advisor, run_local_server};
-use ironheart::core::utility::calibrate_utility_table;
+use ironheart::core::utility::calibrate_utility_table_with_objective;
+use ironheart::core::MatchObjective;
 use ironheart::core::{play_hand, Bot, Deal, PassDirection, DEFAULT_TARGET_SCORE};
 use ironheart::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use ironheart::tuner::{
@@ -161,6 +162,9 @@ enum Commands {
         out: PathBuf,
         #[arg(long, default_value_t = 20260707)]
         seed: u64,
+        /// Objective: winner_take_all | playok_pairwise
+        #[arg(long, default_value = "winner_take_all")]
+        objective: String,
     },
 
     /// Run parallel Self-Play weight optimization (Mirrored sep-CMA-ES, Pattern Polish, or SearchWeights)
@@ -470,6 +474,7 @@ fn main() {
             hands,
             out,
             seed,
+            objective,
         } => {
             let w = load_weights(&weights);
             let sw = SearchWeights::default();
@@ -490,7 +495,7 @@ fn main() {
                 moon_rate * 100.0
             );
             let t1 = Instant::now();
-            let bytes = calibrate_utility_table(&outcomes);
+            let bytes = calibrate_utility_table_with_objective(&outcomes, MatchObjective::parse(&objective));
             if let Some(parent) = out.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = fs::create_dir_all(parent);

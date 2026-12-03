@@ -1,6 +1,6 @@
 use crate::core::belief::{CompletedTrick, PlayerView};
 use crate::core::card::{Card, CardSet, PassDirection, Suit, TWO_CLUBS_BIT};
-use crate::core::rules::{legal_moves, match_winner, resolve_trick, score_hand};
+use crate::core::rules::{legal_moves, match_winner, resolve_trick, score_hand, MatchObjective};
 use rand::Rng;
 
 pub const DEFAULT_TARGET_SCORE: u16 = 100;
@@ -70,8 +70,10 @@ pub struct HandState {
     pub hearts_broken: bool,
 
     pub hand_points: [u8; 4],
-    pub match_scores: [u16; 4],
+    pub match_scores: [i16; 4],
     pub target_score: u16,
+    pub objective: MatchObjective,
+    pub allow_moon_minus_26: bool,
 
     pub history: [CompletedTrick; 13],
     pub history_len: u8,
@@ -81,7 +83,7 @@ impl HandState {
     pub fn new(
         deal: Deal,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> HandState {
         let leader = Self::find_two_clubs(deal.hands);
@@ -103,9 +105,26 @@ impl HandState {
             hand_points: [0u8; 4],
             match_scores,
             target_score,
+            objective: MatchObjective::WinnerTakeAll,
+            allow_moon_minus_26: false,
             history: [CompletedTrick::default(); 13],
             history_len: 0,
         }
+    }
+
+    /// Like [`HandState::new`] but with an explicit objective / PlayOK moon rule.
+    pub fn new_with_objective(
+        deal: Deal,
+        pass_dir: PassDirection,
+        match_scores: [i16; 4],
+        target_score: u16,
+        objective: MatchObjective,
+        allow_moon_minus_26: bool,
+    ) -> HandState {
+        let mut s = Self::new(deal, pass_dir, match_scores, target_score);
+        s.objective = objective;
+        s.allow_moon_minus_26 = allow_moon_minus_26;
+        s
     }
 
     #[inline(always)]
@@ -258,6 +277,8 @@ impl HandState {
             hand_points: self.hand_points,
             match_scores: self.match_scores,
             target_score: self.target_score,
+            objective: self.objective,
+            allow_moon_minus_26: self.allow_moon_minus_26,
             history: self.history,
             history_len: self.history_len,
         }
@@ -283,7 +304,7 @@ pub struct HandOutcome {
 /// Summary statistics for a completed 100-point match.
 #[derive(Clone, Debug)]
 pub struct MatchOutcome {
-    pub final_scores: [u16; 4],
+    pub final_scores: [i16; 4],
     pub winner: usize,
     pub hands_played: usize,
     pub moons_shot: [u32; 4],
@@ -317,7 +338,7 @@ pub trait Bot: Send + Sync {
         seat: usize,
         hand: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> [Card; 3];
 
@@ -330,7 +351,7 @@ pub trait Bot: Send + Sync {
         seat: usize,
         hand: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> Vec<PassEval> {
         let best = self.choose_pass(seat, hand, pass_dir, match_scores, target_score);
@@ -356,7 +377,7 @@ pub trait Bot: Send + Sync {
 pub fn play_hand(
     deal: Deal,
     pass_dir: PassDirection,
-    match_scores: [u16; 4],
+    match_scores: [i16; 4],
     target_score: u16,
     bots: [&dyn Bot; 4],
 ) -> (HandState, HandOutcome) {
@@ -401,7 +422,7 @@ pub fn play_match<R: Rng + ?Sized>(
     seat_rotation: usize,
     rng: &mut R,
 ) -> MatchOutcome {
-    let mut scores = [0u16; 4];
+    let mut scores = [0i16; 4];
     let mut hand_idx = 0usize;
     let mut moons_shot = [0u32; 4];
     let mut qs_taken = [0u32; 4];
@@ -418,7 +439,7 @@ pub fn play_match<R: Rng + ?Sized>(
         let (_state, outcome) = play_hand(deal, pass_dir, scores, target_score, bots);
 
         for p in 0..4 {
-            scores[p] += outcome.scored_points[p] as u16;
+            scores[p] = scores[p].saturating_add(outcome.scored_points[p] as i16);
             total_hand_points[p] += outcome.scored_points[p] as u32;
         }
         if let Some(m) = outcome.moon_shooter {

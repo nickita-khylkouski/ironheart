@@ -1,7 +1,8 @@
 use crate::bots::{HeuristicBot, HeuristicWeights};
+use crate::core::utility::{choose_moon_option, moon_choice_utilities};
 use crate::core::{
     resolve_trick, Bot, Card, CardSet, CompletedTrick, PassDirection, PlayerView, Rank, Suit,
-    DEFAULT_TARGET_SCORE,
+    MatchObjective, DEFAULT_TARGET_SCORE,
 };
 use crate::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use serde::{Deserialize, Serialize};
@@ -60,8 +61,15 @@ fn parse_pass_dir(s: &str) -> PassDirection {
         "left" | "l" => PassDirection::Left,
         "right" | "r" => PassDirection::Right,
         "across" | "a" => PassDirection::Across,
+        // Unknown / unobserved direction: never guess "left" (that would lock
+        // 3 passed cards onto the wrong seat). Treat as Hold so no pass clues
+        // are inferred and no cards are locked.
         _ => PassDirection::Hold,
     }
+}
+
+fn parse_objective(s: &str) -> MatchObjective {
+    MatchObjective::parse(s)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,13 +89,20 @@ pub struct EvalRequest {
     pub mode: String,
     /// Total match scores `[bottom(me), left, top, right]`.
     #[serde(default)]
-    pub match_scores: [u16; 4],
+    pub match_scores: [i16; 4],
     /// Target score (default 100).
     #[serde(default = "default_target")]
     pub target_score: u16,
-    /// Pass direction for this hand: `"left"`, `"right"`, `"across"`, `"hold"`.
+    /// Pass direction for this hand: `"left"`, `"right"`, `"across"`, `"hold"`
+    /// (unknown/unobserved values are handled as `"hold"` — no pass clues).
     #[serde(default = "default_pass_dir")]
     pub pass_dir: String,
+    /// Match objective: `"winner_take_all"` (default) or `"playok_pairwise"`.
+    #[serde(default)]
+    pub objective: String,
+    /// PlayOK moon rule: shooter chooses `-26` vs `+26` optimally.
+    #[serde(default)]
+    pub allow_moon_minus_26: bool,
     /// Seat 0 (human/bottom) current visible cards.
     pub hand: Vec<String>,
     /// Cards seat 0 passed out this hand (if any).
@@ -112,6 +127,36 @@ fn default_target() -> u16 {
 }
 fn default_pass_dir() -> String {
     "hold".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoonChoiceRequest {
+    #[serde(default)]
+    pub match_scores: [i16; 4],
+    #[serde(default = "default_target")]
+    pub target_score: u16,
+    #[serde(default)]
+    pub objective: String,
+    /// Moon shooter seat (default 0 = self/bottom).
+    #[serde(default)]
+    pub shooter: usize,
+    #[serde(default)]
+    pub seat: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MoonChoiceResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// `-1` = `-26` from self, `+1` = `+26` to opponents.
+    pub choice: i8,
+    pub choice_name: String,
+    pub objective: String,
+    pub shooter: usize,
+    pub minus_26_utility: [f32; 4],
+    pub plus_26_utility: [f32; 4],
+    pub best_utility: [f32; 4],
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,6 +193,16 @@ pub struct EvalResponse {
     pub tricks_played: u8,
     pub is_endgame_dd: bool,
     pub legal_moves: Vec<String>,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub allow_moon_minus_26: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moon_choice: Option<i8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minus_26_utility: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plus_26_utility: Option<[f32; 4]>,
 }
 
 impl EvalResponse {
@@ -166,6 +221,11 @@ impl EvalResponse {
             tricks_played: 0,
             is_endgame_dd: false,
             legal_moves: Vec::new(),
+            objective: "winner_take_all".to_string(),
+            allow_moon_minus_26: false,
+            moon_choice: None,
+            minus_26_utility: None,
+            plus_26_utility: None,
         }
     }
 }
@@ -213,6 +273,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
     let mode = req.mode.trim().to_ascii_lowercase();
     let bot_name = req.bot.trim().to_ascii_lowercase();
     let pass_dir = parse_pass_dir(&req.pass_dir);
+    let objective = parse_objective(&req.objective);
     let target = if req.target_score == 0 {
         DEFAULT_TARGET_SCORE
     } else {
@@ -225,6 +286,33 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
     };
 
     let (bot, dd_cards_thresh) = build_bot(&bot_name);
+
+    if mode == "moon_choice" || mode == "moon" {
+        let shooter = 0usize;
+        let (minus_u, plus_u) =
+            moon_choice_utilities(req.match_scores, shooter, target, objective);
+        let choice = choose_moon_option(req.match_scores, shooter, target, objective);
+        return EvalResponse {
+            ok: true,
+            error: None,
+            mode,
+            bot: bot.name().to_string(),
+            best_pass: None,
+            pass_candidates: None,
+            best_card: None,
+            move_candidates: None,
+            hearts_broken: false,
+            hand_points: [0; 4],
+            tricks_played: 0,
+            is_endgame_dd: false,
+            legal_moves: Vec::new(),
+            objective: objective.as_str().to_string(),
+            allow_moon_minus_26: req.allow_moon_minus_26,
+            moon_choice: Some(choice),
+            minus_26_utility: Some(minus_u),
+            plus_26_utility: Some(plus_u),
+        };
+    }
 
     if mode == "pass" {
         if hand.len() != 13 {
@@ -273,6 +361,11 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             tricks_played: 0,
             is_endgame_dd: false,
             legal_moves: Vec::new(),
+            objective: objective.as_str().to_string(),
+            allow_moon_minus_26: req.allow_moon_minus_26,
+            moon_choice: None,
+            minus_26_utility: None,
+            plus_26_utility: None,
         };
     }
 
@@ -438,6 +531,8 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         hand_points,
         match_scores: req.match_scores,
         target_score: target,
+        objective,
+        allow_moon_minus_26: req.allow_moon_minus_26,
         history,
         history_len,
     };
@@ -480,6 +575,62 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         tricks_played: history_len,
         is_endgame_dd,
         legal_moves: legal_list,
+        objective: objective.as_str().to_string(),
+        allow_moon_minus_26: req.allow_moon_minus_26,
+        moon_choice: None,
+        minus_26_utility: None,
+        plus_26_utility: None,
+    }
+}
+
+/// Evaluate an optimal PlayOK moon choice (`-26` vs `+26`) from a JSON request.
+pub fn evaluate_moon_choice(req: &MoonChoiceRequest) -> MoonChoiceResponse {
+    let target = if req.target_score == 0 {
+        DEFAULT_TARGET_SCORE
+    } else {
+        req.target_score
+    };
+    let shooter = req.seat.unwrap_or(req.shooter) & 3;
+    let objective = parse_objective(&req.objective);
+    let (minus_u, plus_u) = moon_choice_utilities(req.match_scores, shooter, target, objective);
+    let choice = choose_moon_option(req.match_scores, shooter, target, objective);
+    MoonChoiceResponse {
+        ok: true,
+        error: None,
+        choice,
+        choice_name: if choice == 1 { "plus_26".to_string() } else { "minus_26".to_string() },
+        objective: objective.as_str().to_string(),
+        shooter,
+        minus_26_utility: minus_u,
+        plus_26_utility: plus_u,
+        best_utility: if choice == 1 { plus_u } else { minus_u },
+    }
+}
+
+/// JSON-in / JSON-out moon-choice entry point shared by WASM and the server.
+pub fn evaluate_moon_choice_json(input: &str) -> String {
+    match serde_json::from_str::<MoonChoiceRequest>(input) {
+        Ok(req) => {
+            let resp = evaluate_moon_choice(&req);
+            serde_json::to_string(&resp).unwrap_or_else(|e| {
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", e)
+            })
+        }
+        Err(e) => {
+            let resp = MoonChoiceResponse {
+                ok: false,
+                error: Some(format!("Bad JSON: {}", e)),
+                choice: 0,
+                choice_name: String::new(),
+                objective: "winner_take_all".to_string(),
+                shooter: 0,
+                minus_26_utility: [0.0; 4],
+                plus_26_utility: [0.0; 4],
+                best_utility: [0.0; 4],
+            };
+            serde_json::to_string(&resp)
+                .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Serialization error\"}".into())
+        }
     }
 }
 
@@ -496,5 +647,40 @@ pub fn evaluate_json(input: &str) -> String {
             serde_json::to_string(&resp)
                 .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Serialization error\"}".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_match_scores_deserialize_and_evaluate() {
+        for scores in ["[-26,40,52,60]", "[-10,0,12,24]"] {
+            let json = format!(
+                r#"{{"bot":"gen7","mode":"play","match_scores":{},"target_score":100,"pass_dir":"unknown","hand":["2C","3C","4C","5C","6C","7C","8C","9C","10C","JC","QC","KC","AC"],"objective":"playok_pairwise","allow_moon_minus_26":true}}"#,
+                scores
+            );
+            let out = evaluate_json(&json);
+            assert!(out.contains("\"ok\":true"), "negative scores must evaluate cleanly: {out}");
+            assert!(out.contains("playok_pairwise"), "{out}");
+        }
+    }
+
+    #[test]
+    fn moon_choice_json_negative_scores() {
+        let out = evaluate_moon_choice_json(
+            r#"{"match_scores":[-26,40,52,60],"target_score":100,"objective":"playok_pairwise","shooter":0}"#,
+        );
+        assert!(out.contains("\"ok\":true"), "{out}");
+        assert!(out.contains("\"choice\""), "{out}");
+        assert!(out.contains("minus_26_utility"), "{out}");
+    }
+
+    #[test]
+    fn unknown_pass_dir_is_hold_not_left() {
+        assert_eq!(parse_pass_dir("unknown"), PassDirection::Hold);
+        assert_eq!(parse_pass_dir(""), PassDirection::Hold);
+        assert_eq!(parse_pass_dir("left"), PassDirection::Left);
     }
 }

@@ -1,14 +1,19 @@
 use std::collections::BTreeMap;
 
-use crate::core::rules::{match_winner, score_hand};
+use crate::core::rules::{match_is_terminal, match_winner, pairwise_payoff, score_hand, MatchObjective};
 
 /// Non-uniform 4D grid axes for Exact Empirical Markov DP match win-probability lookup.
 ///
 /// Canonical sorted scores `a <= b <= c <= d` map to:
-/// - `r  = target_score.saturating_sub(d)` (scaled to 100-point scale when `target_score != 100`)
+/// - `r  = target_score - d`, clamped at 0 and at the table's max axis (100)
 /// - `g1 = b - a` (gap from 1st to 2nd)
 /// - `d2 = c - b` (gap from 2nd to 3rd)
 /// - `d3 = d - c` (gap from 3rd to 4th)
+///
+/// Hearts hand outcomes are always `0..26` points, so these distances are fed
+/// to the LUT *unscaled*: match utility is translation-invariant, NOT
+/// scale-invariant. Multiplying by `100/target_score` (the old 75pt bug) would
+/// pretend a 75pt game moves 33% faster per hand.
 pub const R_AXIS: [u16; 16] = [0, 1, 2, 4, 6, 9, 12, 16, 20, 26, 33, 42, 52, 65, 80, 100];
 pub const G1_AXIS: [u16; 14] = [0, 1, 2, 4, 6, 9, 12, 16, 21, 27, 35, 45, 60, 80];
 pub const D2_AXIS: [u16; 10] = [0, 1, 3, 6, 10, 15, 22, 32, 45, 70];
@@ -30,6 +35,13 @@ const TOTAL_CELLS: usize = NR * STRIDE_R;
 pub const UTILITY_TABLE_BYTES: usize = TOTAL_CELLS * 6;
 
 static UTILITY_TABLE: &[u8; UTILITY_TABLE_BYTES] = include_bytes!("utility_table.bin");
+
+/// PlayOK pairwise DP table, same geometry/quantization as `UTILITY_TABLE`
+/// (107,520 bytes), calibrated with pairwise terminal payoffs.
+static UTILITY_TABLE_PAIRWISE: &[u8; UTILITY_TABLE_BYTES] =
+    include_bytes!("utility_table_pairwise.bin");
+
+pub const UTILITY_TABLE_PAIRWISE_BYTES: usize = UTILITY_TABLE_BYTES;
 
 /// All 24 permutations of `[0, 1, 2, 3]`, used for exact seat-symmetrization in Markov DP.
 const PERMS_24: [[usize; 4]; 24] = [
@@ -59,12 +71,12 @@ const PERMS_24: [[usize; 4]; 24] = [
     [3, 2, 1, 0],
 ];
 
-/// Branchless 5-CAS sorting network for 4 `u16` scores, returning `(sorted_scores, seat_order)`.
+/// Branchless 5-CAS sorting network for 4 `i16` scores, returning `(sorted_scores, seat_order)`.
 #[inline(always)]
-fn sort4_u16(mut s: [u16; 4]) -> ([u16; 4], [usize; 4]) {
+fn sort4_i16(mut s: [i16; 4]) -> ([i16; 4], [usize; 4]) {
     let mut ord = [0usize, 1, 2, 3];
     #[inline(always)]
-    fn cas(s: &mut [u16; 4], ord: &mut [usize; 4], i: usize, j: usize) {
+    fn cas(s: &mut [i16; 4], ord: &mut [usize; 4], i: usize, j: usize) {
         if s[i] > s[j] {
             s.swap(i, j);
             ord.swap(i, j);
@@ -120,6 +132,7 @@ const D2_LUT: [(u8, f32); 71] = build_const_lut(&D2_AXIS);
 const D3_LUT: [(u8, f32); 71] = build_const_lut(&D3_AXIS);
 
 /// Locate interval index `lo in 0..=N-2` and local fraction `t in [0.0, 1.0]` on a sorted axis.
+#[allow(dead_code)]
 #[inline(always)]
 fn axis_locate<const N: usize>(axis: &[u16; N], x: f32) -> (usize, f32) {
     let first = axis[0] as f32;
@@ -171,42 +184,48 @@ fn read_cell(table: &[u8], cell_idx: usize) -> [f32; 4] {
     ]
 }
 
-/// Evaluate match win-probability utility against an arbitrary `UTILITY_TABLE_BYTES` table.
+/// Evaluate match utility against an arbitrary `UTILITY_TABLE_BYTES` table.
 #[inline]
-fn lookup_utility_with_table(table: &[u8], scores: [u16; 4], target_score: u16) -> [f32; 4] {
+fn lookup_utility_with_table(
+    table: &[u8],
+    scores: [i16; 4],
+    target_score: u16,
+    objective: MatchObjective,
+) -> [f32; 4] {
     debug_assert_eq!(table.len(), UTILITY_TABLE_BYTES);
 
-    // Exact terminal match resolution.
-    if let Some(winner) = match_winner(scores, target_score) {
-        let mut u = [0.0f32; 4];
-        u[winner] = 100.0;
-        return u;
+    // Exact terminal match resolution (objective-specific).
+    match objective {
+        MatchObjective::WinnerTakeAll => {
+            if let Some(winner) = match_winner(scores, target_score) {
+                let mut u = [0.0f32; 4];
+                u[winner] = 100.0;
+                return u;
+            }
+        }
+        MatchObjective::PlayOkPairwise => {
+            if match_is_terminal(scores, target_score, objective) {
+                return pairwise_payoff(scores);
+            }
+        }
     }
 
     // Sort canonical scores: s[0] <= s[1] <= s[2] <= s[3].
-    let (s, ord) = sort4_u16(scores);
-    let r = target_score.saturating_sub(s[3]);
-    let g1 = s[1] - s[0];
-    let d2 = s[2] - s[1];
-    let d3 = s[3] - s[2];
+    let (s, ord) = sort4_i16(scores);
+    // Unscaled, translation-invariant distances. `r` is clamped by the LUT at
+    // the table's max axis (100) when `target_score > 100` (or scores are far
+    // below target); gaps are non-negative after sorting.
+    let r = (target_score as i32 - s[3] as i32).max(0) as u16;
+    let g1 = (s[1] as i32 - s[0] as i32).max(0) as u16;
+    let d2 = (s[2] as i32 - s[1] as i32).max(0) as u16;
+    let d3 = (s[3] as i32 - s[2] as i32).max(0) as u16;
 
-    let ((ir, tr), (ig1, tg1), (id2, td2), (id3, td3)) = if target_score == 100 || target_score == 0
-    {
-        (
-            lut_locate(&R_LUT, r),
-            lut_locate(&G1_LUT, g1),
-            lut_locate(&D2_LUT, d2),
-            lut_locate(&D3_LUT, d3),
-        )
-    } else {
-        let scale = 100.0 / target_score as f32;
-        (
-            axis_locate(&R_AXIS, r as f32 * scale),
-            axis_locate(&G1_AXIS, g1 as f32 * scale),
-            axis_locate(&D2_AXIS, d2 as f32 * scale),
-            axis_locate(&D3_AXIS, d3 as f32 * scale),
-        )
-    };
+    let ((ir, tr), (ig1, tg1), (id2, td2), (id3, td3)) = (
+        lut_locate(&R_LUT, r),
+        lut_locate(&G1_LUT, g1),
+        lut_locate(&D2_LUT, d2),
+        lut_locate(&D3_LUT, d3),
+    );
 
     // 4D Kuhn simplex (Freudenthal triangulation): sort fractional coords descending (5-CAS).
     let mut f = [tr, tg1, td2, td3];
@@ -298,25 +317,152 @@ fn lookup_utility_with_table(table: &[u8], scores: [u16; 4], target_score: u16) 
 /// 3. Smooth nonlinear endgame & bust-help dynamics (pushing 4th place toward `target_score`
 ///    helps 1st place and hurts 2nd/3rd place).
 /// 4. Strictly bounded live utilities in `(0.0, 100.0)` with `sum <= 100.0` for Korf Max^n pruning.
+///
+/// Distances are translation-invariant and are *never* rescaled by
+/// `100/target_score`: a 75pt game has the same 0..26pt hand dynamics.
 #[inline]
-pub fn match_scores_utility(scores: [u16; 4], target_score: u16) -> [f32; 4] {
-    lookup_utility_with_table(UTILITY_TABLE.as_slice(), scores, target_score)
+pub fn match_scores_utility(scores: [i16; 4], target_score: u16) -> [f32; 4] {
+    match_scores_utility_for(scores, target_score, MatchObjective::WinnerTakeAll)
+}
+
+/// Objective-aware match utility. `PlayOkPairwise` uses the pairwise DP table
+/// (terminal payoffs `[50, 33.33, 16.67, 0]`, `sum == 100`, live values in
+/// `(0.0, 50.0)`), `WinnerTakeAll` uses the win-probability table.
+#[inline]
+pub fn match_scores_utility_for(
+    scores: [i16; 4],
+    target_score: u16,
+    objective: MatchObjective,
+) -> [f32; 4] {
+    let table: &[u8] = match objective {
+        MatchObjective::WinnerTakeAll => UTILITY_TABLE.as_slice(),
+        MatchObjective::PlayOkPairwise => UTILITY_TABLE_PAIRWISE.as_slice(),
+    };
+    lookup_utility_with_table(table, scores, target_score, objective)
 }
 
 /// Evaluate complete end-of-hand utility `[f32; 4]` given pre-hand `match_scores`
 /// and raw `hand_points` (applying Shoot the Moon automatically).
 #[inline]
 pub fn hand_outcome_utility(
-    match_scores: [u16; 4],
+    match_scores: [i16; 4],
     raw_hand_points: [u8; 4],
     target_score: u16,
 ) -> [f32; 4] {
+    hand_outcome_utility_for(
+        match_scores,
+        raw_hand_points,
+        target_score,
+        MatchObjective::WinnerTakeAll,
+    )
+}
+
+/// Objective-aware end-of-hand utility (classic moon scoring: shooter 0,
+/// opponents +26).
+#[inline]
+pub fn hand_outcome_utility_for(
+    match_scores: [i16; 4],
+    raw_hand_points: [u8; 4],
+    target_score: u16,
+    objective: MatchObjective,
+) -> [f32; 4] {
     let (scored, _moon) = score_hand(raw_hand_points);
-    let mut next_scores = [0u16; 4];
+    let mut next_scores = [0i16; 4];
     for i in 0..4 {
-        next_scores[i] = match_scores[i].saturating_add(scored[i] as u16);
+        next_scores[i] = match_scores[i].saturating_add(scored[i] as i16);
     }
-    match_scores_utility(next_scores, target_score)
+    match_scores_utility_for(next_scores, target_score, objective)
+}
+
+/// Identify the moon shooter in `raw_hand_points`: the seat with 26, or, for an
+/// already-scored `[0,26,26,26]` vector, the sole zero seat.
+#[inline]
+pub fn moon_shooter_of(raw_hand_points: [u8; 4]) -> Option<usize> {
+    let n26 = raw_hand_points.iter().filter(|&&p| p == 26).count();
+    if n26 == 1 {
+        raw_hand_points.iter().position(|&p| p == 26)
+    } else if n26 == 3 {
+        raw_hand_points.iter().position(|&p| p == 0)
+    } else {
+        None
+    }
+}
+
+/// Next scores for the two PlayOK moon branches of `shooter`: the shooter
+/// takes `-26` from self, or every opponent takes `+26`.
+#[inline]
+pub fn moon_branch_scores(
+    match_scores: [i16; 4],
+    shooter: usize,
+) -> ([i16; 4], [i16; 4]) {
+    let mut minus = match_scores;
+    minus[shooter] = minus[shooter].saturating_sub(26);
+    let mut plus = match_scores;
+    for i in 0..4 {
+        if i != shooter {
+            plus[i] = plus[i].saturating_add(26);
+        }
+    }
+    (minus, plus)
+}
+
+/// `(minus_26_utility, plus_26_utility)` for a moon shot by `shooter`.
+#[inline]
+pub fn moon_choice_utilities(
+    match_scores: [i16; 4],
+    shooter: usize,
+    target_score: u16,
+    objective: MatchObjective,
+) -> ([f32; 4], [f32; 4]) {
+    let (minus_scores, plus_scores) = moon_branch_scores(match_scores, shooter);
+    (
+        match_scores_utility_for(minus_scores, target_score, objective),
+        match_scores_utility_for(plus_scores, target_score, objective),
+    )
+}
+
+/// Optimal PlayOK moon option for `shooter`: `-1` = `-26` from self,
+/// `+1` = `+26` to opponents, whichever maximises the shooter's own
+/// post-hand continuation utility.
+#[inline]
+pub fn choose_moon_option(
+    match_scores: [i16; 4],
+    shooter: usize,
+    target_score: u16,
+    objective: MatchObjective,
+) -> i8 {
+    let (minus_u, plus_u) = moon_choice_utilities(match_scores, shooter, target_score, objective);
+    if plus_u[shooter] >= minus_u[shooter] {
+        1
+    } else {
+        -1
+    }
+}
+
+/// End-of-hand utility with the PlayOK moon rule. When
+/// `allow_moon_minus_26` is true and `raw_hand_points` is a moon, BOTH
+/// branches are evaluated with the exact DP and the shooter's
+/// higher-utility branch is returned; otherwise classic scoring applies.
+#[inline]
+pub fn hand_outcome_utility_with_rules(
+    match_scores: [i16; 4],
+    raw_hand_points: [u8; 4],
+    target_score: u16,
+    objective: MatchObjective,
+    allow_moon_minus_26: bool,
+) -> [f32; 4] {
+    if allow_moon_minus_26 {
+        if let Some(shooter) = moon_shooter_of(raw_hand_points) {
+            let (minus_u, plus_u) =
+                moon_choice_utilities(match_scores, shooter, target_score, objective);
+            return if plus_u[shooter] >= minus_u[shooter] {
+                plus_u
+            } else {
+                minus_u
+            };
+        }
+    }
+    hand_outcome_utility_for(match_scores, raw_hand_points, target_score, objective)
 }
 
 /// Marginal utility delta for `my_seat` if `target_seat` takes `delta_pts` penalty points right now
@@ -327,20 +473,20 @@ pub fn marginal_point_value(
     my_seat: usize,
     target_seat: usize,
     delta_pts: u8,
-    match_scores: [u16; 4],
+    match_scores: [i16; 4],
     hand_points: [u8; 4],
     target_score: u16,
 ) -> f32 {
     if delta_pts == 0 {
         return 0.0;
     }
-    let mut base = [0u16; 4];
+    let mut base = [0i16; 4];
     for i in 0..4 {
-        base[i] = match_scores[i].saturating_add(hand_points[i] as u16);
+        base[i] = match_scores[i].saturating_add(hand_points[i] as i16);
     }
     let u_before = match_scores_utility(base, target_score)[my_seat];
     let mut after = base;
-    after[target_seat] = after[target_seat].saturating_add(delta_pts as u16);
+    after[target_seat] = after[target_seat].saturating_add(delta_pts as i16);
     let u_after = match_scores_utility(after, target_score)[my_seat];
     u_after - u_before
 }
@@ -570,6 +716,21 @@ fn quantize_probs(p: [f64; 4]) -> [u16; 3] {
     [q[0] as u16, q[1] as u16, q[2] as u16]
 }
 
+/// Pairwise fractions (`U/100`, summing to 1) for a *sorted* score vector.
+#[inline]
+fn pairwise_fractions_sorted(ns: [i32; 4]) -> [f64; 4] {
+    let mut out = [0.0f64; 4];
+    for i in 0..4 {
+        let mut acc = 0.0f64;
+        for j in 0..4 {
+            if i == j { continue; }
+            if ns[i] < ns[j] { acc += 1.0; } else if ns[i] == ns[j] { acc += 0.5; }
+        }
+        out[i] = (50.0 / 3.0) * acc / 100.0;
+    }
+    out
+}
+
 /// Calibrate a `UTILITY_TABLE_BYTES` (107,520-byte) Markov DP utility table directly from
 /// empirical hand outcomes `([u8; 4], weight)`.
 ///
@@ -579,6 +740,17 @@ fn quantize_probs(p: [f64; 4]) -> [u16; 3] {
 /// - `r = 1..=100`: exact backward DP with Gauss-Seidel convergence for `r' == r` transitions.
 /// - Extracts the 16 `R_AXIS` slices and packs `[u16; 3]` little-endian per cell.
 pub fn calibrate_utility_table(outcomes: &[([u8; 4], f64)]) -> Vec<u8> {
+    calibrate_utility_table_with_objective(outcomes, MatchObjective::WinnerTakeAll)
+}
+
+/// Objective-aware calibrator: same empirical outcomes / DP machinery, with
+/// terminal payoffs taken from `objective` (win/loss vs pairwise rank score).
+/// The PlayOK table is produced with the same Gen7 hand-outcome distribution
+/// via the `calibrate-utility --objective playok_pairwise` CLI.
+pub fn calibrate_utility_table_with_objective(
+    outcomes: &[([u8; 4], f64)],
+    objective: MatchObjective,
+) -> Vec<u8> {
     // 1. Aggregate into canonical sorted multisets (normalizing raw moons to [0, 26, 26, 26]).
     let mut canonical: BTreeMap<[u8; 4], f64> = BTreeMap::new();
     let mut total_w = 0.0f64;
@@ -662,8 +834,32 @@ pub fn calibrate_utility_table(outcomes: &[([u8; 4], f64)]) -> Vec<u8> {
         }
     }
 
+    if objective == MatchObjective::PlayOkPairwise {
+        // PlayOK ends the match as soon as anyone reaches target, so `r = 0`
+        // cells are themselves terminal: pay the pairwise rank score of the
+        // canonical sorted tuple (d = 100, c = 100-d3, b = c-d2, a = b-g1).
+        for (ig1, &g1_u16) in G1_AXIS.iter().enumerate() {
+            let g1 = g1_u16 as i32;
+            for (id2, &d2_u16) in D2_AXIS.iter().enumerate() {
+                let d2 = d2_u16 as i32;
+                for (id3, &d3_u16) in D3_AXIS.iter().enumerate() {
+                    let d3 = d3_u16 as i32;
+                    let d = 100i32;
+                    let c = d - d3;
+                    let b = c - d2;
+                    let a = b - g1;
+                    let idx = ig1 * STRIDE_G1 + id2 * STRIDE_D2 + id3;
+                    v0[idx] = pairwise_fractions_sorted([a, b, c, d]);
+                }
+            }
+        }
+    }
+
     let mut next_plane = vec![[0.0f64; 4]; ND2 * ND3];
     for _iter in 0..200 {
+        if objective == MatchObjective::PlayOkPairwise {
+            break; // No sudden-death plane to iterate under PlayOK.
+        }
         let mut max_diff = 0.0f64;
         for (id2, &d2_u16) in D2_AXIS.iter().enumerate() {
             let d2 = d2_u16 as i32;
@@ -675,7 +871,10 @@ pub fn calibrate_utility_table(outcomes: &[([u8; 4], f64)]) -> Vec<u8> {
 
                 for &(x, w) in &all_outcomes {
                     let (ns, ord) = sort4_i32([x[0], x[1], c_base + x[2], d_base + x[3]]);
-                    if ns[0] < ns[1] {
+                    if objective == MatchObjective::PlayOkPairwise {
+                        let pay = pairwise_fractions_sorted(ns);
+                        for k in 0..4 { acc[ord[k]] += w * pay[k]; }
+                    } else if ns[0] < ns[1] {
                         acc[ord[0]] += w;
                     } else {
                         let np = interp_2d_dp(&v0, &d2_lut, &d3_lut, ns[2] - ns[1], ns[3] - ns[2]);
@@ -747,7 +946,10 @@ pub fn calibrate_utility_table(outcomes: &[([u8; 4], f64)]) -> Vec<u8> {
                 let (ns, ord) =
                     sort4_i32([a_val + x[0], b_val + x[1], c_val + x[2], d_val + x[3]]);
                 if ns[3] >= 100 {
-                    if ns[0] < ns[1] {
+                    if objective == MatchObjective::PlayOkPairwise {
+                        let pay = pairwise_fractions_sorted(ns);
+                        for k in 0..4 { acc[ord[k]] += w * pay[k]; }
+                    } else if ns[0] < ns[1] {
                         acc[ord[0]] += w;
                     } else {
                         let np =
@@ -780,7 +982,10 @@ pub fn calibrate_utility_table(outcomes: &[([u8; 4], f64)]) -> Vec<u8> {
             for &(x, w) in &outcomes_x3_zero {
                 let (ns, ord) = sort4_i32([a_val + x[0], b_val + x[1], c_val + x[2], d_val]);
                 if ns[3] >= 100 {
-                    if ns[0] < ns[1] {
+                    if objective == MatchObjective::PlayOkPairwise {
+                        let pay = pairwise_fractions_sorted(ns);
+                        for k in 0..4 { acc[ord[k]] += w * pay[k]; }
+                    } else if ns[0] < ns[1] {
                         acc[ord[0]] += w;
                     } else {
                         let np =
@@ -957,7 +1162,7 @@ mod tests {
     #[test]
     fn equal_scores_get_bit_identical_utility_and_permutation_invariance() {
         let tied_cases = [
-            [0u16, 0, 0, 0],
+            [0i16, 0, 0, 0],
             [50, 50, 70, 90],
             [80, 80, 85, 110],
             [60, 70, 70, 70],
@@ -998,8 +1203,8 @@ mod tests {
     fn smooth_negative_bust_help_slope() {
         // When 2nd place trails by >= 17 pts (needs > 1 hand to overtake 1st), pushing 4th place
         // closer to 100 smoothly hurts both 2nd and 3rd place and strictly helps 1st place.
-        for prefix in [[50u16, 70, 85], [55, 72, 85]] {
-            for s4 in [90u16, 95, 98] {
+        for prefix in [[50i16, 70, 85], [55, 72, 85]] {
+            for s4 in [90i16, 95, 98] {
                 let scores = [prefix[0], prefix[1], prefix[2], s4];
                 let mpv_leader = marginal_point_value(0, 3, 1, scores, [0; 4], 100);
                 let mpv_second = marginal_point_value(1, 3, 1, scores, [0; 4], 100);
@@ -1021,8 +1226,8 @@ mod tests {
 
         // At [70, 75, 85, s4], 1st is strictly helped, 3rd (15 pts behind) is strictly hurt,
         // and crossing 100 catastrophically eliminates 2nd place.
-        for s4 in [90u16, 95, 98] {
-            let scores = [70u16, 75, 85, s4];
+        for s4 in [90i16, 95, 98] {
+            let scores = [70i16, 75, 85, s4];
             let mpv_leader = marginal_point_value(0, 3, 1, scores, [0; 4], 100);
             let mpv_third = marginal_point_value(2, 3, 1, scores, [0; 4], 100);
             assert!(
@@ -1097,16 +1302,126 @@ mod tests {
             "raw moon [26,0,0,0] and scored moon [0,26,26,26] must calibrate identically"
         );
 
-        let u_sd = lookup_utility_with_table(&table_raw, [80, 80, 85, 110], 100);
+        let u_sd = lookup_utility_with_table(&table_raw, [80, 80, 85, 110], 100, MatchObjective::WinnerTakeAll);
         assert_eq!(u_sd[0].to_bits(), u_sd[1].to_bits());
         assert!(u_sd[2] < 15.0, "calibrated sudden death u[2]={}", u_sd[2]);
 
-        for s4 in [90u16, 95, 98] {
-            let u0 = lookup_utility_with_table(&table_raw, [50, 70, 85, s4], 100);
-            let u1 = lookup_utility_with_table(&table_raw, [50, 70, 85, s4 + 1], 100);
+        for s4 in [90i16, 95, 98] {
+            let u0 = lookup_utility_with_table(&table_raw, [50, 70, 85, s4], 100, MatchObjective::WinnerTakeAll);
+            let u1 = lookup_utility_with_table(&table_raw, [50, 70, 85, s4 + 1], 100, MatchObjective::WinnerTakeAll);
             assert!(u1[0] > u0[0], "calibrated leader bust-help failed at s4={s4}");
             assert!(u1[1] < u0[1], "calibrated 2nd-place bust-help failed at s4={s4}");
             assert!(u1[2] < u0[2], "calibrated 3rd-place bust-help failed at s4={s4}");
         }
+    }
+
+    #[test]
+    fn signed_negative_scores_evaluate_cleanly() {
+        for scores in [[-26i16, 40, 52, 60], [-10, 0, 12, 24], [-26, -26, 0, 0]] {
+            let u = match_scores_utility(scores, 100);
+            let sum: f32 = u.iter().sum();
+            for &val in &u {
+                assert!(val > 0.0 && val < 100.0, "live utility out of range for {scores:?}: {u:?}");
+            }
+            assert!(sum <= 100.001, "Korf sum violated for {scores:?}: {sum}");
+            assert!(u[0] >= u[1] && u[0] >= u[2] && u[0] >= u[3]);
+            let up = match_scores_utility_for(scores, 100, MatchObjective::PlayOkPairwise);
+            let sump: f32 = up.iter().sum();
+            assert!(sump <= 100.001, "pairwise sum violated for {scores:?}: {sump}");
+            for &val in &up {
+                assert!(val > 0.0 && val < 50.0, "pairwise live utility out of (0,50) for {scores:?}: {up:?}");
+            }
+        }
+        let u = hand_outcome_utility([-26, 40, 52, 60], [3, 7, 6, 10], 100);
+        assert!(u.iter().all(|&v| v > 0.0 && v < 100.0));
+    }
+
+    #[test]
+    fn unscaled_translation_invariance_75pt() {
+        for obj in [MatchObjective::WinnerTakeAll, MatchObjective::PlayOkPairwise] {
+            let a = match_scores_utility_for([40, 45, 60, 72], 75, obj);
+            let b = match_scores_utility_for([65, 70, 85, 97], 100, obj);
+            for k in 0..4 {
+                assert_eq!(a[k].to_bits(), b[k].to_bits(), "translation invariance failed obj={obj:?} seat {k}: {a:?} vs {b:?}");
+            }
+        }
+        let u = match_scores_utility([0, 10, 20, 30], 200);
+        assert!(u.iter().all(|&v| v > 0.0 && v < 100.0));
+        assert!(u.iter().sum::<f32>() <= 100.001);
+    }
+
+    #[test]
+    fn playok_pairwise_terminal_payoffs_sum_to_100() {
+        let u = match_scores_utility_for([0, 10, 20, 100], 100, MatchObjective::PlayOkPairwise);
+        assert!((u[0] - 50.0).abs() < 1e-4, "{u:?}");
+        assert!((u[1] - 100.0 / 3.0).abs() < 1e-4, "{u:?}");
+        assert!((u[2] - 50.0 / 3.0).abs() < 1e-4, "{u:?}");
+        assert!(u[3].abs() < 1e-6, "{u:?}");
+        let t = match_scores_utility_for([50, 50, 100, 100], 100, MatchObjective::PlayOkPairwise);
+        assert!((t[0] - 125.0 / 3.0).abs() < 1e-4, "{t:?}");
+        assert_eq!(t[0].to_bits(), t[1].to_bits());
+        assert!((t[2] - 25.0 / 3.0).abs() < 1e-4, "{t:?}");
+        assert_eq!(t[2].to_bits(), t[3].to_bits());
+        assert!((t.iter().sum::<f32>() - 100.0).abs() < 1e-3, "{t:?}");
+        let w = match_scores_utility_for([50, 50, 100, 100], 100, MatchObjective::WinnerTakeAll);
+        assert!(w.iter().all(|&v| v > 0.0 && v < 100.0));
+        assert_eq!(UTILITY_TABLE_PAIRWISE.len(), 107_520);
+        for cell in 0..TOTAL_CELLS {
+            let off = cell * 6;
+            let p0 = u16::from_le_bytes([UTILITY_TABLE_PAIRWISE[off], UTILITY_TABLE_PAIRWISE[off + 1]]) as u32;
+            let p1 = u16::from_le_bytes([UTILITY_TABLE_PAIRWISE[off + 2], UTILITY_TABLE_PAIRWISE[off + 3]]) as u32;
+            let p2 = u16::from_le_bytes([UTILITY_TABLE_PAIRWISE[off + 4], UTILITY_TABLE_PAIRWISE[off + 5]]) as u32;
+            assert!(p0 + p1 + p2 <= 65535, "pairwise cell {cell} sum exceeded");
+        }
+        for scores in [[0i16, 0, 0, 0], [10, 25, 40, 85], [70, 75, 85, 90], [-26, 40, 52, 60]] {
+            let v = match_scores_utility_for(scores, 100, MatchObjective::PlayOkPairwise);
+            assert!(v.iter().sum::<f32>() <= 100.001, "{scores:?}: {v:?}");
+            assert!(v.iter().all(|&x| x > 0.0 && x < 50.0), "{scores:?}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn optimal_moon_minus26_vs_plus26() {
+        let ms = [90i16, 80, 85, 88];
+        let (minus_u, plus_u) = moon_choice_utilities(ms, 0, 100, MatchObjective::PlayOkPairwise);
+        assert!((plus_u[0] - 50.0).abs() < 1e-4, "plus branch should be terminal 50: {plus_u:?}");
+        assert!(plus_u[0] >= minus_u[0]);
+        assert_eq!(choose_moon_option(ms, 0, 100, MatchObjective::PlayOkPairwise), 1);
+        let via_rules = hand_outcome_utility_with_rules(ms, [26, 0, 0, 0], 100, MatchObjective::PlayOkPairwise, true);
+        for k in 0..4 { assert_eq!(via_rules[k].to_bits(), plus_u[k].to_bits()); }
+        let classic = hand_outcome_utility_with_rules(ms, [26, 0, 0, 0], 100, MatchObjective::PlayOkPairwise, false);
+        for k in 0..4 { assert_eq!(classic[k].to_bits(), plus_u[k].to_bits()); }
+        for scores in [[20i16, 25, 26, 27], [60, 0, 90, 91], [30, 95, 96, 97], [10, 40, 55, 70]] {
+            let (mn, pl) = moon_choice_utilities(scores, 0, 100, MatchObjective::PlayOkPairwise);
+            let choice = choose_moon_option(scores, 0, 100, MatchObjective::PlayOkPairwise);
+            if choice == 1 {
+                assert!(pl[0] >= mn[0], "{scores:?}: choice +1 but minus {mn:?} > plus {pl:?}");
+            } else {
+                assert_eq!(choice, -1);
+                assert!(mn[0] > pl[0], "{scores:?}: choice -1 but plus {pl:?} >= minus {mn:?}");
+            }
+            let u = hand_outcome_utility_with_rules(scores, [26, 0, 0, 0], 100, MatchObjective::PlayOkPairwise, true);
+            let expect = if choice == 1 { pl } else { mn };
+            for k in 0..4 { assert_eq!(u[k].to_bits(), expect[k].to_bits()); }
+        }
+    }
+
+    #[test]
+    fn calibrate_pairwise_table_terminal_logic() {
+        let outcomes = [
+            ([26u8, 0, 0, 0], 0.04),
+            ([0, 0, 13, 13], 0.12),
+            ([0, 1, 10, 15], 0.16),
+            ([0, 2, 8, 16], 0.16),
+            ([0, 4, 9, 13], 0.14),
+            ([1, 3, 8, 14], 0.14),
+            ([2, 5, 6, 13], 0.12),
+        ];
+        let table = calibrate_utility_table_with_objective(&outcomes, MatchObjective::PlayOkPairwise);
+        assert_eq!(table.len(), UTILITY_TABLE_BYTES);
+        let u = lookup_utility_with_table(&table, [10, 25, 40, 85], 100, MatchObjective::PlayOkPairwise);
+        assert!(u.iter().all(|&v| v > 0.0 && v < 50.0), "{u:?}");
+        assert!(u.iter().sum::<f32>() <= 100.001, "{u:?}");
+        assert!(u[0] > u[3], "leader should outrank trailer: {u:?}");
     }
 }

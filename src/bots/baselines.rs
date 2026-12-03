@@ -26,7 +26,7 @@ impl Bot for RandomBot {
         _seat: usize,
         hand: CardSet,
         _pass_dir: PassDirection,
-        _match_scores: [u16; 4],
+        _match_scores: [i16; 4],
         _target_score: u16,
     ) -> [Card; 3] {
         let seed = self.counter.fetch_add(1, Ordering::Relaxed);
@@ -76,7 +76,7 @@ impl Bot for GreedyBot {
         _seat: usize,
         hand: CardSet,
         _pass_dir: PassDirection,
-        _match_scores: [u16; 4],
+        _match_scores: [i16; 4],
         _target_score: u16,
     ) -> [Card; 3] {
         let mut scored = [(0i32, Card::TWO_CLUBS); 13];

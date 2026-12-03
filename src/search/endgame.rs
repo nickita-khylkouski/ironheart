@@ -31,7 +31,9 @@ use std::cell::RefCell;
 use crate::core::belief::PlayerView;
 use crate::core::card::{Card, CardSet, Rank, Suit, POINTS_BITS};
 use crate::core::rules::{legal_moves, resolve_trick};
-use crate::core::utility::{hand_outcome_utility, match_scores_utility};
+#[allow(unused_imports)]
+use crate::core::utility::{hand_outcome_utility, hand_outcome_utility_with_rules, match_scores_utility_for};
+use crate::core::rules::MatchObjective;
 
 /// Number of transposition-table buckets (power of two; 2 slots/bucket = 131_072 slots = 4 MB).
 const TT_BUCKETS: usize = 65_536;
@@ -73,8 +75,10 @@ pub struct EndgameState {
     pub trick_idx: u8,
     pub hearts_broken: bool,
     pub hand_points: [u8; 4],
-    pub match_scores: [u16; 4],
+    pub match_scores: [i16; 4],
     pub target_score: u16,
+    pub objective: MatchObjective,
+    pub allow_moon_minus_26: bool,
 }
 
 impl EndgameState {
@@ -91,6 +95,8 @@ impl EndgameState {
             hand_points: view.hand_points,
             match_scores: view.match_scores,
             target_score: view.target_score,
+            objective: view.objective,
+            allow_moon_minus_26: view.allow_moon_minus_26,
         }
     }
 
@@ -159,7 +165,7 @@ impl EndgameState {
     /// Terminal utility of the current `hand_points` (moon applied).
     #[inline(always)]
     pub fn terminal_utility(self) -> [f32; 4] {
-        hand_outcome_utility(self.match_scores, self.hand_points, self.target_score)
+        hand_outcome_utility_with_rules(self.match_scores, self.hand_points, self.target_score, self.objective, self.allow_moon_minus_26)
     }
 
     /// Apply `card` (assumed legal for the current player), returning the
@@ -189,32 +195,47 @@ impl EndgameState {
 /// Precomputed per-solve context invariant throughout one search tree.
 #[derive(Copy, Clone)]
 struct SearchCtx {
-    match_scores: [u16; 4],
+    match_scores: [i16; 4],
     target_score: u16,
+    objective: MatchObjective,
+    allow_moon_minus_26: bool,
     scores_hash: u64,
     /// `moon_utils[m]` is the terminal utility vector if seat `m` shoots the moon.
     moon_utils: [[f32; 4]; 4],
 }
 
 impl SearchCtx {
+    #[allow(dead_code)]
     #[inline]
-    fn new(match_scores: [u16; 4], target_score: u16) -> Self {
-        let scores_u64 = (match_scores[0] as u64)
-            | ((match_scores[1] as u64) << 16)
-            | ((match_scores[2] as u64) << 32)
-            | ((match_scores[3] as u64) << 48);
+    fn new(match_scores: [i16; 4], target_score: u16) -> Self {
+        Self::new_full(match_scores, target_score, MatchObjective::WinnerTakeAll, false)
+    }
+
+    #[inline]
+    fn new_full(
+        match_scores: [i16; 4],
+        target_score: u16,
+        objective: MatchObjective,
+        allow_moon_minus_26: bool,
+    ) -> Self {
+        let scores_u64 = (match_scores[0] as i64 as u64)
+            | ((match_scores[1] as i64 as u64) << 16)
+            | ((match_scores[2] as i64 as u64) << 32)
+            | ((match_scores[3] as i64 as u64) << 48);
         let scores_hash = mix64(scores_u64 ^ ((target_score as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         let mut moon_utils = [[0.0f32; 4]; 4];
         let mut m = 0usize;
         while m < 4 {
             let mut pts = [0u8; 4];
             pts[m] = 26;
-            moon_utils[m] = hand_outcome_utility(match_scores, pts, target_score);
+            moon_utils[m] = hand_outcome_utility_with_rules(match_scores, pts, target_score, objective, allow_moon_minus_26);
             m += 1;
         }
         Self {
             match_scores,
             target_score,
+            objective,
+            allow_moon_minus_26,
             scores_hash,
             moon_utils,
         }
@@ -680,7 +701,7 @@ impl EndgameSolver {
         let pruned = prune_equivalent_moves(legal, blockers);
         let move_count = pruned.len() as usize;
 
-        let ctx = SearchCtx::new(state.match_scores, state.target_score);
+        let ctx = SearchCtx::new_full(state.match_scores, state.target_score, state.objective, state.allow_moon_minus_26);
         let root_node = NodeState::from_endgame(state);
         let killer = self.killers[root_node.all_hands.len() as usize];
         let ordered = order_moves(pruned, &root_node, player, killer);
@@ -736,7 +757,7 @@ impl EndgameSolver {
         let pruned = prune_equivalent_moves(target, blockers);
         let move_count = pruned.len() as usize;
 
-        let ctx = SearchCtx::new(state.match_scores, state.target_score);
+        let ctx = SearchCtx::new_full(state.match_scores, state.target_score, state.objective, state.allow_moon_minus_26);
         let root_node = NodeState::from_endgame(state);
         let killer = self.killers[root_node.all_hands.len() as usize];
         let ordered = order_moves(pruned, &root_node, player, killer);
@@ -771,7 +792,7 @@ impl EndgameSolver {
         let prev_limit = self.node_limit;
         self.node_limit = node_limit;
         self.node_count = 0;
-        let ctx = SearchCtx::new(state.match_scores, state.target_score);
+        let ctx = SearchCtx::new_full(state.match_scores, state.target_score, state.objective, state.allow_moon_minus_26);
         let node = NodeState::from_endgame(state);
         let (val, exact, _korf_cut) = self.search_node(node, &ctx, 4, 0.0);
         self.node_limit = prev_limit;
@@ -809,7 +830,7 @@ impl EndgameSolver {
     /// Convenience wrapper kept for internal/unit-test compatibility.
     #[allow(dead_code)]
     fn search(&mut self, state: &EndgameState) -> ([f32; 4], bool) {
-        let ctx = SearchCtx::new(state.match_scores, state.target_score);
+        let ctx = SearchCtx::new_full(state.match_scores, state.target_score, state.objective, state.allow_moon_minus_26);
         let node = NodeState::from_endgame(state);
         let (val, exact, _) = self.search_node(node, &ctx, 4, 0.0);
         (val, exact)
@@ -839,7 +860,7 @@ impl EndgameSolver {
             // 1. Terminal: no cards anywhere and no trick in progress.
             if node.all_hands.is_empty() && node.trick_len == 0 {
                 return (
-                    hand_outcome_utility(ctx.match_scores, node.hand_points, ctx.target_score),
+                    hand_outcome_utility_with_rules(ctx.match_scores, node.hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
                     true,
                     false,
                 );
@@ -849,7 +870,7 @@ impl EndgameSolver {
             let hands_have_pts = (node.all_hands.0 & POINTS_BITS) != 0;
             if !hands_have_pts && node.trick_pts == 0 {
                 return (
-                    hand_outcome_utility(ctx.match_scores, node.hand_points, ctx.target_score),
+                    hand_outcome_utility_with_rules(ctx.match_scores, node.hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
                     true,
                     false,
                 );
@@ -871,7 +892,7 @@ impl EndgameSolver {
                     let mut final_pts = node.hand_points;
                     final_pts[winner] += pts;
                     return (
-                        hand_outcome_utility(ctx.match_scores, final_pts, ctx.target_score),
+                        hand_outcome_utility_with_rules(ctx.match_scores, final_pts, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
                         true,
                         false,
                     );
@@ -881,7 +902,7 @@ impl EndgameSolver {
             // 4. Node budget check.
             if self.node_count > self.node_limit {
                 return (
-                    hand_outcome_utility(ctx.match_scores, node.hand_points, ctx.target_score),
+                    hand_outcome_utility_with_rules(ctx.match_scores, node.hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
                     false,
                     false,
                 );
@@ -891,7 +912,7 @@ impl EndgameSolver {
             let hand = node.hands[player];
             if hand.is_empty() {
                 return (
-                    hand_outcome_utility(ctx.match_scores, node.hand_points, ctx.target_score),
+                    hand_outcome_utility_with_rules(ctx.match_scores, node.hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
                     true,
                     false,
                 );
@@ -905,7 +926,7 @@ impl EndgameSolver {
                 let mut pts_cur_winner = node.hand_points;
                 pts_cur_winner[node.trick_win_seat as usize] += node.trick_pts;
                 let u_duck =
-                    hand_outcome_utility(ctx.match_scores, pts_cur_winner, ctx.target_score);
+                    hand_outcome_utility_with_rules(ctx.match_scores, pts_cur_winner, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26);
 
                 if follow.is_empty() {
                     return (u_duck, true, false);
@@ -918,7 +939,7 @@ impl EndgameSolver {
                 }
                 let mut pts_me = node.hand_points;
                 pts_me[player] += node.trick_pts;
-                let u_win = hand_outcome_utility(ctx.match_scores, pts_me, ctx.target_score);
+                let u_win = hand_outcome_utility_with_rules(ctx.match_scores, pts_me, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26);
                 if min_follow_rank > node.trick_win_rank {
                     return (u_win, true, false);
                 }
@@ -934,7 +955,7 @@ impl EndgameSolver {
             let legal = legal_moves(hand, lead_suit, node.trick_idx, node.hearts_broken);
             if legal.is_empty() {
                 return (
-                    hand_outcome_utility(ctx.match_scores, node.hand_points, ctx.target_score),
+                    hand_outcome_utility_with_rules(ctx.match_scores, node.hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26),
                     true,
                     false,
                 );
@@ -1060,7 +1081,7 @@ fn upper_bound_for(
     rem_pts: u8,
 ) -> f32 {
     if rem_pts == 0 {
-        return hand_outcome_utility(ctx.match_scores, hand_points, ctx.target_score)[player];
+        return hand_outcome_utility_with_rules(ctx.match_scores, hand_points, ctx.target_score, ctx.objective, ctx.allow_moon_minus_26)[player];
     }
 
     // Check moon status.
@@ -1096,12 +1117,12 @@ fn upper_bound_for(
     }
 
     let base = [
-        ctx.match_scores[0] + hand_points[0] as u16,
-        ctx.match_scores[1] + hand_points[1] as u16,
-        ctx.match_scores[2] + hand_points[2] as u16,
-        ctx.match_scores[3] + hand_points[3] as u16,
+        ctx.match_scores[0].saturating_add(hand_points[0] as i16),
+        ctx.match_scores[1].saturating_add(hand_points[1] as i16),
+        ctx.match_scores[2].saturating_add(hand_points[2] as i16),
+        ctx.match_scores[3].saturating_add(hand_points[3] as i16),
     ];
-    let normal_ub = normal_upper_bound(base, ctx.target_score, player, rem_pts);
+    let normal_ub = normal_upper_bound(base, ctx.target_score, player, rem_pts, ctx.objective);
     normal_ub.max(moon_bound)
 }
 
@@ -1109,10 +1130,11 @@ fn upper_bound_for(
 /// over all `d[0]+d[1]+d[2]+d[3] == rem_pts` (`d[i] >= 0`, no moon).
 #[inline]
 fn normal_upper_bound(
-    base: [u16; 4],
+    base: [i16; 4],
     target_score: u16,
     player: usize,
     rem_pts: u8,
+    objective: MatchObjective,
 ) -> f32 {
     let opps = [
         (player + 1) & 3,
@@ -1130,7 +1152,7 @@ fn normal_upper_bound(
         while k < 4 {
             let mut s = base;
             s[k] = s[k].saturating_add(1);
-            let u = match_scores_utility(s, target_score)[player];
+            let u = match_scores_utility_for(s, target_score, objective)[player];
             if u > best {
                 best = u;
             }
@@ -1143,11 +1165,11 @@ fn normal_upper_bound(
         // Exact maximum over all 10 4-seat partitions of 2 (includes d[player] > 0,
         // which can strictly help when preventing a 4th-place bust near target_score).
         let mut best = 0.0f32;
-        let mut d0 = 0u16;
+        let mut d0 = 0i16;
         while d0 <= 2 {
-            let mut d1 = 0u16;
+            let mut d1 = 0i16;
             while d1 <= 2 - d0 {
-                let mut d2 = 0u16;
+                let mut d2 = 0i16;
                 while d2 <= 2 - d0 - d1 {
                     let d3 = 2 - d0 - d1 - d2;
                     let s = [
@@ -1156,7 +1178,7 @@ fn normal_upper_bound(
                         base[2].saturating_add(d2),
                         base[3].saturating_add(d3),
                     ];
-                    let u = match_scores_utility(s, target_score)[player];
+                    let u = match_scores_utility_for(s, target_score, objective)[player];
                     if u > best {
                         best = u;
                     }
@@ -1172,11 +1194,11 @@ fn normal_upper_bound(
     if rem_pts == 3 {
         // Exact maximum over all 20 4-seat partitions of 3.
         let mut best = 0.0f32;
-        let mut d0 = 0u16;
+        let mut d0 = 0i16;
         while d0 <= 3 {
-            let mut d1 = 0u16;
+            let mut d1 = 0i16;
             while d1 <= 3 - d0 {
-                let mut d2 = 0u16;
+                let mut d2 = 0i16;
                 while d2 <= 3 - d0 - d1 {
                     let d3 = 3 - d0 - d1 - d2;
                     let s = [
@@ -1185,7 +1207,7 @@ fn normal_upper_bound(
                         base[2].saturating_add(d2),
                         base[3].saturating_add(d3),
                     ];
-                    let u = match_scores_utility(s, target_score)[player];
+                    let u = match_scores_utility_for(s, target_score, objective)[player];
                     if u > best {
                         best = u;
                     }
@@ -1199,7 +1221,12 @@ fn normal_upper_bound(
     }
 
     // For rem_pts >= 4: first check exact terminal-win reachability.
-    let r = rem_pts as u16;
+    // Under PlayOkPairwise the WTA reachability/water-filling arguments do not
+    // apply; 100.0 is still a sound upper bound (pairwise values are <= 50).
+    if objective == MatchObjective::PlayOkPairwise {
+        return MAX_UTILITY;
+    }
+    let r = rem_pts as i16;
     let my_s = base[player];
     let mut o = [base[opps[0]], base[opps[1]], base[opps[2]]];
     // Sort opponent base scores ascending: o[0] <= o[1] <= o[2].
@@ -1214,20 +1241,21 @@ fn normal_upper_bound(
     }
 
     // Minimum opponent points needed so every opponent strictly exceeds `my_s`.
+    let tgt = target_score as i16;
     let need_gt0 = (my_s + 1).saturating_sub(o[0]);
     let need_gt1 = (my_s + 1).saturating_sub(o[1]);
     let need_gt2 = (my_s + 1).saturating_sub(o[2]);
     let need_unique_min = need_gt0 + need_gt1 + need_gt2;
 
-    if my_s >= target_score {
+    if my_s >= tgt {
         if need_unique_min <= r {
             return MAX_UTILITY;
         }
     } else {
         // Can we simultaneously make all opponents > my_s AND push some opponent >= target_score?
-        let need_k0 = target_score.saturating_sub(o[0]).max(need_gt0) + need_gt1 + need_gt2;
-        let need_k1 = need_gt0 + target_score.saturating_sub(o[1]).max(need_gt1) + need_gt2;
-        let need_k2 = need_gt0 + need_gt1 + target_score.saturating_sub(o[2]).max(need_gt2);
+        let need_k0 = tgt.saturating_sub(o[0]).max(need_gt0) + need_gt1 + need_gt2;
+        let need_k1 = need_gt0 + tgt.saturating_sub(o[1]).max(need_gt1) + need_gt2;
+        let need_k2 = need_gt0 + need_gt1 + tgt.saturating_sub(o[2]).max(need_gt2);
         if need_k0 <= r || need_k1 <= r || need_k2 <= r {
             return MAX_UTILITY;
         }
@@ -1237,11 +1265,13 @@ fn normal_upper_bound(
     // (`my_s <= o[0]`) and all seats remain safely away from the target_score cliff
     // (`o[2] + r + 26 < target_score`, so raising 3rd/4th place cannot induce a
     // premature 1-hand bust that hurts 1st place).
-    if my_s <= o[0] && o[2].saturating_add(r).saturating_add(26) < target_score {
-        let a = o[0] as u32;
-        let b = o[1] as u32;
-        let c = o[2] as u32;
+    if my_s <= o[0] && o[2].saturating_add(r).saturating_add(26) < tgt {
+        let shift = (-my_s).max(0) as u32;
+        let a = (o[0] as i32 + shift as i32) as u32;
+        let b = (o[1] as i32 + shift as i32) as u32;
+        let c = (o[2] as i32 + shift as i32) as u32;
         let ru = r as u32;
+        let my_s_shifted = (my_s as i32 + shift as i32) as i16;
 
         // Exact water-filling ceiling on each sorted opponent rank (a' <= w1, b' <= w2, c' <= w3).
         let w1 = if a + ru <= b {
@@ -1258,9 +1288,9 @@ fn normal_upper_bound(
         };
         let w3 = c + ru;
 
-        let u_full = match_scores_utility([my_s, w1 as u16, w2 as u16, w3 as u16], target_score)[0];
+        let u_full = match_scores_utility_for([my_s_shifted, w1 as i16, w2 as i16, w3 as i16], target_score, objective)[0];
         let u_keep_tail =
-            match_scores_utility([my_s, w1 as u16, o[1].max(w1 as u16), o[2].max(w1 as u16)], target_score)[0];
+            match_scores_utility_for([my_s_shifted, w1 as i16, b.max(w1) as i16, c.max(w1) as i16], target_score, objective)[0];
         return u_full.max(u_keep_tail);
     }
 
@@ -1417,7 +1447,7 @@ mod tests {
         trick_idx: u8,
         hearts_broken: bool,
         hand_points: [u8; 4],
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
     ) -> EndgameState {
         EndgameState {
             hands,
@@ -1429,6 +1459,8 @@ mod tests {
             hand_points,
             match_scores,
             target_score: 100,
+            objective: MatchObjective::WinnerTakeAll,
+            allow_moon_minus_26: false,
         }
     }
 
@@ -1760,6 +1792,8 @@ mod tests {
             hand_points: [1, 2, 3, 4],
             match_scores: [10, 20, 30, 40],
             target_score: 100,
+            objective: MatchObjective::WinnerTakeAll,
+            allow_moon_minus_26: false,
             history: [CompletedTrick::default(); 13],
             history_len: 12,
         };
@@ -1787,7 +1821,7 @@ mod tests {
 
     #[test]
     fn transposition_table_reuse_is_consistent_and_score_aware() {
-        let mk = |scores: [u16; 4]| {
+        let mk = |scores: [i16; 4]| {
             state(
                 [cs(&["AH", "2D"]), cs(&["AD", "AS"]), cs(&["QH", "3S"]), cs(&["QS", "4S"])],
                 0,
@@ -1867,10 +1901,10 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(0xDEAD_BEEF_1234_5678);
         for case in 0..20_000 {
             let match_scores = [
-                rng.gen_range(0..=99u16),
-                rng.gen_range(0..=99u16),
-                rng.gen_range(0..=99u16),
-                rng.gen_range(0..=99u16),
+                rng.gen_range(0..=99i16),
+                rng.gen_range(0..=99i16),
+                rng.gen_range(0..=99i16),
+                rng.gen_range(0..=99i16),
             ];
             let rem_pts = rng.gen_range(1..=10u8);
             let max_already = 26 - rem_pts;
@@ -2003,18 +2037,18 @@ mod tests {
             let match_scores = if trial < 200 {
                 // Diverse non-terminal & mid-match scores (rare ties!)
                 [
-                    rng.gen_range(0..=72u16),
-                    rng.gen_range(0..=72u16),
-                    rng.gen_range(0..=72u16),
-                    rng.gen_range(0..=72u16),
+                    rng.gen_range(0..=72i16),
+                    rng.gen_range(0..=72i16),
+                    rng.gen_range(0..=72i16),
+                    rng.gen_range(0..=72i16),
                 ]
             } else {
                 // High-tension endgame scores near 100
                 [
-                    rng.gen_range(60..=98u16),
-                    rng.gen_range(60..=98u16),
-                    rng.gen_range(60..=98u16),
-                    rng.gen_range(60..=98u16),
+                    rng.gen_range(60..=98i16),
+                    rng.gen_range(60..=98i16),
+                    rng.gen_range(60..=98i16),
+                    rng.gen_range(60..=98i16),
                 ]
             };
             let leader = rng.gen_range(0..4u8);

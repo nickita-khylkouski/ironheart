@@ -46,6 +46,24 @@ pub extern "C" fn ironheart_eval(ptr: *const u8, len: usize) -> usize {
     out_len
 }
 
+/// Evaluate an optimal PlayOK moon choice (`-26` vs `+26`) from a UTF-8 JSON
+/// `MoonChoiceRequest` at `(ptr, len)`; result via the shared result buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn ironheart_eval_moon_choice(ptr: *const u8, len: usize) -> usize {
+    let bytes = if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(ptr, len) }
+    };
+    let input = std::str::from_utf8(bytes).unwrap_or("");
+    let output = crate::api::evaluate_moon_choice_json(input).into_bytes();
+    let out_len = output.len();
+    LAST_RESULT.with(|cell| {
+        *cell.borrow_mut() = output;
+    });
+    out_len
+}
+
 /// Pointer to the UTF-8 JSON bytes produced by the most recent `ironheart_eval` call.
 #[unsafe(no_mangle)]
 pub extern "C" fn ironheart_result_ptr() -> *const u8 {

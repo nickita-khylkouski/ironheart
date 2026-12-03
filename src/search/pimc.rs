@@ -203,6 +203,8 @@ impl GrandmasterBot {
             hand_points: view.hand_points,
             match_scores: view.match_scores,
             target_score: view.target_score,
+            objective: view.objective,
+            allow_moon_minus_26: view.allow_moon_minus_26,
             history: view.history,
             history_len: view.history_len,
         }
@@ -253,7 +255,7 @@ impl GrandmasterBot {
                 .choose_play_from_state(&st, p);
             st.play_card(mv);
         }
-        hand_outcome_utility(st.match_scores, st.hand_points, st.target_score)[my] as f64
+        crate::core::utility::hand_outcome_utility_with_rules(st.match_scores, st.hand_points, st.target_score, st.objective, st.allow_moon_minus_26)[my] as f64
     }
 
     /// Evaluate a subset of candidate moves across shared CRN worlds, returning per-move
@@ -316,7 +318,7 @@ impl GrandmasterBot {
         }
         let max_s = *view.match_scores.iter().max().unwrap();
         let high_stakes = mode != PlayMode::Normal
-            || max_s >= view.target_score.saturating_sub(24)
+            || max_s >= view.target_score.saturating_sub(24) as i16
             || (view.qs_still_out()
                 && (view.lead_suit() == Some(Suit::Spades)
                     || view.hand.has_qs()
@@ -331,7 +333,7 @@ impl GrandmasterBot {
                     .current_trick_status()
                     .map(|(_, _, pts)| pts == 0)
                     .unwrap_or(false)
-                && max_s < view.target_score.saturating_sub(32))
+                && max_s < view.target_score.saturating_sub(32) as i16)
         {
             ((base * 2) / 3).max(8)
         } else {
@@ -766,7 +768,7 @@ impl GrandmasterBot {
         seat: usize,
         hand: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
         count: usize,
         base_world_idx: usize,
@@ -879,7 +881,7 @@ impl GrandmasterBot {
         seat: usize,
         triple: [Card; 3],
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
         world_deals: &[(Deal, [[Card; 3]; 4])],
         base_world_idx: usize,
@@ -926,7 +928,7 @@ impl GrandmasterBot {
         &self,
         hand: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         seat: usize,
         target_score: u16,
         extra_cand: Option<CardSet>,
@@ -1285,7 +1287,7 @@ impl Bot for GrandmasterBot {
         seat: usize,
         hand: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> [Card; 3] {
         self.evaluate_pass_candidates(hand, pass_dir, match_scores, seat, target_score, None)[0]
@@ -1301,7 +1303,7 @@ impl Bot for GrandmasterBot {
         seat: usize,
         hand: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> Vec<PassEval> {
         let mut res =

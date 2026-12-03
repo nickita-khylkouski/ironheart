@@ -1,4 +1,41 @@
 use crate::core::card::{Card, CardSet, Suit, HEARTS_BITS, POINTS_BITS};
+use serde::{Deserialize, Serialize};
+
+/// Match objective: how a finished match is scored.
+///
+/// - `WinnerTakeAll` (CardGames.io): the unique lowest score wins outright when
+///   someone reaches `target_score`; tied-lowest states continue in sudden death.
+/// - `PlayOkPairwise` (PlayOK): the match ends *immediately* when anyone reaches
+///   `target_score` (even on a tied-lowest score) and every seat is paid its
+///   tie-adjusted pairwise rank score (see [`pairwise_payoff`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchObjective {
+    #[default]
+    WinnerTakeAll,
+    PlayOkPairwise,
+}
+
+impl MatchObjective {
+    /// Canonical wire string (`"winner_take_all"` / `"playok_pairwise"`).
+    #[inline(always)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MatchObjective::WinnerTakeAll => "winner_take_all",
+            MatchObjective::PlayOkPairwise => "playok_pairwise",
+        }
+    }
+
+    /// Parse a wire string; unknown/empty values fall back to `WinnerTakeAll`
+    /// for backward compatibility.
+    #[inline(always)]
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "playok_pairwise" | "playok" | "pairwise" => MatchObjective::PlayOkPairwise,
+            _ => MatchObjective::WinnerTakeAll,
+        }
+    }
+}
 
 /// Exact CardGames.io Hearts legal-move generator (zero allocations).
 ///
@@ -92,13 +129,56 @@ pub fn score_hand(raw_points: [u8; 4]) -> ([u8; 4], Option<usize>) {
     (raw_points, None)
 }
 
+/// PlayOK pairwise terminal payoff for seat `i`:
+/// `U_i = (50/3) * sum_{j != i} [1 if s[i] < s[j], 0.5 if s[i] == s[j], 0 otherwise]`.
+///
+/// Untied ranks pay exactly `[50.0, 33.333..., 16.666..., 0.0]` and
+/// `sum(U) == 100.0` for *every* score vector, ties included, so the
+/// `sum(u) <= 100.0` Korf Max^n invariant is preserved automatically.
+#[inline]
+pub fn pairwise_payoff(scores: [i16; 4]) -> [f32; 4] {
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
+        let mut acc = 0.0f32;
+        for j in 0..4 {
+            if i == j {
+                continue;
+            }
+            if scores[i] < scores[j] {
+                acc += 1.0;
+            } else if scores[i] == scores[j] {
+                acc += 0.5;
+            }
+        }
+        out[i] = (50.0 / 3.0) * acc;
+    }
+    out
+}
+
+/// Whether the match is terminal under `objective` (PlayOK: anyone at target,
+/// even tied-lowest; WinnerTakeAll: anyone at target *and* a unique lowest).
+#[inline(always)]
+pub fn match_is_terminal(
+    scores: [i16; 4],
+    target_score: u16,
+    objective: MatchObjective,
+) -> bool {
+    match objective {
+        MatchObjective::PlayOkPairwise => {
+            let target = target_score as i32;
+            target > 0 && scores.iter().any(|&s| s as i32 >= target)
+        }
+        MatchObjective::WinnerTakeAll => match_winner(scores, target_score).is_some(),
+    }
+}
+
 /// CardGames.io match termination:
 /// Game finishes when >= 1 player reaches >= 100 AND there is a unique lowest score.
 /// Returns `Some(winner_seat)` if finished, else `None`.
 #[inline(always)]
-pub fn match_winner(scores: [u16; 4], target_score: u16) -> Option<usize> {
-    let mut max_s = 0u16;
-    let mut min_s = u16::MAX;
+pub fn match_winner(scores: [i16; 4], target_score: u16) -> Option<usize> {
+    let mut max_s = i16::MIN;
+    let mut min_s = i16::MAX;
     let mut min_seat = 0usize;
     let mut min_count = 0u8;
 
@@ -118,7 +198,7 @@ pub fn match_winner(scores: [u16; 4], target_score: u16) -> Option<usize> {
         i += 1;
     }
 
-    if max_s >= target_score && min_count == 1 {
+    if max_s as i32 >= target_score as i32 && min_count == 1 {
         Some(min_seat)
     } else {
         None
