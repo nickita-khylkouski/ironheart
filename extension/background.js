@@ -74,10 +74,15 @@ async function evalMoonViaWasm(payload) {
   }
 }
 
+let nativeDeadUntil = 0;
+
 async function evalViaNative(nativeUrl, payload) {
+  if (Date.now() < nativeDeadUntil) {
+    throw new Error("Native server circuit-breaker open (retrying shortly)");
+  }
   const t0 = performance.now();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
+  const timer = setTimeout(() => ctrl.abort(), 2500);
   try {
     const base = (nativeUrl || "http://127.0.0.1:7878").replace(/\/+$/, "");
     const resp = await fetch(`${base}/eval`, {
@@ -92,7 +97,11 @@ async function evalViaNative(nativeUrl, payload) {
     const parsed = await resp.json();
     parsed.elapsed_ms = Math.round(performance.now() - t0);
     parsed.backend = "native";
+    nativeDeadUntil = 0;
     return parsed;
+  } catch (err) {
+    nativeDeadUntil = Date.now() + 15000;
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -106,9 +115,30 @@ async function pingNative(nativeUrl) {
     const resp = await fetch(`${base}/health`, { signal: ctrl.signal });
     if (!resp.ok) return { online: false };
     const data = await resp.json();
+    if (data && data.ok) nativeDeadUntil = 0;
     return { online: !!data.ok, info: data };
   } catch {
     return { online: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function logHandToNative(nativeUrl, handRecord) {
+  if (Date.now() < nativeDeadUntil) return { ok: false, skipped: true };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1500);
+  try {
+    const base = (nativeUrl || "http://127.0.0.1:7878").replace(/\/+$/, "");
+    const resp = await fetch(`${base}/log`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(handRecord),
+      signal: ctrl.signal,
+    });
+    return { ok: resp.ok };
+  } catch {
+    return { ok: false };
   } finally {
     clearTimeout(timer);
   }
@@ -150,6 +180,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         });
       }
     })();
+    return true;
+  }
+
+  if (msg.type === "IRONHEART_LOG_HAND") {
+    logHandToNative(msg.nativeUrl, msg.payload).then(sendResponse);
     return true;
   }
 

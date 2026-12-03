@@ -1,25 +1,24 @@
 use crate::api::evaluate_json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::thread;
 
-/// Start a lightweight, zero-dependency local HTTP JSON server for multi-core native `gm-deep`.
-/// The IronHeart Chrome Extension works standalone via built-in WebAssembly, and optionally
-/// connects here (`http://127.0.0.1:<port>/eval`) for multi-threaded native speed.
+/// Start a lightweight, zero-dependency local HTTP JSON server for multi-core native `gm-ultra`.
+/// Uses Rayon's persistent worker pool so each worker retains its warm 4 MB exact-DD transposition
+/// table across consecutive tricks instead of allocating/destroying it per HTTP request.
 pub fn run_local_server(port: u16) {
     let addr = format!("127.0.0.1:{}", port);
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         panic!("Failed to bind IronHeart local server on {}: {}", addr, e);
     });
-    println!("IronHeart v4 Local Native Server listening on http://{}", addr);
+    println!("IronHeart v5 Local Native Server listening on http://{}", addr);
     println!("  GET  /health  -> status check");
-    println!("  POST /eval    -> evaluate CardGames.io hand/pass JSON");
+    println!("  POST /eval    -> evaluate Hearts hand/pass JSON (persistent TT pool)");
     println!("Press Ctrl+C to stop.");
 
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                thread::spawn(move || handle_client(stream));
+                rayon::spawn(move || handle_client(stream));
             }
             Err(e) => eprintln!("Accept error: {}", e),
         }
@@ -112,6 +111,32 @@ fn handle_client(mut stream: TcpStream) {
         let body_str = String::from_utf8_lossy(&buf);
         let resp_json = evaluate_json(&body_str);
         write_response(&mut stream, "200 OK", "application/json", &resp_json);
+        return;
+    }
+
+    if method == "POST" && path == "/log" {
+        if content_length > 256 * 1024 {
+            write_response(
+                &mut stream,
+                "413 Payload Too Large",
+                "application/json",
+                r#"{"ok":false,"error":"Payload too large"}"#,
+            );
+            return;
+        }
+        let mut buf = vec![0u8; content_length];
+        if reader.read_exact(&mut buf).is_ok() {
+            let line = String::from_utf8_lossy(&buf).replace('\n', " ");
+            let _ = std::fs::create_dir_all("ml/data");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("ml/data/live_hands.jsonl")
+            {
+                let _ = writeln!(f, "{}", line);
+            }
+        }
+        write_response(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#);
         return;
     }
 

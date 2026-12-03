@@ -282,8 +282,14 @@ fn build_bot_with_sw(
             sw.clone(),
             PimcConfig::deep(),
         )),
+        "gm-ultra" => Box::new(GrandmasterBot::with_search_weights(
+            "gm-ultra",
+            weights.clone(),
+            sw.clone(),
+            PimcConfig::ultra(),
+        )),
         other => panic!(
-            "Unknown bot '{}'. Expected: random | greedy | gen1 | gen2 | gen5 | gen6 | gen7 | heuristic | gm-fast | gm | gm-deep",
+            "Unknown bot '{}'. Expected: random | greedy | gen1 | gen2 | gen5 | gen6 | gen7 | heuristic | gm-fast | gm | gm-deep | gm-ultra",
             other
         ),
     }
@@ -312,6 +318,12 @@ fn build_gm_opt(
             weights.clone(),
             sw.clone(),
             PimcConfig::deep(),
+        )),
+        "gm-ultra" => Some(GrandmasterBot::with_search_weights(
+            "gm-ultra",
+            weights.clone(),
+            sw.clone(),
+            PimcConfig::ultra(),
         )),
         _ => None,
     }

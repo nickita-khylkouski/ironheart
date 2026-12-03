@@ -75,27 +75,50 @@ impl PimcConfig {
         }
     }
 
-    /// Max-Elo Grandmaster mode (240 posterior MH-PIMC worlds + 80-world 7-trick exact DD + 280-world 16-archetype MC-Passer).
+    /// Max-Elo Grandmaster mode (240 posterior MH-PIMC worlds + 80-world exact DD + 280-world 16-archetype MC-Passer).
     pub fn ultra() -> Self {
-        Self {
-            play_worlds: 240,
-            endgame_worlds: 80,
-            endgame_exact_cards: 28, // 7 tricks exact DD
-            endgame_node_limit: 400_000,
-            pass_top_k: 16,
-            pass_worlds: 280,
-            parallel_worlds: true,
+        #[cfg(feature = "native")]
+        {
+            Self {
+                play_worlds: 240,
+                endgame_worlds: 80,
+                endgame_exact_cards: 28, // 7 tricks exact DD (native multi-core)
+                endgame_node_limit: 900_000,
+                pass_top_k: 16,
+                pass_worlds: 282, // exact multiple of 3 for 1/3 Q♠ stratification
+                parallel_worlds: true,
+            }
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            Self {
+                play_worlds: 240,
+                endgame_worlds: 80,
+                endgame_exact_cards: 24, // 6 tricks exact DD in single-threaded WASM (fast & high solve %)
+                endgame_node_limit: 400_000,
+                pass_top_k: 16,
+                pass_worlds: 282, // exact multiple of 3 for 1/3 Q♠ stratification
+                parallel_worlds: false,
+            }
         }
     }
 }
 
-/// Non-NN Grandmaster Hearts Engine (v4) combining:
+#[inline]
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Non-NN Grandmaster Hearts Engine (v5) combining:
 /// 1. Exact Posterior Bitboard MH-Sampler with O(52) Bayesian clues & constraint propagation
 /// 2. Heterogeneous CRN-Safe Opponent Rollout Ensemble with direct `&HandState` rollouts,
 ///    zero-point early exit, and 2-trick exact DD leaf cutoff
 /// 3. 3-Stage CRN Paired Racing (Successive Halving) at both PIMC play root and MC-Passer
 /// 4. Thread-local Exact Double-Dummy Max^n Endgame Solver with world deduplication,
-///    deep-endgame rollout pre-screening, and strategy-fusion rollout blending
+///    unbiased pre-screening, and strategy-fusion rollout blending
 /// 5. Diverse-Archetype MC-Passer with exact 1/3 Stratified Q♠ placement
 pub struct GrandmasterBot {
     pub label: String,
@@ -151,10 +174,50 @@ impl GrandmasterBot {
         }
     }
 
+    /// Deterministic per-decision RNG seeded purely from public game state + hand
+    /// (invariant to thread scheduling and worker count for reproducible benchmarks).
     #[inline]
-    fn next_rng(&self, salt: u64) -> SmallRng {
-        let c = self.seed_counter.fetch_add(1, Ordering::Relaxed);
-        SmallRng::seed_from_u64(c.wrapping_mul(0x9E3779B97F4A7C15) ^ salt)
+    fn decision_rng_for_view(&self, view: &PlayerView) -> SmallRng {
+        let _ = self.seed_counter.load(Ordering::Relaxed);
+        let mut h = splitmix64(view.hand.bits() ^ 0x517C_C1B7_2722_0A95);
+        h = splitmix64(h ^ view.played.bits());
+        h = splitmix64(
+            h ^ ((view.seat as u64) << 60)
+                ^ ((view.trick_idx as u64) << 52)
+                ^ ((view.trick_len as u64) << 48)
+                ^ ((view.trick_leader as u64) << 44)
+                ^ (view.passed_out.bits().rotate_left(17))
+                ^ (view.received.bits().rotate_left(33)),
+        );
+        let scores_pack = (view.match_scores[0] as u64)
+            | ((view.match_scores[1] as u64) << 16)
+            | ((view.match_scores[2] as u64) << 32)
+            | ((view.match_scores[3] as u64) << 48);
+        h = splitmix64(h ^ scores_pack ^ ((view.target_score as u64) << 11));
+        SmallRng::seed_from_u64(h)
+    }
+
+    #[inline]
+    fn decision_rng_for_pass(
+        &self,
+        seat: usize,
+        hand: CardSet,
+        pass_dir: PassDirection,
+        match_scores: [u16; 4],
+        target_score: u16,
+    ) -> SmallRng {
+        let mut h = splitmix64(hand.bits() ^ 0xA5A5_5A5A_1234_5678);
+        let scores_pack = (match_scores[0] as u64)
+            | ((match_scores[1] as u64) << 16)
+            | ((match_scores[2] as u64) << 32)
+            | ((match_scores[3] as u64) << 48);
+        h = splitmix64(
+            h ^ ((seat as u64) << 60)
+                ^ ((pass_dir as u64) << 56)
+                ^ scores_pack
+                ^ ((target_score as u64) << 7),
+        );
+        SmallRng::seed_from_u64(h)
     }
 
     /// Deterministic CRN-safe policy selection: `my` uses primary weights; opponents rotate
@@ -394,13 +457,12 @@ impl GrandmasterBot {
         let exact_threshold = self.cfg.endgame_exact_cards.saturating_add(bonus_cards);
         let use_exact = cards_left <= exact_threshold;
 
-        let mut rng = self.next_rng(
-            view.hand.bits() ^ view.played.bits() ^ ((view.trick_idx as u64) << 56),
-        );
+        let mut rng = self.decision_rng_for_view(view);
 
         let mut rep_ev = [0.0f64; 52];
         let eff_worlds_used: f64;
         let method_tag: String;
+        let mut is_pure_exact_dd = false;
 
         if use_exact {
             let raw_worlds = sample_worlds_with_weights(
@@ -410,27 +472,27 @@ impl GrandmasterBot {
                 &mut rng,
             );
             let raw_count = raw_worlds.len();
-            let worlds = deduplicate_worlds(raw_worlds);
-            let uniq_count = worlds.len();
-            let weights: Vec<f64> = worlds.iter().map(|w| w.weight).collect();
 
-            // Pre-screen large move sets in deep endgames (6+ tricks, > 4 moves) via 12-world rollout
+            // Pre-screen large move sets in deep endgames (6+ tricks, > 4 moves) on UNBIASED
+            // pre-deduplication random draws (never on a lexicographic bitboard prefix!).
             let mut active_indices: Vec<usize> = (0..num_moves).collect();
             let mut screen_ev: Option<Vec<f64>> = None;
             let mut screen_leader_idx = 0usize;
 
             if cards_left >= 21 && num_moves > 4 {
-                let screen_n = worlds.len().min(12);
+                let screen_n = raw_worlds.len().min(12);
+                let screen_weights: Vec<f64> =
+                    raw_worlds[..screen_n].iter().map(|w| w.weight).collect();
                 let screen_scores = self.rollout_moves_on_worlds(
                     view,
-                    &worlds[..screen_n],
+                    &raw_worlds[..screen_n],
                     &active_indices,
                     &moves,
                     0,
                 );
                 let means: Vec<f64> = screen_scores
                     .iter()
-                    .map(|v| weighted_mean(v, &weights[..screen_n]))
+                    .map(|v| weighted_mean(v, &screen_weights))
                     .collect();
                 let mut order: Vec<usize> = (0..num_moves).collect();
                 order.sort_by(|&a, &b| means[b].total_cmp(&means[a]));
@@ -443,7 +505,8 @@ impl GrandmasterBot {
                         survivors.push(m_idx);
                     } else {
                         let gap = means[leader] - means[m_idx];
-                        let se = paired_se(&screen_scores[leader], &screen_scores[m_idx], &weights[..screen_n]);
+                        let se =
+                            paired_se(&screen_scores[leader], &screen_scores[m_idx], &screen_weights);
                         if gap <= 3.0 * se.max(0.05) {
                             survivors.push(m_idx);
                         }
@@ -452,6 +515,9 @@ impl GrandmasterBot {
                 active_indices = survivors;
                 screen_ev = Some(means);
             }
+
+            let worlds = deduplicate_worlds(raw_worlds);
+            let uniq_count = worlds.len();
 
             let mut active_moves = CardSet::EMPTY;
             for &m_idx in &active_indices {
@@ -560,6 +626,7 @@ impl GrandmasterBot {
                 }
             }
 
+            is_pure_exact_dd = exact_worlds_count * 2 >= uniq_count && uniq_count > 0;
             eff_worlds_used = (raw_count as f64).max(1.0);
             method_tag = if blend_rollout {
                 format!(
@@ -583,8 +650,12 @@ impl GrandmasterBot {
             let mut spent_rollouts = 0usize;
             let mut total_worlds_used = 0usize;
 
-            // --- Round 1: Screen all pruned moves on shared CRN worlds ---
-            let w1 = (adaptive_worlds / 3).max(8).min(adaptive_worlds);
+            // --- Round 1: Screen all pruned moves inversely to branching factor ---
+            // Prevents Lead-Early (10-11 moves) from burning 73% of budget in Round 1 and starving finals.
+            let w1_by_branch = (total_rollout_budget * 3) / (10 * num_moves.max(1));
+            let w1 = w1_by_branch
+                .clamp(8, (adaptive_worlds / 3).max(8))
+                .min(adaptive_worlds);
             let worlds1 = sample_worlds_with_weights(view, w1, &self.search_weights, &mut rng);
             let n1 = worlds1.len();
             let r1_scores = self.rollout_moves_on_worlds(view, &worlds1, &active, &moves, 0);
@@ -740,8 +811,13 @@ impl GrandmasterBot {
             method_tag = format!("PIMC-Race ({}w)", total_worlds_used);
         }
 
-        // Calibrated heuristic prior shrinkage (prevents coin-flipping on identical-EV moves)
-        let prior_scale = self.search_weights.prior_blend / eff_worlds_used.sqrt();
+        // Calibrated heuristic prior shrinkage for noisy PIMC rollouts; skipped on pure exact DD
+        // so heuristic biases never override exact tactical lines (e.g. leading bare Q♠).
+        let prior_scale = if is_pure_exact_dd {
+            0.0
+        } else {
+            self.search_weights.prior_blend / eff_worlds_used.sqrt()
+        };
 
         let mut evals = Vec::with_capacity(legal.len() as usize);
         for c in legal.iter() {
@@ -893,8 +969,21 @@ impl GrandmasterBot {
             let mut st = HandState::new(*deal, pass_dir, match_scores, target_score);
             st.apply_passes(passes);
             while !st.is_finished() {
-                if st.trick_len == 0 && (st.played.0 & POINTS_BITS) == POINTS_BITS {
-                    break;
+                if st.trick_len == 0 {
+                    if (st.played.0 & POINTS_BITS) == POINTS_BITS {
+                        break;
+                    }
+                    // 2-Trick Exact DD Leaf Cutoff (8 cards left): eliminates endgame noise in pass eval!
+                    if st.trick_idx == 11 {
+                        let pv = st.view_for(seat);
+                        let eg = EndgameState::from_determinized(&pv, st.hands);
+                        if let Some(vals) = with_thread_local_solver(3_000, |solver| {
+                            solver.solve_value_fast(&eg, 3_000)
+                        }) {
+                            let (scored, _) = score_hand(st.hand_points);
+                            return (vals[seat] as f64, scored[seat] as f64);
+                        }
+                    }
                 }
                 let p = st.current_player();
                 let mv = self
@@ -990,13 +1079,19 @@ impl GrandmasterBot {
         }
 
         let num_cands = shortlist.len();
-        let mut rng = self.next_rng(hand.bits() ^ ((seat as u64) << 60));
+        let mut rng = self.decision_rng_for_pass(seat, hand, pass_dir, match_scores, target_score);
 
-        // 3-Stage CRN Paired Racing across ALL tiers (including gm-fast!)
-        let w1 = (self.cfg.pass_worlds / 5).max(8).min(self.cfg.pass_worlds);
-        let rem_after_1 = self.cfg.pass_worlds.saturating_sub(w1);
-        let w2 = (self.cfg.pass_worlds / 3).max(12).min(rem_after_1.max(1));
-        let w3 = self.cfg.pass_worlds.saturating_sub(w1 + w2);
+        // 3-Stage CRN Paired Racing with exact multiple-of-3 rounds for 1/3 Q♠ stratification!
+        let round3 = |n: usize| -> usize { ((n + 2) / 3) * 3 };
+        let total_target = round3(self.cfg.pass_worlds.max(9));
+        let w1 = round3((total_target / 5).max(9)).min(total_target);
+        let rem_after_1 = total_target.saturating_sub(w1);
+        let w2 = if rem_after_1 >= 9 {
+            round3((total_target / 3).max(12)).min(rem_after_1)
+        } else {
+            rem_after_1
+        };
+        let w3 = total_target.saturating_sub(w1 + w2);
 
         let mut active: Vec<usize> = (0..num_cands).collect();
         let mut u_vals: Vec<Vec<f64>> = vec![Vec::new(); num_cands];
@@ -1038,7 +1133,7 @@ impl GrandmasterBot {
                 .then_with(|| shortlist[b].2.total_cmp(&shortlist[a].2))
         });
 
-        let mut done = active.len() <= 1 || self.cfg.pass_worlds <= w1;
+        let mut done = active.len() <= 1 || w2 == 0;
         if !done && active.len() >= 2 {
             let l = active[0];
             let r = active[1];
@@ -1049,23 +1144,26 @@ impl GrandmasterBot {
             }
         }
 
-        // Keep top 4-5 survivors after Round 1
+        // Keep top 4-6 contenders via paired-SE after Round 1
         if !done && active.len() > 4 {
             let l = active[0];
             let mean_l = mean_unweighted(&u_vals[l]);
-            let mut keep = 4usize.min(active.len());
-            if active.len() >= 5 {
-                let c5 = active[4];
-                let gap = mean_l - mean_unweighted(&u_vals[c5]);
-                let se = paired_se_unweighted(&u_vals[l], &u_vals[c5]);
-                if gap <= 2.0 * se.max(0.05) {
-                    keep = 5;
+            let mut next_active = Vec::with_capacity(6);
+            for (rank, &c_idx) in active.iter().enumerate() {
+                if rank < 4 {
+                    next_active.push(c_idx);
+                } else if next_active.len() < 6 {
+                    let gap = mean_l - mean_unweighted(&u_vals[c_idx]);
+                    let se = paired_se_unweighted(&u_vals[l], &u_vals[c_idx]);
+                    if gap <= 2.2 * se.max(0.05) {
+                        next_active.push(c_idx);
+                    }
                 }
             }
-            active.truncate(keep);
+            active = next_active;
         }
 
-        // --- Round 2: +w2 stratified CRN worlds on surviving top 4-5 ---
+        // --- Round 2: +w2 stratified CRN worlds on surviving contenders ---
         if !done {
             let s2_deals = self.sample_pass_worlds(
                 seat,
@@ -1108,13 +1206,23 @@ impl GrandmasterBot {
                 let se12 = paired_se_unweighted(&u_vals[l], &u_vals[r]);
                 if gap12 > 0.30 && gap12 > 2.6 * se12.max(1e-6) {
                     done = true;
-                } else {
-                    active.truncate(2);
+                } else if active.len() > 2 {
+                    let mean_l = mean_unweighted(&u_vals[l]);
+                    let mut finalists = vec![active[0], active[1]];
+                    if active.len() >= 3 {
+                        let c3 = active[2];
+                        let gap13 = mean_l - mean_unweighted(&u_vals[c3]);
+                        let se13 = paired_se_unweighted(&u_vals[l], &u_vals[c3]);
+                        if gap13 <= 1.6 * se13.max(0.05) {
+                            finalists.push(c3);
+                        }
+                    }
+                    active = finalists;
                 }
             }
         }
 
-        // --- Round 3 (Finals): Remaining worlds on top 2 finalists ---
+        // --- Round 3 (Finals): Remaining worlds on top 2-3 finalists ---
         if !done && w3 > 0 && active.len() >= 2 {
             let s3_deals = self.sample_pass_worlds(
                 seat,
