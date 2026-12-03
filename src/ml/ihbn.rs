@@ -173,33 +173,6 @@ mod simd {
     use super::{bag_sum_scalar, dot_i8_scalar};
     use std::arch::aarch64::*;
 
-    #[cfg(target_feature = "dotprod")]
-    #[inline]
-    pub(super) fn dot(a: &[i8], b: &[i8]) -> i32 {
-        let (a, mut a_tail) = a.as_chunks::<32>();
-        let (b, mut b_tail) = b.as_chunks::<32>();
-        // SAFETY: The target has dotprod. Loads are unaligned and each one
-        // reads 16 bytes from a full chunk or a remainder of at least 16.
-        let sum = unsafe {
-            let mut low = vdupq_n_s32(0);
-            let mut high = vdupq_n_s32(0);
-            for (a, b) in a.iter().zip(b) {
-                let a = a.as_ptr();
-                let b = b.as_ptr();
-                low = vdotq_s32(low, vld1q_s8(a), vld1q_s8(b));
-                high = vdotq_s32(high, vld1q_s8(a.add(16)), vld1q_s8(b.add(16)));
-            }
-            if a_tail.len() >= 16 {
-                low = vdotq_s32(low, vld1q_s8(a_tail.as_ptr()), vld1q_s8(b_tail.as_ptr()));
-                a_tail = &a_tail[16..];
-                b_tail = &b_tail[16..];
-            }
-            vaddvq_s32(vaddq_s32(low, high))
-        };
-        sum.wrapping_add(dot_i8_scalar(a_tail, b_tail))
-    }
-
-    #[cfg(not(target_feature = "dotprod"))]
     #[inline]
     pub(super) fn dot(a: &[i8], b: &[i8]) -> i32 {
         let (a, a_tail) = a.as_chunks::<16>();
