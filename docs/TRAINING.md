@@ -51,3 +51,18 @@ At capture time, no targeted v9 trainer, teacher replay manifest or v9 checkpoin
 All existing top-level reports, probe sources, result JSON and the experimental patch in `ml/opt_reviews/` are archived in Git. Start with the transfer diagnosis, v8 transfer audit, v9 wave-3 results and v9 GPU speed report. Reports may refer to temporary files, external volumes and local datasets that are not part of the repository. They preserve experiment rationale and reported evidence; they are not a complete reproducibility bundle.
 
 Production model payloads are tracked. Large local candidate binaries and optimizer checkpoints in `models_v6/`, `models_v7/` and `models_v8/` are inventoried by hash but are not uploaded in this documentation commit. Raw live-game logs and `ml/data/` remain local. Python caches are not evidence. A complete portable archive still requires durable checkpoint and dataset storage with resolvable artifact references.
+
+## Contributing experiment ideas
+
+Read this guide and the [v9 transfer diagnosis](../ml/opt_reviews/v9_transfer_diagnosis.md) first, then inspect current code: archived reports describe the commits they reviewed and may contain superseded proposals.
+
+Add a separate Markdown proposal under `ml/opt_reviews/` using a descriptive filename. Include:
+
+- The concrete failure or opportunity, supporting evidence, and what remains hypothetical.
+- The proposed mechanism and the smallest experiment that could disprove it.
+- Code commit, component/checkpoint hashes, rules, target scores and opponent population.
+- Which components remain frozen, dataset provenance and disjoint train/selection/final deal families.
+- Reproduction commands, estimated compute, primary metric, uncertainty method, latency budget and promotion/rejection criteria.
+- Results and artifact locations once run, including negative results and unresolved limitations.
+
+Distinguish proposed commands from commands actually executed. Do not infer match strength from training loss, greedy GPU gates or live rating alone. Preserve existing reports as historical evidence and explain corrections in a new dated note. Link new proposals from this guide so subsequent contributors can find them. Experimental patches in reports are not automatically accepted changes to production.
