@@ -56,6 +56,39 @@
     background: linear-gradient(135deg, #059669, #047857);
   }
   a.btn:hover { filter: brightness(1.1); }
+  button.btn {
+    display: block;
+    width: 100%;
+    border: none;
+    cursor: pointer;
+    background: linear-gradient(135deg, #7c3aed, #6d28d9);
+    color: #ffffff;
+    font-weight: 650;
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-family: inherit;
+  }
+  button.btn.alt {
+    background: linear-gradient(135deg, #b91c1c, #991b1b);
+  }
+  button.btn.ghost {
+    background: #1f2430;
+    border: 1px solid rgba(255,255,255,0.18);
+  }
+  button.btn:hover:not(:disabled) { filter: brightness(1.1); }
+  button.btn:disabled { opacity: 0.45; cursor: default; }
+  .log-count {
+    font-size: 13px;
+    color: #f9fafb;
+    margin: 2px 0 8px;
+  }
+  .log-status {
+    color: #9ca3af;
+    font-size: 11px;
+    min-height: 14px;
+    margin-top: 7px;
+  }
   code {
     background: #0b0e14;
     padding: 1px 4px;
@@ -79,5 +112,16 @@
     <a class="btn" href="https://cardgames.io/hearts/" target="_blank" rel="noopener">Open CardGames.io Hearts →</a>
     <a class="btn alt" href="https://www.playok.com/en/hearts/" target="_blank" rel="noopener">Open PlayOK Hearts →</a>
   </div>
+  <div class="box" id="live-hand-logs">
+    <strong>📊 Live Hand Logs</strong>
+    <p class="log-count" id="ih-log-count">Loading…</p>
+    <div class="btns">
+      <button class="btn" id="ih-log-download" type="button">Download .jsonl</button>
+      <button class="btn ghost" id="ih-log-refresh" type="button">Refresh Count</button>
+      <button class="btn alt" id="ih-log-clear" type="button">Clear Local Buffer</button>
+    </div>
+    <p class="log-status" id="ih-log-status"></p>
+  </div>
+  <script src="popup.js"></script>
 </body>
 </html>
