@@ -569,6 +569,21 @@ impl HeuristicWeights {
         }
     }
 
+    /// Gen 8 Champion weights: Gen 7 Champion with sign-fixed `lead_rank_penalty`,
+    /// tightened `moon_shoot_threshold`, rebalanced lead freshness/spade scaling,
+    /// and all 6 verified rollout blunder & pass-archetype fixes.
+    pub fn gen8_champion() -> Self {
+        let mut w = Self::gen7_champion();
+        w.lead_rank_penalty = -0.02;
+        w.moon_shoot_threshold = 13.5;
+        w.lead_suit_freshness_bonus = 1.15;
+        w.lead_unseen_lower_penalty = -2.55;
+        w.lead_high_bleed_spade_scale += 0.15;
+        w.pass_endgame_target_scale = 1.60;
+        w.clamp_in_place();
+        w
+    }
+
     pub const NUM_PARAMS: usize = 80;
 
     /// Enforce physical sign & range invariants so self-play evolution can NEVER invert
@@ -582,12 +597,14 @@ impl HeuristicWeights {
         self.pass_moon_desperation_shift = self.pass_moon_desperation_shift.clamp(0.0, 8.0);
         self.pass_gift_top_hearts_pen = self.pass_gift_top_hearts_pen.clamp(-20.0, -1.0);
         self.pass_gift_qs_with_heart_pen = self.pass_gift_qs_with_heart_pen.clamp(-14.0, -1.0);
-        self.pass_gift_spade_boss_combo_pen = self.pass_gift_spade_boss_combo_pen.clamp(-14.0, -1.0);
+        self.pass_gift_spade_boss_combo_pen =
+            self.pass_gift_spade_boss_combo_pen.clamp(-14.0, -1.0);
 
         self.moon_shoot_threshold = self.moon_shoot_threshold.clamp(11.0, 28.0);
         self.moon_stop_pts_trigger = self.moon_stop_pts_trigger.clamp(12.0, 18.0);
         self.moon_stop_early_hearts = self.moon_stop_early_hearts.clamp(3.0, 6.0);
 
+        self.lead_rank_penalty = self.lead_rank_penalty.clamp(-5.0, 0.0);
         self.lead_unseen_lower_penalty = self.lead_unseen_lower_penalty.clamp(-15.0, 0.0);
         self.lead_suit_freshness_bonus = self.lead_suit_freshness_bonus.clamp(0.0, 4.0);
         self.lead_live_moon_void_pen = self.lead_live_moon_void_pen.clamp(-20.0, 0.0);
@@ -868,6 +885,7 @@ struct PlayCtx<'a> {
     u_before: Cell<f32>,
     marg1: [Cell<f32>; 4],
     marg13: [Cell<f32>; 4],
+    stop_moon_scale: Cell<f32>,
 }
 
 impl<'a> PlayCtx<'a> {
@@ -1022,6 +1040,7 @@ impl<'a> PlayCtx<'a> {
                 Cell::new(f32::NAN),
                 Cell::new(f32::NAN),
             ],
+            stop_moon_scale: Cell::new(1.0),
         }
     }
 
@@ -1084,11 +1103,37 @@ impl<'a> PlayCtx<'a> {
 
     #[inline(always)]
     fn remaining_points_in_deck(&self) -> u8 {
-        let taken = self.hand_points[0]
-            + self.hand_points[1]
-            + self.hand_points[2]
-            + self.hand_points[3];
+        let taken =
+            self.hand_points[0] + self.hand_points[1] + self.hand_points[2] + self.hand_points[3];
         26u8.saturating_sub(taken)
+    }
+
+    #[inline]
+    fn smoothed_utility(&self, scores: [i16; 4], rem_pts: u8) -> [f32; 4] {
+        if rem_pts == 0 {
+            return match_scores_utility_for(scores, self.target_score, self.objective);
+        }
+        // Distribute unplayed points across 4 symmetric variance-preserving outcomes
+        // (`hi + 3 * lo == rem_pts`) so mid-hand `marginal()` avoids instant match-over
+        // cliffs while converging smoothly to exact utility as `rem_pts -> 0`.
+        let rem = rem_pts as i16;
+        let lo = (rem * 12) / 100;
+        let hi = rem - 3 * lo;
+        let mut acc = [0.0f32; 4];
+        for k in 0..4 {
+            let mut s = [
+                scores[0].saturating_add(lo),
+                scores[1].saturating_add(lo),
+                scores[2].saturating_add(lo),
+                scores[3].saturating_add(lo),
+            ];
+            s[k] = scores[k].saturating_add(hi);
+            let u = match_scores_utility_for(s, self.target_score, self.objective);
+            for p in 0..4 {
+                acc[p] += u[p];
+            }
+        }
+        [acc[0] * 0.25, acc[1] * 0.25, acc[2] * 0.25, acc[3] * 0.25]
     }
 
     #[inline]
@@ -1097,7 +1142,7 @@ impl<'a> PlayCtx<'a> {
         if !cached.is_nan() {
             return cached;
         }
-        let u = match_scores_utility_for(self.base_scores, self.target_score, self.objective)[self.seat];
+        let u = self.smoothed_utility(self.base_scores, self.remaining_points_in_deck())[self.seat];
         self.u_before.set(u);
         u
     }
@@ -1114,8 +1159,9 @@ impl<'a> PlayCtx<'a> {
             }
             let u0 = self.u_before();
             let mut after = self.base_scores;
-            after[target_seat] += 1;
-            let val = match_scores_utility_for(after, self.target_score, self.objective)[self.seat] - u0;
+            after[target_seat] = after[target_seat].saturating_add(1);
+            let rem_after = self.remaining_points_in_deck().saturating_sub(1);
+            let val = self.smoothed_utility(after, rem_after)[self.seat] - u0;
             self.marg1[target_seat].set(val);
             return val;
         }
@@ -1126,15 +1172,17 @@ impl<'a> PlayCtx<'a> {
             }
             let u0 = self.u_before();
             let mut after = self.base_scores;
-            after[target_seat] += 13;
-            let val = match_scores_utility_for(after, self.target_score, self.objective)[self.seat] - u0;
+            after[target_seat] = after[target_seat].saturating_add(13);
+            let rem_after = self.remaining_points_in_deck().saturating_sub(13);
+            let val = self.smoothed_utility(after, rem_after)[self.seat] - u0;
             self.marg13[target_seat].set(val);
             return val;
         }
         let u0 = self.u_before();
         let mut after = self.base_scores;
         after[target_seat] = after[target_seat].saturating_add(delta_pts as i16);
-        match_scores_utility_for(after, self.target_score, self.objective)[self.seat] - u0
+        let rem_after = self.remaining_points_in_deck().saturating_sub(delta_pts);
+        self.smoothed_utility(after, rem_after)[self.seat] - u0
     }
 }
 
@@ -1170,6 +1218,10 @@ impl HeuristicBot {
 
     pub fn gen7() -> Self {
         Self::new("heuristic-gen7", HeuristicWeights::gen7_champion())
+    }
+
+    pub fn gen8() -> Self {
+        Self::new("heuristic-gen8", HeuristicWeights::gen8_champion())
     }
 
     #[inline]
@@ -1382,15 +1434,8 @@ impl HeuristicBot {
         let ql = Self::quick_losers_10card(kept) as f64;
         let m_score = moon_pot * 3.0 + Self::moon_pass_adj(kept, passed) - ql * 2.5;
 
-        let def_score = self.evaluate_defensive_pass_inner(
-            kept,
-            passed,
-            pass_dir,
-            desp,
-            protecting,
-            eg,
-            w,
-        );
+        let def_score =
+            self.evaluate_defensive_pass_inner(kept, passed, pass_dir, desp, protecting, eg, w);
 
         (def_score, m_score, moon_pot)
     }
@@ -1421,15 +1466,8 @@ impl HeuristicBot {
         eg: (f64, f64, f64),
     ) -> (f64, bool) {
         let w = &self.w;
-        let def_score = self.evaluate_defensive_pass_inner(
-            kept,
-            passed,
-            pass_dir,
-            desp,
-            protecting,
-            eg,
-            w,
-        );
+        let def_score =
+            self.evaluate_defensive_pass_inner(kept, passed, pass_dir, desp, protecting, eg, w);
 
         let moon_pot = Self::moon_hand_potential(kept);
         let moon_thresh = w.pass_moon_threshold - desp * w.pass_moon_desperation_shift;
@@ -1831,7 +1869,7 @@ impl HeuristicBot {
                     let has_ah_or_kh = (h_bits & ((1 << 12) | (1 << 11))) != 0;
                     let is_moon_viable = !protecting
                         && moon_pot >= moon_soft_thresh
-                        && ql <= 3
+                        && ql <= 5
                         && (top3_h >= 2 || (h_bits.count_ones() >= 4 && has_ah_or_kh));
                     let moon_score = if is_moon_viable {
                         moon_pot * 3.2 + Self::moon_pass_adj(kept, pass_mask) - (ql as f64) * 3.0
@@ -1856,8 +1894,8 @@ impl HeuristicBot {
             }
         }
 
-        let mut out: Vec<(CardSet, &'static str, f32)> = Vec::with_capacity(14);
-        let mut chosen_masks: Vec<(CardSet, u8)> = Vec::with_capacity(14);
+        let mut out: Vec<(CardSet, &'static str, f32)> = Vec::with_capacity(24);
+        let mut chosen_masks: Vec<(CardSet, u8)> = Vec::with_capacity(24);
 
         fn push_unique(
             out: &mut Vec<(CardSet, &'static str, f32)>,
@@ -2028,9 +2066,9 @@ impl HeuristicBot {
             }
         }
 
-        // 6. Top up to 10 candidates with remaining top defensive passes (capped at 14)
+        // 6. Top up to 16 candidates with remaining top defensive passes (capped at 24)
         for &idx in &def_order {
-            if out.len() >= 10 {
+            if out.len() >= 16 {
                 break;
             }
             let c = &all[idx];
@@ -2043,7 +2081,7 @@ impl HeuristicBot {
                 c.def_score,
             );
         }
-        out.truncate(14);
+        out.truncate(24);
         out
     }
 
@@ -2230,8 +2268,19 @@ impl HeuristicBot {
                         return None;
                     }
                     let c = Card::from_index((suit as u8) * 13 + r);
-                    let safe_suit =
-                        suit != Suit::Spades || (!ctx.qs_still_out && !ctx.hand.has_qs());
+                    let ak_unseen = ctx.unseen.contains(Card::ACE_SPADES)
+                        || ctx.unseen.contains(Card::KING_SPADES);
+                    let unseen_higher_hearts = match ctx.hand.highest_in_suit(Suit::Hearts) {
+                        Some(hi) => ctx.unseen_hearts.count_above(Suit::Hearts, hi.rank_u8()),
+                        None => ctx.unseen_hearts.len(),
+                    };
+                    let safe_suit = suit != Suit::Spades
+                        || (!ctx.qs_still_out && !ctx.hand.has_qs())
+                        || (ctx.qs_still_out
+                            && !ctx.hand.has_qs()
+                            && c.rank_u8() < 10
+                            && ak_unseen
+                            && unseen_higher_hearts == 0);
                     if safe_suit && !c.is_queen_spades() {
                         candidate = Some(c);
                     }
@@ -2305,53 +2354,77 @@ impl HeuristicBot {
         // 1. 2-Tier Monotone Moon Defense (`StopMoon` + `WatchMoon`)
         if let Some(candidate) = ctx.live_moon_cand {
             if candidate != my {
-                let opp_pts = ctx.hand_points[candidate] as f64;
-                let has_qs_taken = Self::qs_taken_by(ctx.history, candidate);
-                let hearts_taken = if has_qs_taken {
-                    (opp_pts - 13.0).max(0.0)
-                } else {
-                    opp_pts
+                // Exact match-utility gate: compare current smoothed utility `u_now[my]`
+                // against `moon_u[my]` if `candidate` completes the moon (+26 to all others).
+                // Never sabotage ourselves in StopMoon when an opponent's moon still leaves us winning!
+                let (allow_stop, sm_scale) = {
+                    let mut moon_hp = [0u8; 4];
+                    moon_hp[candidate] = 26;
+                    let moon_u = crate::core::hand_outcome_utility_with_rules(
+                        ctx.match_scores,
+                        moon_hp,
+                        ctx.target_score,
+                        ctx.objective,
+                        ctx.allow_moon_minus_26,
+                    )[my] as f64;
+                    let u_now = ctx.u_before() as f64;
+                    let moon_cost = (u_now - moon_u).max(0.0);
+                    let ok = moon_cost > 1.5 && !(moon_u >= 95.0 && moon_cost <= 3.5);
+                    let sc = (moon_cost / 11.0).clamp(0.30, 1.35) as f32;
+                    (ok, sc)
                 };
 
-                let h_len = ctx.history.len();
-                let won_last_two = h_len >= 2
-                    && ctx.history[h_len - 1].winner as usize == candidate
-                    && ctx.history[h_len - 2].winner as usize == candidate;
-                let vol_spade_grab = Self::voluntary_spade_grab(ctx.history, candidate);
+                if allow_stop {
+                    let opp_pts = ctx.hand_points[candidate] as f64;
+                    let has_qs_taken = Self::qs_taken_by(ctx.history, candidate);
+                    let hearts_taken = if has_qs_taken {
+                        (opp_pts - 13.0).max(0.0)
+                    } else {
+                        opp_pts
+                    };
 
-                let protecting = Self::is_protecting_lead(my, ctx.match_scores, ctx.target_score);
-                let trigger = if protecting {
-                    (w.moon_stop_pts_trigger - 2.0).max(12.0)
-                } else {
-                    w.moon_stop_pts_trigger
-                };
+                    let h_len = ctx.history.len();
+                    let won_last_two = h_len >= 2
+                        && ctx.history[h_len - 1].winner as usize == candidate
+                        && ctx.history[h_len - 2].winner as usize == candidate;
+                    let vol_spade_grab = Self::voluntary_spade_grab(ctx.history, candidate);
 
-                let low_pass_tell = ctx.received_from == Some(candidate)
-                    && !ctx.received.is_empty()
-                    && ctx.received.iter().all(|c| c.rank_u8() <= 5);
+                    let protecting =
+                        Self::is_protecting_lead(my, ctx.match_scores, ctx.target_score);
+                    let trigger = if protecting {
+                        (w.moon_stop_pts_trigger - 2.0).max(12.0)
+                    } else {
+                        w.moon_stop_pts_trigger
+                    };
 
-                // Monotone once opp_pts >= 15: never drop out of StopMoon if won_last_two flipped on a 0-pt trick!
-                let monotone_high_pts = opp_pts >= 15.0
-                    && (trigger <= 15.0
-                        || Self::ever_won_two_consecutive(ctx.history, candidate)
-                        || vol_spade_grab);
+                    let low_pass_tell = ctx.received_from == Some(candidate)
+                        && !ctx.received.is_empty()
+                        && ctx.received.iter().all(|c| c.rank_u8() <= 5);
 
-                if opp_pts >= trigger
-                    || monotone_high_pts
-                    || hearts_taken >= w.moon_stop_early_hearts
-                    || (has_qs_taken && (won_last_two || vol_spade_grab))
-                    || (won_last_two && hearts_taken >= 2.0)
-                    || (low_pass_tell && won_last_two && opp_pts >= 2.0)
-                {
-                    return PlayMode::StopMoon(candidate);
-                }
+                    // Monotone once opp_pts >= 15: never drop out of StopMoon if won_last_two flipped on a 0-pt trick!
+                    let monotone_high_pts = opp_pts >= 15.0
+                        && (trigger <= 15.0
+                            || Self::ever_won_two_consecutive(ctx.history, candidate)
+                            || vol_spade_grab);
 
-                // Tier-2 early caution: WatchMoon (protect boss stoppers, break tempo, don't suicide Q♠)
-                if has_qs_taken
-                    || (won_last_two && opp_pts >= 1.0)
-                    || (low_pass_tell && opp_pts >= 1.0)
-                {
-                    return PlayMode::WatchMoon(candidate);
+                    if opp_pts >= trigger
+                        || monotone_high_pts
+                        || hearts_taken >= w.moon_stop_early_hearts
+                        || (has_qs_taken && (won_last_two || vol_spade_grab))
+                        || (won_last_two && hearts_taken >= 2.0)
+                        || (low_pass_tell && won_last_two && opp_pts >= 2.0)
+                    {
+                        ctx.stop_moon_scale.set(sm_scale);
+                        return PlayMode::StopMoon(candidate);
+                    }
+
+                    // Tier-2 early caution: WatchMoon (protect boss stoppers, break tempo, don't suicide Q♠)
+                    if has_qs_taken
+                        || (won_last_two && opp_pts >= 1.0)
+                        || (low_pass_tell && opp_pts >= 1.0)
+                    {
+                        return PlayMode::WatchMoon(candidate);
+                    }
                 }
             }
         }
@@ -2477,9 +2550,11 @@ impl HeuristicBot {
         }
 
         if mode == PlayMode::ShootMoon {
-            // Early stealth duck: if trick_idx <= 4 && !hearts_broken and we have exactly 1 clean non-heart loser,
-            // duck it cleanly BEFORE broadcasting our moon with boss hearts!
-            if ctx.trick_idx <= 4 && !ctx.hearts_broken {
+            // Early stealth duck: if trick_idx <= 4 and we have exactly 1 clean non-heart loser,
+            // duck it cleanly BEFORE cashing aces and stranding it (or broadcasting our moon)!
+            let allow_stealth =
+                ctx.trick_idx <= 4 && (!ctx.hearts_broken || ctx.hand_points[ctx.seat] <= 4);
+            if allow_stealth {
                 if let Some(stealth) = Self::find_single_stealth_loser(ctx) {
                     if card == stealth {
                         return (w.moon_off_win_trick_bonus + 14.0, "moon-stealth-duck-lead");
@@ -2499,12 +2574,23 @@ impl HeuristicBot {
                 }
             } else {
                 s += w.moon_off_stealth_duck - rank * 0.8;
+                if card.is_queen_spades() {
+                    // Never stealth-duck Q♠ into unseen A♠/K♠ when K♠ or a non-point loser is available!
+                    s -= 35.0;
+                }
                 if suit == Suit::Hearts {
                     s -= 14.0;
                 }
                 if suit == Suit::Spades && ctx.qs_still_out && !ctx.hand.has_qs() {
-                    // Never lead a non-boss spade while Q♠ is unseen elsewhere during a moon shot!
-                    s -= 28.0;
+                    if card.rank_u8() < 10
+                        && (ctx.unseen.contains(Card::ACE_SPADES)
+                            || ctx.unseen.contains(Card::KING_SPADES))
+                    {
+                        s -= 8.0;
+                    } else {
+                        // Never lead a non-boss spade into lone unseen Q♠ during a moon shot!
+                        s -= 28.0;
+                    }
                 }
             }
             return (s, "moon-lead");
@@ -2512,10 +2598,11 @@ impl HeuristicBot {
 
         if let PlayMode::StopMoon(shooter) = mode {
             let mut s = 0.0;
+            let sm_scale = ctx.stop_moon_scale.get() as f64;
             if suit == Suit::Hearts {
                 // ONLY award moon_def_kill_bonus to the BOSS heart (unseen_higher == 0)!
                 if unseen_higher == 0.0 {
-                    s += w.moon_def_kill_bonus + 20.0;
+                    s += w.moon_def_kill_bonus * sm_scale + 20.0;
                 } else {
                     // Non-boss heart: prefer LOW hearts (NEVER crash J♥ into shooter's A♥/K♥!)
                     s += 4.0 - rank * 1.5;
@@ -2558,6 +2645,12 @@ impl HeuristicBot {
         };
         let mut score = 0.0f64;
         let mut tag = "safe-lead";
+
+        let p_win_lead = if unseen_suit_len > 0.0 {
+            unseen_lower / unseen_suit_len
+        } else {
+            1.0
+        };
 
         if suit == Suit::Spades && ctx.qs_still_out {
             if card.rank_u8() < 10 {
@@ -2615,8 +2708,31 @@ impl HeuristicBot {
                 tag = "ak-spade-risk";
             }
         } else if card.is_queen_spades() {
-            score += w.lead_qs_dump_avoid;
-            tag = "avoid-lead-qs";
+            {
+                let bare_qs = ctx.hand.suit_len(Suit::Spades) == 1;
+                let ak_unseen =
+                    ctx.unseen.contains(Card::ACE_SPADES) || ctx.unseen.contains(Card::KING_SPADES);
+                let has_clean_side_exit = ctx.hand.iter().any(|c| {
+                    c.suit() != Suit::Spades && (c.suit() != Suit::Hearts || ctx.hearts_broken) && {
+                        let uh = ctx.unseen.count_above(c.suit(), c.rank_u8());
+                        let ul = ctx.unseen.count_below(c.suit(), c.rank_u8());
+                        uh >= 1 && (ul == 0 || (uh >= 2 && ul <= 3))
+                    }
+                });
+                if !(bare_qs && ak_unseen && !has_clean_side_exit)
+                    && !(ak_unseen && unseen_lower == 0.0)
+                {
+                    score += w.lead_qs_dump_avoid;
+                    tag = "avoid-lead-qs";
+                } else {
+                    if unseen_lower == 0.0 {
+                        score += 18.0;
+                    } else {
+                        score += (1.0 - p_win_lead) * 12.0 - 4.0 * p_win_lead;
+                    }
+                    tag = "lead-bare-qs-into-ak";
+                }
+            }
         }
 
         // Q♠-holder void-hunting lead bonus: when holding vulnerable Q♠ (<= 2 guards),
@@ -2637,11 +2753,6 @@ impl HeuristicBot {
         // Orthogonal sign-clamped lead features:
         // p_win_lead = unseen_lower / unseen_suit_len (clamped <= 0.0)
         // suit_freshness = unseen_suit_len (clamped >= 0.0)
-        let p_win_lead = if unseen_suit_len > 0.0 {
-            unseen_lower / unseen_suit_len
-        } else {
-            1.0
-        };
         score += p_win_lead * w.lead_unseen_lower_penalty;
         score += unseen_suit_len * w.lead_suit_freshness_bonus;
 
@@ -2850,23 +2961,26 @@ impl HeuristicBot {
                 return (-80.0, "stop-moon-hold-qs");
             }
 
+            let sm_scale = ctx.stop_moon_scale.get() as f64;
             if is_4th {
                 if trick_has_pts {
                     if cur_winner == shooter {
                         if beats_current {
-                            s += w.moon_def_kill_bonus - (rank as f64) * 0.2 + qs_stopper_pen;
+                            s += w.moon_def_kill_bonus * sm_scale - (rank as f64) * 0.2
+                                + qs_stopper_pen;
                         } else {
                             // Keep highest heart stopper if we can't overtake!
                             s -= (rank as f64) * 2.2;
                         }
                     } else if !beats_current {
                         // Fellow defender wins a point trick -> MOON DEAD!
-                        s += w.moon_def_kill_bonus + (rank as f64) * 0.4;
+                        s += w.moon_def_kill_bonus * sm_scale + (rank as f64) * 0.4;
                     } else {
-                        s += w.moon_def_kill_bonus * 0.45 - (trick_pts as f64) * 1.5 + qs_stopper_pen;
+                        s += w.moon_def_kill_bonus * sm_scale * 0.45 - (trick_pts as f64) * 1.5
+                            + qs_stopper_pen;
                     }
                 } else if cur_winner == shooter && beats_current {
-                    s += 22.0 + (rank as f64) * 0.3;
+                    s += 22.0 * sm_scale + (rank as f64) * 0.3;
                 } else if !beats_current {
                     s += 8.0 + (rank as f64) * 0.3;
                 }
@@ -2874,12 +2988,15 @@ impl HeuristicBot {
                 if cur_winner != shooter && !shooter_can_beat_later {
                     // Fellow defender ALREADY winning AND shooter already played or is void: DUCK!
                     if !beats_current {
-                        s += w.moon_def_kill_bonus + (rank as f64) * 0.4;
+                        s += w.moon_def_kill_bonus * sm_scale + (rank as f64) * 0.4;
                     } else {
-                        s += w.moon_def_kill_bonus * 0.40 - (trick_pts as f64) * 1.5 + qs_stopper_pen;
+                        s += w.moon_def_kill_bonus * sm_scale * 0.40 - (trick_pts as f64) * 1.5
+                            + qs_stopper_pen;
                     }
                 } else if beats_current {
-                    s += w.moon_def_kill_bonus * 0.75 + (rank as f64) * 1.4 + qs_stopper_pen;
+                    s += w.moon_def_kill_bonus * sm_scale * 0.75
+                        + (rank as f64) * 1.4
+                        + qs_stopper_pen;
                     if unseen_higher == 0 {
                         s += 12.0;
                     }
@@ -2889,11 +3006,11 @@ impl HeuristicBot {
                     s -= (rank as f64) * 2.0;
                 }
             } else if cur_winner == shooter && beats_current {
-                s += 18.0 + (rank as f64) * 0.5;
+                s += 18.0 * sm_scale + (rank as f64) * 0.5;
             } else if !beats_current && cur_winner != shooter {
                 s += 12.0;
             } else if beats_current && shooter_can_beat_later {
-                s += 10.0 + (rank as f64) * 0.5;
+                s += 10.0 * sm_scale + (rank as f64) * 0.5;
             } else {
                 s -= (rank as f64) * 0.5;
             }
@@ -3214,6 +3331,7 @@ impl HeuristicBot {
 
         if let PlayMode::StopMoon(shooter) = mode {
             let mut s = 0.0;
+            let sm_scale = ctx.stop_moon_scale.get() as f64;
             let is_4th = ctx.trick_len == 3;
             let winner_is_defender = cur_winner != shooter;
             let shooter_can_overtake = (0..ctx.n_behind)
@@ -3222,11 +3340,11 @@ impl HeuristicBot {
             if winner_is_defender && (is_4th || !shooter_can_overtake) {
                 if card.is_heart() {
                     // Dump HIGHEST heart to kill the moon AND clear a future high-heart loser!
-                    s += w.moon_def_feed_non_shooter + rank * 0.65;
+                    s += w.moon_def_feed_non_shooter * sm_scale + rank * 0.65;
                     return (s, "paint-defender-kill-moon");
                 }
                 if card.is_queen_spades() {
-                    s += w.moon_def_feed_non_shooter * 0.9;
+                    s += w.moon_def_feed_non_shooter * sm_scale * 0.9;
                     return (s, "paint-qs-kill-moon");
                 }
             } else {
@@ -3540,5 +3658,416 @@ impl Bot for HeuristicBot {
         }
         evals.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
         evals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Rank;
+
+    fn card(suit: Suit, rank: Rank) -> Card {
+        Card::new(suit, rank)
+    }
+
+    fn cards(list: &[(Suit, Rank)]) -> CardSet {
+        let mut s = CardSet::EMPTY;
+        for &(su, r) in list {
+            s.insert(Card::new(su, r));
+        }
+        s
+    }
+
+    fn base_view(seat: usize, hand: CardSet, played: CardSet) -> PlayerView {
+        PlayerView {
+            seat,
+            hand,
+            initial_hand: hand,
+            pass_dir: PassDirection::Hold,
+            passed_out: CardSet::EMPTY,
+            passed_to: None,
+            received: CardSet::EMPTY,
+            received_from: None,
+            played,
+            played_by: [CardSet::EMPTY; 4],
+            void_mask: [0u8; 4],
+            hand_sizes: [hand.len() as u8; 4],
+            only_penalty_trick0: [false; 4],
+            trick_idx: 4,
+            trick_leader: seat,
+            trick_cards: [Card::TWO_CLUBS; 4],
+            trick_len: 0,
+            hearts_broken: false,
+            hand_points: [0; 4],
+            match_scores: [0; 4],
+            target_score: 100,
+            allow_moon_minus_26: false,
+            objective: crate::core::rules::MatchObjective::WinnerTakeAll,
+            history: [CompletedTrick::default(); 13],
+            history_len: 0,
+        }
+    }
+
+    #[test]
+    fn test_shoot_moon_leads_ks_before_qs_into_unseen_as() {
+        let bot = HeuristicBot::gen8();
+        // Match 13 Hand 0 from v4_diff_gen7_vs_gm.json:
+        // K♠ Q♠ | A♥ K♥ Q♥ T♥ 9♥ 4♥ 2♥ with A♠ unseen and hearts not broken.
+        let hand = cards(&[
+            (Suit::Spades, Rank::King),
+            (Suit::Spades, Rank::Queen),
+            (Suit::Hearts, Rank::Ace),
+            (Suit::Hearts, Rank::King),
+            (Suit::Hearts, Rank::Queen),
+            (Suit::Hearts, Rank::Ten),
+            (Suit::Hearts, Rank::Nine),
+            (Suit::Hearts, Rank::Four),
+            (Suit::Hearts, Rank::Two),
+        ]);
+        // 16 non-heart/non-spade cards already played in tricks 0..3; A♠ remains unseen!
+        let mut played = CardSet::EMPTY;
+        for r in [
+            Rank::Two,
+            Rank::Three,
+            Rank::Four,
+            Rank::Five,
+            Rank::Six,
+            Rank::Seven,
+            Rank::Eight,
+            Rank::Nine,
+        ] {
+            played.insert(card(Suit::Clubs, r));
+            played.insert(card(Suit::Diamonds, r));
+        }
+        let mut view = base_view(0, hand, played);
+        view.trick_idx = 4;
+        view.hearts_broken = false;
+
+        assert_eq!(bot.detect_mode(&view), PlayMode::ShootMoon);
+        let choice = bot.choose_play(&view);
+        assert_eq!(
+            choice,
+            Card::KING_SPADES,
+            "ShootMoon must lead K♠ before Q♠ into unseen A♠, got {choice}"
+        );
+
+        // Also if holding Q♠ + a non-point loser (3♣) without K♠, never stealth-duck Q♠!
+        let hand2 = hand
+            .without(Card::KING_SPADES)
+            .with(card(Suit::Clubs, Rank::Three));
+        let mut view2 = base_view(0, hand2, played.without(card(Suit::Clubs, Rank::Three)));
+        view2.trick_idx = 4;
+        view2.hearts_broken = false;
+        let (s_qs, _) = bot.score_play(&view2, Card::QUEEN_SPADES, PlayMode::ShootMoon);
+        let (s_3c, _) = bot.score_play(&view2, card(Suit::Clubs, Rank::Three), PlayMode::ShootMoon);
+        assert!(
+            s_3c > s_qs,
+            "Non-point loser 3♣ ({s_3c:.2}) must beat Q♠ ({s_qs:.2}) in ShootMoon"
+        );
+    }
+
+    #[test]
+    fn test_shoot_moon_early_single_spade_stealth_duck() {
+        let bot = HeuristicBot::gen8();
+        // Match 117 Hand 10 from v4_diff_gen7_vs_gm.json:
+        // A♣ K♣ | A♦ K♦ | J♠ | A♥ K♥ Q♥ J♥ 6♥ 3♥ 2♥ with A♠, K♠, Q♠ unseen.
+        let hand = cards(&[
+            (Suit::Clubs, Rank::Ace),
+            (Suit::Clubs, Rank::King),
+            (Suit::Diamonds, Rank::Ace),
+            (Suit::Diamonds, Rank::King),
+            (Suit::Spades, Rank::Jack),
+            (Suit::Hearts, Rank::Ace),
+            (Suit::Hearts, Rank::King),
+            (Suit::Hearts, Rank::Queen),
+            (Suit::Hearts, Rank::Jack),
+            (Suit::Hearts, Rank::Six),
+            (Suit::Hearts, Rank::Three),
+            (Suit::Hearts, Rank::Two),
+        ]);
+        let played = cards(&[
+            (Suit::Clubs, Rank::Two),
+            (Suit::Clubs, Rank::Three),
+            (Suit::Clubs, Rank::Four),
+            (Suit::Clubs, Rank::Five),
+        ]);
+        let mut view = base_view(0, hand, played);
+        view.trick_idx = 1;
+        view.hearts_broken = false;
+
+        assert_eq!(bot.detect_mode(&view), PlayMode::ShootMoon);
+        let choice = bot.choose_play(&view);
+        assert_eq!(
+            choice,
+            Card::JACK_SPADES,
+            "Must stealth-duck J♠ early before cashing aces and stranding it, got {choice}"
+        );
+
+        // Even at trick 3 after an opponent pitched 1 heart onto A♦ (hearts_broken=true, my_pts=1):
+        let hand3 = hand
+            .without(Card::ACE_CLUBS)
+            .without(card(Suit::Diamonds, Rank::Ace));
+        let played3 = played
+            .with(Card::ACE_CLUBS)
+            .with(card(Suit::Clubs, Rank::Six))
+            .with(card(Suit::Clubs, Rank::Seven))
+            .with(card(Suit::Clubs, Rank::Eight))
+            .with(card(Suit::Diamonds, Rank::Ace))
+            .with(card(Suit::Diamonds, Rank::Two))
+            .with(card(Suit::Diamonds, Rank::Three))
+            .with(card(Suit::Hearts, Rank::Five));
+        let mut view3 = base_view(0, hand3, played3);
+        view3.trick_idx = 3;
+        view3.hearts_broken = true;
+        view3.hand_points = [1, 0, 0, 0];
+        assert_eq!(bot.detect_mode(&view3), PlayMode::ShootMoon);
+        assert_eq!(
+            bot.choose_play(&view3),
+            Card::JACK_SPADES,
+            "Must still duck J♠ at trick 3 instead of cashing A♥ first"
+        );
+    }
+
+    #[test]
+    fn test_stop_moon_utility_gate_allows_winning_opp_moon() {
+        let bot = HeuristicBot::gen8();
+        // Match 5 Hand 12 from v4_diff_gen7_vs_gm.json:
+        // Seat 0 at 59, Seat 1 (candidate, 8 pts) at 95, Seat 2 at 67, Seat 3 at 91.
+        // If Seat 1 runs the moon: [85, 95, 93, 117] -> Seat 0 wins 100%!
+        let hand = cards(&[
+            (Suit::Clubs, Rank::Five),
+            (Suit::Diamonds, Rank::Queen),
+            (Suit::Diamonds, Rank::Jack),
+            (Suit::Diamonds, Rank::Nine),
+            (Suit::Diamonds, Rank::Two),
+            (Suit::Spades, Rank::Three),
+            (Suit::Spades, Rank::Two),
+        ]);
+        let mut view = base_view(0, hand, CardSet::EMPTY);
+        view.trick_idx = 6;
+        view.trick_leader = 2;
+        view.trick_cards[0] = card(Suit::Diamonds, Rank::Three);
+        view.trick_cards[1] = card(Suit::Diamonds, Rank::Ten);
+        view.trick_len = 2;
+        view.hearts_broken = true;
+        view.hand_points = [0, 8, 0, 0];
+        view.match_scores = [59, 95, 67, 91];
+
+        let mode = bot.detect_mode(&view);
+        assert_eq!(
+            mode,
+            PlayMode::Normal,
+            "Must NOT enter StopMoon when opponent's moon gives us 100% match win!"
+        );
+        let choice = bot.choose_play(&view);
+        assert_eq!(
+            choice,
+            card(Suit::Diamonds, Rank::Nine),
+            "Should duck with 9♦ rather than jumping Q♦, got {choice}"
+        );
+
+        // Contrast: when opponent's moon hurts us ([68, 70, 80, 90]), StopMoon MUST trigger!
+        view.match_scores = [68, 70, 80, 90];
+        assert_eq!(bot.detect_mode(&view), PlayMode::StopMoon(1));
+    }
+
+    #[test]
+    fn test_mid_hand_marginal_no_bust_cliff_hallucination() {
+        let bot = HeuristicBot::gen8();
+        // Match 15 Hand 12 from v4_diff_gen7_vs_gm.json:
+        // [72, 70, 77, 93], hand_pts=[0,0,0,0] (26 pts remain, 13 hearts unplayed!),
+        // trick 5: 5♠ 3♠ K♠ (Seat 3 winning), Seat 0 holds Q♠ 2♠.
+        let hand = cards(&[
+            (Suit::Clubs, Rank::Nine),
+            (Suit::Diamonds, Rank::Queen),
+            (Suit::Spades, Rank::Queen),
+            (Suit::Spades, Rank::Two),
+            (Suit::Hearts, Rank::Jack),
+            (Suit::Hearts, Rank::Four),
+            (Suit::Hearts, Rank::Three),
+            (Suit::Hearts, Rank::Two),
+        ]);
+        let mut view = base_view(0, hand, CardSet::EMPTY);
+        view.trick_idx = 5;
+        view.trick_leader = 1;
+        view.trick_cards[0] = card(Suit::Spades, Rank::Five);
+        view.trick_cards[1] = card(Suit::Spades, Rank::Three);
+        view.trick_cards[2] = Card::KING_SPADES;
+        view.trick_len = 3;
+        view.hand_points = [0, 0, 0, 0];
+        view.match_scores = [72, 70, 77, 93];
+
+        let ctx = PlayCtx::from_view(&view, &bot.w);
+        let m_mid = ctx.marginal(3, 13);
+        assert!(
+            m_mid > -10.0,
+            "Mid-hand smoothed marginal(3, 13) should not hallucinate -37 bust cliff, got {m_mid}"
+        );
+        let choice = bot.choose_play(&view);
+        assert_eq!(
+            choice,
+            Card::QUEEN_SPADES,
+            "Should dump Q♠ on K♠ mid-hand with 13 hearts left instead of holding Q♠, got {choice}"
+        );
+
+        // Late-hand contrast: when 0 hearts remain (hand_points = [4, 3, 3, 3], rem_pts = 13),
+        // dumping Q♠ on Seat 3 really DOES end the match with Seat 1 winning!
+        view.hand_points = [4, 3, 3, 3];
+        let ctx_late = PlayCtx::from_view(&view, &bot.w);
+        let m_late = ctx_late.marginal(3, 13);
+        assert!(
+            m_late < -10.0,
+            "Late-hand marginal(3, 13) with 0 hearts left must detect real match loss, got {m_late}"
+        );
+    }
+
+    #[test]
+    fn test_bare_singleton_qs_lead_drops_flat_avoid_into_unseen_ak() {
+        let bot = HeuristicBot::gen8();
+        // Bare singleton Q♠ with A♠ unseen as the last unseen spade, and no clean side exit:
+        let hand = cards(&[
+            (Suit::Spades, Rank::Queen),
+            (Suit::Diamonds, Rank::Ace),
+            (Suit::Diamonds, Rank::King),
+            (Suit::Hearts, Rank::Ace),
+            (Suit::Hearts, Rank::King),
+        ]);
+        // Play all spades except Q♠ and A♠
+        let mut played = CardSet::EMPTY;
+        for r in 0..10u8 {
+            played.insert(Card::from_index(26 + r));
+        }
+        played.insert(Card::KING_SPADES);
+
+        let mut view = base_view(0, hand, played);
+        view.trick_idx = 8;
+        view.hearts_broken = true;
+        view.hand_points = [2, 3, 4, 0];
+
+        let (s_qs, tag) = bot.score_play(&view, Card::QUEEN_SPADES, PlayMode::Normal);
+        assert_eq!(
+            tag, "lead-bare-qs-into-ak",
+            "Expected bare Q♠ tag, got {tag}"
+        );
+        assert!(
+            s_qs > -10.0,
+            "Bare Q♠ into lone unseen A♠ must not receive -31.10 penalty, got {s_qs}"
+        );
+        assert_eq!(bot.choose_play(&view), Card::QUEEN_SPADES);
+
+        // When holding a clean side exit (2♣) and lower spades remain unseen, still avoid leading Q♠:
+        let hand_with_exit = hand.with(Card::TWO_CLUBS);
+        let played_with_low = played
+            .without(card(Suit::Spades, Rank::Two))
+            .without(card(Suit::Spades, Rank::Three));
+        let mut view_exit = base_view(0, hand_with_exit, played_with_low);
+        view_exit.trick_idx = 8;
+        view_exit.hearts_broken = true;
+        view_exit.hand_points = [2, 3, 4, 0];
+        let (_, tag_exit) = bot.score_play(&view_exit, Card::QUEEN_SPADES, PlayMode::Normal);
+        assert_eq!(tag_exit, "avoid-lead-qs");
+    }
+
+    #[test]
+    fn test_gen8_weights_and_pass_archetypes_cap_and_ql() {
+        let w7 = HeuristicWeights::gen7_champion();
+        let w8 = HeuristicWeights::gen8_champion();
+        assert!(
+            w7.lead_rank_penalty > 0.0,
+            "gen7_champion must stay untouched"
+        );
+        assert!(
+            w8.lead_rank_penalty < 0.0,
+            "gen8 lead_rank_penalty must be negative"
+        );
+        assert!(
+            w8.moon_shoot_threshold >= 13.0,
+            "gen8 moon_shoot_threshold must be tightened"
+        );
+
+        let bot = HeuristicBot::gen8();
+        // Hand with enough defensive variety to produce >= 16 archetypes
+        let hand = cards(&[
+            (Suit::Clubs, Rank::Ace),
+            (Suit::Clubs, Rank::Ten),
+            (Suit::Clubs, Rank::Five),
+            (Suit::Clubs, Rank::Two),
+            (Suit::Diamonds, Rank::King),
+            (Suit::Diamonds, Rank::Nine),
+            (Suit::Diamonds, Rank::Three),
+            (Suit::Spades, Rank::Queen),
+            (Suit::Spades, Rank::Jack),
+            (Suit::Spades, Rank::Four),
+            (Suit::Hearts, Rank::King),
+            (Suit::Hearts, Rank::Eight),
+            (Suit::Hearts, Rank::Four),
+        ]);
+        let arch = bot.score_pass_archetypes(hand, PassDirection::Left, [0; 4], 0, 100);
+        assert!(
+            arch.len() >= 16 && arch.len() <= 24,
+            "score_pass_archetypes must supply >= 16 (<= 24) candidates for gm-ultra, got {}",
+            arch.len()
+        );
+
+        // Hand where best moon kept hand has ql == 4 or 5 (passes_moon_structural_gate allows ql <= 5)
+        let moon_hand = cards(&[
+            (Suit::Hearts, Rank::Ace),
+            (Suit::Hearts, Rank::King),
+            (Suit::Hearts, Rank::Jack),
+            (Suit::Hearts, Rank::Ten),
+            (Suit::Hearts, Rank::Nine),
+            (Suit::Hearts, Rank::Six),
+            (Suit::Spades, Rank::Ace),
+            (Suit::Spades, Rank::Nine),
+            (Suit::Diamonds, Rank::King),
+            (Suit::Diamonds, Rank::Eight),
+            (Suit::Clubs, Rank::Three),
+            (Suit::Clubs, Rank::Four),
+            (Suit::Clubs, Rank::Five),
+        ]);
+        let arch_moon =
+            bot.score_pass_archetypes(moon_hand, PassDirection::Left, [65, 20, 20, 20], 0, 100);
+        assert!(
+            arch_moon.iter().any(|(_, tag, _)| *tag == "moon"),
+            "score_pass_archetypes must include moon candidates with ql <= 5: {:?}",
+            arch_moon
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    #[ignore]
+    fn bench_gen8_vs_gen7_unseen() {
+        use crate::arena::{run_challenger_benchmark, run_diagnostics};
+
+        let gen8 = HeuristicBot::gen8();
+        let gen7 = HeuristicBot::gen7();
+        // 600 sets = 2,400 unseen 4-seat rotated matches (seed != tuning seed)
+        let rep = run_challenger_benchmark(&gen8, &gen7, 600, 100, 20261208);
+        rep.print_report();
+
+        let diag7 = run_diagnostics(&gen7, &gen7, 1500, 20261208);
+        let diag8 = run_diagnostics(&gen8, &gen7, 1500, 20261208);
+        println!(
+            "Gen7 self-diag: hands={} moons_made={} failed_moons={} ({:.2}%) avg_pts={:.3}",
+            diag7.total_hands,
+            diag7.moons_made,
+            diag7.failed_moon_attempts,
+            100.0 * diag7.failed_moon_attempts as f64 / diag7.total_hands.max(1) as f64,
+            diag7.avg_pts_by_pass_dir.iter().sum::<f64>() / 4.0
+        );
+        println!(
+            "Gen8 vs Gen7 diag: hands={} moons_made={} failed_moons={} ({:.2}%) avg_pts={:.3}",
+            diag8.total_hands,
+            diag8.moons_made,
+            diag8.failed_moon_attempts,
+            100.0 * diag8.failed_moon_attempts as f64 / diag8.total_hands.max(1) as f64,
+            diag8.avg_pts_by_pass_dir.iter().sum::<f64>() / 4.0
+        );
+        assert!(
+            rep.stats.elo_delta > 0.0,
+            "Gen 8 must beat Gen 7 in unseen duplicate self-play, got Elo {:+.1}",
+            rep.stats.elo_delta
+        );
     }
 }
