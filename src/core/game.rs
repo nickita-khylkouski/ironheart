@@ -336,6 +336,32 @@ pub struct PassEval {
     pub reason: String,
 }
 
+/// Private hand and public rules available before simultaneous passing.
+#[derive(Clone, Copy)]
+pub struct PassView {
+    pub seat: usize,
+    pub hand: CardSet,
+    pub pass_dir: PassDirection,
+    pub match_scores: [i16; 4],
+    pub target_score: u16,
+    pub objective: MatchObjective,
+    pub allow_moon_minus_26: bool,
+}
+
+impl HandState {
+    pub fn pass_view(&self, seat: usize) -> PassView {
+        PassView {
+            seat,
+            hand: self.hands[seat],
+            pass_dir: self.pass_dir,
+            match_scores: self.match_scores,
+            target_score: self.target_score,
+            objective: self.objective,
+            allow_moon_minus_26: self.allow_moon_minus_26,
+        }
+    }
+}
+
 /// Trait implemented by all Hearts bots.
 pub trait Bot: Send + Sync {
     fn name(&self) -> &str;
@@ -349,6 +375,17 @@ pub trait Bot: Send + Sync {
         match_scores: [i16; 4],
         target_score: u16,
     ) -> [Card; 3];
+
+    /// Rules-aware entry point with a compatible default for existing bots.
+    fn choose_pass_for(&self, view: PassView) -> [Card; 3] {
+        self.choose_pass(
+            view.seat,
+            view.hand,
+            view.pass_dir,
+            view.match_scores,
+            view.target_score,
+        )
+    }
 
     /// Choose one legal card to play given the strictly imperfect-information `PlayerView`.
     fn choose_play(&self, view: &PlayerView) -> Card;
@@ -423,8 +460,7 @@ pub fn play_hand_with_objective(
     if pass_dir != PassDirection::Hold {
         let mut passes = [[Card::TWO_CLUBS; 3]; 4];
         for p in 0..4 {
-            passes[p] =
-                bots[p].choose_pass(p, state.hands[p], pass_dir, match_scores, target_score);
+            passes[p] = bots[p].choose_pass_for(state.pass_view(p));
         }
         state.apply_passes(passes);
     }

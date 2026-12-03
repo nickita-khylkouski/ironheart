@@ -21,12 +21,20 @@
 
 use crate::bots::HeuristicWeights;
 use crate::bots::heuristic::HeuristicBot;
+use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet, rules_id_from_view};
+use crate::core::PlayerView;
 use crate::core::card::{Card, CardSet, PassDirection};
+use crate::core::game::PassView;
 use crate::core::game::{Bot, Deal, HandState};
 use crate::core::rules::{MatchObjective, legal_moves};
 use crate::core::utility::hand_outcome_utility_with_rules;
-use crate::search::pimc::{GrandmasterBot, PimcConfig};
+use crate::ml::ihbn::{IhbnModel, MODEL_KIND_BELIEF};
+use crate::ml::obs::{BELIEF_BAG_ROWS, CanonicalObs, RulesId};
+use crate::search::neural_belief::PreparedBelief;
+use crate::search::pimc::{GrandmasterBot, PimcConfig, rollout_observation};
 use crate::search::sampler::{SampledWorld, SearchWeights, sample_worlds_with_weights};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
@@ -154,6 +162,9 @@ pub struct GenConfig {
     pub games: u64,
     pub run_seed: u64,
     pub teacher: String,
+    pub belief_model: Option<PathBuf>,
+    pub play_model: Option<PathBuf>,
+    pub pass_model: Option<PathBuf>,
     pub rules: RulesConfig,
     pub workers: usize,
     pub out_dir: std::path::PathBuf,
@@ -466,14 +477,100 @@ pub fn dropout_sets(state: &HandState, pov: usize, rng: &mut SmallRng) -> (u64, 
 // Frozen continuation + U01
 // ---------------------------------------------------------------------------
 
+/// Checkpoints are read and validated once before workers or arena clocks start.
+#[derive(Default)]
+pub struct NeuralModels {
+    pub belief: Option<Arc<IhbnModel>>,
+    pub play: Option<Arc<PlayPolicyValueNet>>,
+    pub pass: Option<Arc<PassRankerNet>>,
+    pub checkpoint_id: String,
+}
+
+impl NeuralModels {
+    pub fn load(
+        belief: Option<&Path>,
+        play: Option<&Path>,
+        pass: Option<&Path>,
+        rules: RulesId,
+    ) -> Result<Self, String> {
+        fn read<T>(
+            path: Option<&Path>,
+            name: &str,
+            manifest: &mut String,
+            decode: impl FnOnce(&[u8]) -> Result<T, String>,
+        ) -> Result<Option<Arc<T>>, String> {
+            let Some(path) = path else { return Ok(None) };
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("{name} {}: {e}", path.display()))?;
+            let model = decode(&bytes).map_err(|e| format!("{name} {}: {e}", path.display()))?;
+            use std::fmt::Write;
+            write!(manifest, "{name}=").unwrap();
+            for b in sha256(&bytes) {
+                write!(manifest, "{b:02x}").unwrap();
+            }
+            Ok(Some(Arc::new(model)))
+        }
+        let mut checkpoint_id = String::new();
+        let belief = read(belief, "belief", &mut checkpoint_id, |bytes| {
+            let net = IhbnModel::load_for(bytes, rules).map_err(|e| e.to_string())?;
+            if net.model_kind != MODEL_KIND_BELIEF || net.descriptors()[0].rows != BELIEF_BAG_ROWS {
+                return Err("expected a canonical belief model".into());
+            }
+            net.belief_logits(&[]).map_err(|e| e.to_string())?;
+            Ok(net)
+        })?;
+        let play = read(play, "play", &mut checkpoint_id, |bytes| {
+            let net = PlayPolicyValueNet::from_ihbn_bytes(bytes)?;
+            if net.rules != rules {
+                return Err("play model rules mismatch".into());
+            }
+            Ok(net)
+        })?;
+        let pass = read(pass, "pass", &mut checkpoint_id, |bytes| {
+            let net = PassRankerNet::from_ihbn_bytes(bytes)?;
+            if net.rules != rules {
+                return Err("pass model rules mismatch".into());
+            }
+            Ok(net)
+        })?;
+        Ok(Self {
+            belief,
+            play,
+            pass,
+            checkpoint_id,
+        })
+    }
+
+    fn for_generator(cfg: &GenConfig) -> Result<Self, String> {
+        Self::load(
+            cfg.belief_model.as_deref(),
+            cfg.play_model.as_deref(),
+            cfg.pass_model.as_deref(),
+            RulesId::from_u32(cfg.rules.id).ok_or("unknown dataset rules")?,
+        )
+    }
+
+    #[cfg(feature = "native")]
+    fn teacher_digest(&self, cfg: &GenConfig) -> [u8; 16] {
+        let teacher = format!("{}{}", cfg.teacher, self.checkpoint_id);
+        teacher_digest(&teacher, cfg.generation, cfg.rules.id)
+    }
+}
+
 enum Continuation {
     Gen8(HeuristicBot),
     GmFast(GrandmasterBot),
+    Neural(Arc<PlayPolicyValueNet>),
 }
 
 impl Continuation {
-    fn from_teacher(teacher: &str) -> Self {
+    fn from_teacher(teacher: &str, models: &NeuralModels) -> Self {
         match teacher.trim().to_ascii_lowercase().as_str() {
+            "neural" => models
+                .play
+                .clone()
+                .map(Self::Neural)
+                .unwrap_or_else(|| Self::Gen8(HeuristicBot::gen8())),
             "gm-fast" | "gm_fast" | "gmfast" => {
                 Continuation::GmFast(GrandmasterBot::with_search_weights(
                     "gm-fast",
@@ -487,8 +584,29 @@ impl Continuation {
             _ => Continuation::Gen8(HeuristicBot::gen8()),
         }
     }
-    fn choose(&self, state: &HandState, seat: usize) -> Card {
+    fn choose(&self, state: &HandState, seat: usize, focal: usize, seed: u64) -> Card {
         match self {
+            Self::Neural(net) => {
+                let view = state.view_for(seat);
+                let legal = view.legal_moves();
+                if legal.len() == 1 {
+                    return legal.first().unwrap();
+                }
+                let obs = rollout_observation(&view);
+                let policy = net.policy_only(&obs);
+                if seat == focal {
+                    return Card(policy.best_card.unwrap() as u8);
+                }
+                // Same uniform for the same world, actor and public ordinal across candidates.
+                let mut u = rng_for(seed, played_count(state) as u64, seat as u64).r#gen::<f32>();
+                for card in legal.iter() {
+                    u -= policy.probs[card.index()];
+                    if u <= 0. {
+                        return card;
+                    }
+                }
+                legal.iter().last().unwrap()
+            }
             Continuation::Gen8(bot) => bot.choose_play_from_state(state, seat),
             Continuation::GmFast(bot) => bot.choose_play(&state.view_for(seat)),
         }
@@ -518,7 +636,13 @@ fn cards_left(state: &HandState) -> u32 {
 /// end of the hand with the frozen continuation, using one DD-leaf attempt
 /// under the shared cap when `cards_left <= 24`. Returns focal U01.
 /// This is a fresh equal-world rollout - never a PIMC racer survivor value.
-fn rollout_u01(state: &HandState, cont: &Continuation, focal: usize, rules: RulesConfig) -> f32 {
+fn rollout_u01(
+    state: &HandState,
+    cont: &Continuation,
+    focal: usize,
+    rules: RulesConfig,
+    seed: u64,
+) -> f32 {
     let mut st = *state;
     let mut dd_tried = false;
     while !st.is_finished() {
@@ -540,7 +664,7 @@ fn rollout_u01(state: &HandState, cont: &Continuation, focal: usize, rules: Rule
             }
         }
         let p = st.current_player();
-        let card = cont.choose(&st, p);
+        let card = cont.choose(&st, p, focal, seed);
         st.play_card(card);
     }
     u01_focal(
@@ -554,14 +678,18 @@ fn rollout_u01(state: &HandState, cont: &Continuation, focal: usize, rules: Rule
     )
 }
 
-/// Finish a hand with frozen gen8; return raw points, hearts per absolute
+/// Finish a hand with the frozen value continuation; return raw points, hearts per absolute
 /// seat and absolute queen captor (derived from completed tricks).
-fn finish_gen8(state: &HandState) -> ([u8; 4], [u8; 4], usize) {
-    let bot = HeuristicBot::gen8();
+fn finish_value(
+    state: &HandState,
+    cont: &Continuation,
+    focal: usize,
+    seed: u64,
+) -> ([u8; 4], [u8; 4], usize) {
     let mut st = *state;
     while !st.is_finished() {
         let p = st.current_player();
-        let card = bot.choose_play_from_state(&st, p);
+        let card = cont.choose(&st, p, focal, seed);
         st.play_card(card);
     }
     let mut hearts = [0u8; 4];
@@ -580,39 +708,106 @@ fn finish_gen8(state: &HandState) -> ([u8; 4], [u8; 4], usize) {
     (st.hand_points, hearts, queen_captor)
 }
 
-/// Replicate PIMC's determinized-state builder (private there): clone the
-/// snapshot, replace hands with a sampled world, keep all public fields.
-fn determinized(snapshot: &HandState, hands: [CardSet; 4]) -> HandState {
-    let mut st = *snapshot;
-    st.hands = hands;
-    st
-}
-
 fn sample_posterior_worlds(
-    snapshot: &HandState,
-    focal: usize,
+    view: &PlayerView,
+    belief: Option<&IhbnModel>,
     n: usize,
     rng: &mut SmallRng,
 ) -> Vec<SampledWorld> {
-    let view = snapshot.view_for(focal);
-    sample_worlds_with_weights(&view, n, &SearchWeights::default(), rng)
+    if let Some(net) = belief {
+        // A failed preparation consumes no draws from the labeling stream.
+        if let Ok(prepared) =
+            PreparedBelief::prepare_with_model(view, net, rules_id_from_view(view))
+        {
+            return prepared.sample_worlds(n, rng);
+        }
+    }
+    sample_worlds_with_weights(view, n, &SearchWeights::default(), rng)
+}
+
+/// Simultaneous passes have no public opening leader or pass memories. Use
+/// the phase-zero encoding and the same exact capacity DP without play locks.
+fn prepass_worlds(
+    view: PassView,
+    rules: RulesId,
+    belief: Option<&IhbnModel>,
+    n: usize,
+    rng: &mut SmallRng,
+) -> Vec<SampledWorld> {
+    let unseen = CardSet::FULL.difference(view.hand);
+    let mut hands = [CardSet::EMPTY; 4];
+    hands[view.seat] = view.hand;
+    if let Some(net) = belief {
+        let obs = CanonicalObs::from_pass_hand(
+            view.seat,
+            view.hand,
+            view.pass_dir,
+            view.match_scores,
+            view.target_score,
+            rules,
+        );
+        let mut indices = Vec::new();
+        obs.sparse_indices_play(&mut indices);
+        let logits = net.belief_logits(&indices).expect("validated belief model");
+        let free: Vec<_> = unseen.iter().map(|c| c.0).collect();
+        let weights = free
+            .iter()
+            .map(|&c| std::array::from_fn(|j| logits[usize::from(c) * 3 + j]))
+            .collect();
+        let prepared = PreparedBelief::from_parts(
+            view.seat,
+            hands,
+            free,
+            [13; 3],
+            vec![[true; 3]; 39],
+            weights,
+        )
+        .expect("unconstrained pre-pass partition");
+        return prepared.sample_worlds(n, rng);
+    }
+    // Preserve the original Wave 1 uniform pre-pass stream.
+    (0..n)
+        .map(|_| {
+            let mut deck = unseen.to_vec();
+            // Use usize draws as in the original Fisher-Yates implementation.
+            for k in (1..deck.len()).rev() {
+                deck.swap(k, rng.gen_range(0..=k));
+            }
+            let mut cards = deck.chunks_exact(13);
+            for (s, hand) in hands.iter_mut().enumerate() {
+                if s != view.seat {
+                    *hand = CardSet(
+                        cards
+                            .next()
+                            .unwrap()
+                            .iter()
+                            .fold(0, |bits, c| bits | c.bit()),
+                    );
+                }
+            }
+            SampledWorld { hands, weight: 1. }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
 // Self-play traces with diverse Wave 1 opponents (§4.2 belief rows)
 // ---------------------------------------------------------------------------
 
-fn make_bots(game_id: u64) -> Vec<Box<dyn Bot>> {
+fn make_bots(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Box<dyn Bot>> {
+    let mut gm = GrandmasterBot::new("gm-fast", HeuristicWeights::default(), PimcConfig::fast());
+    if cfg.teacher.eq_ignore_ascii_case("neural") {
+        gm = gm.with_neural_models(
+            models.belief.clone(),
+            models.play.clone(),
+            models.pass.clone(),
+        );
+    }
     let pool: Vec<Box<dyn Bot>> = vec![
         Box::new(HeuristicBot::gen8()),
         Box::new(HeuristicBot::gen7()),
         Box::new(HeuristicBot::gen6()),
-        Box::new(GrandmasterBot::with_search_weights(
-            "gm-fast",
-            HeuristicWeights::default(),
-            SearchWeights::default(),
-            PimcConfig::fast(),
-        )),
+        Box::new(gm),
     ];
     let rot = (game_id % 4) as usize;
     let mut v = pool;
@@ -621,33 +816,28 @@ fn make_bots(game_id: u64) -> Vec<Box<dyn Bot>> {
 }
 
 struct Trace {
-    pre_pass: HandState,
     snapshots: Vec<(HandState, usize)>, // (state before play, player to act)
 }
 
-fn simulate_trace(cfg: &GenConfig, game_id: u64) -> Trace {
-    // Cold DD solver per game: gm-fast's internal DD leaf must not depend
-    // on this thread's history from other games/workers.
-    crate::search::endgame::with_thread_local_solver(0, |s| s.clear());
+fn prepass_state(cfg: &GenConfig, game_id: u64) -> HandState {
     let mut rng = rng_for(cfg.run_seed, game_id, STREAM_DEAL);
-    let deal = Deal::random(&mut rng);
-    let pass_dir = PassDirection::from_hand_index(game_id as usize);
-    let mut state = HandState::new(deal, pass_dir, [0; 4], cfg.rules.target);
-    state.objective = cfg.rules.objective;
-    state.allow_moon_minus_26 = cfg.rules.allow_moon_minus_26;
+    HandState::new_with_objective(
+        Deal::random(&mut rng),
+        PassDirection::from_hand_index(game_id as usize),
+        [0; 4],
+        cfg.rules.target,
+        cfg.rules.objective,
+        cfg.rules.allow_moon_minus_26,
+    )
+}
 
-    let bots = make_bots(game_id);
-    let pre_pass = state;
-    if pass_dir != PassDirection::Hold {
+fn simulate_trace(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Trace {
+    let mut state = prepass_state(cfg, game_id);
+    let bots = make_bots(cfg, models, game_id);
+    if state.pass_dir != PassDirection::Hold {
         let mut passes = [[Card::TWO_CLUBS; 3]; 4];
         for p in 0..4 {
-            passes[p] = bots[p].choose_pass(
-                p,
-                state.hands[p],
-                pass_dir,
-                state.match_scores,
-                state.target_score,
-            );
+            passes[p] = bots[p].choose_pass_for(state.pass_view(p));
         }
         state.apply_passes(passes);
     }
@@ -659,10 +849,7 @@ fn simulate_trace(cfg: &GenConfig, game_id: u64) -> Trace {
         let card = bots[p].choose_play(&view);
         state.play_card(card);
     }
-    Trace {
-        pre_pass,
-        snapshots,
-    }
+    Trace { snapshots }
 }
 
 /// Choose a snapshot by minimum `labeling_hash` among those passing
@@ -703,11 +890,19 @@ fn played_count(state: &HandState) -> u32 {
 // ---------------------------------------------------------------------------
 
 pub fn generate_game_records(cfg: &GenConfig, game_id: u64) -> Vec<Vec<u8>> {
+    let models = NeuralModels::for_generator(cfg).expect("load teacher models");
+    generate_loaded(cfg, &models, game_id)
+}
+
+fn generate_loaded(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8>> {
+    // Cold DD solver per game: gm-fast's internal DD leaf must not depend
+    // on this thread's history from other games/workers.
+    crate::search::endgame::with_thread_local_solver(0, |s| s.clear());
     match cfg.kind {
-        GenKind::Belief => gen_belief(cfg, game_id),
-        GenKind::Value => gen_value(cfg, game_id),
-        GenKind::Play => gen_play(cfg, game_id),
-        GenKind::Pass => gen_pass(cfg, game_id),
+        GenKind::Belief => gen_belief(cfg, models, game_id),
+        GenKind::Value => gen_value(cfg, models, game_id),
+        GenKind::Play => gen_play(cfg, models, game_id),
+        GenKind::Pass => gen_pass(cfg, models, game_id),
     }
 }
 
@@ -724,8 +919,8 @@ fn obs_input_play(state: &HandState, pov: usize, flags: u8, out: u64, inn: u64) 
     }
 }
 
-fn gen_belief(cfg: &GenConfig, game_id: u64) -> Vec<Vec<u8>> {
-    let trace = simulate_trace(cfg, game_id);
+fn gen_belief(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8>> {
+    let trace = simulate_trace(cfg, models, game_id);
     let mut out = Vec::new();
     let mut sel_rng = rng_for(cfg.run_seed, game_id, STREAM_SELECT);
     for (state, pov) in trace.snapshots.iter() {
@@ -748,13 +943,23 @@ fn gen_belief(cfg: &GenConfig, game_id: u64) -> Vec<Vec<u8>> {
     out
 }
 
-fn gen_value(cfg: &GenConfig, game_id: u64) -> Vec<Vec<u8>> {
-    let trace = simulate_trace(cfg, game_id);
+fn gen_value(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8>> {
+    let trace = simulate_trace(cfg, models, game_id);
     let Some(idx) = select_snapshot(cfg, game_id, &trace.snapshots, &|_, _| true) else {
         return Vec::new();
     };
     let (state, pov) = &trace.snapshots[idx];
-    let (_raw, hearts, queen_captor) = finish_gen8(state);
+    let cont = if cfg.teacher.eq_ignore_ascii_case("neural") {
+        Continuation::from_teacher("neural", models)
+    } else {
+        Continuation::Gen8(HeuristicBot::gen8())
+    };
+    let (_raw, hearts, queen_captor) = finish_value(
+        state,
+        &cont,
+        *pov,
+        seed_for(cfg.run_seed, game_id, STREAM_VALUE),
+    );
     let (o, i, f) = full_pass_sets(state, *pov);
     let mut obs = obs_input_play(state, *pov, f, o, i);
     obs.family_id = game_id;
@@ -765,12 +970,11 @@ fn gen_value(cfg: &GenConfig, game_id: u64) -> Vec<Vec<u8>> {
     rec.push(rel(queen_captor, *pov) as u8);
     rec.extend_from_slice(&[0u8; 3]);
     debug_assert_eq!(rec.len(), STRIDE_VALUE as usize);
-    let _ = STREAM_VALUE;
     vec![rec]
 }
 
-fn gen_play(cfg: &GenConfig, game_id: u64) -> Vec<Vec<u8>> {
-    let trace = simulate_trace(cfg, game_id);
+fn gen_play(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8>> {
+    let trace = simulate_trace(cfg, models, game_id);
     // Preselect: skip forced 1-card moves.
     let Some(idx) = select_snapshot(cfg, game_id, &trace.snapshots, &|st, _| {
         st.legal_moves_for_current().len() > 1
@@ -788,19 +992,22 @@ fn gen_play(cfg: &GenConfig, game_id: u64) -> Vec<Vec<u8>> {
     // NEVER the gameplay racer's worlds) - shared by EVERY legal card.
     let n_worlds = cfg.play_worlds();
     let mut world_rng = rng_for(cfg.run_seed, game_id, STREAM_PLAY_WORLD);
-    let worlds = sample_posterior_worlds(snapshot, focal, n_worlds, &mut world_rng);
-    let cont = Continuation::from_teacher(&cfg.teacher);
-    let mut means = [0f32; 52];
-    for &card in &legal_cards {
-        let mut sum = 0f64;
-        for w in &worlds {
-            let base = determinized(snapshot, w.hands);
+    let view = snapshot.view_for(focal);
+    let worlds = sample_posterior_worlds(&view, models.belief.as_deref(), n_worlds, &mut world_rng);
+    let cont = Continuation::from_teacher(&cfg.teacher, models);
+    let mut sums = [0f64; 52];
+    let seed = seed_for(cfg.run_seed, game_id, STREAM_PLAY_WORLD);
+    for (i, world) in worlds.iter().enumerate() {
+        let base = GrandmasterBot::build_determinized_state(&view, world.hands);
+        let rollout_seed = splitmix64(seed ^ i as u64);
+        for &card in &legal_cards {
             let mut st = base;
             st.play_card(card);
-            sum += rollout_u01(&st, &cont, focal, cfg.rules) as f64;
+            sums[card.index()] +=
+                f64::from(rollout_u01(&st, &cont, focal, cfg.rules, rollout_seed));
         }
-        means[card.0 as usize] = (sum / worlds.len().max(1) as f64) as f32;
     }
+    let means = sums.map(|sum| (sum / worlds.len() as f64) as f32);
     let mut legal_mask = 0u64;
     for c in &legal_cards {
         legal_mask |= c.bit();
@@ -840,9 +1047,9 @@ pub fn pass_triples(sorted_hand: &[Card; 13]) -> [[Card; 3]; 286] {
     out
 }
 
-fn gen_pass(cfg: &GenConfig, game_id: u64) -> Vec<Vec<u8>> {
-    let trace = simulate_trace(cfg, game_id);
-    if trace.pre_pass.pass_dir == PassDirection::Hold {
+fn gen_pass(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8>> {
+    let pre_pass = prepass_state(cfg, game_id);
+    if pre_pass.pass_dir == PassDirection::Hold {
         return Vec::new();
     }
     let focal = (game_id % 4) as usize;
@@ -852,69 +1059,64 @@ fn gen_pass(cfg: &GenConfig, game_id: u64) -> Vec<Vec<u8>> {
     if cfg.sample_rate < 1.0 && u >= cfg.sample_rate {
         return Vec::new();
     }
-    let our_hand = trace.pre_pass.hands[focal];
+    let our_hand = pre_pass.hands[focal];
     let mut hand_cards: Vec<Card> = our_hand.iter().collect();
     hand_cards.sort_by_key(|c| c.0);
     let mut sorted = [Card::TWO_CLUBS; 13];
     sorted.copy_from_slice(&hand_cards);
     let triples = pass_triples(&sorted);
 
-    // Fresh pre-pass deals from OUR perspective only: partition the unseen
-    // cards uniformly. Opponents choose passes ONCE per deal from their own
-    // hands; those triples are reused across all 286 counterfactuals.
+    // Every candidate faces the same sampled hands and simultaneous opponent passes.
     let n_worlds = cfg.pass_worlds();
     let mut rng = rng_for(cfg.run_seed, game_id, STREAM_PASS_WORLD);
-    let cont = Continuation::from_teacher(&cfg.teacher);
+    let cont = Continuation::from_teacher(&cfg.teacher, models);
     let opp_bot = HeuristicBot::gen8();
+    let pass_net = models.pass.as_deref().filter(|_| cfg.teacher.eq_ignore_ascii_case("neural"));
     let mut sums = [0f64; 286];
-    for _ in 0..n_worlds {
-        // Shuffle unseen cards (Fisher-Yates via rng).
-        let unseen: Vec<u8> = (0..52u8)
-            .filter(|c| !our_hand.contains(Card(*c)))
-            .collect::<Vec<u8>>();
-        // Deal: opponents in absolute order excluding focal.
-        let mut opp_seats: Vec<usize> = (0..4).filter(|&s| s != focal).collect();
-        opp_seats.sort_unstable();
-        let mut world_hands = [CardSet::EMPTY; 4];
-        world_hands[focal] = our_hand;
-        // Random partition: shuffle indices deterministically with rng.
-        let mut idx: Vec<usize> = (0..unseen.len()).collect();
-        for k in (1..idx.len()).rev() {
-            let j = rng.gen_range(0..=k);
-            idx.swap(k, j);
+    let view = pre_pass.pass_view(focal);
+    let rules = RulesId::from_u32(cfg.rules.id).unwrap();
+    let worlds = prepass_worlds(view, rules, models.belief.as_deref(), n_worlds, &mut rng);
+    let seed = seed_for(cfg.run_seed, game_id, STREAM_PASS_WORLD);
+    for (i, world) in worlds.iter().enumerate() {
+        let rollout_seed = splitmix64(seed ^ i as u64);
+        let world_hands = world.hands;
+        let mut opp_passes = [[Card::TWO_CLUBS; 3]; 4];
+        for seat in (0..4).filter(|&s| s != focal) {
+            opp_passes[seat] = match pass_net {
+                Some(net) => net
+                    .score_all(&CanonicalObs::from_pass_hand(
+                        seat,
+                        world_hands[seat],
+                        view.pass_dir,
+                        view.match_scores,
+                        view.target_score,
+                        rules,
+                    ))
+                    .best_cards
+                    .map(Card),
+                None => opp_bot.choose_pass(
+                    seat,
+                    world_hands[seat],
+                    view.pass_dir,
+                    view.match_scores,
+                    view.target_score,
+                ),
+            };
         }
-        for (oi, &seat) in opp_seats.iter().enumerate() {
-            let mut bits = 0u64;
-            for t in 0..13 {
-                bits |= 1u64 << unseen[idx[oi * 13 + t]];
-            }
-            world_hands[seat] = CardSet(bits);
-        }
-        // Opponent passes, once per deal, from their own hands.
-        let mut opp_passes: [[Card; 3]; 4] = [[Card::TWO_CLUBS; 3]; 4];
-        for &seat in &opp_seats {
-            opp_passes[seat] = opp_bot.choose_pass(
-                seat,
-                world_hands[seat],
-                trace.pre_pass.pass_dir,
-                trace.pre_pass.match_scores,
-                trace.pre_pass.target_score,
-            );
-        }
-        let deal = Deal { hands: world_hands };
+        let base = HandState::new_with_objective(
+            Deal { hands: world_hands },
+            view.pass_dir,
+            view.match_scores,
+            view.target_score,
+            view.objective,
+            view.allow_moon_minus_26,
+        );
         for (ti, triple) in triples.iter().enumerate() {
             let mut passes = opp_passes;
             passes[focal] = *triple;
-            let mut st = HandState::new(
-                deal,
-                trace.pre_pass.pass_dir,
-                trace.pre_pass.match_scores,
-                trace.pre_pass.target_score,
-            );
-            st.objective = cfg.rules.objective;
-            st.allow_moon_minus_26 = cfg.rules.allow_moon_minus_26;
+            let mut st = base;
             st.apply_passes(passes);
-            sums[ti] += rollout_u01(&st, &cont, focal, cfg.rules) as f64;
+            sums[ti] += rollout_u01(&st, &cont, focal, cfg.rules, rollout_seed) as f64;
         }
     }
     let means: Vec<f32> = sums
@@ -926,12 +1128,12 @@ fn gen_pass(cfg: &GenConfig, game_id: u64) -> Vec<Vec<u8>> {
         hand_idx: 0,
         phase: 0,
         pov: focal,
-        pass_dir: trace.pre_pass.pass_dir,
+        pass_dir: pre_pass.pass_dir,
         flags: ((focal as u8 & 3) << 2), // both pass sets unknown pre-pass
         out_set: 0,
         in_set: 0,
     };
-    let mut rec = encode_observation(&trace.pre_pass, &obs).to_vec();
+    let mut rec = encode_observation(&pre_pass, &obs).to_vec();
     rec.extend_from_slice(&(n_worlds as u16).to_le_bytes());
     rec.extend_from_slice(&0u16.to_le_bytes());
     for v in &means {
@@ -965,11 +1167,34 @@ pub fn write_shard(
     first: u64,
     last: u64,
 ) -> std::io::Result<Option<std::path::PathBuf>> {
+    let models = NeuralModels::for_generator(cfg).map_err(std::io::Error::other)?;
+    write_shard_with_digest(
+        out_dir,
+        cfg,
+        models.teacher_digest(cfg),
+        payload,
+        records,
+        worker_idx,
+        first,
+        last,
+    )
+}
+
+#[cfg(feature = "native")]
+fn write_shard_with_digest(
+    out_dir: &std::path::Path,
+    cfg: &GenConfig,
+    digest: [u8; 16],
+    payload: &[u8],
+    records: u64,
+    worker_idx: usize,
+    first: u64,
+    last: u64,
+) -> std::io::Result<Option<std::path::PathBuf>> {
     if records == 0 {
         return Ok(None);
     }
     std::fs::create_dir_all(out_dir)?;
-    let digest = teacher_digest(&cfg.teacher, cfg.generation, cfg.rules.id);
     let crc = crc32_ieee(payload);
     let header = build_header(
         cfg.kind,
@@ -1006,6 +1231,7 @@ pub fn write_shard(
 #[cfg(feature = "native")]
 pub fn run_gen_data(cfg: &GenConfig) -> std::io::Result<GenSummary> {
     use rayon::prelude::*;
+    let models = NeuralModels::for_generator(cfg).map_err(std::io::Error::other)?;
     let start = std::time::Instant::now();
     let workers = cfg.workers.max(1);
     // Partition global game IDs into `workers` contiguous unique ranges.
@@ -1027,7 +1253,7 @@ pub fn run_gen_data(cfg: &GenConfig) -> std::io::Result<GenSummary> {
                 let mut payload = Vec::new();
                 let mut records = 0u64;
                 for &gid in chunk {
-                    for rec in generate_game_records(cfg, gid) {
+                    for rec in generate_loaded(cfg, &models, gid) {
                         payload.extend_from_slice(&rec);
                         records += 1;
                     }
@@ -1036,8 +1262,17 @@ pub fn run_gen_data(cfg: &GenConfig) -> std::io::Result<GenSummary> {
                     (Some(&f), Some(&l)) => (f, l),
                     _ => (cfg.first_game, cfg.first_game),
                 };
-                let path = write_shard(&cfg.out_dir, cfg, &payload, records, wi, first, last)
-                    .expect("write shard");
+                let path = write_shard_with_digest(
+                    &cfg.out_dir,
+                    cfg,
+                    models.teacher_digest(cfg),
+                    &payload,
+                    records,
+                    wi,
+                    first,
+                    last,
+                )
+                .expect("write shard");
                 (records, path)
             })
             .collect()
@@ -1062,8 +1297,9 @@ pub fn run_gen_data(cfg: &GenConfig) -> std::io::Result<GenSummary> {
 /// game_id then record order (used by worker-invariance tests).
 pub fn generate_records_for_games(cfg: &GenConfig, game_ids: &[u64]) -> Vec<(u64, Vec<u8>)> {
     let mut out = Vec::new();
+    let models = NeuralModels::for_generator(cfg).expect("load teacher models");
     for &gid in game_ids {
-        for rec in generate_game_records(cfg, gid) {
+        for rec in generate_loaded(cfg, &models, gid) {
             out.push((gid, rec));
         }
     }
@@ -1094,6 +1330,9 @@ mod tests {
             games: 1,
             run_seed: 42,
             teacher: "gen8".to_string(),
+            belief_model: None,
+            play_model: None,
+            pass_model: None,
             rules: RulesConfig::parse("cardgames100").unwrap(),
             workers: 1,
             out_dir: std::path::PathBuf::from("/tmp"),
@@ -1172,7 +1411,7 @@ mod tests {
     #[test]
     fn zero_hidden_hand_leakage() {
         // Changing opponent hands must not change the 128-byte observation.
-        let trace = simulate_trace(&cfg(GenKind::Belief), 0);
+        let trace = simulate_trace(&cfg(GenKind::Belief), &NeuralModels::default(), 0);
         let (state, pov) = &trace.snapshots[10];
         let (o, i, f) = full_pass_sets(state, *pov);
         let mut obs = obs_input_play(state, *pov, f, o, i);
@@ -1196,8 +1435,141 @@ mod tests {
     }
 
     #[test]
+    fn neural_label_worlds_exclude_private_deal_and_pass_history() {
+        let rules = RulesId::PlayOk75Pairwise;
+        let net = IhbnModel::load_for(
+            include_bytes!("../tests/fixtures/v5_belief_golden.ihbn"),
+            rules,
+        )
+        .unwrap();
+        let mut rng = rng_for(4, 1, STREAM_DEAL);
+        let deal = Deal::random(&mut rng);
+        let mut state = HandState::new_with_objective(
+            deal,
+            PassDirection::Left,
+            [0; 4],
+            75,
+            rules.objective(),
+            true,
+        );
+        let pov = (state.trick_leader + 1) % 4;
+        let mut other = state;
+        let first = state.trick_leader;
+        let second = (pov + 1) % 4;
+        other.hands.swap(first, second);
+        other.trick_leader = second;
+        let pre = |s: &HandState| {
+            prepass_worlds(
+                s.pass_view(pov),
+                rules,
+                Some(&net),
+                4,
+                &mut rng_for(4, 1, STREAM_PASS_WORLD),
+            )
+            .into_iter()
+            .map(|w| w.hands)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(pre(&state), pre(&other));
+
+        let passes = std::array::from_fn(|p| {
+            state.hands[p]
+                .iter()
+                .take(3)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap()
+        });
+        state.apply_passes(passes);
+        let mut other = state;
+        other.hands.swap(first, second);
+        other.passed.swap(first, second);
+        other.received.swap(first, second);
+        other.initial_hands.swap(first, second);
+        let sample = |s: &HandState| {
+            sample_posterior_worlds(
+                &s.view_for(pov),
+                Some(&net),
+                2,
+                &mut rng_for(4, 1, STREAM_PLAY_WORLD),
+            )
+        };
+        let expected = PreparedBelief::prepare_with_model(&state.view_for(pov), &net, rules)
+            .unwrap()
+            .sample_worlds(2, &mut rng_for(4, 1, STREAM_PLAY_WORLD));
+        for ((a, b), direct) in sample(&state).iter().zip(sample(&other)).zip(expected) {
+            assert_eq!(a.hands, direct.hands);
+            assert_eq!(a.hands, b.hands);
+            let view = state.view_for(pov);
+            let st = GrandmasterBot::build_determinized_state(&view, a.hands);
+            for opp in (0..4).filter(|&s| s != pov) {
+                assert_eq!(
+                    st.passed[opp],
+                    if view.received_from == Some(opp) {
+                        view.received
+                    } else {
+                        CardSet::EMPTY
+                    }
+                );
+                assert_eq!(
+                    st.received[opp],
+                    if view.passed_to == Some(opp) {
+                        view.passed_out
+                    } else {
+                        CardSet::EMPTY
+                    }
+                );
+            }
+        }
+
+        let mut inconsistent = state.view_for(pov);
+        inconsistent.hand_points[0] = 1; // No trick has been played.
+        assert!(PreparedBelief::prepare_with_model(&inconsistent, &net, rules).is_err());
+        let draw = |belief| {
+            sample_posterior_worlds(
+                &inconsistent,
+                belief,
+                3,
+                &mut rng_for(4, 1, STREAM_PLAY_WORLD),
+            )
+            .into_iter()
+            .map(|world| world.hands)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(draw(Some(&net)), draw(None));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn neural_teacher_play_rows_are_worker_invariant() {
+        let mut c = cfg(GenKind::Play);
+        c.teacher = "neural".into();
+        c.rules = RulesConfig::parse("playok75").unwrap();
+        c.belief_model = Some(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v5_belief_golden.ihbn"),
+        );
+        c.games = 2;
+        c.worlds_override = Some(1);
+        let dir = std::env::temp_dir().join(format!("neural-worker-test-{}", std::process::id()));
+        let mut payloads = Vec::new();
+        for workers in [1, 2] {
+            c.workers = workers;
+            c.out_dir = dir.join(workers.to_string());
+            let run = run_gen_data(&c).unwrap();
+            assert_eq!(run.records, 2);
+            let mut bytes = Vec::new();
+            for shard in run.shards {
+                bytes.extend_from_slice(&std::fs::read(shard).unwrap()[HEADER_LEN..]);
+            }
+            payloads.push(bytes);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(payloads[0], payloads[1]);
+    }
+
+    #[test]
     fn dropout_flags_cover_masks_and_clear_sets() {
-        let trace = simulate_trace(&cfg(GenKind::Play), 1);
+        let trace = simulate_trace(&cfg(GenKind::Play), &NeuralModels::default(), 1);
         // Find a non-hold snapshot.
         let (state, pov) = trace
             .snapshots
