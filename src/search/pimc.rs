@@ -189,10 +189,10 @@ impl GrandmasterBot {
                 ^ (view.passed_out.bits().rotate_left(17))
                 ^ (view.received.bits().rotate_left(33)),
         );
-        let scores_pack = (view.match_scores[0] as u64)
-            | ((view.match_scores[1] as u64) << 16)
-            | ((view.match_scores[2] as u64) << 32)
-            | ((view.match_scores[3] as u64) << 48);
+        let scores_pack = ((view.match_scores[0] as u16) as u64)
+            | (((view.match_scores[1] as u16) as u64) << 16)
+            | (((view.match_scores[2] as u16) as u64) << 32)
+            | (((view.match_scores[3] as u16) as u64) << 48);
         h = splitmix64(h ^ scores_pack ^ ((view.target_score as u64) << 11));
         SmallRng::seed_from_u64(h)
     }
@@ -203,14 +203,14 @@ impl GrandmasterBot {
         seat: usize,
         hand: CardSet,
         pass_dir: PassDirection,
-        match_scores: [u16; 4],
+        match_scores: [i16; 4],
         target_score: u16,
     ) -> SmallRng {
         let mut h = splitmix64(hand.bits() ^ 0xA5A5_5A5A_1234_5678);
-        let scores_pack = (match_scores[0] as u64)
-            | ((match_scores[1] as u64) << 16)
-            | ((match_scores[2] as u64) << 32)
-            | ((match_scores[3] as u64) << 48);
+        let scores_pack = ((match_scores[0] as u16) as u64)
+            | (((match_scores[1] as u16) as u64) << 16)
+            | (((match_scores[2] as u16) as u64) << 32)
+            | (((match_scores[3] as u16) as u64) << 48);
         h = splitmix64(
             h ^ ((seat as u64) << 60)
                 ^ ((pass_dir as u64) << 56)

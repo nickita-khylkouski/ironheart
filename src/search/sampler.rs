@@ -1774,6 +1774,8 @@ mod tests {
             hand_points: [0; 4],
             match_scores: [0; 4],
             target_score: 100,
+            allow_moon_minus_26: false,
+            objective: crate::core::rules::MatchObjective::WinnerTakeAll,
             history,
             history_len: 2,
         }
@@ -2055,6 +2057,8 @@ mod tests {
             hand_points: [0; 4],
             match_scores: [0; 4],
             target_score: 100,
+            allow_moon_minus_26: false,
+            objective: crate::core::rules::MatchObjective::WinnerTakeAll,
             history: [CompletedTrick {
                 leader: 0,
                 winner: 0,
