@@ -1,6 +1,12 @@
+pub mod api;
+#[cfg(feature = "native")]
 pub mod arena;
 pub mod bots;
+#[cfg(feature = "native")]
 pub mod cli;
 pub mod core;
 pub mod search;
+#[cfg(feature = "native")]
 pub mod tuner;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;

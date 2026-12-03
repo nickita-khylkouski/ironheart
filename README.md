@@ -204,6 +204,21 @@ Available bots: `random`, `greedy`, `gen1`, `gen2`, `gen5`, `gen6`, `gen7` / `he
 ./target/release/ironheart bench --hands 200000 --bot gen7
 ```
 
+### 5. Chrome Extension for CardGames.io Hearts (Standalone WASM + Auto-Play)
+
+Play or get live EV highlights directly on [cardgames.io/hearts](https://cardgames.io/hearts/) with **zero external program required** — the entire IronHeart v4 Rust engine compiles to a single **483 KB WebAssembly binary** ([`extension/wasm/ironheart.wasm`](extension/wasm/ironheart.wasm)):
+
+1. Open `chrome://extensions/` and enable **Developer mode**.
+2. Click **Load unpacked** and select [`extension/`](extension/).
+3. Visit **[https://cardgames.io/hearts/](https://cardgames.io/hearts/)** — use **Advisor Mode** (card glow + EV rankings) or toggle **Auto-Play** / **Auto-Deal** across all 4 tiers (`Gen 7`, `gm-fast`, `gm`, `gm-deep`).
+
+For optional multi-core native acceleration on `gm-deep`:
+
+```bash
+./target/release/ironheart serve --port 7878
+# Then switch Engine → Local Native (:7878) in the extension HUD
+```
+
 ---
 
 ## Repository Layout
@@ -211,9 +226,11 @@ Available bots: `random`, `greedy`, `gen1`, `gen2`, `gen5`, `gen6`, `gen7` / `he
 - [`src/core/`](src/core/) — 64-bit `CardSet` bitboards, exact CardGames.io rules, match runner, `PlayClues` belief state, and 4D Markov DP match-win utility ([`utility.rs`](src/core/utility.rs) + 500k-hand calibrated [`utility_table.bin`](src/core/utility_table.bin)).
 - [`src/bots/`](src/bots/) — `RandomBot`, `GreedyBot`, and the 80-parameter `HeuristicBot` (embedded `Gen 1`, `Gen 2`, `Gen 5`, `Gen 6`, and `Gen 7 Champion` weights).
 - [`src/search/`](src/search/) — 21-param Posterior Bitboard MH-Sampler (`SearchWeights::v4_champion()`), 3-Stage CRN Racing MC-Passer, Heterogeneous Ensemble PIMC (`GrandmasterBot v4`), and 7-trick exact Double-Dummy $\text{Max}^n$ endgame solver with canonical TT (`EndgameSolver`).
+- [`src/api.rs`](src/api.rs) & [`src/wasm.rs`](src/wasm.rs) — Stateless JSON evaluator shared by the zero-dependency WebAssembly engine (`wasm32-unknown-unknown`) and optional native server (`ironheart serve`).
+- [`extension/`](extension/) — Manifest V3 Chrome Extension for [cardgames.io/hearts](https://cardgames.io/hearts/) with embedded 483 KB `ironheart.wasm`, Advisor card highlights, and Auto-Play controller.
 - [`src/arena/`](src/arena/) — Rayon-parallel duplicate-deal arena, single-hand pass-direction benchmark, blunder diagnostics, and `diff` move-regret forensics.
 - [`src/tuner/`](src/tuner/) — Mirrored sep-CMA-ES, Coordinate Pattern Polish, and `SearchWeights` co-evolution tuner.
-- [`src/cli/`](src/cli/) — Interactive terminal game & live CardGames.io advisor.
+- [`src/cli/`](src/cli/) — Interactive terminal game, live CardGames.io advisor, and optional `serve` HTTP bridge.
 - [`weights/`](weights/) — JSON weight snapshots including [`weights/gen7_champion.json`](weights/gen7_champion.json) and [`weights/search_v4_champion.json`](weights/search_v4_champion.json).
 - [`results/`](results/) — Complete unseen-seed JSON benchmark, diagnostic, and move-diff forensics reports (`v4_*.json`).
 

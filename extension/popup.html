@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>IronHeart v4</title>
+<style>
+  body {
+    margin: 0;
+    padding: 14px;
+    width: 270px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: #0f1117;
+    color: #f3f4f6;
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  h1 {
+    font-size: 15px;
+    margin: 0 0 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .sub {
+    color: #9ca3af;
+    font-size: 11.5px;
+    margin: 0 0 12px;
+  }
+  .box {
+    background: #171b24;
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 8px;
+    padding: 10px;
+    margin-bottom: 10px;
+    font-size: 11.5px;
+    color: #d1d5db;
+  }
+  .box strong { color: #f9fafb; }
+  a.btn {
+    display: block;
+    text-align: center;
+    background: linear-gradient(135deg, #2563eb, #1d4ed8);
+    color: #ffffff;
+    text-decoration: none;
+    font-weight: 650;
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 12.5px;
+  }
+  a.btn:hover { filter: brightness(1.1); }
+  code {
+    background: #0b0e14;
+    padding: 1px 4px;
+    border-radius: 4px;
+    font-family: ui-monospace, Menlo, monospace;
+    font-size: 11px;
+    color: #93c5fd;
+  }
+</style>
+</head>
+<body>
+  <h1>♠️ IronHeart v4</h1>
+  <p class="sub">Zero-NN Rust Grandmaster Hearts Engine (WASM + Exact 7-Trick DD)</p>
+  <div class="box">
+    <strong>Zero Setup:</strong> Open CardGames.io Hearts and the floating IronHeart HUD appears automatically. Toggle <strong>Auto-Play</strong> or use <strong>Advisor</strong> highlights.
+  </div>
+  <div class="box">
+    <strong>Optional Turbo Mode:</strong> Run <code>ironheart serve</code> locally for multi-core native <code>gm-deep</code>, then select <em>Local Native (:7878)</em> in the HUD.
+  </div>
+  <a class="btn" href="https://cardgames.io/hearts/" target="_blank" rel="noopener">Open CardGames.io Hearts →</a>
+</body>
+</html>

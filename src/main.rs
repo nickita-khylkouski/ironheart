@@ -4,7 +4,7 @@ use ironheart::arena::{
     run_single_hand_benchmark,
 };
 use ironheart::bots::{GreedyBot, HeuristicBot, HeuristicWeights, RandomBot};
-use ironheart::cli::{run_interactive_play, run_live_advisor};
+use ironheart::cli::{run_interactive_play, run_live_advisor, run_local_server};
 use ironheart::core::utility::calibrate_utility_table;
 use ironheart::core::{play_hand, Bot, Deal, PassDirection, DEFAULT_TARGET_SCORE};
 use ironheart::search::{GrandmasterBot, PimcConfig, SearchWeights};
@@ -207,6 +207,13 @@ enum Commands {
         bot: String,
         #[arg(long)]
         weights: Option<PathBuf>,
+    },
+
+    /// Run optional local HTTP server for multi-core native Chrome extension acceleration
+    Serve {
+        /// Localhost TCP port (default 7878)
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
     },
 }
 
@@ -582,6 +589,10 @@ fn main() {
                 (hands * 13) as f64 / dt / 1e6,
                 total_pts as f64 / hands as f64
             );
+        }
+
+        Commands::Serve { port } => {
+            run_local_server(port);
         }
     }
 }

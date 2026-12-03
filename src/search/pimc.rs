@@ -11,6 +11,7 @@ use crate::search::sampler::{
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+#[cfg(feature = "native")]
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -259,6 +260,7 @@ impl GrandmasterBot {
             return vec![Vec::new(); k];
         }
 
+        #[cfg(feature = "native")]
         if self.cfg.parallel_worlds && nw >= 12 {
             let per_world: Vec<Vec<f64>> = worlds
                 .par_iter()
@@ -279,18 +281,18 @@ impl GrandmasterBot {
                     by_move[slot].push(val);
                 }
             }
-            by_move
-        } else {
-            let mut by_move = vec![Vec::with_capacity(nw); k];
-            for (local_idx, w) in worlds.iter().enumerate() {
-                let base_state = Self::build_determinized_state(view, w.hands);
-                let w_idx = base_world_idx + local_idx;
-                for (slot, &m_idx) in active.iter().enumerate() {
-                    by_move[slot].push(self.rollout_move(&base_state, my, moves[m_idx], w_idx));
-                }
-            }
-            by_move
+            return by_move;
         }
+
+        let mut by_move = vec![Vec::with_capacity(nw); k];
+        for (local_idx, w) in worlds.iter().enumerate() {
+            let base_state = Self::build_determinized_state(view, w.hands);
+            let w_idx = base_world_idx + local_idx;
+            for (slot, &m_idx) in active.iter().enumerate() {
+                by_move[slot].push(self.rollout_move(&base_state, my, moves[m_idx], w_idx));
+            }
+        }
+        by_move
     }
 
     /// Adaptive world budget multiplier based on tactical leverage.
@@ -489,7 +491,11 @@ impl GrandmasterBot {
             let mut total_w = 0.0f64;
             let mut exact_worlds_count = 0usize;
 
+            #[allow(unused_mut)]
+            let mut used_parallel = false;
+            #[cfg(feature = "native")]
             if self.cfg.parallel_worlds && worlds.len() >= 8 {
+                used_parallel = true;
                 let partial: Vec<([f64; 52], f64, usize)> = worlds
                     .par_iter()
                     .enumerate()
@@ -503,7 +509,8 @@ impl GrandmasterBot {
                     total_w += ww;
                     exact_worlds_count += ex;
                 }
-            } else {
+            }
+            if !used_parallel {
                 for (w_idx, w) in worlds.iter().enumerate() {
                     let (loc, ww, ex) = solve_one_world(w_idx, w);
                     for &m_idx in &active_indices {
@@ -835,19 +842,19 @@ impl GrandmasterBot {
             (deal, opp_passes)
         };
 
+        #[cfg(feature = "native")]
         if self.cfg.parallel_worlds && count >= 12 {
-            deals
+            return deals
                 .into_par_iter()
                 .enumerate()
                 .map(compute_opp_passes)
-                .collect()
-        } else {
-            deals
-                .into_iter()
-                .enumerate()
-                .map(compute_opp_passes)
-                .collect()
+                .collect();
         }
+        deals
+            .into_iter()
+            .enumerate()
+            .map(compute_opp_passes)
+            .collect()
     }
 
     /// Roll out one candidate pass across `world_deals` using direct `&HandState` rollouts,
@@ -885,19 +892,19 @@ impl GrandmasterBot {
             (u[seat] as f64, scored[seat] as f64)
         };
 
+        #[cfg(feature = "native")]
         if self.cfg.parallel_worlds && world_deals.len() >= 12 {
-            world_deals
+            return world_deals
                 .par_iter()
                 .enumerate()
                 .map(eval_one)
-                .collect()
-        } else {
-            world_deals
-                .iter()
-                .enumerate()
-                .map(eval_one)
-                .collect()
+                .collect();
         }
+        world_deals
+            .iter()
+            .enumerate()
+            .map(eval_one)
+            .collect()
     }
 
     /// Evaluate diverse archetype candidate passes (plus an optional `extra_cand` for teacher-regret

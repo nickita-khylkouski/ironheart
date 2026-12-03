@@ -5,10 +5,23 @@ edition = "2024"
 description = "Ultra-fast non-neural-network Hearts engine in Rust (CardGames.io rules): tuned heuristics, belief-weighted PIMC, and exact double-dummy endgame solver"
 license = "MIT"
 
+[lib]
+name = "ironheart"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "ironheart"
+path = "src/main.rs"
+required-features = ["native"]
+
+[features]
+default = ["native"]
+native = ["dep:clap", "dep:rayon"]
+
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
-rand = { version = "0.8", features = ["small_rng"] }
-rayon = "1.10"
+clap = { version = "4.5", features = ["derive"], optional = true }
+rand = { version = "0.8", default-features = false, features = ["small_rng"] }
+rayon = { version = "1.10", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

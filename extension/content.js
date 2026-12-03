@@ -1,0 +1,501 @@
+// IronHeart v4 — ISOLATED content script (HUD overlay, evaluation scheduler, auto-play loop)
+(() => {
+  if (window.__IRONHEART_HUD_LOADED__) return;
+  window.__IRONHEART_HUD_LOADED__ = true;
+
+  const DEFAULT_SETTINGS = {
+    bot: "gm",            // gen7 | gm-fast | gm | gm-deep
+    engine: "wasm",       // wasm | native
+    nativeUrl: "http://127.0.0.1:7878",
+    autoPlay: false,
+    autoDeal: false,
+    highlights: true,
+    delayMs: 320,
+    collapsed: false,
+  };
+
+  let settings = { ...DEFAULT_SETTINGS };
+  let latestState = null;
+  let latestEval = null;
+  let lastEvalKey = "";
+  let evalSeq = 0;
+  let autoTimer = null;
+  let nativeOnline = false;
+
+  function loadSettings() {
+    return new Promise((resolve) => {
+      if (!chrome.storage || !chrome.storage.local) {
+        resolve();
+        return;
+      }
+      chrome.storage.local.get(["ironheart_settings"], (res) => {
+        if (res && res.ironheart_settings) {
+          settings = { ...DEFAULT_SETTINGS, ...res.ironheart_settings };
+        }
+        resolve();
+      });
+    });
+  }
+
+  function saveSettings() {
+    if (chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ ironheart_settings: settings });
+    }
+  }
+
+  function formatCardHtml(code) {
+    const r = code[0] === "T" ? "10" : code[0];
+    const s = code[1];
+    const sym = s === "S" ? "♠" : s === "H" ? "♥" : s === "D" ? "♦" : "♣";
+    let cls = s === "H" || s === "D" ? "ih-suit-red" : "ih-suit-blk";
+    if (code === "QS") cls = "ih-suit-qs";
+    return `<span class="${cls}">${r}${sym}</span>`;
+  }
+
+  function sendToPage(type, extra = {}) {
+    window.postMessage({ source: "IRONHEART_HUD", type, ...extra }, "*");
+  }
+
+  function buildHud() {
+    const hud = document.createElement("div");
+    hud.id = "ih-hud";
+    if (settings.collapsed) hud.classList.add("ih-collapsed");
+
+    hud.innerHTML = `
+      <div class="ih-header" id="ih-drag-handle">
+        <div class="ih-brand">
+          <span class="ih-brand-icon">♠️</span>
+          <span>IronHeart v4</span>
+          <span class="ih-pill" id="ih-mode-pill">ADVISOR</span>
+        </div>
+        <button class="ih-min-btn" id="ih-min-btn" title="Minimize">−</button>
+      </div>
+      <div class="ih-body">
+        <div class="ih-toggle-grid">
+          <button class="ih-btn" id="ih-btn-auto">Auto-Play: OFF</button>
+          <button class="ih-btn" id="ih-btn-deal">Auto-Deal: OFF</button>
+        </div>
+
+        <div class="ih-row">
+          <span class="ih-label">Strength</span>
+          <select class="ih-select" id="ih-bot-select">
+            <option value="gen7">Gen 7 (Instant · 0-search)</option>
+            <option value="gm-fast">gm-fast (20w · 5t Exact DD)</option>
+            <option value="gm">gm (48w · 6t Exact DD)</option>
+            <option value="gm-deep">gm-deep (112w · 7t Exact DD)</option>
+          </select>
+        </div>
+
+        <div class="ih-row">
+          <span class="ih-label">Engine</span>
+          <select class="ih-select" id="ih-engine-select">
+            <option value="wasm">Built-in WASM (Zero setup)</option>
+            <option value="native">Local Native (:7878)</option>
+          </select>
+        </div>
+
+        <div class="ih-slider-row">
+          <span class="ih-label">Delay</span>
+          <input type="range" id="ih-delay-slider" min="80" max="1500" step="40" value="320" />
+          <span class="ih-mono" id="ih-delay-val">320ms</span>
+        </div>
+
+        <div class="ih-status-box">
+          <div class="ih-status-top">
+            <span id="ih-phase-label">Waiting for deal…</span>
+            <span class="ih-mono" id="ih-timing-label"></span>
+          </div>
+          <div class="ih-cands" id="ih-cands">
+            <div class="ih-label" style="font-size:11px;">Click Deal on CardGames.io to begin.</div>
+          </div>
+        </div>
+
+        <button class="ih-btn ih-btn-primary" id="ih-btn-play-now" disabled>
+          Execute Best Move
+        </button>
+
+        <div class="ih-foot">
+          <span id="ih-backend-status"><span class="ih-dot"></span>WASM Ready</span>
+          <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+            <input type="checkbox" id="ih-chk-hl" checked /> Glow
+          </label>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(hud);
+
+    // Drag support
+    const handle = hud.querySelector("#ih-drag-handle");
+    let dragging = false, startX = 0, startY = 0, origLeft = 0, origTop = 0;
+    handle.addEventListener("mousedown", (e) => {
+      if (e.target.id === "ih-min-btn") return;
+      dragging = true;
+      const rect = hud.getBoundingClientRect();
+      startX = e.clientX;
+      startY = e.clientY;
+      origLeft = rect.left;
+      origTop = rect.top;
+      hud.style.right = "auto";
+      hud.style.left = `${origLeft}px`;
+      hud.style.top = `${origTop}px`;
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      hud.style.left = `${Math.max(4, origLeft + e.clientX - startX)}px`;
+      hud.style.top = `${Math.max(4, origTop + e.clientY - startY)}px`;
+    });
+    window.addEventListener("mouseup", () => {
+      dragging = false;
+    });
+
+    // Wire controls
+    const minBtn = hud.querySelector("#ih-min-btn");
+    const autoBtn = hud.querySelector("#ih-btn-auto");
+    const dealBtn = hud.querySelector("#ih-btn-deal");
+    const botSel = hud.querySelector("#ih-bot-select");
+    const engSel = hud.querySelector("#ih-engine-select");
+    const delaySlider = hud.querySelector("#ih-delay-slider");
+    const delayVal = hud.querySelector("#ih-delay-val");
+    const playNowBtn = hud.querySelector("#ih-btn-play-now");
+    const chkHl = hud.querySelector("#ih-chk-hl");
+
+    function syncControlsUI() {
+      minBtn.textContent = settings.collapsed ? "+" : "−";
+      hud.classList.toggle("ih-collapsed", settings.collapsed);
+
+      autoBtn.textContent = settings.autoPlay ? "Auto-Play: ON" : "Auto-Play: OFF";
+      autoBtn.classList.toggle("ih-active-auto", settings.autoPlay);
+
+      dealBtn.textContent = settings.autoDeal ? "Auto-Deal: ON" : "Auto-Deal: OFF";
+      dealBtn.classList.toggle("ih-active-on", settings.autoDeal);
+
+      botSel.value = settings.bot;
+      engSel.value = settings.engine;
+      delaySlider.value = String(settings.delayMs);
+      delayVal.textContent = `${settings.delayMs}ms`;
+      chkHl.checked = settings.highlights;
+
+      const pill = hud.querySelector("#ih-mode-pill");
+      if (settings.autoPlay) {
+        pill.textContent = "AUTO";
+        pill.className = "ih-pill ih-pill-auto";
+      } else if (latestEval && latestEval.is_endgame_dd) {
+        pill.textContent = "EXACT DD";
+        pill.className = "ih-pill ih-pill-dd";
+      } else {
+        pill.textContent = "ADVISOR";
+        pill.className = "ih-pill";
+      }
+      updateBackendFooter();
+    }
+
+    minBtn.addEventListener("click", () => {
+      settings.collapsed = !settings.collapsed;
+      saveSettings();
+      syncControlsUI();
+    });
+
+    autoBtn.addEventListener("click", () => {
+      settings.autoPlay = !settings.autoPlay;
+      saveSettings();
+      syncControlsUI();
+      if (settings.autoPlay) {
+        maybeAutoAct();
+      } else if (autoTimer) {
+        clearTimeout(autoTimer);
+        autoTimer = null;
+      }
+    });
+
+    dealBtn.addEventListener("click", () => {
+      settings.autoDeal = !settings.autoDeal;
+      saveSettings();
+      syncControlsUI();
+      if (settings.autoDeal && latestState && (latestState.phase === "deal" || latestState.phase === "hand_over")) {
+        sendToPage("DEAL_OR_NEXT");
+      }
+    });
+
+    botSel.addEventListener("change", () => {
+      settings.bot = botSel.value;
+      saveSettings();
+      lastEvalKey = "";
+      if (latestState) handleState(latestState);
+    });
+
+    engSel.addEventListener("change", () => {
+      settings.engine = engSel.value;
+      saveSettings();
+      pingNativeServer();
+      lastEvalKey = "";
+      if (latestState) handleState(latestState);
+    });
+
+    delaySlider.addEventListener("input", () => {
+      settings.delayMs = parseInt(delaySlider.value, 10) || 320;
+      delayVal.textContent = `${settings.delayMs}ms`;
+      saveSettings();
+    });
+
+    chkHl.addEventListener("change", () => {
+      settings.highlights = chkHl.checked;
+      saveSettings();
+      if (!settings.highlights) {
+        sendToPage("CLEAR_HIGHLIGHTS");
+      } else if (latestEval && latestEval.ok) {
+        pushHighlights(latestEval);
+      }
+    });
+
+    playNowBtn.addEventListener("click", () => {
+      executeRecommended();
+    });
+
+    hud._syncUI = syncControlsUI;
+    syncControlsUI();
+    return hud;
+  }
+
+  function updateBackendFooter() {
+    const el = document.getElementById("ih-backend-status");
+    if (!el) return;
+    if (settings.engine === "native") {
+      if (nativeOnline) {
+        el.innerHTML = `<span class="ih-dot"></span>Native :7878 Online`;
+      } else {
+        el.innerHTML = `<span class="ih-dot ih-dot-off"></span>Native offline → WASM`;
+      }
+    } else {
+      el.innerHTML = `<span class="ih-dot"></span>Built-in WASM`;
+    }
+  }
+
+  function pingNativeServer() {
+    if (!chrome.runtime || !chrome.runtime.sendMessage) return;
+    chrome.runtime.sendMessage(
+      { type: "IRONHEART_PING_NATIVE", nativeUrl: settings.nativeUrl },
+      (res) => {
+        if (chrome.runtime.lastError) return;
+        nativeOnline = !!(res && res.online);
+        updateBackendFooter();
+      }
+    );
+  }
+
+  function pushHighlights(ev) {
+    if (!settings.highlights) {
+      sendToPage("CLEAR_HIGHLIGHTS");
+      return;
+    }
+    if (ev.mode === "pass" && ev.best_pass) {
+      sendToPage("HIGHLIGHT", {
+        payload: { showHighlights: true, mode: "pass", best_pass: ev.best_pass },
+      });
+    } else if (ev.mode === "play" && ev.move_candidates) {
+      sendToPage("HIGHLIGHT", {
+        payload: { showHighlights: true, mode: "play", candidates: ev.move_candidates },
+      });
+    }
+  }
+
+  function executeRecommended() {
+    if (!latestEval || !latestEval.ok || !latestState) return;
+    if (latestState.phase === "pass" && latestEval.mode === "pass" && latestEval.best_pass) {
+      sendToPage("PASS_CARDS", { cards: latestEval.best_pass });
+    } else if (latestState.phase === "play" && latestEval.mode === "play" && latestEval.best_card) {
+      sendToPage("PLAY_CARD", { card: latestEval.best_card });
+    }
+  }
+
+  function maybeAutoAct() {
+    if (autoTimer) {
+      clearTimeout(autoTimer);
+      autoTimer = null;
+    }
+    if (!latestState) return;
+
+    if (settings.autoDeal && (latestState.phase === "deal" || latestState.phase === "hand_over")) {
+      autoTimer = setTimeout(() => sendToPage("DEAL_OR_NEXT"), Math.max(400, settings.delayMs));
+      return;
+    }
+
+    if (!settings.autoPlay || !latestEval || !latestEval.ok) return;
+    if (
+      (latestState.phase === "pass" && latestEval.mode === "pass") ||
+      (latestState.phase === "play" && latestEval.mode === "play")
+    ) {
+      const jitter = Math.floor(Math.random() * 120);
+      autoTimer = setTimeout(() => {
+        executeRecommended();
+      }, settings.delayMs + jitter);
+    }
+  }
+
+  function renderEval(ev) {
+    const candsEl = document.getElementById("ih-cands");
+    const phaseEl = document.getElementById("ih-phase-label");
+    const timeEl = document.getElementById("ih-timing-label");
+    const playBtn = document.getElementById("ih-btn-play-now");
+    const hud = document.getElementById("ih-hud");
+    if (!candsEl || !phaseEl || !timeEl || !playBtn) return;
+
+    if (!ev.ok) {
+      candsEl.innerHTML = `<div style="color:#f87171;font-size:11px;">${ev.error || "Eval error"}</div>`;
+      playBtn.disabled = true;
+      return;
+    }
+
+    const tag = ev.is_endgame_dd ? "Exact DD" : ev.bot;
+    timeEl.textContent = `${tag} · ${ev.elapsed_ms ?? 0}ms (${ev.backend || "wasm"})`;
+
+    if (ev.mode === "pass" && ev.pass_candidates) {
+      phaseEl.textContent = `Pass 3 (${latestState.pass_dir.toUpperCase()})`;
+      candsEl.innerHTML = "";
+      ev.pass_candidates.slice(0, 3).forEach((p, idx) => {
+        const row = document.createElement("div");
+        row.className = idx === 0 ? "ih-cand ih-cand-top" : "ih-cand";
+        row.title = p.reason || "";
+        row.innerHTML = `
+          <span class="ih-cand-cards">${p.cards.map(formatCardHtml).join(" ")}</span>
+          <span class="ih-cand-ev">EV ${p.score.toFixed(2)}</span>
+        `;
+        row.addEventListener("click", () => sendToPage("PASS_CARDS", { cards: p.cards }));
+        candsEl.appendChild(row);
+      });
+      playBtn.textContent = `Pass ${ev.best_pass.join(" ")}`;
+      playBtn.disabled = false;
+    } else if (ev.mode === "play" && ev.move_candidates) {
+      phaseEl.textContent = `Trick ${ev.tricks_played + 1}/13 · ${ev.hearts_broken ? "♥ Broken" : "♥ Safe"}`;
+      candsEl.innerHTML = "";
+      ev.move_candidates.slice(0, 4).forEach((m, idx) => {
+        const row = document.createElement("div");
+        row.className = idx === 0 ? "ih-cand ih-cand-top" : "ih-cand";
+        row.title = m.reason || "";
+        row.innerHTML = `
+          <span class="ih-cand-cards">${idx === 0 ? "★ " : ""}${formatCardHtml(m.card)}</span>
+          <span class="ih-cand-ev">EV ${m.score.toFixed(2)}</span>
+        `;
+        row.addEventListener("click", () => sendToPage("PLAY_CARD", { card: m.card }));
+        candsEl.appendChild(row);
+      });
+      playBtn.textContent = `Play ${ev.best_card}`;
+      playBtn.disabled = false;
+    }
+
+    if (hud && hud._syncUI) hud._syncUI();
+  }
+
+  function handleState(state) {
+    latestState = state;
+    const phaseEl = document.getElementById("ih-phase-label");
+    const candsEl = document.getElementById("ih-cands");
+    const playBtn = document.getElementById("ih-btn-play-now");
+
+    if (state.phase === "deal" || state.phase === "hand_over") {
+      latestEval = null;
+      lastEvalKey = "";
+      sendToPage("CLEAR_HIGHLIGHTS");
+      if (phaseEl) phaseEl.textContent = state.phase === "deal" ? "Ready to Deal" : "Hand Complete";
+      if (candsEl) {
+        candsEl.innerHTML = `<div class="ih-label" style="font-size:11px;">Scores: You ${state.match_scores[0]} · L ${state.match_scores[1]} · T ${state.match_scores[2]} · R ${state.match_scores[3]}</div>`;
+      }
+      if (playBtn) {
+        playBtn.textContent = state.phase === "deal" ? "Deal Hand" : "Next Hand";
+        playBtn.disabled = false;
+        playBtn.onclick = () => sendToPage("DEAL_OR_NEXT");
+      }
+      maybeAutoAct();
+      return;
+    }
+
+    if (playBtn) {
+      playBtn.onclick = () => executeRecommended();
+    }
+
+    if (state.phase !== "pass" && state.phase !== "play") {
+      latestEval = null;
+      sendToPage("CLEAR_HIGHLIGHTS");
+      if (phaseEl) {
+        phaseEl.textContent =
+          state.phase === "waiting_pass"
+            ? "Waiting for opponents to pass…"
+            : `Opponents' turn (Trick ${state.completed_tricks.length + 1}/13)`;
+      }
+      if (playBtn) playBtn.disabled = true;
+      return;
+    }
+
+    // Fast path: if only 1 legal move in play mode, we still run engine for EV display,
+    // or execute immediately if auto-play is on.
+    const evalKey = JSON.stringify({
+      m: state.phase,
+      b: settings.bot,
+      e: settings.engine,
+      h: state.hand,
+      ct: state.completed_tricks.length,
+      cur: state.current_trick,
+      pd: state.pass_dir,
+      po: state.passed_out,
+    });
+    if (evalKey === lastEvalKey) return;
+    lastEvalKey = evalKey;
+
+    const mySeq = ++evalSeq;
+    if (phaseEl) {
+      phaseEl.textContent =
+        state.phase === "pass"
+          ? `Thinking pass (${settings.bot})…`
+          : `Thinking play (${settings.bot})…`;
+    }
+
+    const payload = {
+      bot: settings.bot,
+      mode: state.phase,
+      match_scores: state.match_scores,
+      target_score: state.target_score || 100,
+      pass_dir: state.pass_dir || "hold",
+      hand: state.hand,
+      passed_out: state.passed_out || [],
+      received: state.received || [],
+      completed_tricks: state.completed_tricks || [],
+      current_trick: state.current_trick || null,
+    };
+
+    chrome.runtime.sendMessage(
+      {
+        type: "IRONHEART_EVAL",
+        engine: settings.engine,
+        nativeUrl: settings.nativeUrl,
+        payload,
+      },
+      (resp) => {
+        if (chrome.runtime.lastError) return;
+        if (mySeq !== evalSeq) return; // stale response
+        if (!resp) return;
+        latestEval = resp;
+        if (resp.backend === "native") nativeOnline = true;
+        else if (resp.native_fallback_reason) nativeOnline = false;
+        renderEval(resp);
+        if (resp.ok) {
+          pushHighlights(resp);
+          maybeAutoAct();
+        }
+      }
+    );
+  }
+
+  window.addEventListener("message", (ev) => {
+    if (ev.source !== window || !ev.data || ev.data.source !== "IRONHEART_PAGE") return;
+    if (ev.data.type === "STATE") {
+      handleState(ev.data.payload);
+    }
+  });
+
+  loadSettings().then(() => {
+    buildHud();
+    pingNativeServer();
+    setInterval(pingNativeServer, 8000);
+    sendToPage("FORCE_SYNC");
+  });
+})();

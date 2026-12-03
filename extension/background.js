@@ -1,0 +1,127 @@
+// IronHeart v4 MV3 Service Worker — hosts embedded Rust WASM engine + optional native bridge.
+
+let wasmInstancePromise = null;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8");
+
+async function getWasm() {
+  if (!wasmInstancePromise) {
+    wasmInstancePromise = (async () => {
+      const url = chrome.runtime.getURL("wasm/ironheart.wasm");
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch ironheart.wasm (${resp.status})`);
+      }
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      return instance.exports;
+    })().catch((err) => {
+      wasmInstancePromise = null;
+      throw err;
+    });
+  }
+  return wasmInstancePromise;
+}
+
+async function evalViaWasm(payload) {
+  const t0 = performance.now();
+  const exports = await getWasm();
+  const jsonStr = JSON.stringify(payload);
+  const encoded = textEncoder.encode(jsonStr);
+
+  const inPtr = exports.ironheart_alloc(encoded.length);
+  try {
+    const memIn = new Uint8Array(exports.memory.buffer, inPtr, encoded.length);
+    memIn.set(encoded);
+
+    const outLen = exports.ironheart_eval(inPtr, encoded.length);
+    const outPtr = exports.ironheart_result_ptr();
+    const memOut = new Uint8Array(exports.memory.buffer, outPtr, outLen);
+    const outStr = textDecoder.decode(memOut);
+    const parsed = JSON.parse(outStr);
+    parsed.elapsed_ms = Math.round(performance.now() - t0);
+    parsed.backend = "wasm";
+    return parsed;
+  } finally {
+    exports.ironheart_free(inPtr, encoded.length);
+  }
+}
+
+async function evalViaNative(nativeUrl, payload) {
+  const t0 = performance.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const base = (nativeUrl || "http://127.0.0.1:7878").replace(/\/+$/, "");
+    const resp = await fetch(`${base}/eval`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`Native server HTTP ${resp.status}`);
+    }
+    const parsed = await resp.json();
+    parsed.elapsed_ms = Math.round(performance.now() - t0);
+    parsed.backend = "native";
+    return parsed;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pingNative(nativeUrl) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1200);
+  try {
+    const base = (nativeUrl || "http://127.0.0.1:7878").replace(/\/+$/, "");
+    const resp = await fetch(`${base}/health`, { signal: ctrl.signal });
+    if (!resp.ok) return { online: false };
+    const data = await resp.json();
+    return { online: !!data.ok, info: data };
+  } catch {
+    return { online: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || !msg.type) return false;
+
+  if (msg.type === "IRONHEART_PING_NATIVE") {
+    pingNative(msg.nativeUrl).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "IRONHEART_EVAL") {
+    (async () => {
+      try {
+        if (msg.engine === "native") {
+          try {
+            const res = await evalViaNative(msg.nativeUrl, msg.payload);
+            sendResponse(res);
+            return;
+          } catch (nativeErr) {
+            const fallback = await evalViaWasm(msg.payload);
+            fallback.native_fallback_reason = String(nativeErr.message || nativeErr);
+            sendResponse(fallback);
+            return;
+          }
+        }
+        const res = await evalViaWasm(msg.payload);
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: String(err && err.message ? err.message : err),
+          backend: msg.engine || "wasm",
+        });
+      }
+    })();
+    return true;
+  }
+
+  return false;
+});

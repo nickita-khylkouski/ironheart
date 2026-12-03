@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+echo "Building IronHeart v4 WebAssembly engine (wasm32-unknown-unknown)..."
+RUSTFLAGS="-C strip=symbols" cargo build \
+  --target wasm32-unknown-unknown \
+  --lib \
+  --release \
+  --no-default-features
+
+mkdir -p extension/wasm
+cp target/wasm32-unknown-unknown/release/ironheart.wasm extension/wasm/ironheart.wasm
+ls -lh extension/wasm/ironheart.wasm
+echo "Done! Reload the unpacked extension in chrome://extensions."
