@@ -14,6 +14,8 @@ pub const IHBN_QUANT: u8 = 1;
 pub const MODEL_KIND_BELIEF: u8 = 1;
 pub const MODEL_KIND_PLAY: u8 = 2;
 pub const MODEL_KIND_PASS: u8 = 3;
+pub const ARCH_ID_PLAY_V1: u32 = 0x0001_0002;
+pub const ARCH_ID_PLAY_V2: u32 = 0x0001_0003;
 pub const OP_EMBED_BAG: u8 = 1;
 pub const OP_AFFINE: u8 = 2;
 pub const HEADER_LEN: usize = 32;
@@ -380,13 +382,19 @@ impl IhbnModel {
             }
         }
         let arch_id = ru32(bytes, 16);
-        let expected_arch = 0x0001_0000u32 + model_kind as u32;
-        if arch_id != expected_arch {
+        let desc_count = ru32(bytes, 20) as usize;
+        let arch_ok = match model_kind {
+            MODEL_KIND_PLAY => {
+                (arch_id == ARCH_ID_PLAY_V1 && desc_count == 5)
+                    || (arch_id == ARCH_ID_PLAY_V2 && desc_count == 6)
+            }
+            _ => arch_id == 0x0001_0000u32 + model_kind as u32,
+        };
+        if !arch_ok {
             return err(format!(
-                "arch-id mismatch: {arch_id:#x} != {expected_arch:#x}"
+                "arch-id mismatch: kind={model_kind} arch={arch_id:#x} descs={desc_count}"
             ));
         }
-        let desc_count = ru32(bytes, 20) as usize;
         let file_len = ru32(bytes, 24) as usize;
         let crc_stored = ru32(bytes, 28);
         if file_len != bytes.len() {

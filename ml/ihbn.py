@@ -18,6 +18,8 @@ IHBN_QUANT = 1
 MODEL_KIND_BELIEF = 1
 MODEL_KIND_PLAY = 2
 MODEL_KIND_PASS = 3
+ARCH_ID_PLAY_V1 = 0x0001_0002
+ARCH_ID_PLAY_V2 = 0x0001_0003
 OP_EMBED_BAG = 1
 OP_AFFINE = 2
 HEADER_LEN = 32
@@ -66,7 +68,7 @@ def quantize_weights(W: np.ndarray, per: str = "row"):
     raise ValueError(per)
 
 
-def write_ihbn(model_kind: int, rules_id: int, descriptors) -> bytes:
+def write_ihbn(model_kind: int, rules_id: int, descriptors, arch_id: int | None = None) -> bytes:
     """Serialize descriptors to .ihbn bytes.
 
     Each descriptor is a dict: {op, q: int8 ndarray [rows,cols],
@@ -75,6 +77,16 @@ def write_ihbn(model_kind: int, rules_id: int, descriptors) -> bytes:
     if model_kind not in (1, 2, 3):
         raise ValueError("model_kind")
     n = len(descriptors)
+    if arch_id is None:
+        if model_kind == MODEL_KIND_PLAY and n == 6:
+            arch_id = ARCH_ID_PLAY_V2
+        else:
+            arch_id = 0x0001_0000 + model_kind
+    if model_kind == MODEL_KIND_PLAY:
+        if not ((arch_id == ARCH_ID_PLAY_V1 and n == 5) or (arch_id == ARCH_ID_PLAY_V2 and n == 6)):
+            raise ValueError(f"play arch_id/layer count mismatch: arch={arch_id:#x} n={n}")
+    elif arch_id != 0x0001_0000 + model_kind:
+        raise ValueError(f"arch_id mismatch: kind={model_kind} arch={arch_id:#x}")
     cursor = HEADER_LEN + n * DESCRIPTOR_LEN
     payloads = []  # (desc_index, kind, bytes)
     infos = []
@@ -105,7 +117,7 @@ def write_ihbn(model_kind: int, rules_id: int, descriptors) -> bytes:
     buf[7] = IHBN_QUANT
     struct.pack_into("<I", buf, 8, OBS_SCHEMA)
     struct.pack_into("<I", buf, 12, int(rules_id))
-    struct.pack_into("<I", buf, 16, 0x0001_0000 + model_kind)
+    struct.pack_into("<I", buf, 16, int(arch_id))
     struct.pack_into("<I", buf, 20, n)
     struct.pack_into("<I", buf, 24, total)
     for i, d in enumerate(descriptors):
@@ -143,8 +155,12 @@ def read_ihbn(data: bytes) -> dict:
     schema, rules_id, arch_id, count, file_len, crc = struct.unpack_from("<6I", data, 8)
     if schema != OBS_SCHEMA:
         raise ValueError(f"schema mismatch {schema:#x}")
-    if arch_id != 0x0001_0000 + model_kind:
-        raise ValueError("arch mismatch")
+    if model_kind == MODEL_KIND_PLAY:
+        arch_ok = (arch_id == ARCH_ID_PLAY_V1 and count == 5) or (arch_id == ARCH_ID_PLAY_V2 and count == 6)
+    else:
+        arch_ok = arch_id == 0x0001_0000 + model_kind
+    if not arch_ok:
+        raise ValueError(f"arch mismatch: kind={model_kind} arch={arch_id:#x} count={count}")
     if file_len != len(data):
         raise ValueError("file length")
     if (binascii.crc32(data[HEADER_LEN:]) & 0xFFFFFFFF) != crc:

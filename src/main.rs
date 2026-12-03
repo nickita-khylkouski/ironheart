@@ -13,7 +13,8 @@ use ironheart::dataset::NeuralModels;
 use ironheart::ml::obs::RulesId;
 use ironheart::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use ironheart::tuner::{
-    TuneConfig, run_cma_es_search_weights, run_cma_es_self_play, run_spsa_self_play,
+    TuneConfig, TuneNeuralModels, run_cma_es_gm_heuristic, run_cma_es_search_weights,
+    run_cma_es_self_play, run_spsa_self_play,
 };
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
@@ -144,6 +145,18 @@ enum Commands {
         /// Optional neural pass ranker model (.ihbn) for the challenger
         #[arg(long)]
         pass_model: Option<PathBuf>,
+        /// Disable neural rollout policy for my seat even when --play-model is attached
+        #[arg(long)]
+        no_neural_rollout_policy: bool,
+        /// Root neural policy prior blend weight (0.0 = disabled)
+        #[arg(long, default_value_t = 0.0)]
+        neural_prior_blend: f64,
+        /// Optional trick index (0..11) to evaluate play_net factored value head as a rollout leaf
+        #[arg(long)]
+        neural_value_leaf_trick: Option<u8>,
+        /// Blend weight for neural value leaf vs rollout (1.0 = return leaf immediately)
+        #[arg(long, default_value_t = 1.0)]
+        neural_value_leaf_blend: f64,
     },
 
     /// Run deep diagnostic analysis (Q♠ rate, moon defense, endgame blunders, worst hands)
@@ -207,11 +220,11 @@ enum Commands {
         objective: String,
     },
 
-    /// Run parallel Self-Play weight optimization (Mirrored sep-CMA-ES, Pattern Polish, or SearchWeights)
+    /// Run parallel Self-Play weight optimization (Mirrored sep-CMA-ES, gm-fast CMA, Pattern Polish, or SearchWeights)
     Tune {
         #[command(flatten)]
         rules: MatchArgs,
-        /// Tuning mode: cma (default Mirrored sep-CMA-ES) | pattern | search
+        /// Tuning mode: cma (default Mirrored sep-CMA-ES) | gm-cma (HeuristicWeights inside gm-fast) | pattern | search
         #[arg(long, default_value = "cma")]
         mode: String,
         #[arg(long, default_value_t = 40)]
@@ -243,6 +256,12 @@ enum Commands {
         no_league: bool,
         #[arg(long, default_value_t = 20261202)]
         seed: u64,
+        /// Optional neural belief model (.ihbn) used by gm-fast during search / gm-cma tuning
+        #[arg(long)]
+        belief_model: Option<PathBuf>,
+        /// Optional neural pass ranker model (.ihbn) used by gm-fast during search / gm-cma tuning
+        #[arg(long)]
+        pass_model: Option<PathBuf>,
     },
 
     /// Microbenchmark simulation throughput across all CPU cores
@@ -326,6 +345,25 @@ fn load_search_weights(path: &Option<PathBuf>) -> SearchWeights {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct NeuralSearchOpts {
+    neural_rollout_policy: bool,
+    neural_prior_blend: f64,
+    neural_value_leaf_trick: Option<u8>,
+    neural_value_leaf_blend: f64,
+}
+
+impl Default for NeuralSearchOpts {
+    fn default() -> Self {
+        Self {
+            neural_rollout_policy: true,
+            neural_prior_blend: 0.0,
+            neural_value_leaf_trick: None,
+            neural_value_leaf_blend: 1.0,
+        }
+    }
+}
+
 /// Build a bot, attaching neural models to gm / nnue challengers.
 /// Benchmarks this enables: `gm` vs `gm + neural_belief` (pass only
 /// `--belief-model`), `gm + neural_belief + pass_net` (add `--pass-model`),
@@ -337,6 +375,7 @@ fn build_bot_with_neural(
     seed: u64,
     neural: &NeuralModels,
     rules: &MatchArgs,
+    opts: NeuralSearchOpts,
 ) -> Box<dyn Bot> {
     match spec.to_ascii_lowercase().as_str() {
         "nnue" => Box::new(NnueBot::new(
@@ -344,17 +383,18 @@ fn build_bot_with_neural(
             neural.pass.clone().map(|a| (*a).clone()),
         )),
         "gm-fast" | "gm" | "grandmaster" | "gm-deep" | "gm-ultra" => {
-            let mut gm = GrandmasterBot::with_search_weights(
-                spec,
-                weights.clone(),
-                sw.clone(),
-                match spec.to_ascii_lowercase().as_str() {
-                    "gm-fast" => PimcConfig::fast(),
-                    "gm-deep" => PimcConfig::deep(),
-                    "gm-ultra" => PimcConfig::ultra(),
-                    _ => PimcConfig::standard(),
-                },
-            );
+            let mut cfg = match spec.to_ascii_lowercase().as_str() {
+                "gm-fast" => PimcConfig::fast(),
+                "gm-deep" => PimcConfig::deep(),
+                "gm-ultra" => PimcConfig::ultra(),
+                _ => PimcConfig::standard(),
+            };
+            cfg.neural_rollout_policy = opts.neural_rollout_policy;
+            cfg.neural_prior_blend = opts.neural_prior_blend;
+            cfg.neural_value_leaf_trick = opts.neural_value_leaf_trick;
+            cfg.neural_value_leaf_blend = opts.neural_value_leaf_blend;
+            let mut gm =
+                GrandmasterBot::with_search_weights(spec, weights.clone(), sw.clone(), cfg);
             gm = gm.with_neural_models(
                 neural.belief.clone(),
                 neural.play.clone(),
@@ -522,6 +562,10 @@ fn main() {
             belief_model,
             play_model,
             pass_model,
+            no_neural_rollout_policy,
+            neural_prior_blend,
+            neural_value_leaf_trick,
+            neural_value_leaf_blend,
         } => {
             let cw = load_weights(&weights);
             let dw = load_weights(&defender_weights);
@@ -537,7 +581,14 @@ fn main() {
                 },
             )
             .unwrap_or_else(|e| panic!("arena model: {e}"));
-            let c_bot = build_bot_with_neural(&challenger, &cw, &csw, seed, &neural, &rules);
+            let neural_opts = NeuralSearchOpts {
+                neural_rollout_policy: !no_neural_rollout_policy,
+                neural_prior_blend,
+                neural_value_leaf_trick,
+                neural_value_leaf_blend,
+            };
+            let c_bot =
+                build_bot_with_neural(&challenger, &cw, &csw, seed, &neural, &rules, neural_opts);
             let d_bot = build_bot_with_neural(
                 &defender,
                 &dw,
@@ -545,6 +596,7 @@ fn main() {
                 seed + 100,
                 &NeuralModels::default(),
                 &rules,
+                NeuralSearchOpts::default(),
             );
 
             println!(
@@ -702,8 +754,20 @@ fn main() {
             fine,
             no_league,
             seed,
+            belief_model,
+            pass_model,
         } => {
             let initial = load_weights(&init_weights);
+            let neural = NeuralModels::load(
+                belief_model.as_deref(),
+                None,
+                pass_model.as_deref(),
+                match rules.objective() {
+                    MatchObjective::PlayOkPairwise => RulesId::PlayOk75Pairwise,
+                    MatchObjective::WinnerTakeAll => RulesId::CardGamesIo100,
+                },
+            )
+            .unwrap_or_else(|e| panic!("tune model: {e}"));
             let cfg = TuneConfig {
                 iterations: iters,
                 sets_per_eval: sets,
@@ -717,17 +781,31 @@ fn main() {
                 fine,
                 league: !no_league,
                 checkpoint_path: Some(out_weights.clone()),
+                neural: TuneNeuralModels {
+                    belief: neural.belief.clone(),
+                    pass: neural.pass.clone(),
+                },
             };
 
             println!(
-                "Tuning {:?} at {} points (moon -26: {}). Percentages are shares of total terminal utility.",
-                cfg.objective, cfg.target_score, cfg.allow_moon_minus_26
+                "Tuning {:?} at {} points (moon -26: {}, belief_net={}, pass_net={}). Percentages are shares of total terminal utility.",
+                cfg.objective,
+                cfg.target_score,
+                cfg.allow_moon_minus_26,
+                cfg.neural.belief.is_some(),
+                cfg.neural.pass.is_some()
             );
             match mode.to_ascii_lowercase().as_str() {
                 "search" => {
                     let init_sw = load_search_weights(&init_search_weights);
                     let (best_sw, logs) = run_cma_es_search_weights(initial, init_sw, &cfg);
                     write_json_if(&Some(out_weights), &best_sw, "tuned search weights");
+                    write_json_if(&log_out, &logs, "tuning telemetry");
+                }
+                "gm-cma" | "gm_cma" | "gm" => {
+                    let init_sw = load_search_weights(&init_search_weights);
+                    let (best_w, logs) = run_cma_es_gm_heuristic(initial, init_sw, &cfg);
+                    write_json_if(&Some(out_weights), &best_w, "tuned gm-fast weights");
                     write_json_if(&log_out, &logs, "tuning telemetry");
                 }
                 "pattern" => {
@@ -738,8 +816,9 @@ fn main() {
                         &anchor_w,
                         &sw,
                         seed ^ 0x5555,
-                        &NeuralModels::default(),
+                        &neural,
                         &rules,
+                        NeuralSearchOpts::default(),
                     );
                     let (best_w, logs) = run_spsa_self_play(initial, anchor_bot.as_ref(), &cfg);
                     write_json_if(&Some(out_weights), &best_w, "tuned weights");
@@ -753,8 +832,9 @@ fn main() {
                         &anchor_w,
                         &sw,
                         seed ^ 0x5555,
-                        &NeuralModels::default(),
+                        &neural,
                         &rules,
+                        NeuralSearchOpts::default(),
                     );
                     let (best_w, logs) = run_cma_es_self_play(initial, anchor_bot.as_ref(), &cfg);
                     write_json_if(&Some(out_weights), &best_w, "tuned weights");

@@ -110,13 +110,20 @@ impl BeliefProvider for ArenaBelief {
 
 struct ArenaPlay {
     net: Option<Arc<PlayPolicyValueNet>>,
+    value_only: bool,
     heuristic: Wave1HeuristicProvider,
     cache: Mutex<Option<UtilityExpectationCache>>,
 }
 impl PolicyValueProvider for ArenaPlay {
     fn policy_scores(&self, view: &PlayerView) -> [f32; 52] {
+        if self.value_only {
+            return self.heuristic.policy_scores(view);
+        }
         match &self.net {
-            Some(net) => net.policy_logits_from_trunk(&net.trunk(&rollout_observation(view))),
+            Some(net) => {
+                let obs = rollout_observation(view);
+                net.policy_logits_for_obs(&obs, &net.trunk(&obs))
+            }
             None => self.heuristic.policy_scores(view),
         }
     }
@@ -194,6 +201,9 @@ pub struct ArenaArgs {
     /// Play/value checkpoint (.ihbn) for C through H.
     #[arg(long)]
     pub play_model: Option<PathBuf>,
+    /// Use Wave1HeuristicProvider (gen8) for policy_scores while using --play-model for value_u01.
+    #[arg(long)]
+    pub value_only_play_model: bool,
     /// Pass ranker checkpoint (.ihbn) for C through H.
     #[arg(long)]
     pub pass_model: Option<PathBuf>,
@@ -711,10 +721,16 @@ pub fn cli(args: ArenaArgs) -> Result<(), String> {
     )?;
     let models = Models {
         neural: nets.belief.is_some() && nets.play.is_some() && nets.pass.is_some(),
-        checkpoint_id: if nets.checkpoint_id.is_empty() {
-            "wave1-mh-gen8-development-substitutes".into()
-        } else {
-            nets.checkpoint_id
+        checkpoint_id: {
+            let mut id = if nets.checkpoint_id.is_empty() {
+                "wave1-mh-gen8-development-substitutes".into()
+            } else {
+                nets.checkpoint_id
+            };
+            if args.value_only_play_model {
+                id.push_str("+value-only-play");
+            }
+            id
         },
         belief: ArenaBelief {
             net: nets.belief,
@@ -722,6 +738,7 @@ pub fn cli(args: ArenaArgs) -> Result<(), String> {
         },
         play: ArenaPlay {
             net: nets.play,
+            value_only: args.value_only_play_model,
             heuristic: Default::default(),
             cache: Mutex::default(),
         },
@@ -862,5 +879,108 @@ mod tests {
                 assert_eq!(r.mean_paired_gain_vs_c, 0.);
             }
         }
+    }
+
+    #[test]
+    fn arena_play_value_only_uses_heuristic_policy_and_neural_value() {
+        use crate::bots::nnue::{NUM_VALUE_LOGITS, PLAY_BAG_D};
+        use crate::ml::ihbn::{MODEL_KIND_PLAY, crc32_ieee};
+        use crate::ml::obs::{OBS_SCHEMA, PLAY_BAG_ROWS};
+
+        let shapes: [(usize, usize, bool); 5] = [
+            (PLAY_BAG_ROWS, PLAY_BAG_D, true),
+            (128, 144, false),
+            (96, 128, false),
+            (52, 96, false),
+            (NUM_VALUE_LOGITS, 96, false),
+        ];
+        let ndesc = shapes.len();
+        let mut cursor = 32 + ndesc * 32;
+        let mut descs = Vec::new();
+        let mut payloads: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (idx, &(rows, cols, is_bag)) in shapes.iter().enumerate() {
+            let q = vec![0u8; rows * cols];
+            let nvec = if is_bag { cols } else { rows };
+            let scale: Vec<u8> = vec![0.01f32; nvec]
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect();
+            let bias: Vec<u8> = if idx == 3 {
+                (0..nvec)
+                    .map(|i| (i as f32) * 0.25)
+                    .flat_map(|s| s.to_le_bytes())
+                    .collect()
+            } else {
+                vec![0.0f32; nvec]
+                    .iter()
+                    .flat_map(|s| s.to_le_bytes())
+                    .collect()
+            };
+            let mut offs = [0usize; 3];
+            for (slot, chunk) in [q, scale, bias].into_iter().enumerate() {
+                cursor = (cursor + 15) & !15;
+                offs[slot] = cursor;
+                let len = chunk.len();
+                payloads.push((cursor, chunk));
+                cursor += len;
+            }
+            descs.push((rows, cols, is_bag, offs[0], offs[1], offs[2], rows * cols));
+        }
+        let mut file = vec![0u8; cursor];
+        file[0..4].copy_from_slice(b"IHBN");
+        file[4..6].copy_from_slice(&1u16.to_le_bytes());
+        file[6] = MODEL_KIND_PLAY;
+        file[7] = 1;
+        file[8..12].copy_from_slice(&OBS_SCHEMA.to_le_bytes());
+        file[12..16].copy_from_slice(&RulesId::PlayOk75Pairwise.as_u32().to_le_bytes());
+        file[16..20].copy_from_slice(&0x0001_0002u32.to_le_bytes());
+        file[20..24].copy_from_slice(&(ndesc as u32).to_le_bytes());
+        file[24..28].copy_from_slice(&(cursor as u32).to_le_bytes());
+        for (i, (rows, cols, is_bag, qo, so, bo, qlen)) in descs.iter().enumerate() {
+            let o = 32 + i * 32;
+            file[o..o + 2].copy_from_slice(&(i as u16).to_le_bytes());
+            file[o + 2] = if *is_bag { 1 } else { 2 };
+            file[o + 4..o + 8].copy_from_slice(&(*rows as u32).to_le_bytes());
+            file[o + 8..o + 12].copy_from_slice(&(*cols as u32).to_le_bytes());
+            file[o + 12..o + 16].copy_from_slice(&(*qo as u32).to_le_bytes());
+            file[o + 16..o + 20].copy_from_slice(&(*so as u32).to_le_bytes());
+            file[o + 20..o + 24].copy_from_slice(&(*bo as u32).to_le_bytes());
+            file[o + 24..o + 28].copy_from_slice(&(*qlen as u32).to_le_bytes());
+        }
+        for (off, chunk) in &payloads {
+            file[*off..off + chunk.len()].copy_from_slice(chunk);
+        }
+        let crc = crc32_ieee(&file[32..]);
+        file[28..32].copy_from_slice(&crc.to_le_bytes());
+        let net = Arc::new(PlayPolicyValueNet::from_ihbn_bytes(&file).expect("play net"));
+
+        let deal = Deal::random(&mut SmallRng::seed_from_u64(7));
+        let st = HandState::new_with_objective(
+            deal,
+            PassDirection::Hold,
+            [10, 20, 30, 40],
+            75,
+            MatchObjective::PlayOkPairwise,
+            true,
+        );
+        let view = st.view_for(st.current_player());
+        let heur = Wave1HeuristicProvider::default();
+
+        let full = ArenaPlay {
+            net: Some(net.clone()),
+            value_only: false,
+            heuristic: Wave1HeuristicProvider::default(),
+            cache: Mutex::default(),
+        };
+        let val_only = ArenaPlay {
+            net: Some(net),
+            value_only: true,
+            heuristic: Wave1HeuristicProvider::default(),
+            cache: Mutex::default(),
+        };
+
+        assert_eq!(val_only.policy_scores(&view), heur.policy_scores(&view));
+        assert_ne!(full.policy_scores(&view), heur.policy_scores(&view));
+        assert_eq!(val_only.value_u01(&view), full.value_u01(&view));
     }
 }

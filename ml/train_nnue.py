@@ -54,6 +54,8 @@ OBS_SCHEMA = obs_mod.OBS_SCHEMA
 IHBN_VERSION = ihbn_mod.IHBN_VERSION
 KIND_PLAY = ihbn_mod.MODEL_KIND_PLAY
 KIND_PASS = ihbn_mod.MODEL_KIND_PASS
+ARCH_ID_PLAY_V1 = ihbn_mod.ARCH_ID_PLAY_V1
+ARCH_ID_PLAY_V2 = ihbn_mod.ARCH_ID_PLAY_V2
 # RulesId: CardGamesIo100=1 (/100.0), PlayOk75Pairwise=2 (/50.0).
 RULES_CARDGAMES100 = int(obs_mod.RulesId.CardGamesIo100)
 RULES_PLAYOK75 = int(obs_mod.RulesId.PlayOk75Pairwise)
@@ -62,6 +64,7 @@ PLAY_BAG_D = 144
 PASS_BAG_D = 64
 PLAY_BAG_ROWS = obs_mod.PLAY_BAG_ROWS  # 14272
 PASS_BAG_ROWS = obs_mod.PASS_BAG_ROWS  # 2936
+NUM_PLAY_TACTICAL_FEATURES = 24
 NUM_TRIPLES = 286
 TEMPERATURE = 0.025
 
@@ -384,6 +387,267 @@ def _outcome_ctx_batch(d):
             'queen_bundled': bundled}
 
 
+_CARD_IDX = np.arange(52, dtype=np.int64)
+_SUIT_OF_CARD = _CARD_IDX // 13
+_RANK_OF_CARD = _CARD_IDX % 13
+_BELOW_R = ((1 << _RANK_OF_CARD) - 1).astype(np.uint16)
+_ABOVE_R = ((~((1 << (_RANK_OF_CARD + 1)) - 1)) & 0x1FFF).astype(np.uint16)
+_RANK_NORM_F32 = (_RANK_OF_CARD.astype(np.float32) / np.float32(12.0))
+_POPCNT_13 = np.array([bin(i).count("1") for i in range(1 << 13)], dtype=np.uint8)
+_BIT_U64 = (np.uint64(1) << np.arange(52, dtype=np.uint64))
+
+
+def _extract_play_tactical_state(cards: np.ndarray, globals_: np.ndarray) -> dict[str, np.ndarray]:
+    """Extract compact (~31 B/rec) state needed to compute the 24 PlayNet v2
+    per-card tactical features identically to Rust `play_card_tactical_features`."""
+    cards = np.asarray(cards)
+    globals_ = np.asarray(globals_)
+    B = cards.shape[0]
+    hand_mask = ((cards[:, :, 0] > 0).astype(np.uint64) * _BIT_U64[None, :]).sum(axis=1, dtype=np.uint64)
+    obs_legal_mask = ((cards[:, :, 5] > 0).astype(np.uint64) * _BIT_U64[None, :]).sum(axis=1, dtype=np.uint64)
+    played_mask = ((cards[:, :, 3] > 0).astype(np.uint64) * _BIT_U64[None, :]).sum(axis=1, dtype=np.uint64)
+
+    trick_idx = globals_[:, 45].astype(np.int64)
+    trick_len = np.minimum(globals_[:, 46].astype(np.int64), 3)
+    trick_pts = globals_[:, 53].astype(np.uint8)
+    start_ord = trick_idx * 4 + 1
+    end_ord = trick_idx * 4 + trick_len
+
+    ords = cards[:, :, 3].astype(np.int64)
+    is_lead_card = (trick_len[:, None] > 0) & (ords == start_ord[:, None])
+    has_lead = is_lead_card.any(axis=1)
+    lead_card = is_lead_card.argmax(axis=1)
+    lead_suit = np.where(has_lead, lead_card // 13, -1).astype(np.int8)
+
+    in_cur_trick = has_lead[:, None] & (ords >= start_ord[:, None]) & (ords <= end_ord[:, None])
+    trick_has_qs = in_cur_trick[:, 36].astype(np.uint8)
+    same_as_lead = in_cur_trick & (_SUIT_OF_CARD[None, :] == lead_suit[:, None])
+    cur_win_rank = np.where(same_as_lead, _RANK_OF_CARD[None, :], 0).max(axis=1).astype(np.uint8)
+
+    opp_behind_void_mask = np.zeros(B, dtype=np.uint8)
+    for rel in (1, 2, 3):
+        active_rel = (trick_len < 3) & (rel <= (3 - trick_len))
+        for s in range(4):
+            hit = active_rel & (globals_[:, 10 + rel * 4 + s] > 0)
+            opp_behind_void_mask |= np.where(hit, np.uint8(1 << s), np.uint8(0))
+
+    hp = globals_[:, 34:38].astype(np.int64)
+    hp_sum = hp.sum(axis=1, keepdims=True)
+    moon_alert = ((hp >= 10) & (hp == hp_sum)).any(axis=1).astype(np.uint8)
+
+    return {
+        "tac_hand_mask": hand_mask,
+        "tac_obs_legal_mask": obs_legal_mask,
+        "tac_played_mask": played_mask,
+        "tac_trick_len": trick_len.astype(np.uint8),
+        "tac_trick_pts": trick_pts,
+        "tac_lead_suit": lead_suit,
+        "tac_cur_win_rank": cur_win_rank,
+        "tac_trick_has_qs": trick_has_qs,
+        "tac_opp_behind_void": opp_behind_void_mask,
+        "tac_moon_alert": moon_alert,
+    }
+
+
+def play_tactical_features_batch_np(state: dict[str, np.ndarray]) -> np.ndarray:
+    """Compute [B, 52, 24] float32 tactical features from compact state dict."""
+    hand_mask = state["tac_hand_mask"]
+    obs_legal_mask = state["tac_obs_legal_mask"]
+    played_mask = state["tac_played_mask"]
+    trick_len = state["tac_trick_len"].astype(np.int64)
+    trick_pts = state["tac_trick_pts"]
+    lead_suit = state["tac_lead_suit"].astype(np.int64)
+    cur_win_rank = state["tac_cur_win_rank"].astype(np.int64)
+    trick_has_qs = state["tac_trick_has_qs"]
+    opp_behind_void_mask = state["tac_opp_behind_void"]
+    moon_alert = state["tac_moon_alert"]
+
+    B = hand_mask.shape[0]
+    out = np.zeros((B, 52, NUM_PLAY_TACTICAL_FEATURES), dtype=np.float32)
+    if B == 0:
+        return out
+
+    full_deck = np.uint64((1 << 52) - 1)
+    unseen_mask = full_deck & (~hand_mask) & (~played_mask)
+
+    hand_s = np.stack([((hand_mask >> np.uint64(s * 13)) & np.uint64(0x1FFF)).astype(np.uint16) for s in range(4)], axis=1)
+    hand_suit_cnt = _POPCNT_13[hand_s]
+    leg_s_4 = np.stack([((obs_legal_mask >> np.uint64(s * 13)) & np.uint64(0x1FFF)).astype(np.uint16) for s in range(4)], axis=1)
+    uns_s_4 = np.stack([((unseen_mask >> np.uint64(s * 13)) & np.uint64(0x1FFF)).astype(np.uint16) for s in range(4)], axis=1)
+
+    leg_s = leg_s_4[:, _SUIT_OF_CARD]
+    uns_s = uns_s_4[:, _SUIT_OF_CARD]
+    h_cnt = hand_suit_cnt[:, _SUIT_OF_CARD]
+    opp_void_4 = ((opp_behind_void_mask[:, None] >> np.arange(4, dtype=np.uint8)[None, :]) & 1) != 0
+    opp_void = opp_void_4[:, _SUIT_OF_CARD]
+
+    legal_bool = ((obs_legal_mask[:, None] >> np.arange(52, dtype=np.uint64)[None, :]) & np.uint64(1)) != 0
+    is_leading = (trick_len == 0)[:, None]
+    is_follow = (~is_leading) & (lead_suit[:, None] == _SUIT_OF_CARD[None, :])
+    is_slough = (~is_leading) & (lead_suit[:, None] != _SUIT_OF_CARD[None, :])
+    beats = is_follow & (_RANK_OF_CARD[None, :] > cur_win_rank[:, None])
+
+    mask_above_win = ((~((1 << (cur_win_rank + 1)) - 1)) & 0x1FFF).astype(np.uint16)[:, None]
+    between_win_hi = _BELOW_R[None, :] & mask_above_win
+    lowest_winner = beats & ((leg_s & between_win_hi) == 0)
+
+    below_win = ((1 << cur_win_rank) - 1).astype(np.uint16)[:, None]
+    between_win_lo = _ABOVE_R[None, :] & below_win
+    highest_ducker = is_follow & (~beats) & ((leg_s & between_win_lo) == 0)
+
+    out[:, :, 0] = is_leading
+    out[:, :, 1] = is_follow
+    out[:, :, 2] = is_slough
+    out[:, :, 3] = beats
+    out[:, :, 4] = lowest_winner
+    out[:, :, 5] = highest_ducker
+    out[:, :, 6] = (leg_s & _BELOW_R[None, :]) == 0
+    out[:, :, 7] = (leg_s & _ABOVE_R[None, :]) == 0
+    out[:, :, 8] = _RANK_NORM_F32[None, :]
+    out[:, :, 9] = (_CARD_IDX == 36)[None, :]
+    out[:, :, 10] = ((_CARD_IDX == 37) | (_CARD_IDX == 38))[None, :]
+    out[:, :, 11] = (_SUIT_OF_CARD == 3)[None, :]
+    out[:, :, 12] = (trick_pts > 0)[:, None]
+    out[:, :, 13] = (trick_has_qs != 0)[:, None]
+    out[:, :, 14] = (trick_len == 3)[:, None]
+    out[:, :, 15] = (trick_len == 2)[:, None]
+    out[:, :, 16] = (trick_len == 1)[:, None]
+    out[:, :, 17] = (uns_s & _ABOVE_R[None, :]) == 0
+    out[:, :, 18] = (uns_s != 0) & ((uns_s & _BELOW_R[None, :]) == 0)
+    out[:, :, 19] = (h_cnt == 1)
+    out[:, :, 20] = (h_cnt == 2)
+    out[:, :, 21] = (((unseen_mask >> np.uint64(36)) & np.uint64(1)) != 0)[:, None]
+    out[:, :, 22] = opp_void
+    out[:, :, 23] = (moon_alert != 0)[:, None]
+    out *= legal_bool[:, :, None]
+    return out
+
+
+def play_tactical_features_from_obs_np(cards: np.ndarray, globals_: np.ndarray) -> np.ndarray:
+    """Reference scalar-exact [52, 24] float32 tactical features for one CanonicalObs,
+    mirroring Rust `src/bots/nnue.rs::play_card_tactical_features` line-for-line."""
+    cards = np.asarray(cards)
+    globals_ = np.asarray(globals_)
+    out = np.zeros((52, NUM_PLAY_TACTICAL_FEATURES), dtype=np.float32)
+    hand_mask = 0
+    legal_mask = 0
+    played_mask = 0
+    for c in range(52):
+        bit = 1 << c
+        if int(cards[c, 0]) > 0:
+            hand_mask |= bit
+        if int(cards[c, 5]) > 0:
+            legal_mask |= bit
+        if int(cards[c, 3]) > 0:
+            played_mask |= bit
+    if legal_mask == 0:
+        return out
+    full_deck = (1 << 52) - 1
+    unseen_mask = full_deck & (~hand_mask) & (~played_mask)
+
+    trick_idx = int(globals_[45])
+    trick_len = min(int(globals_[46]), 3)
+    trick_pts = int(globals_[53])
+    start_ord = trick_idx * 4 + 1
+    end_ord = trick_idx * 4 + trick_len
+
+    lead_suit = None
+    cur_win_rank = 0
+    trick_has_qs = False
+    if trick_len > 0:
+        for c in range(52):
+            if int(cards[c, 3]) == start_ord:
+                lead_suit = c // 13
+                break
+        if lead_suit is not None:
+            for c in range(52):
+                ord_ = int(cards[c, 3])
+                if start_ord <= ord_ <= end_ord:
+                    if c == 36:
+                        trick_has_qs = True
+                    if c // 13 == lead_suit:
+                        r = c % 13
+                        if r > cur_win_rank:
+                            cur_win_rank = r
+
+    hand_suit_cnt = [0, 0, 0, 0]
+    legal_suit_ranks = [0, 0, 0, 0]
+    unseen_suit_ranks = [0, 0, 0, 0]
+    opp_behind_void = [False, False, False, False]
+    for s in range(4):
+        shift = s * 13
+        hand_suit_cnt[s] = bin((hand_mask >> shift) & 0x1FFF).count("1")
+        legal_suit_ranks[s] = (legal_mask >> shift) & 0x1FFF
+        unseen_suit_ranks[s] = (unseen_mask >> shift) & 0x1FFF
+        if trick_len < 3:
+            for rel in range(1, 4 - trick_len):
+                if int(globals_[10 + rel * 4 + s]) > 0:
+                    opp_behind_void[s] = True
+                    break
+
+    qs_live_elsewhere = ((unseen_mask >> 36) & 1) != 0
+    hp = [int(globals_[34 + i]) for i in range(4)]
+    hp_sum = sum(hp)
+    moon_alert = any(x >= 10 and x == hp_sum for x in hp)
+
+    is_leading = trick_len == 0
+    for c in range(52):
+        if not ((legal_mask >> c) & 1):
+            continue
+        s = c // 13
+        r = c % 13
+        leg_s = legal_suit_ranks[s]
+        uns_s = unseen_suit_ranks[s]
+        below_r = (1 << r) - 1
+        above_r = (~((1 << (r + 1)) - 1)) & 0x1FFF
+        is_follow = (not is_leading) and (lead_suit == s)
+        is_slough = (not is_leading) and (lead_suit != s)
+        beats = is_follow and (r > cur_win_rank)
+        if beats:
+            between_mask = below_r & (~((1 << (cur_win_rank + 1)) - 1)) & 0x1FFF
+            lowest_winner = (leg_s & between_mask) == 0
+        else:
+            lowest_winner = False
+        if is_follow and not beats:
+            below_win = (1 << cur_win_rank) - 1
+            between_mask = above_r & below_win
+            highest_ducker = (leg_s & between_mask) == 0
+        else:
+            highest_ducker = False
+        out[c, 0] = 1.0 if is_leading else 0.0
+        out[c, 1] = 1.0 if is_follow else 0.0
+        out[c, 2] = 1.0 if is_slough else 0.0
+        out[c, 3] = 1.0 if beats else 0.0
+        out[c, 4] = 1.0 if lowest_winner else 0.0
+        out[c, 5] = 1.0 if highest_ducker else 0.0
+        out[c, 6] = 1.0 if (leg_s & below_r) == 0 else 0.0
+        out[c, 7] = 1.0 if (leg_s & above_r) == 0 else 0.0
+        out[c, 8] = np.float32(r) / np.float32(12.0)
+        out[c, 9] = 1.0 if c == 36 else 0.0
+        out[c, 10] = 1.0 if (c == 37 or c == 38) else 0.0
+        out[c, 11] = 1.0 if s == 3 else 0.0
+        out[c, 12] = 1.0 if trick_pts > 0 else 0.0
+        out[c, 13] = 1.0 if trick_has_qs else 0.0
+        out[c, 14] = 1.0 if trick_len == 3 else 0.0
+        out[c, 15] = 1.0 if trick_len == 2 else 0.0
+        out[c, 16] = 1.0 if trick_len == 1 else 0.0
+        out[c, 17] = 1.0 if (uns_s & above_r) == 0 else 0.0
+        out[c, 18] = 1.0 if (uns_s != 0 and (uns_s & below_r) == 0) else 0.0
+        out[c, 19] = 1.0 if hand_suit_cnt[s] == 1 else 0.0
+        out[c, 20] = 1.0 if hand_suit_cnt[s] == 2 else 0.0
+        out[c, 21] = 1.0 if qs_live_elsewhere else 0.0
+        out[c, 22] = 1.0 if opp_behind_void[s] else 0.0
+        out[c, 23] = 1.0 if moon_alert else 0.0
+    return out
+
+
+_TAC_KEYS = (
+    "tac_hand_mask", "tac_obs_legal_mask", "tac_played_mask",
+    "tac_trick_len", "tac_trick_pts", "tac_lead_suit",
+    "tac_cur_win_rank", "tac_trick_has_qs", "tac_opp_behind_void", "tac_moon_alert",
+)
+
+
 class ColumnarDataset:
     """One kind (play/value/pass) in compact arrays + uint16 CSR sparse bag."""
 
@@ -427,6 +691,10 @@ class ColumnarDataset:
         if self.kind == 'play':
             batch['legal'] = take('legal_mask', torch.long)
             batch['play_target'] = take('play_target', torch.float32)
+            if hasattr(self, 'tac_hand_mask'):
+                tstate = {k: getattr(self, k)[idx] for k in _TAC_KEYS}
+                tfeats = play_tactical_features_batch_np(tstate)
+                batch['tactical'] = torch.from_numpy(tfeats).to(device)
         elif self.kind == 'value':
             batch['hearts'] = take('hearts', torch.float32)
             batch['queen'] = take('queen', torch.long)
@@ -485,7 +753,8 @@ def load_columnar(paths, seed=0, chunk=8192):
                                           'legal_mask': [], 'play_target': [], 'hearts': [], 'queen': [],
                                           'ctx_h': [], 'ctx_table_hearts': [], 'ctx_candidate_w': [],
                                           'ctx_queen_completed': [], 'ctx_queen_bundled': [],
-                                          'pass_target': [], 'hand_cards': [], 'pass_dir': []})
+                                          'pass_target': [], 'hand_cards': [], 'pass_dir': [],
+                                          **{k: [] for k in _TAC_KEYS}})
         s_total = int(running_total.get(int(kind), 0))
         for s in range(0, int(nrec), chunk):
             e = min(int(nrec), s + chunk)
@@ -499,6 +768,9 @@ def load_columnar(paths, seed=0, chunk=8192):
             if kind == 3:
                 buf['legal_mask'].append(recs[:, 128:136].copy().view(np.dtype('<u8')).ravel())
                 buf['play_target'].append(recs[:, 140:140 + 208].copy().view(np.dtype('<f4')).reshape(-1, 52))
+                tstate = _extract_play_tactical_state(d['cards'], d['globals'])
+                for tk in _TAC_KEYS:
+                    buf[tk].append(tstate[tk])
             elif kind == 2:
                 buf['hearts'].append(recs[:, 128:132].copy())
                 buf['queen'].append(recs[:, 132].copy())
@@ -543,6 +815,8 @@ def load_columnar(paths, seed=0, chunk=8192):
         if kind == 3:
             extra['legal_mask'] = cat('legal_mask', np.uint64)
             extra['play_target'] = cat('play_target', np.float32)
+            for tk in _TAC_KEYS:
+                extra[tk] = cat(tk)
         elif kind == 2:
             extra['hearts'] = cat('hearts', np.uint8); extra['queen'] = cat('queen', np.uint8)
             extra['ctx_h'] = cat('ctx_h', np.uint8); extra['ctx_table_hearts'] = cat('ctx_table_hearts', np.uint8)
@@ -678,8 +952,11 @@ def fake_quant_activation(x: torch.Tensor) -> torch.Tensor:
 
 
 class PlayNet(nn.Module):
-    def __init__(self):
+    def __init__(self, arch: str = "v2"):
         super().__init__()
+        if arch not in ("v1", "v2"):
+            raise ValueError(f"PlayNet arch must be 'v1' or 'v2', got {arch!r}")
+        self.arch = arch
         self.bag = nn.Embedding(PLAY_BAG_ROWS, PLAY_BAG_D)
         nn.init.normal_(self.bag.weight, std=0.05)
         self.bag_bias = nn.Parameter(torch.zeros(PLAY_BAG_D))
@@ -687,6 +964,10 @@ class PlayNet(nn.Module):
         self.l2 = nn.Linear(128, 96)
         self.policy = nn.Linear(96, 52)
         self.value = nn.Linear(96, 149)
+        if arch == "v2":
+            self.policy_tactical = nn.Linear(96, NUM_PLAY_TACTICAL_FEATURES)
+        else:
+            self.policy_tactical = None
         self.qat = False
 
     def _w(self, lin: nn.Linear) -> torch.Tensor:
@@ -703,19 +984,43 @@ class PlayNet(nn.Module):
         if self.qat:
             h = fake_quant_activation(h)
         h = F.linear(h, self._w(self.l2), self.l2.bias)
-        return crelu(h)
+        h = crelu(h)
+        if self.qat:
+            h = fake_quant_activation(h)
+        return h
 
     def trunk(self, cards, globals_):
         flat, offsets = bag_flat_offsets_torch(cards, globals_, "play")
         return self.trunk_bag(flat, offsets)
 
-    def forward_bag(self, flat, offsets):
-        z = self.trunk_bag(flat, offsets)
-        return self.policy(z), self.value(z)
+    def _policy_from_z(self, z, tactical=None):
+        a = F.linear(z, self._w(self.policy), self.policy.bias)
+        if self.policy_tactical is not None and tactical is not None:
+            g = F.linear(z, self._w(self.policy_tactical), self.policy_tactical.bias)
+            a = a + torch.einsum("bf,bcf->bc", g, tactical)
+        return a
 
-    def forward(self, cards, globals_):
+    def _value_from_z(self, z):
+        return F.linear(z, self._w(self.value), self.value.bias)
+
+    def forward_policy_bag(self, flat, offsets, tactical=None):
+        z = self.trunk_bag(flat, offsets)
+        return self._policy_from_z(z, tactical)
+
+    def forward_value_bag(self, flat, offsets):
+        z = self.trunk_bag(flat, offsets)
+        return self._value_from_z(z)
+
+    def forward_bag(self, flat, offsets, tactical=None):
+        z = self.trunk_bag(flat, offsets)
+        return self._policy_from_z(z, tactical), self._value_from_z(z)
+
+    def forward(self, cards, globals_, tactical=None):
         z = self.trunk(cards, globals_)
-        return self.policy(z), self.value(z)
+        if self.policy_tactical is not None and tactical is None:
+            state = _extract_play_tactical_state(cards.detach().cpu().numpy(), globals_.detach().cpu().numpy())
+            tactical = torch.from_numpy(play_tactical_features_batch_np(state)).to(z.device)
+        return self._policy_from_z(z, tactical), self._value_from_z(z)
 
 
 
@@ -1022,7 +1327,7 @@ def quantize_weight(w: np.ndarray, per_row: bool):
     return q, s.astype(np.float32)
 
 
-def build_ihbn(kind: int, rules_id: int, layers: list[dict]) -> bytes:
+def build_ihbn(kind: int, rules_id: int, layers: list[dict], arch_id: int | None = None) -> bytes:
     """Serialize layers via canonical `ml/ihbn.py::write_ihbn`.
 
     `layers` entries: {op, rows, cols, q, scale, bias} (train_nnue names);
@@ -1036,7 +1341,7 @@ def build_ihbn(kind: int, rules_id: int, layers: list[dict]) -> bytes:
             "scales": np.asarray(lay["scale"], dtype=np.float32),
             "biases": np.asarray(lay["bias"], dtype=np.float32),
         })
-    return ihbn_mod.write_ihbn(kind, int(rules_id), descs)
+    return ihbn_mod.write_ihbn(kind, int(rules_id), descs, arch_id=arch_id)
 
 
 def parse_ihbn(data: bytes) -> dict:
@@ -1062,14 +1367,20 @@ def _descriptors(parsed: dict):
 
 def play_logits_int(parsed: dict, cards: np.ndarray, globals_: np.ndarray):
     """INT8 integer-reference play forward via `ml/ihbn.py` kernels + the
-    canonical `ml/obs.py` sparse indices (mirrors Rust IhbnModel exactly)."""
+    canonical `ml/obs.py` sparse indices (mirrors Rust IhbnModel exactly).
+    Supports both v1 (5 descriptors) and v2 (6 descriptors + 24 tactical features)."""
     ds = _descriptors(parsed)
     obs = obs_mod.CanonicalObs(cards=[list(map(int, r)) for r in np.asarray(cards)],
                                globals=list(map(int, np.asarray(globals_))))
     h = ihbn_mod.embedding_bag_crelu(ds[0], obs_mod.sparse_indices_play(obs))
     h = ihbn_mod.crelu(ihbn_mod.affine(ds[1], h))
     h = ihbn_mod.crelu(ihbn_mod.affine(ds[2], h))
-    return ihbn_mod.affine(ds[3], h), ihbn_mod.affine(ds[4], h)
+    plog = ihbn_mod.affine(ds[3], h).astype(np.float32, copy=True)
+    if len(ds) >= 6:
+        g = ihbn_mod.affine(ds[5], h).astype(np.float32)
+        feats = play_tactical_features_from_obs_np(cards, globals_)
+        plog = plog + (feats @ g).astype(np.float32)
+    return plog, ihbn_mod.affine(ds[4], h)
 
 
 def pass_scores_int(parsed: dict, cards: np.ndarray, globals_: np.ndarray):
@@ -1136,9 +1447,16 @@ def export_play(model: PlayNet, rules_id: int) -> bytes:
     def aff(lin):
         q, s = quantize_weight(lin.weight.detach().cpu().numpy(), per_row=True)
         return dict(op=2, rows=q.shape[0], cols=q.shape[1], q=q, scale=s, bias=lin.bias.detach().cpu().numpy().astype("<f4"))
-    return build_ihbn(KIND_PLAY, rules_id, [
+    layers = [
         bag_layer(model.bag.weight, model.bag_bias), aff(model.l1), aff(model.l2),
-        aff(model.policy), aff(model.value)])
+        aff(model.policy), aff(model.value),
+    ]
+    if getattr(model, "policy_tactical", None) is not None:
+        layers.append(aff(model.policy_tactical))
+        arch_id = ARCH_ID_PLAY_V2
+    else:
+        arch_id = ARCH_ID_PLAY_V1
+    return build_ihbn(KIND_PLAY, rules_id, layers, arch_id=arch_id)
 
 
 def export_pass(model: PassNet, rules_id: int) -> bytes:
@@ -1170,8 +1488,11 @@ def chunks(items, bs):
 
 def train_one(kind: str, train_ex, val_ex, args) -> tuple[nn.Module, bytes]:
     device = get_device()
-    print(f"[train_nnue] kind={kind} device={device} train={len(train_ex)} val={len(val_ex)}")
-    model = PlayNet().to(device) if kind == "play" else PassNet().to(device)
+    arch = getattr(args, "arch", "v2")
+    policy_weight = float(getattr(args, "policy_weight", 5.0))
+    print(f"[train_nnue] kind={kind} arch={arch if kind == 'play' else 'pass'} "
+          f"policy_weight={policy_weight} device={device} train={len(train_ex)} val={len(val_ex)}")
+    model = PlayNet(arch=arch).to(device) if kind == "play" else PassNet().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
     # steps: play uses equally sized policy+value minibatches -> one step per
     # paired (policy, value) batch of size bs.
@@ -1205,8 +1526,9 @@ def train_one(kind: str, train_ex, val_ex, args) -> tuple[nn.Module, bytes]:
                 vb = [value_ex[(vi + i) % len(value_ex)] for i in range(len(pb))]
                 vi += len(pb)
                 pbatch, vbatch = make_batch(pb, device), make_batch(vb, device)
-                plog, vlog = model(pbatch["cards"], pbatch["globals"])
-                loss = policy_ce(plog, pbatch) + value_nll(vlog, vbatch).mean()
+                plog, _ = model(pbatch["cards"], pbatch["globals"])
+                _, vlog = model(vbatch["cards"], vbatch["globals"])
+                loss = policy_weight * policy_ce(plog, pbatch) + value_nll(vlog, vbatch).mean()
                 opt.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1292,28 +1614,40 @@ def evaluate_fast(kind, model, datasets, device, eval_records=None, batch=256):
     def cap(idx):
         return idx[:int(eval_records)] if eval_records else idx
     if kind == 'play':
-        reg_sum = reg_n = nll_sum = nll_n = 0.0
+        reg_sum = reg_n = ce_sum = ce_n = acc_sum = acc_n = nll_sum = nll_n = 0.0
         pds, vds = datasets.get('play'), datasets.get('value')
         if pds is not None and pds.val_idx.size:
             idx = cap(pds.val_idx)
+            arange52 = torch.arange(52, device=device)[None, :]
             for s in range(0, len(idx), batch):
                 b = pds.get_batch(idx[s:s+batch], device)
-                plog, _ = model.forward_bag(b['flat'], b['offsets'])
-                allowed = ((b['legal'][:, None] >> torch.arange(52, device=device)[None, :]) & 1).bool()
-                probs = torch.softmax(plog.masked_fill(~allowed, float('-inf')), dim=1)
+                plog = model.forward_policy_bag(b['flat'], b['offsets'], b.get('tactical'))
+                allowed = ((b['legal'][:, None] >> arange52) & 1).bool()
+                masked = plog.masked_fill(~allowed, float('-inf'))
+                probs = torch.softmax(masked, dim=1)
                 t = b['play_target']
                 expected = (probs * t).sum(dim=1)
                 best = t.masked_fill(~allowed, float('-inf')).amax(dim=1)
                 reg_sum += float((best - expected).sum()); reg_n += len(idx[s:s+batch])
+                nontriv = allowed.sum(dim=1) > 1
+                if nontriv.any():
+                    pred_top1 = masked[nontriv].argmax(dim=1)
+                    targ_top1 = t[nontriv].masked_fill(~allowed[nontriv], float('-inf')).argmax(dim=1)
+                    acc_sum += float((pred_top1 == targ_top1).float().sum())
+                    acc_n += int(nontriv.sum())
+                    ce_sum += float(policy_ce(plog, b)) * int(nontriv.sum())
+                    ce_n += int(nontriv.sum())
         if vds is not None and vds.val_idx.size:
             idx = cap(vds.val_idx)
             for s in range(0, len(idx), batch):
                 b = vds.get_batch(idx[s:s+batch], device)
-                _, vlog = model.forward_bag(b['flat'], b['offsets'])
+                vlog = model.forward_value_bag(b['flat'], b['offsets'])
                 vals = value_nll(vlog, b)
                 nll_sum += float(vals.sum()); nll_n += len(vals)
         return dict(outcome_nll=(nll_sum / nll_n if nll_n else None),
-                    policy_teacher_regret=(reg_sum / reg_n if reg_n else None))
+                    policy_teacher_regret=(reg_sum / reg_n if reg_n else None),
+                    policy_ce=(ce_sum / ce_n if ce_n else None),
+                    policy_nontriv_acc=(acc_sum / acc_n if acc_n else None))
     reg_sum = reg_n = top8_sum = 0.0
     ds = datasets.get('pass')
     if ds is not None and ds.val_idx.size:
@@ -1336,12 +1670,15 @@ def train_one_fast(kind, datasets, args, device=None):
     device = device or get_device()
     log_every = int(getattr(args, 'log_every', 200) or 0)
     eval_records = int(getattr(args, 'eval_records', 20000) or 0)
-    model = PlayNet().to(device) if kind == 'play' else PassNet().to(device)
+    arch = getattr(args, 'arch', 'v2')
+    policy_weight = float(getattr(args, 'policy_weight', 5.0))
+    model = PlayNet(arch=arch).to(device) if kind == 'play' else PassNet().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
     rng = np.random.default_rng(args.seed)
     if kind == 'play':
         pds, vds = datasets['play'], datasets['value']
         steps_per_epoch = max(1, math.ceil(len(pds.train_idx) / args.batch))
+        print(f"[train_nnue] PlayNet arch={arch} policy_weight={policy_weight}", flush=True)
     else:
         pds = datasets['pass']
         steps_per_epoch = max(1, math.ceil(len(pds.train_idx) / args.batch))
@@ -1353,7 +1690,7 @@ def train_one_fast(kind, datasets, args, device=None):
     for epoch in range(args.epochs):
         model.qat = epoch == args.epochs - 1
         model.train()
-        t_epoch = _time.time(); epoch_loss = 0.0; epoch_recs = 0; epoch_steps = 0
+        t_epoch = _time.time(); epoch_loss = 0.0; epoch_pce = 0.0; epoch_vnll = 0.0; epoch_recs = 0; epoch_steps = 0
         if kind == 'play':
             p_idx = pds.train_idx[rng.permutation(len(pds.train_idx))] if len(pds.train_idx) > 1 else pds.train_idx
             v_order = vds.train_idx[rng.permutation(len(vds.train_idx))] if len(vds.train_idx) > 1 else vds.train_idx
@@ -1362,15 +1699,21 @@ def train_one_fast(kind, datasets, args, device=None):
                 pb_idx = p_idx[s:s+args.batch]
                 vb_idx = v_order[(vi + np.arange(len(pb_idx))) % len(v_order)]; vi += len(pb_idx)
                 pb, vb = pds.get_batch(pb_idx, device), vds.get_batch(vb_idx, device)
-                plog, _ = model.forward_bag(pb['flat'], pb['offsets'])
-                _, vlog = model.forward_bag(vb['flat'], vb['offsets'])
-                loss = policy_ce(plog, pb) + value_nll(vlog, vb).mean()
+                plog = model.forward_policy_bag(pb['flat'], pb['offsets'], pb.get('tactical'))
+                vlog = model.forward_value_bag(vb['flat'], vb['offsets'])
+                p_loss = policy_ce(plog, pb)
+                v_loss = value_nll(vlog, vb).mean()
+                loss = policy_weight * p_loss + v_loss
                 opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 for g_ in opt.param_groups: g_['lr'] = lr_at(step)
-                opt.step(); step += 1; epoch_steps += 1; epoch_loss += float(loss.detach()); epoch_recs += len(pb_idx) + len(vb_idx)
+                opt.step(); step += 1; epoch_steps += 1
+                epoch_loss += float(loss.detach()); epoch_pce += float(p_loss.detach()); epoch_vnll += float(v_loss.detach())
+                epoch_recs += len(pb_idx) + len(vb_idx)
                 if log_every and step % log_every == 0:
                     dt = _time.time() - t_epoch
-                    print(f"  epoch {epoch} step {step}/{total_steps} loss={epoch_loss/max(1,epoch_steps):.4f} rec/s={epoch_recs/max(dt,1e-9):.0f} ETA={(total_steps-step)/max(step/max(dt,1e-9) if dt else 0,1e-9):.0f}s qat={model.qat} lr={lr_at(step):.2e}", flush=True)
+                    print(f"  epoch {epoch} step {step}/{total_steps} loss={epoch_loss/max(1,epoch_steps):.4f} "
+                          f"pce={epoch_pce/max(1,epoch_steps):.4f} vnll={epoch_vnll/max(1,epoch_steps):.4f} "
+                          f"rec/s={epoch_recs/max(dt,1e-9):.0f} qat={model.qat} lr={lr_at(step):.2e}", flush=True)
         else:
             idx = pds.train_idx[rng.permutation(len(pds.train_idx))] if len(pds.train_idx) > 1 else pds.train_idx
             for s in range(0, len(idx), args.batch):
@@ -1383,7 +1726,11 @@ def train_one_fast(kind, datasets, args, device=None):
                 if log_every and step % log_every == 0:
                     dt = _time.time() - t_epoch
                     print(f"  epoch {epoch} step {step}/{total_steps} loss={epoch_loss/max(1,epoch_steps):.4f} rec/s={epoch_recs/max(dt,1e-9):.0f} ETA={(total_steps-step)/max(step/max(dt,1e-9) if dt else 0,1e-9):.0f}s qat={model.qat} lr={lr_at(step):.2e}", flush=True)
-        print(f"[train_nnue] epoch {epoch+1}/{args.epochs} loss={epoch_loss/max(1,epoch_steps):.4f} step={step}", flush=True)
+        if kind == 'play':
+            print(f"[train_nnue] epoch {epoch+1}/{args.epochs} loss={epoch_loss/max(1,epoch_steps):.4f} "
+                  f"pce={epoch_pce/max(1,epoch_steps):.4f} vnll={epoch_vnll/max(1,epoch_steps):.4f} step={step}", flush=True)
+        else:
+            print(f"[train_nnue] epoch {epoch+1}/{args.epochs} loss={epoch_loss/max(1,epoch_steps):.4f} step={step}", flush=True)
     metrics = evaluate_fast(kind, model, datasets, device, eval_records=eval_records or None)
     print(f"[train_nnue] validation metrics ({kind}): {metrics}", flush=True)
     model.eval()
@@ -1539,14 +1886,28 @@ def synthetic_shards(outdir: Path, n: int = 48, seed: int = 7) -> dict[str, list
 def run_smoke(args) -> int:
     work = Path(args.smoke_out or tempfile.mkdtemp(prefix="nnue_smoke_"))
     work.mkdir(parents=True, exist_ok=True)
-    print(f"[smoke] workdir={work} device={get_device()}")
+    print(f"[smoke] workdir={work} device={get_device()} arch={args.arch}")
     shards = synthetic_shards(work / "data", n=48)
     play_ex = read_shards(shards["play"]) + read_shards(shards["value"])
     pass_ex = read_shards(shards["pass"])
     print(f"[smoke] decoded play/value={len(play_ex)} pass={len(pass_ex)} examples")
 
+    # Verify vectorized tactical features match scalar reference bit-for-bit on all play examples
+    only_play = [e for e in play_ex if e.play_target is not None]
+    cards_b = np.stack([e.cards for e in only_play])
+    globals_b = np.stack([e.globals for e in only_play])
+    batch_tac = play_tactical_features_batch_np(_extract_play_tactical_state(cards_b, globals_b))
+    ref_tac = np.stack([play_tactical_features_from_obs_np(e.cards, e.globals) for e in only_play])
+    max_tac_diff = float(np.max(np.abs(batch_tac - ref_tac)))
+    if max_tac_diff != 0.0:
+        print(f"[smoke] FAILED: vectorized tactical features differ from scalar ref by {max_tac_diff}")
+        return 1
+    print(f"[smoke] OK: vectorized tactical features match scalar ref exactly ({len(only_play)} obs)")
+
     class A:  # training args
         lr, wd, batch, epochs, seed, rules_id = 1e-3, 1e-4, 16, 1, 7, RULES_PLAYOK75
+        arch = args.arch
+        policy_weight = args.policy_weight
     play_model, play_blob = train_one("play", play_ex, play_ex, A)
     pass_model, pass_blob = train_one("pass", pass_ex, pass_ex, A)
     (work / "play.ihbn").write_bytes(play_blob)
@@ -1583,13 +1944,17 @@ def run_smoke(args) -> int:
     if r.returncode != 0:
         print("[smoke] FAILED: Rust parity test failed")
         return 1
-    print("[smoke] OK: MPS training + .ihbn export + Python/Rust parity (<=2e-4)")
+    print(f"[smoke] OK: PlayNet {args.arch} training + .ihbn export + Python/Rust parity (<=2e-4)")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kind", choices=["play", "pass"])
+    ap.add_argument("--arch", choices=["v1", "v2"], default="v2",
+                    help="PlayNet architecture: v1 (5 layers) or v2 (6 layers + 24 tactical features)")
+    ap.add_argument("--policy-weight", type=float, default=5.0,
+                    help="Loss weight on play policy_ce relative to value_nll (default 5.0)")
     ap.add_argument("--data", nargs="*", default=[],
                     help="IHDS .bin directories, files, or glob patterns")
     ap.add_argument("--play-data", nargs="*", default=[],

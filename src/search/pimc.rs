@@ -1,5 +1,7 @@
 use crate::bots::heuristic::{HeuristicBot, HeuristicWeights, PlayMode};
-use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet, rules_id_from_view};
+use crate::bots::nnue::{
+    PassRankerNet, PlayPolicyValueNet, UtilityExpectationCache, rules_id_from_view,
+};
 use crate::core::game::PassView;
 use crate::core::{
     Bot, Card, CardSet, Deal, HandState, MatchObjective, MoveEval, POINTS_BITS, PassDirection,
@@ -18,8 +20,35 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 #[cfg(feature = "native")]
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+thread_local! {
+    static TL_UTILITY_CACHE: RefCell<Option<UtilityExpectationCache>> = const { RefCell::new(None) };
+}
+
+/// Evaluate `play_net`'s factored 144-component value head for `my` using a
+/// thread-local `UtilityExpectationCache` keyed by `(match_scores, target_score, rules)`,
+/// scaled back to match utility units (`[0, 50]` for PlayOK pairwise, `[0, 100]` for WTA).
+#[inline]
+fn eval_neural_value_utility(net: &PlayPolicyValueNet, view: &PlayerView, my: usize) -> f64 {
+    let obs = rollout_observation(view);
+    let rules = rules_id_from_view(view);
+    let key = (view.match_scores, view.target_score, rules);
+    let v_u01 = TL_UTILITY_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_none_or(|c| c.key() != key) {
+            *slot = Some(UtilityExpectationCache::new(key.0, key.1, key.2));
+        }
+        net.policy_value(&obs, slot.as_ref().unwrap(), my).value_rel[0]
+    });
+    let scale = match view.objective {
+        MatchObjective::PlayOkPairwise => 50.0,
+        MatchObjective::WinnerTakeAll => 100.0,
+    };
+    (v_u01 as f64) * scale
+}
 
 /// Configuration for `GrandmasterBot v4` (Exact Posterior MH-PIMC + CRN Paired Racing +
 /// Thread-Local Exact Double-Dummy Endgame Solver + Stratified Archetype MC-Passer).
@@ -39,6 +68,14 @@ pub struct PimcConfig {
     pub pass_worlds: usize,
     /// Parallelize world evaluation across CPU cores (ideal for `gm-deep` / `advise`).
     pub parallel_worlds: bool,
+    /// Whether `rollout_until` uses `play_net.policy_only()` for `p == my` when `play_net` is attached.
+    pub neural_rollout_policy: bool,
+    /// Root neural policy prior blend weight (divided by `eff_worlds_used.sqrt()`; `0.0` = disabled).
+    pub neural_prior_blend: f64,
+    /// Optional trick index (`0..11`) at which rollouts evaluate `play_net.policy_value()` as a leaf.
+    pub neural_value_leaf_trick: Option<u8>,
+    /// Blend weight for neural value leaf vs rollout (`1.0` = return leaf value immediately).
+    pub neural_value_leaf_blend: f64,
 }
 
 impl PimcConfig {
@@ -52,6 +89,10 @@ impl PimcConfig {
             pass_top_k: 8,
             pass_worlds: 42, // exact multiple of 3 for 1/3 Q♠ stratification
             parallel_worlds: false,
+            neural_rollout_policy: true,
+            neural_prior_blend: 0.0,
+            neural_value_leaf_trick: None,
+            neural_value_leaf_blend: 1.0,
         }
     }
 
@@ -65,6 +106,10 @@ impl PimcConfig {
             pass_top_k: 10,
             pass_worlds: 81, // exact multiple of 3 for 1/3 Q♠ stratification
             parallel_worlds: false,
+            neural_rollout_policy: true,
+            neural_prior_blend: 0.0,
+            neural_value_leaf_trick: None,
+            neural_value_leaf_blend: 1.0,
         }
     }
 
@@ -78,6 +123,10 @@ impl PimcConfig {
             pass_top_k: 12,
             pass_worlds: 141, // exact multiple of 3 for 1/3 Q♠ stratification
             parallel_worlds: true,
+            neural_rollout_policy: true,
+            neural_prior_blend: 0.0,
+            neural_value_leaf_trick: None,
+            neural_value_leaf_blend: 1.0,
         }
     }
 
@@ -93,6 +142,10 @@ impl PimcConfig {
                 pass_top_k: 16,
                 pass_worlds: 282, // exact multiple of 3 for 1/3 Q♠ stratification
                 parallel_worlds: true,
+                neural_rollout_policy: true,
+                neural_prior_blend: 0.0,
+                neural_value_leaf_trick: None,
+                neural_value_leaf_blend: 1.0,
             }
         }
         #[cfg(not(feature = "native"))]
@@ -105,6 +158,10 @@ impl PimcConfig {
                 pass_top_k: 16,
                 pass_worlds: 282, // exact multiple of 3 for 1/3 Q♠ stratification
                 parallel_worlds: false,
+                neural_rollout_policy: true,
+                neural_prior_blend: 0.0,
+                neural_value_leaf_trick: None,
+                neural_value_leaf_blend: 1.0,
             }
         }
     }
@@ -474,6 +531,8 @@ impl GrandmasterBot {
     ) -> Option<f64> {
         let mut st = *base_state;
         st.play_card(card);
+        let mut leaf_val: Option<f64> = None;
+        let leaf_blend = self.cfg.neural_value_leaf_blend.clamp(0.0, 1.0);
         while !st.is_finished() {
             if expired() {
                 return None;
@@ -483,6 +542,21 @@ impl GrandmasterBot {
                 if (st.played.0 & POINTS_BITS) == POINTS_BITS {
                     break;
                 }
+                // Optional neural factored-value leaf cutoff / blend (trick_idx in [t, 11))
+                if leaf_val.is_none() && leaf_blend > 0.0 {
+                    if let (Some(t), Some(net)) =
+                        (self.cfg.neural_value_leaf_trick, self.play_net.as_ref())
+                    {
+                        if st.trick_idx >= t && st.trick_idx < 11 {
+                            let pv = st.view_for(my);
+                            let v = eval_neural_value_utility(net, &pv, my);
+                            if leaf_blend >= 1.0 {
+                                return Some(v);
+                            }
+                            leaf_val = Some(v);
+                        }
+                    }
+                }
                 // 2-Trick Exact DD Leaf Cutoff (8 cards left): eliminates endgame rollout noise!
                 if st.trick_idx == 11 {
                     let pv = st.view_for(my);
@@ -490,15 +564,19 @@ impl GrandmasterBot {
                     if let Some(vals) = with_thread_local_solver(3_000, |solver| {
                         solver.solve_value_fast(&eg, 3_000)
                     }) {
-                        return Some(vals[my] as f64);
+                        let rollout_u = vals[my] as f64;
+                        return Some(match leaf_val {
+                            Some(v) => leaf_blend * v + (1.0 - leaf_blend) * rollout_u,
+                            None => rollout_u,
+                        });
                     }
                 }
             }
             let p = st.current_player();
             // Fast neural rollout: my decisions use the play net policy when
-            // attached (value-leaf / policy rollout option); opponents keep
+            // attached and `neural_rollout_policy` is enabled; opponents keep
             // the heterogeneous heuristic ensemble.
-            let mv = if p == my {
+            let mv = if p == my && self.cfg.neural_rollout_policy {
                 self.neural_play_from_state(&st, p).unwrap_or_else(|| {
                     self.bot_for_seat(p, my, world_idx)
                         .choose_play_from_state(&st, p)
@@ -509,15 +587,17 @@ impl GrandmasterBot {
             };
             st.play_card(mv);
         }
-        Some(
-            crate::core::utility::hand_outcome_utility_with_rules(
-                st.match_scores,
-                st.hand_points,
-                st.target_score,
-                st.objective,
-                st.allow_moon_minus_26,
-            )[my] as f64,
-        )
+        let rollout_u = crate::core::utility::hand_outcome_utility_with_rules(
+            st.match_scores,
+            st.hand_points,
+            st.target_score,
+            st.objective,
+            st.allow_moon_minus_26,
+        )[my] as f64;
+        Some(match leaf_val {
+            Some(v) => leaf_blend * v + (1.0 - leaf_blend) * rollout_u,
+            None => rollout_u,
+        })
     }
 
     /// Evaluate a subset of candidate moves across shared CRN worlds, returning per-move
@@ -1018,6 +1098,27 @@ impl GrandmasterBot {
         } else {
             self.search_weights.prior_blend / eff_worlds_used.sqrt()
         };
+        let neural_prior_scale = if is_pure_exact_dd || self.cfg.neural_prior_blend <= 0.0 {
+            0.0
+        } else {
+            self.cfg.neural_prior_blend / eff_worlds_used.sqrt()
+        };
+        let neural_prior: Option<([f32; 52], f64)> = if neural_prior_scale > 0.0 {
+            self.play_net.as_ref().map(|net| {
+                let obs = rollout_observation(view);
+                let out = net.policy_only(&obs);
+                let mut n_max = f64::NEG_INFINITY;
+                for c in legal.iter() {
+                    let l = out.logits[c.index()] as f64;
+                    if l > n_max {
+                        n_max = l;
+                    }
+                }
+                (out.logits, n_max)
+            })
+        } else {
+            None
+        };
 
         let mut evals = Vec::with_capacity(legal.len() as usize);
         for c in legal.iter() {
@@ -1025,7 +1126,16 @@ impl GrandmasterBot {
             let ev = rep_ev[rep.index()];
             let hs = h_scores[c.index()];
             let h_norm = ((hs - h_max) / 15.0).clamp(-3.0, 0.0);
-            let score = ev + prior_scale * h_norm + hs * 1e-5;
+            let n_norm = if let Some((ref n_logits, n_max)) = neural_prior {
+                if n_max.is_finite() {
+                    (n_logits[c.index()] as f64 - n_max).clamp(-3.0, 0.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let score = ev + prior_scale * h_norm + neural_prior_scale * n_norm + hs * 1e-5;
             evals.push(MoveEval {
                 card: c,
                 score,
@@ -1747,5 +1857,189 @@ mod pass_tests {
             let result = bot.eval_pass_on_worlds(view, passes[0], &[(deal, passes)], 0);
             assert_eq!(result[0].0, expected(objective, allow_moon_minus_26));
         }
+    }
+
+    fn build_test_play_net(rules: crate::ml::obs::RulesId) -> Arc<PlayPolicyValueNet> {
+        use crate::bots::nnue::{NUM_VALUE_LOGITS, PLAY_BAG_D};
+        use crate::ml::ihbn::{MODEL_KIND_PLAY, crc32_ieee};
+        use crate::ml::obs::{OBS_SCHEMA, PLAY_BAG_ROWS};
+
+        let shapes: [(usize, usize, bool); 5] = [
+            (PLAY_BAG_ROWS, PLAY_BAG_D, true),
+            (128, 144, false),
+            (96, 128, false),
+            (52, 96, false),
+            (NUM_VALUE_LOGITS, 96, false),
+        ];
+        let ndesc = shapes.len();
+        let mut cursor = 32 + ndesc * 32;
+        let mut descs = Vec::new();
+        let mut payloads: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (idx, &(rows, cols, is_bag)) in shapes.iter().enumerate() {
+            let q = vec![0u8; rows * cols];
+            let nvec = if is_bag { cols } else { rows };
+            let scale = vec![0.01f32; nvec];
+            let bias: Vec<f32> = if idx == 3 {
+                // Distinct policy logits per card so neural_prior_blend produces non-zero deltas
+                (0..nvec).map(|i| (i as f32) * 0.1).collect()
+            } else {
+                vec![0.0f32; nvec]
+            };
+            let mut offs = [0usize; 3];
+            for (slot, chunk) in [
+                q,
+                scale.iter().flat_map(|s| s.to_le_bytes()).collect(),
+                bias.iter().flat_map(|s| s.to_le_bytes()).collect(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                cursor = (cursor + 15) & !15;
+                offs[slot] = cursor;
+                let len = chunk.len();
+                payloads.push((cursor, chunk));
+                cursor += len;
+            }
+            descs.push((rows, cols, is_bag, offs[0], offs[1], offs[2], rows * cols));
+        }
+        let mut file = vec![0u8; cursor];
+        file[0..4].copy_from_slice(b"IHBN");
+        file[4..6].copy_from_slice(&1u16.to_le_bytes());
+        file[6] = MODEL_KIND_PLAY;
+        file[7] = 1;
+        file[8..12].copy_from_slice(&OBS_SCHEMA.to_le_bytes());
+        file[12..16].copy_from_slice(&rules.as_u32().to_le_bytes());
+        file[16..20].copy_from_slice(&0x0001_0002u32.to_le_bytes());
+        file[20..24].copy_from_slice(&(ndesc as u32).to_le_bytes());
+        file[24..28].copy_from_slice(&(cursor as u32).to_le_bytes());
+        for (i, (rows, cols, is_bag, qo, so, bo, qlen)) in descs.iter().enumerate() {
+            let o = 32 + i * 32;
+            file[o..o + 2].copy_from_slice(&(i as u16).to_le_bytes());
+            file[o + 2] = if *is_bag { 1 } else { 2 };
+            file[o + 4..o + 8].copy_from_slice(&(*rows as u32).to_le_bytes());
+            file[o + 8..o + 12].copy_from_slice(&(*cols as u32).to_le_bytes());
+            file[o + 12..o + 16].copy_from_slice(&(*qo as u32).to_le_bytes());
+            file[o + 16..o + 20].copy_from_slice(&(*so as u32).to_le_bytes());
+            file[o + 20..o + 24].copy_from_slice(&(*bo as u32).to_le_bytes());
+            file[o + 24..o + 28].copy_from_slice(&(*qlen as u32).to_le_bytes());
+        }
+        for (off, chunk) in &payloads {
+            file[*off..off + chunk.len()].copy_from_slice(chunk);
+        }
+        let crc = crc32_ieee(&file[32..]);
+        file[28..32].copy_from_slice(&crc.to_le_bytes());
+        Arc::new(PlayPolicyValueNet::from_ihbn_bytes(&file).expect("valid test play net"))
+    }
+
+    #[test]
+    fn pimc_config_neural_defaults_are_backward_compatible() {
+        for cfg in [
+            PimcConfig::fast(),
+            PimcConfig::standard(),
+            PimcConfig::deep(),
+            PimcConfig::ultra(),
+        ] {
+            assert!(cfg.neural_rollout_policy);
+            assert_eq!(cfg.neural_prior_blend, 0.0);
+            assert_eq!(cfg.neural_value_leaf_trick, None);
+            assert_eq!(cfg.neural_value_leaf_blend, 1.0);
+        }
+    }
+
+    #[test]
+    fn neural_value_leaf_and_prior_modes_scale_and_blend_correctly() {
+        let mut rng = SmallRng::seed_from_u64(42);
+        let deal = Deal::random(&mut rng);
+
+        // PlayOK75 Pairwise: value leaf returns u01 * 50.0 when blend == 1.0,
+        // and linearly blends with rollout when blend == 0.5.
+        let play_net_pk = build_test_play_net(crate::ml::obs::RulesId::PlayOk75Pairwise);
+        let mut st = HandState::new_with_objective(
+            deal,
+            PassDirection::Hold,
+            [10, 20, 30, 40],
+            75,
+            MatchObjective::PlayOkPairwise,
+            true,
+        );
+        // Play trick 0 up to the last card so the candidate play triggers trick_idx == 1, trick_len == 0
+        for _ in 0..3 {
+            let p = st.current_player();
+            let mv = st.view_for(p).legal_moves().first().unwrap();
+            st.play_card(mv);
+        }
+        let my = st.current_player();
+        let card = st.view_for(my).legal_moves().first().unwrap();
+
+        let mut cfg_roll = PimcConfig::fast();
+        cfg_roll.neural_rollout_policy = false;
+        let bot_roll = GrandmasterBot::new("roll", HeuristicWeights::default(), cfg_roll)
+            .with_play_net(play_net_pk.clone());
+        let u_roll = bot_roll.rollout_move(&st, my, card, 0);
+
+        let mut cfg_leaf1 = PimcConfig::fast();
+        cfg_leaf1.neural_rollout_policy = false;
+        cfg_leaf1.neural_value_leaf_trick = Some(1);
+        cfg_leaf1.neural_value_leaf_blend = 1.0;
+        let bot_leaf1 = GrandmasterBot::new("leaf1", HeuristicWeights::default(), cfg_leaf1)
+            .with_play_net(play_net_pk.clone());
+        let u_leaf1 = bot_leaf1.rollout_move(&st, my, card, 0);
+        assert!(
+            (0.0..=50.0).contains(&u_leaf1),
+            "PlayOK neural leaf should be in [0, 50], got {u_leaf1}"
+        );
+
+        let mut cfg_leaf_half = PimcConfig::fast();
+        cfg_leaf_half.neural_rollout_policy = false;
+        cfg_leaf_half.neural_value_leaf_trick = Some(1);
+        cfg_leaf_half.neural_value_leaf_blend = 0.5;
+        let bot_leaf_half =
+            GrandmasterBot::new("leaf_half", HeuristicWeights::default(), cfg_leaf_half)
+                .with_play_net(play_net_pk.clone());
+        let u_half = bot_leaf_half.rollout_move(&st, my, card, 0);
+        let expected_half = 0.5 * u_leaf1 + 0.5 * u_roll;
+        assert!(
+            (u_half - expected_half).abs() < 1e-6,
+            "blend=0.5 mismatch: got {u_half}, expected {expected_half}"
+        );
+
+        // Root neural prior blend + disabled rollout policy runs cleanly
+        let mut cfg_prior = PimcConfig::fast();
+        cfg_prior.play_worlds = 8;
+        cfg_prior.neural_rollout_policy = false;
+        cfg_prior.neural_prior_blend = 0.5;
+        let bot_prior = GrandmasterBot::new("prior", HeuristicWeights::default(), cfg_prior)
+            .with_play_net(play_net_pk);
+        let evals = bot_prior.explain_play(&st.view_for(my));
+        assert!(!evals.is_empty());
+
+        // WTA scaling check: value leaf returns u01 * 100.0
+        let play_net_wta = build_test_play_net(crate::ml::obs::RulesId::CardGamesIo100);
+        let mut st_wta = HandState::new_with_objective(
+            deal,
+            PassDirection::Hold,
+            [10, 20, 30, 40],
+            100,
+            MatchObjective::WinnerTakeAll,
+            false,
+        );
+        for _ in 0..3 {
+            let p = st_wta.current_player();
+            let mv = st_wta.view_for(p).legal_moves().first().unwrap();
+            st_wta.play_card(mv);
+        }
+        let my_wta = st_wta.current_player();
+        let card_wta = st_wta.view_for(my_wta).legal_moves().first().unwrap();
+        let mut cfg_wta = PimcConfig::fast();
+        cfg_wta.neural_rollout_policy = false;
+        cfg_wta.neural_value_leaf_trick = Some(1);
+        cfg_wta.neural_value_leaf_blend = 1.0;
+        let bot_wta = GrandmasterBot::new("wta-leaf", HeuristicWeights::default(), cfg_wta)
+            .with_play_net(play_net_wta);
+        let u_wta = bot_wta.rollout_move(&st_wta, my_wta, card_wta, 0);
+        assert!(
+            (0.0..=100.0).contains(&u_wta),
+            "WTA neural leaf should be in [0, 100], got {u_wta}"
+        );
     }
 }

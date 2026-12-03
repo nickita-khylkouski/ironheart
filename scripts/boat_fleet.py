@@ -25,14 +25,20 @@ from typing import Dict, List, Tuple
 BOX_BIN = os.environ.get("BOAT_BIN", "/Users/nickita/.ascii/bin/box")
 
 
-def run_box(args: List[str], timeout: int = 120) -> str:
+def run_box(args: List[str], timeout: int = 120, retries: int = 4) -> str:
     cmd = [BOX_BIN, "--no-update"] + args
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"box {' '.join(args)} failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    return proc.stdout
+    last_err = None
+    for attempt in range(retries):
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode == 0:
+            return proc.stdout
+        msg = f"box {' '.join(args)} failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        last_err = msg
+        if attempt + 1 < retries and ("timed out" in proc.stdout or "could not reach" in proc.stdout or "502" in proc.stdout or "503" in proc.stdout):
+            time.sleep(2.0 * (attempt + 1))
+            continue
+        raise RuntimeError(msg)
+    raise RuntimeError(last_err or "box failed")
 
 
 def parse_json_lines(text: str) -> List[dict]:
@@ -166,6 +172,8 @@ def run_worker_job(
     pass_model: str | None = None,
 ) -> Dict[str, object]:
     import base64
+    if idx > 0:
+        time.sleep(0.25 * idx)
     t0 = time.time()
     worlds_flag = f"--worlds {worlds}" if worlds is not None else ""
     model_flags = []
