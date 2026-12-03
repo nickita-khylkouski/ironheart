@@ -29,7 +29,7 @@
 use std::cell::RefCell;
 
 use crate::core::belief::PlayerView;
-use crate::core::card::{Card, CardSet, Rank, Suit, POINTS_BITS};
+use crate::core::card::{Card, CardSet, Rank, Suit, POINTS_BITS, QS_BIT};
 use crate::core::rules::{legal_moves, resolve_trick};
 use crate::core::utility::{hand_outcome_utility, match_scores_utility};
 
@@ -38,6 +38,9 @@ const TT_BUCKETS: usize = 65_536;
 
 /// Total number of slots in the fixed-size transposition table (`TT_BUCKETS * 2`).
 pub const TT_SIZE: usize = TT_BUCKETS * 2;
+
+/// Number of entries in the per-solve memoized 4-seat `(ub, lb)` bounds cache (power of two).
+const BOUNDS_CACHE_SIZE: usize = 4_096;
 
 /// Default node budget for one [`EndgameSolver`] search.
 pub const DEFAULT_NODE_LIMIT: u64 = 2_000_000;
@@ -49,14 +52,23 @@ pub const MAX_UTILITY: f32 = 100.0;
 /// a guaranteed win; no move can meaningfully improve on it.
 const WIN_EPSILON: f32 = 99.999;
 
-/// Tolerance for exact upper-bound cutoffs (covers minor simplex quantization slack).
+/// Tolerance for sound upper/lower bound verification (covers tiny simplex rounding).
+#[cfg(test)]
 const BOUND_EPSILON: f32 = 2e-3;
 
-/// Exact sum ceiling for Korf shallow Max^n pruning (`sum(u) <= 100.0002` + safety margin).
-const KORF_SUM_LIMIT: f32 = 100.01;
+/// Tight tolerance for exact upper-bound cutoffs (keeps error strictly < 1e-4).
+const CUTOFF_EPS: f32 = 1e-4;
 
 /// Tolerance when comparing two moves for the same seat.
 const MOVE_EPSILON: f32 = 1e-6;
+
+/// Sentinel card index indicating "no card".
+const NO_CARD: u8 = 255;
+
+/// Transposition table slot flags.
+const TT_EMPTY: u8 = 0;
+const TT_EXACT: u8 = 1;
+const TT_KORF_LB: u8 = 2;
 
 // ---------------------------------------------------------------------------
 // State
@@ -420,14 +432,18 @@ pub fn equivalent_representative(card: Card, legal: CardSet, all_remaining: Card
 // ---------------------------------------------------------------------------
 
 /// One 32-byte TT slot. Two slots form a single 64-byte cache-line bucket.
+/// Stores `best_card` (`0..52` or `NO_CARD = 255`) in the former padding bytes at zero memory cost.
 #[derive(Copy, Clone, Default)]
 #[repr(C)]
 struct TtSlot {
     hash: u64,
     value: [f32; 4],
     cards_rem: u8,
-    occupied: u8,
-    _pad: u16,
+    /// `TT_EMPTY = 0`, `TT_EXACT = 1`, `TT_KORF_LB = 2`.
+    flag: u8,
+    /// Best or cutoff card (`0..52`), or `NO_CARD` (`255`).
+    best_card: u8,
+    _pad: u8,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -437,6 +453,39 @@ struct TtBucket {
     /// Slot 1: always-replace recent slot.
     slots: [TtSlot; 2],
 }
+
+const _: () = assert!(std::mem::size_of::<TtSlot>() == 32);
+const _: () = assert!(std::mem::size_of::<TtBucket>() == 64);
+
+/// Result of probing the transposition table at a trick boundary.
+#[derive(Copy, Clone)]
+enum TtProbe {
+    Miss,
+    Exact([f32; 4], u8),
+    KorfLb { value: [f32; 4], best_card: u8 },
+}
+
+/// Maps unordered seat pair `(a, b)` (`a != b`) to index `0..6` in `pair_ub`.
+const PAIR_IDX: [[usize; 4]; 4] = [
+    [0, 0, 1, 2],
+    [0, 0, 3, 4],
+    [1, 3, 0, 5],
+    [2, 4, 5, 0],
+];
+
+/// Memoized exact 4-seat `(ub[4], lb[4], pair_ub[6])` score-envelope entry
+/// (64 bytes = 1 CPU cache line), keyed by exact
+/// `(hand_points, rem_pts, qs_lump, moon_mask, bounds_gen)`.
+#[derive(Copy, Clone, Default)]
+#[repr(C, align(64))]
+struct BoundsCacheEntry {
+    key: u64,
+    ub: [f32; 4],
+    lb: [f32; 4],
+    pair_ub: [f32; 6],
+}
+
+const _: () = assert!(std::mem::size_of::<BoundsCacheEntry>() == 64);
 
 /// splitmix64 finalizer: excellent avalanche in a few integer ops.
 #[inline(always)]
@@ -481,94 +530,351 @@ fn compress_suit(hands: &[CardSet; 4], all_suit_bits: u16, shift: u32) -> u32 {
     (cnt << 26) | code
 }
 
-/// Canonical relative-rank + C/D/S suit-symmetry hash for trick-boundary states.
+/// Check if `all_suit_bits` (assumed non-zero) belongs exclusively to a single seat.
+/// Returns `Some(seat)` if one seat holds all remaining cards of that suit, else `None`.
+#[inline(always)]
+fn solo_suit_owner(hands: &[CardSet; 4], all_suit_bits: u16, shift: u32) -> Option<usize> {
+    if ((hands[0].0 >> shift) & 0x1FFF) as u16 == all_suit_bits {
+        Some(0)
+    } else if ((hands[1].0 >> shift) & 0x1FFF) as u16 == all_suit_bits {
+        Some(1)
+    } else if ((hands[2].0 >> shift) & 0x1FFF) as u16 == all_suit_bits {
+        Some(2)
+    } else if ((hands[3].0 >> shift) & 0x1FFF) as u16 == all_suit_bits {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Canonical relative-rank + C/D/S suit-symmetry + solo non-point suit hash
+/// supporting BOTH trick-boundary (`trick_len == 0`) AND mid-trick (`trick_len == 1..=3`) states.
 ///
 /// Soundness invariants:
 /// * Relative ranks within each suit completely determine trick winners.
+/// * Mid-trick, `(lead_code, lead_below)` preserves the exact rank split of
+///   remaining `lead_suit` cards around `trick_win_rank` (or `15` if no unplayed
+///   seat holds `lead_suit`).
 /// * For Spades with Q♠ still live, the exact compressed index of Q♠ is hashed
 ///   separately so Q♠ can never alias a non-point spade.
-/// * For `trick_idx >= 1`, Clubs and Diamonds are 100% interchangeable (2-way
-///   symmetry); once Q♠ is gone, Clubs, Diamonds, and Spades are all 100%
-///   interchangeable (6-way symmetry).
+/// * For `trick_idx >= 1`:
+///   - Any non-lead, non-heart, non-Q♠ suit owned exclusively by a single seat
+///     is merged into `solo_cnt[owner]` (guaranteed uncontested 0-pt winner when
+///     led and 0-pt slough when void).
+///   - Remaining non-lead, non-heart, non-Q♠ suits are canonically sorted
+///     (2-way C/D symmetry or 6-way C/D/S symmetry once Q♠ is gone).
 /// * `hearts_broken` is canonicalised to `true` whenever no heart or no
 ///   non-heart remains (cannot restrict leading).
 #[inline]
 fn canonical_tt_hash(node: &NodeState, ctx: &SearchCtx) -> u64 {
     let all = node.all_hands.0;
-    let c_bits = (all & 0x1FFF) as u16;
-    let d_bits = ((all >> 13) & 0x1FFF) as u16;
-    let s_bits = ((all >> 26) & 0x1FFF) as u16;
-    let h_bits = ((all >> 39) & 0x1FFF) as u16;
-
-    let mut c_code = compress_suit(&node.hands, c_bits, 0);
-    let mut d_code = compress_suit(&node.hands, d_bits, 13);
-    let mut s_code = compress_suit(&node.hands, s_bits, 26);
-    let h_code = compress_suit(&node.hands, h_bits, 39);
-
+    let bits = [
+        (all & 0x1FFF) as u16,
+        ((all >> 13) & 0x1FFF) as u16,
+        ((all >> 26) & 0x1FFF) as u16,
+        ((all >> 39) & 0x1FFF) as u16,
+    ];
     let qs_bit: u16 = 1u16 << 10; // Queen = rank 10 (0=Two .. 10=Queen .. 12=Ace)
-    let qs_live = (s_bits & qs_bit) != 0;
+    let qs_live = (bits[2] & qs_bit) != 0;
     let is_trick0 = node.trick_idx == 0;
 
     let qs_tag: u64 = if qs_live {
-        // Count how many spades strictly below Q♠ remain -> exact compressed rank of Q♠ (1..=13)
-        let below = (s_bits & (qs_bit - 1)).count_ones() as u64;
+        let below = (bits[2] & (qs_bit - 1)).count_ones() as u64;
         below + 1
     } else {
         0
     };
 
-    if !is_trick0 {
-        if qs_live {
-            // 2-way symmetry between Clubs and Diamonds
-            if c_code > d_code {
-                std::mem::swap(&mut c_code, &mut d_code);
+    // Hearts-broken only matters when both hearts and non-hearts exist in hands.
+    let eff_hb = node.hearts_broken || bits[3] == 0 || (bits[0] | bits[1] | bits[2]) == 0;
+
+    let mut solo_cnt = [0u8; 4];
+
+    // Helper closure: compress a non-lead, non-heart, non-Q♠ suit, merging solo suits into `solo_cnt`.
+    let mut non_point_code = |suit_idx: usize| -> u32 {
+        let b = bits[suit_idx];
+        if b == 0 {
+            return 0;
+        }
+        let shift = (suit_idx as u32) * 13;
+        if let Some(owner) = solo_suit_owner(&node.hands, b, shift) {
+            solo_cnt[owner] += b.count_ones() as u8;
+            return 0;
+        }
+        compress_suit(&node.hands, b, shift)
+    };
+
+    let (slot0, slot1, slot2, slot3, lead_kind, lead_below): (u32, u32, u32, u32, u64, u64) =
+        if node.trick_len == 0 {
+            let h_code = compress_suit(&node.hands, bits[3], 39);
+            if is_trick0 {
+                (
+                    compress_suit(&node.hands, bits[0], 0),
+                    compress_suit(&node.hands, bits[1], 13),
+                    compress_suit(&node.hands, bits[2], 26),
+                    h_code,
+                    0,
+                    0,
+                )
+            } else {
+                let mut c_code = non_point_code(0);
+                let mut d_code = non_point_code(1);
+                if qs_live {
+                    let s_code = compress_suit(&node.hands, bits[2], 26);
+                    if c_code > d_code {
+                        std::mem::swap(&mut c_code, &mut d_code);
+                    }
+                    (c_code, d_code, s_code, h_code, 0, 0)
+                } else {
+                    let mut s_code = non_point_code(2);
+                    if c_code > d_code {
+                        std::mem::swap(&mut c_code, &mut d_code);
+                    }
+                    if d_code > s_code {
+                        std::mem::swap(&mut d_code, &mut s_code);
+                    }
+                    if c_code > d_code {
+                        std::mem::swap(&mut c_code, &mut d_code);
+                    }
+                    (c_code, d_code, s_code, h_code, 0, 0)
+                }
             }
         } else {
-            // 6-way symmetry across Clubs, Diamonds, and Q♠-free Spades
-            if c_code > d_code {
-                std::mem::swap(&mut c_code, &mut d_code);
-            }
-            if d_code > s_code {
-                std::mem::swap(&mut d_code, &mut s_code);
-            }
-            if c_code > d_code {
-                std::mem::swap(&mut c_code, &mut d_code);
-            }
-        }
-    }
+            let lead = node.trick_lead_suit as usize;
+            let lead_shift = (lead as u32) * 13;
+            let lead_bits = bits[lead];
+            let lead_code = compress_suit(&node.hands, lead_bits, lead_shift);
 
-    // Hearts-broken only matters when both hearts and non-hearts exist
-    let eff_hb = node.hearts_broken || h_bits == 0 || (c_bits | d_bits | s_bits) == 0;
+            // Check if any unplayed seat in this trick can still follow `lead_suit`.
+            let mut unplayed_has_lead = false;
+            let mut k = node.trick_len as usize;
+            while k < 4 {
+                let s = ((node.trick_leader as usize) + k) & 3;
+                if (((node.hands[s].0 >> lead_shift) & 0x1FFF) as u16) != 0 {
+                    unplayed_has_lead = true;
+                    break;
+                }
+                k += 1;
+            }
+            let lb = if !unplayed_has_lead {
+                15u64
+            } else {
+                (lead_bits & ((1u16 << node.trick_win_rank) - 1)).count_ones() as u64
+            };
 
-    let w0 = (c_code as u64) | ((d_code as u64) << 32);
-    let w1 = (s_code as u64) | ((h_code as u64) << 32);
-    let pts = (node.hand_points[0] as u64)
+            if is_trick0 {
+                let mut others = [0u32; 3];
+                let mut oi = 0usize;
+                let mut si = 0usize;
+                while si < 4 {
+                    if si != lead {
+                        others[oi] = compress_suit(&node.hands, bits[si], (si as u32) * 13);
+                        oi += 1;
+                    }
+                    si += 1;
+                }
+                (lead_code, others[0], others[1], others[2], lead as u64, lb)
+            } else if lead == 3 {
+                // Hearts led: {C, D, S} are all non-lead.
+                let mut c_code = non_point_code(0);
+                let mut d_code = non_point_code(1);
+                if qs_live {
+                    let s_code = compress_suit(&node.hands, bits[2], 26);
+                    if c_code > d_code {
+                        std::mem::swap(&mut c_code, &mut d_code);
+                    }
+                    (lead_code, c_code, d_code, s_code, 2, lb)
+                } else {
+                    let mut s_code = non_point_code(2);
+                    if c_code > d_code {
+                        std::mem::swap(&mut c_code, &mut d_code);
+                    }
+                    if d_code > s_code {
+                        std::mem::swap(&mut d_code, &mut s_code);
+                    }
+                    if c_code > d_code {
+                        std::mem::swap(&mut c_code, &mut d_code);
+                    }
+                    (lead_code, c_code, d_code, s_code, 2, lb)
+                }
+            } else if lead == 2 && qs_live {
+                // Q♠-bearing Spades led: {C, D} are symmetric non-point, Hearts in slot3.
+                let h_code = compress_suit(&node.hands, bits[3], 39);
+                let mut c_code = non_point_code(0);
+                let mut d_code = non_point_code(1);
+                if c_code > d_code {
+                    std::mem::swap(&mut c_code, &mut d_code);
+                }
+                (lead_code, c_code, d_code, h_code, 1, lb)
+            } else {
+                // Non-point suit led (C, D, or Q♠-free S).
+                let h_code = compress_suit(&node.hands, bits[3], 39);
+                if qs_live {
+                    // `lead` is 0 (C) or 1 (D); other non-point is `1 - lead`; Spades stays in slot2.
+                    let other_np = non_point_code(1 - lead);
+                    let s_code = compress_suit(&node.hands, bits[2], 26);
+                    (lead_code, other_np, s_code, h_code, 0, lb)
+                } else {
+                    // Other two suits from {0, 1, 2} \ {lead} are symmetric non-point.
+                    let (o1, o2) = match lead {
+                        0 => (1usize, 2usize),
+                        1 => (0usize, 2usize),
+                        _ => (0usize, 1usize),
+                    };
+                    let mut a = non_point_code(o1);
+                    let mut b = non_point_code(o2);
+                    if a > b {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    (lead_code, a, b, h_code, 0, lb)
+                }
+            }
+        };
+
+    let solo_u64 = (solo_cnt[0] as u64)
+        | ((solo_cnt[1] as u64) << 4)
+        | ((solo_cnt[2] as u64) << 8)
+        | ((solo_cnt[3] as u64) << 12);
+
+    let w0 = (slot0 as u64) | ((slot1 as u64) << 32);
+    let w1 = (slot2 as u64) | ((slot3 as u64) << 32);
+    let w2 = (node.hand_points[0] as u64)
         | ((node.hand_points[1] as u64) << 8)
         | ((node.hand_points[2] as u64) << 16)
         | ((node.hand_points[3] as u64) << 24)
-        | ((node.trick_leader as u64) << 32)
-        | ((eff_hb as u64) << 36)
-        | ((is_trick0 as u64) << 37)
-        | (qs_tag << 40);
+        | (solo_u64 << 32)
+        | (qs_tag << 48)
+        | ((eff_hb as u64) << 52)
+        | ((is_trick0 as u64) << 53)
+        | ((node.trick_leader as u64) << 54)
+        | ((node.trick_len as u64) << 56)
+        | (lead_kind << 58)
+        | (lead_below << 60);
 
     let mut h = mix64(ctx.scores_hash ^ w0);
     h = mix64(h ^ w1.rotate_left(19));
-    mix64(h ^ pts)
+    if node.trick_len > 0 {
+        let mid = ((node.trick_win_seat as u64) | ((node.trick_pts as u64) << 2))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = mix64(h ^ mid);
+    }
+    mix64(h ^ w2)
+}
+
+/// Remove mathematically isomorphic non-point suit moves from `pruned` at non-root nodes
+/// (when `trick_idx >= 1` and `player` is leading or void in `lead_suit`):
+/// 1. Multiple solo non-point suits owned exclusively by `player` collapse to ONE move.
+/// 2. Two non-lead, non-heart, non-Q♠ suits with identical `compress_suit` codes
+///    collapse to ONE suit.
+#[inline]
+fn prune_symmetric_suits(mut pruned: CardSet, node: &NodeState, player: usize) -> CardSet {
+    if node.trick_idx == 0 {
+        return pruned;
+    }
+    let skip_suit: usize = if node.trick_len == 0 {
+        4 // leading: no suit is locked as lead_suit
+    } else {
+        let lead = Suit::from_u8(node.trick_lead_suit);
+        if node.hands[player].has_suit(lead) {
+            return pruned; // must follow suit: all pruned moves are in `lead`
+        }
+        node.trick_lead_suit as usize
+    };
+
+    let qs_live = (node.all_hands.0 & QS_BIT) != 0;
+    let max_suit = if qs_live { 2usize } else { 3usize }; // {C, D} or {C, D, S}
+
+    let mut seen_solo = false;
+    let mut seen_codes = [0u32; 3];
+    let mut seen_n = 0usize;
+
+    let mut s = 0usize;
+    while s < max_suit {
+        if s != skip_suit {
+            let shift = (s as u32) * 13;
+            let p_bits = ((pruned.0 >> shift) & 0x1FFF) as u16;
+            if p_bits != 0 {
+                let all_bits = ((node.all_hands.0 >> shift) & 0x1FFF) as u16;
+                let hand_bits = ((node.hands[player].0 >> shift) & 0x1FFF) as u16;
+                if hand_bits == all_bits {
+                    // Solo non-point suit owned exclusively by `player`!
+                    if seen_solo {
+                        pruned.0 &= !(0x1FFFu64 << shift);
+                    } else {
+                        seen_solo = true;
+                    }
+                } else {
+                    let code = compress_suit(&node.hands, all_bits, shift);
+                    let mut dup = false;
+                    let mut j = 0usize;
+                    while j < seen_n {
+                        if seen_codes[j] == code {
+                            dup = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if dup {
+                        pruned.0 &= !(0x1FFFu64 << shift);
+                    } else {
+                        seen_codes[seen_n] = code;
+                        seen_n += 1;
+                    }
+                }
+            }
+        }
+        s += 1;
+    }
+    pruned
 }
 
 // ---------------------------------------------------------------------------
 // Solver
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+#[derive(Default, Debug)]
+struct ProfStats {
+    by_tlen: [u64; 4],
+    by_tricks_bucket: [u64; 8], // rem_cards / 4
+    zero_pts: u64,
+    last_trick: u64,
+    mid_final_pts: u64,
+    forced_single: u64,
+    const_outcome: u64,
+    parent_ub_cut: u64,
+    tt_exact_hit: u64,
+    tt_korf_cut: u64,
+    tt_korf_hit_nocut: u64,
+    tt_miss: u64,
+    bounds_hit: u64,
+    bounds_miss: u64,
+    branch_nodes: u64,
+    moves_total: u64,
+    moves_tried: u64,
+    korf_cuts: u64,
+    win_cuts: u64,
+    ub_cuts: u64,
+    first_move_cuts: u64,
+}
+
 /// Exact Max^n endgame solver with a reusable 2-way depth-preferred
-/// transposition table and killer-move table. Zero allocation during search.
+/// transposition table (with hash moves & Korf-LB entries), memoized 4-seat
+/// `(ub, lb)` bounds cache, and per-seat 2-slot killer table. Zero allocation
+/// during search.
 pub struct EndgameSolver {
     tt: Vec<TtBucket>,
-    killers: [Card; 53],
+    bounds_cache: Vec<BoundsCacheEntry>,
+    bounds_scores_hash: u64,
+    bounds_gen: u16,
+    /// Per-seat 2-slot killer table indexed by `cards_rem * 4 + seat`.
+    killers: [[u8; 2]; 53 * 4],
     /// Nodes visited by the most recent search (cumulative until cleared/reset).
     pub node_count: u64,
     /// Safety budget: once exceeded, search terminates cleanly and signals `exact = false`.
     pub node_limit: u64,
+    #[cfg(test)]
+    prof: ProfStats,
 }
 
 impl Default for EndgameSolver {
@@ -604,61 +910,204 @@ impl EndgameSolver {
     pub fn with_node_limit(node_limit: u64) -> Self {
         EndgameSolver {
             tt: vec![TtBucket::default(); TT_BUCKETS],
-            killers: [Card::TWO_CLUBS; 53],
+            bounds_cache: vec![BoundsCacheEntry::default(); BOUNDS_CACHE_SIZE],
+            bounds_scores_hash: 0,
+            bounds_gen: 1,
+            killers: [[NO_CARD; 2]; 53 * 4],
             node_count: 0,
             node_limit,
+            #[cfg(test)]
+            prof: ProfStats::default(),
         }
     }
 
-    /// Reset node counter ONLY, preserving transposition-table entries across worlds.
+    /// Reset node counter and per-solve killers ONLY, preserving transposition-table
+    /// and bounds-cache entries across worlds with identical match scores.
     /// Sound because `canonical_tt_hash` includes match_scores and target_score.
     #[inline]
     pub fn reset_nodes(&mut self) {
         self.node_count = 0;
+        self.killers = [[NO_CARD; 2]; 53 * 4];
     }
 
-    /// Reset node counter and empty the transposition table.
+    /// Reset node counter, killers, bounds cache, and empty the transposition table.
     pub fn clear(&mut self) {
         for bucket in self.tt.iter_mut() {
             *bucket = TtBucket::default();
         }
-        self.killers = [Card::TWO_CLUBS; 53];
+        self.bounds_scores_hash = 0;
+        self.bounds_gen = self.bounds_gen.wrapping_add(1);
+        if self.bounds_gen == 0 {
+            for e in self.bounds_cache.iter_mut() {
+                e.key = 0;
+            }
+            self.bounds_gen = 1;
+        }
+        self.killers = [[NO_CARD; 2]; 53 * 4];
         self.node_count = 0;
     }
 
-    #[inline(always)]
-    fn tt_probe(&self, hash: u64) -> Option<[f32; 4]> {
-        let bucket = &self.tt[(hash as usize) & (TT_BUCKETS - 1)];
-        if bucket.slots[0].occupied != 0 && bucket.slots[0].hash == hash {
-            return Some(bucket.slots[0].value);
+    /// Prepare per-solve state: clear per-seat killers and invalidate bounds cache
+    /// in O(1) whenever `(match_scores, target_score)` changes.
+    #[inline]
+    fn prepare_solve(&mut self, ctx: &SearchCtx) {
+        self.killers = [[NO_CARD; 2]; 53 * 4];
+        if self.bounds_scores_hash != ctx.scores_hash {
+            self.bounds_scores_hash = ctx.scores_hash;
+            self.bounds_gen = self.bounds_gen.wrapping_add(1);
+            if self.bounds_gen == 0 {
+                for e in self.bounds_cache.iter_mut() {
+                    e.key = 0;
+                }
+                self.bounds_gen = 1;
+            }
         }
-        if bucket.slots[1].occupied != 0 && bucket.slots[1].hash == hash {
-            return Some(bucket.slots[1].value);
-        }
-        None
     }
 
     #[inline(always)]
-    fn tt_store(&mut self, hash: u64, value: [f32; 4], cards_rem: u8) {
+    fn record_killer(&mut self, cards_rem: usize, player: usize, card: Card) {
+        let c = card.0;
+        let slot = &mut self.killers[cards_rem * 4 + player];
+        if slot[0] != c {
+            slot[1] = slot[0];
+            slot[0] = c;
+        }
+    }
+
+    #[inline(always)]
+    fn tt_probe(&self, hash: u64) -> TtProbe {
+        let bucket = &self.tt[(hash as usize) & (TT_BUCKETS - 1)];
+        let s0 = &bucket.slots[0];
+        if s0.flag != TT_EMPTY && s0.hash == hash {
+            return if s0.flag == TT_EXACT {
+                TtProbe::Exact(s0.value, s0.best_card)
+            } else {
+                TtProbe::KorfLb {
+                    value: s0.value,
+                    best_card: s0.best_card,
+                }
+            };
+        }
+        let s1 = &bucket.slots[1];
+        if s1.flag != TT_EMPTY && s1.hash == hash {
+            return if s1.flag == TT_EXACT {
+                TtProbe::Exact(s1.value, s1.best_card)
+            } else {
+                TtProbe::KorfLb {
+                    value: s1.value,
+                    best_card: s1.best_card,
+                }
+            };
+        }
+        TtProbe::Miss
+    }
+
+    #[inline(always)]
+    fn tt_store_exact(&mut self, hash: u64, value: [f32; 4], cards_rem: u8, best_card: u8) {
         let bucket = &mut self.tt[(hash as usize) & (TT_BUCKETS - 1)];
         let new_slot = TtSlot {
             hash,
             value,
             cards_rem,
-            occupied: 1,
+            flag: TT_EXACT,
+            best_card,
             _pad: 0,
         };
-        if bucket.slots[0].occupied == 0 || bucket.slots[0].hash == hash {
+        if bucket.slots[0].flag == TT_EMPTY || bucket.slots[0].hash == hash {
             bucket.slots[0] = new_slot;
-        } else if bucket.slots[1].occupied == 0 || bucket.slots[1].hash == hash {
+        } else if bucket.slots[1].flag == TT_EMPTY || bucket.slots[1].hash == hash {
             bucket.slots[1] = new_slot;
-        } else if cards_rem >= bucket.slots[0].cards_rem {
+        } else if bucket.slots[0].flag != TT_EXACT || cards_rem >= bucket.slots[0].cards_rem {
             // Depth-preferred replacement: demote old deep slot to recent slot.
             bucket.slots[1] = bucket.slots[0];
             bucket.slots[0] = new_slot;
         } else {
             bucket.slots[1] = new_slot;
         }
+    }
+
+    /// Store a Korf-pruned node's proven lower bound (`value[player]`) and cutoff
+    /// move (`best_card`) without ever overwriting an exact entry.
+    #[inline(always)]
+    fn tt_store_korf_lb(
+        &mut self,
+        hash: u64,
+        value: [f32; 4],
+        player: usize,
+        cards_rem: u8,
+        best_card: u8,
+    ) {
+        let bucket = &mut self.tt[(hash as usize) & (TT_BUCKETS - 1)];
+        let new_slot = TtSlot {
+            hash,
+            value,
+            cards_rem,
+            flag: TT_KORF_LB,
+            best_card,
+            _pad: 0,
+        };
+        // Never overwrite an exact entry for the same or another position.
+        if bucket.slots[0].hash == hash {
+            if bucket.slots[0].flag == TT_KORF_LB && value[player] >= bucket.slots[0].value[player]
+            {
+                bucket.slots[0] = new_slot;
+            }
+            return;
+        }
+        if bucket.slots[1].hash == hash {
+            if bucket.slots[1].flag == TT_KORF_LB && value[player] >= bucket.slots[1].value[player]
+            {
+                bucket.slots[1] = new_slot;
+            }
+            return;
+        }
+        if bucket.slots[0].flag == TT_EMPTY {
+            bucket.slots[0] = new_slot;
+        } else if bucket.slots[1].flag == TT_EMPTY || bucket.slots[1].flag == TT_KORF_LB {
+            bucket.slots[1] = new_slot;
+        }
+    }
+
+    /// Memoized exact 4-seat `(ub[4], lb[4], pair_ub[6])` score-envelope lookup.
+    #[inline(always)]
+    fn get_bounds(
+        &mut self,
+        ctx: &SearchCtx,
+        hand_points: [u8; 4],
+        rem_pts: u8,
+        qs_lump: bool,
+        moon_mask: u8,
+    ) -> BoundsCacheEntry {
+        let key: u64 = (hand_points[0] as u64)
+            | ((hand_points[1] as u64) << 8)
+            | ((hand_points[2] as u64) << 16)
+            | ((hand_points[3] as u64) << 24)
+            | ((rem_pts as u64) << 32)
+            | ((qs_lump as u64) << 40)
+            | ((moon_mask as u64) << 41)
+            | ((self.bounds_gen as u64) << 48);
+        let idx = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> (64 - 12)) as usize;
+        let entry = self.bounds_cache[idx];
+        if entry.key == key {
+            #[cfg(test)]
+            {
+                self.prof.bounds_hit += 1;
+            }
+            return entry;
+        }
+        #[cfg(test)]
+        {
+            self.prof.bounds_miss += 1;
+        }
+        let (ub, lb, pair_ub) = compute_bounds(ctx, hand_points, rem_pts, qs_lump, moon_mask);
+        let new_entry = BoundsCacheEntry {
+            key,
+            ub,
+            lb,
+            pair_ub,
+        };
+        self.bounds_cache[idx] = new_entry;
+        new_entry
     }
 
     /// Exact (or node-limited) utility for **every** legal move at the root,
@@ -681,9 +1130,20 @@ impl EndgameSolver {
         let move_count = pruned.len() as usize;
 
         let ctx = SearchCtx::new(state.match_scores, state.target_score);
+        self.prepare_solve(&ctx);
         let root_node = NodeState::from_endgame(state);
-        let killer = self.killers[root_node.all_hands.len() as usize];
-        let ordered = order_moves(pruned, &root_node, player, killer);
+        let tt_move = if root_node.trick_len == 0 {
+            let h = canonical_tt_hash(&root_node, &ctx);
+            match self.tt_probe(h) {
+                TtProbe::Exact(_, bc) => bc,
+                TtProbe::KorfLb { best_card, .. } => best_card,
+                TtProbe::Miss => NO_CARD,
+            }
+        } else {
+            NO_CARD
+        };
+        let killers = self.killers[root_node.all_hands.len() as usize * 4 + player];
+        let ordered = order_moves(pruned, &root_node, player, tt_move, killers);
 
         let mut rep_utils: [Option<[f32; 4]>; 52] = [None; 52];
         let mut all_exact = true;
@@ -737,9 +1197,20 @@ impl EndgameSolver {
         let move_count = pruned.len() as usize;
 
         let ctx = SearchCtx::new(state.match_scores, state.target_score);
+        self.prepare_solve(&ctx);
         let root_node = NodeState::from_endgame(state);
-        let killer = self.killers[root_node.all_hands.len() as usize];
-        let ordered = order_moves(pruned, &root_node, player, killer);
+        let tt_move = if root_node.trick_len == 0 {
+            let h = canonical_tt_hash(&root_node, &ctx);
+            match self.tt_probe(h) {
+                TtProbe::Exact(_, bc) => bc,
+                TtProbe::KorfLb { best_card, .. } => best_card,
+                TtProbe::Miss => NO_CARD,
+            }
+        } else {
+            NO_CARD
+        };
+        let killers = self.killers[root_node.all_hands.len() as usize * 4 + player];
+        let ordered = order_moves(pruned, &root_node, player, tt_move, killers);
 
         let mut rep_vals = [0.0f32; 52];
         for &rep in ordered.iter().take(move_count) {
@@ -772,6 +1243,7 @@ impl EndgameSolver {
         self.node_limit = node_limit;
         self.node_count = 0;
         let ctx = SearchCtx::new(state.match_scores, state.target_score);
+        self.prepare_solve(&ctx);
         let node = NodeState::from_endgame(state);
         let (val, exact, _korf_cut) = self.search_node(node, &ctx, 4, 0.0);
         self.node_limit = prev_limit;
@@ -810,24 +1282,26 @@ impl EndgameSolver {
     #[allow(dead_code)]
     fn search(&mut self, state: &EndgameState) -> ([f32; 4], bool) {
         let ctx = SearchCtx::new(state.match_scores, state.target_score);
+        self.prepare_solve(&ctx);
         let node = NodeState::from_endgame(state);
         let (val, exact, _) = self.search_node(node, &ctx, 4, 0.0);
         (val, exact)
     }
 
-    /// Core Max^n search with in-place forced-move unrolling, canonical TT,
-    /// Korf shallow pruning, and tight exact upper-bound cutoffs.
+    /// Core Max^n search with in-place forced-move unrolling, memoized 4-seat
+    /// `(ub, lb)` envelope, Parent-UB pruning, 4-seat LB-Korf shallow pruning,
+    /// canonical TT with hash moves & Korf-LB slots, and per-seat 2-slot killers.
     ///
     /// Returns `(utility_vector, exact, korf_pruned)`:
     /// - `exact == false` means `node_limit` was exceeded.
     /// - `korf_pruned == true` means this node exited early because
-    ///   `best[player] + korf_parent_best > KORF_SUM_LIMIT`, proving that the
-    ///   parent seat (`korf_parent`) will strictly reject this subtree.
+    ///   `V(node)[korf_parent] < korf_parent_best` is mathematically proven
+    ///   (via Parent-UB or 4-seat LB-Korf), so parent strictly rejects this subtree.
     fn search_node(
         &mut self,
         mut node: NodeState,
         ctx: &SearchCtx,
-        mut korf_parent: u8,
+        korf_parent: u8,
         korf_parent_best: f32,
     ) -> ([f32; 4], bool, bool) {
         // In-place forced-move unrolling loop: handles terminal, zero-point,
@@ -835,6 +1309,12 @@ impl EndgameSolver {
         // without recursion overhead.
         loop {
             self.node_count += 1;
+            #[cfg(test)]
+            {
+                self.prof.by_tlen[node.trick_len as usize] += 1;
+                let b = ((node.all_hands.len() as usize) / 4).min(7);
+                self.prof.by_tricks_bucket[b] += 1;
+            }
 
             // 1. Terminal: no cards anywhere and no trick in progress.
             if node.all_hands.is_empty() && node.trick_len == 0 {
@@ -848,6 +1328,8 @@ impl EndgameSolver {
             // 2. Zero-point shortcut: no penalty points remain in hands or current trick.
             let hands_have_pts = (node.all_hands.0 & POINTS_BITS) != 0;
             if !hands_have_pts && node.trick_pts == 0 {
+                #[cfg(test)]
+                { self.prof.zero_pts += 1; }
                 return (
                     hand_outcome_utility(ctx.match_scores, node.hand_points, ctx.target_score),
                     true,
@@ -855,13 +1337,17 @@ impl EndgameSolver {
                 );
             }
 
-            // 3. Last-trick O(1) resolution: at a trick boundary with <= 1 card per hand.
-            if node.trick_len == 0 && node.all_hands.len() <= 4 {
+            // 3. Last-trick O(1) resolution: at a trick boundary or mid-last-trick
+            //    when every remaining seat holds exactly 1 card.
+            let rem_cards = node.all_hands.len();
+            if node.trick_len == 0 && rem_cards == 4 {
                 if node.hands[0].len() == 1
                     && node.hands[1].len() == 1
                     && node.hands[2].len() == 1
                     && node.hands[3].len() == 1
                 {
+                    #[cfg(test)]
+                    { self.prof.last_trick += 1; }
                     let leader = node.trick_leader as usize;
                     let c0 = node.hands[leader].first().unwrap();
                     let c1 = node.hands[(leader + 1) & 3].first().unwrap();
@@ -870,6 +1356,43 @@ impl EndgameSolver {
                     let (winner, pts) = resolve_trick(leader, [c0, c1, c2, c3]);
                     let mut final_pts = node.hand_points;
                     final_pts[winner] += pts;
+                    return (
+                        hand_outcome_utility(ctx.match_scores, final_pts, ctx.target_score),
+                        true,
+                        false,
+                    );
+                }
+            } else if node.trick_len > 0 && rem_cards == (4 - node.trick_len as u32) {
+                let mut all_one = true;
+                let mut k = node.trick_len as usize;
+                while k < 4 {
+                    let s = ((node.trick_leader as usize) + k) & 3;
+                    if node.hands[s].len() != 1 {
+                        all_one = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                if all_one {
+                    #[cfg(test)]
+                    { self.prof.last_trick += 1; }
+                    let mut win_rank = node.trick_win_rank;
+                    let mut win_seat = node.trick_win_seat as usize;
+                    let mut pts = node.trick_pts;
+                    let lead_u8 = node.trick_lead_suit;
+                    let mut k = node.trick_len as usize;
+                    while k < 4 {
+                        let s = ((node.trick_leader as usize) + k) & 3;
+                        let c = node.hands[s].first().unwrap();
+                        pts += c.points();
+                        if c.suit() as u8 == lead_u8 && c.rank_u8() > win_rank {
+                            win_rank = c.rank_u8();
+                            win_seat = s;
+                        }
+                        k += 1;
+                    }
+                    let mut final_pts = node.hand_points;
+                    final_pts[win_seat] += pts;
                     return (
                         hand_outcome_utility(ctx.match_scores, final_pts, ctx.target_score),
                         true,
@@ -900,6 +1423,8 @@ impl EndgameSolver {
             // 5. Mid-trick final-points shortcut: 4th seat to play, hands have 0 points
             // left, and only the current trick's points remain! Outcome is decided in O(1).
             if !hands_have_pts && node.trick_len == 3 {
+                #[cfg(test)]
+                { self.prof.mid_final_pts += 1; }
                 let lead = Suit::from_u8(node.trick_lead_suit);
                 let follow = hand.suit_mask(lead);
                 let mut pts_cur_winner = node.hand_points;
@@ -941,55 +1466,130 @@ impl EndgameSolver {
             }
 
             let blockers = node.move_blockers(player);
-            let pruned = prune_equivalent_moves(legal, blockers);
-            let move_count = pruned.len() as usize;
+            let mut pruned = prune_equivalent_moves(legal, blockers);
+            let mut move_count = pruned.len() as usize;
+            if move_count > 1 {
+                pruned = prune_symmetric_suits(pruned, &node, player);
+                move_count = pruned.len() as usize;
+            }
 
             // 6. Single-move shortcut: advance in-place without recursion or TT overhead.
+            //    Note: forced moves make no choices, so `V(root_of_chain) == V(end_of_chain)`
+            //    and `korf_parent` remains valid for Parent-UB (always) and LB-Korf (when != player).
             if move_count == 1 {
+                #[cfg(test)]
+                { self.prof.forced_single += 1; }
                 let card = pruned.first().unwrap();
                 node.apply_in_place(card);
-                // If forced sequence loops back to `korf_parent`, disable Korf bound.
-                if korf_parent < 4 && node.current_player() as u8 == korf_parent {
-                    korf_parent = 4;
-                }
                 continue;
             }
 
-            // 7. Transposition table lookup at trick boundaries.
+            // 7. Transposition table lookup (at trick boundaries AND mid-trick when rem_cards >= 6)
+            //    BEFORE bounds lookup so exact TT hits return immediately!
             let at_boundary = node.trick_len == 0;
-            let hash = if at_boundary {
+            let use_tt = at_boundary || rem_cards >= 6;
+            let hash = if use_tt {
                 canonical_tt_hash(&node, ctx)
             } else {
                 0
             };
-            if at_boundary {
-                if let Some(val) = self.tt_probe(hash) {
-                    return (val, true, false);
+            let mut tt_move = NO_CARD;
+            let mut tt_korf_val: Option<[f32; 4]> = None;
+            if use_tt {
+                match self.tt_probe(hash) {
+                    TtProbe::Exact(val, _) => {
+                        #[cfg(test)]
+                        { self.prof.tt_exact_hit += 1; }
+                        return (val, true, false);
+                    }
+                    TtProbe::KorfLb { value, best_card } => {
+                        tt_move = best_card;
+                        tt_korf_val = Some(value);
+                    }
+                    TtProbe::Miss => {
+                        #[cfg(test)]
+                        { self.prof.tt_miss += 1; }
+                    }
                 }
             }
 
-            // 8. Tight exact upper bound for `player` (active at ALL plies 0..=3,
-            // including live-moon positions!).
-            let rem_pts = node.all_hands.points() + node.trick_pts;
-            let upper_bound = upper_bound_for(ctx, node.hand_points, player, rem_pts);
-            let korf_active = korf_parent < 4 && (korf_parent as usize) != player;
+            // 8. Memoized exact 4-seat `(ub[4], lb[4], pair_ub[6])` score-envelope lookup,
+            //    with locked-trick-winner mid-trick point assignment whenever the current
+            //    trick's points are already mathematically locked onto one seat!
+            let (eff_hp, eff_rem_pts, eff_qs_lump, eff_moon_mask) =
+                effective_bounds_key(&node, player);
+            let bounds = self.get_bounds(ctx, eff_hp, eff_rem_pts, eff_qs_lump, eff_moon_mask);
+            let ub = bounds.ub;
+            let lb = bounds.lb;
 
-            let cards_rem = node.all_hands.len() as usize;
-            let killer = self.killers[cards_rem];
-            let ordered = order_moves(pruned, &node, player, killer);
+            // 8a. Constant-outcome / guaranteed-winner O(1) shortcut:
+            //     If every feasible terminal allocation yields identical utilities
+            //     (e.g. a seat has already locked a guaranteed match win), return immediately.
+            if (ub[0] - lb[0]) <= CUTOFF_EPS
+                && (ub[1] - lb[1]) <= CUTOFF_EPS
+                && (ub[2] - lb[2]) <= CUTOFF_EPS
+                && (ub[3] - lb[3]) <= CUTOFF_EPS
+            {
+                #[cfg(test)]
+                { self.prof.const_outcome += 1; }
+                return (ub, true, false);
+            }
+
+            // 8b. Parent-UB O(1) subtree cutoff (sound even when `player == korf_parent`):
+            //     Since `V(node)[korf_parent] <= ub[korf_parent]`, if `ub[korf_parent] < korf_parent_best`
+            //     then parent strictly rejects this branch without expanding any children!
+            if korf_parent < 4 && ub[korf_parent as usize] + CUTOFF_EPS < korf_parent_best {
+                #[cfg(test)]
+                { self.prof.parent_ub_cut += 1; }
+                return ([0.0; 4], true, true);
+            }
+
+            // Precompute exact 4-seat Pairwise LB-Korf threshold (`pair_ub[player][korf_parent]`).
+            // Strictly tighter than `100 - lb[q1] - lb[q2]` because it eliminates double-counting
+            // of remaining penalty points and Q♠ across the two non-acting seats!
+            let korf_sum_active = korf_parent < 4 && (korf_parent as usize) != player;
+            let korf_limit = if korf_sum_active {
+                bounds.pair_ub[PAIR_IDX[player][korf_parent as usize]] + CUTOFF_EPS
+            } else {
+                0.0
+            };
+
+            // Instant O(1) Korf cutoff using previously proven TT lower bound!
+            if let Some(value) = tt_korf_val {
+                if korf_sum_active && value[player] + korf_parent_best > korf_limit {
+                    #[cfg(test)]
+                    { self.prof.tt_korf_cut += 1; }
+                    return (value, true, true);
+                }
+                #[cfg(test)]
+                { self.prof.tt_korf_hit_nocut += 1; }
+            }
+
+            let upper_bound = ub[player];
+            let cards_rem = rem_cards as usize;
+            let killers = self.killers[cards_rem * 4 + player];
+            let ordered = order_moves(pruned, &node, player, tt_move, killers);
 
             let mut best = [0.0f32; 4];
+            let mut best_card = NO_CARD;
             let mut have_best = false;
             let mut exact = true;
             let mut korf_pruned = false;
 
+            #[cfg(test)]
+            {
+                self.prof.branch_nodes += 1;
+                self.prof.moves_total += move_count as u64;
+            }
+            let mut tried = 0usize;
             for &card in ordered.iter().take(move_count) {
+                tried += 1;
                 let mut child = node;
                 child.apply_in_place(card);
 
-                // Pass shallow Korf bound to direct children of a different seat once we have a baseline.
-                let child_player = child.current_player();
-                let (c_kp, c_kb) = if have_best && child_player != player {
+                // Pass parent bound once we have a baseline (enables Parent-UB for all children
+                // and exact Pairwise LB-Korf whenever the child's acting seat != player).
+                let (c_kp, c_kb) = if have_best {
                     (player as u8, best[player])
                 } else {
                     (4u8, 0.0f32)
@@ -1002,26 +1602,42 @@ impl EndgameSolver {
                 if !child_korf_cut {
                     if !have_best || value[player] > best[player] + MOVE_EPSILON {
                         best = value;
+                        best_card = card.0;
                         have_best = true;
                     }
                 }
 
-                // Korf shallow cutoff against our parent!
-                if korf_active && have_best && best[player] + korf_parent_best > KORF_SUM_LIMIT {
-                    self.killers[cards_rem] = card;
+                // Exact Pairwise 4-Seat LB-Korf shallow cutoff against our parent!
+                if korf_sum_active && have_best && best[player] + korf_parent_best > korf_limit {
+                    self.record_killer(cards_rem, player, card);
                     korf_pruned = true;
+                    #[cfg(test)]
+                    {
+                        self.prof.korf_cuts += 1;
+                        if tried == 1 { self.prof.first_move_cuts += 1; }
+                    }
                     break;
                 }
 
                 // Guaranteed match win cutoff.
                 if have_best && best[player] >= WIN_EPSILON {
-                    self.killers[cards_rem] = card;
+                    self.record_killer(cards_rem, player, card);
+                    #[cfg(test)]
+                    {
+                        self.prof.win_cuts += 1;
+                        if tried == 1 { self.prof.first_move_cuts += 1; }
+                    }
                     break;
                 }
 
                 // Exact theoretical upper-bound cutoff for `player`.
-                if have_best && best[player] >= upper_bound - BOUND_EPSILON {
-                    self.killers[cards_rem] = card;
+                if have_best && best[player] >= upper_bound - CUTOFF_EPS {
+                    self.record_killer(cards_rem, player, card);
+                    #[cfg(test)]
+                    {
+                        self.prof.ub_cuts += 1;
+                        if tried == 1 { self.prof.first_move_cuts += 1; }
+                    }
                     break;
                 }
 
@@ -1030,10 +1646,22 @@ impl EndgameSolver {
                     break;
                 }
             }
+            #[cfg(test)]
+            {
+                self.prof.moves_tried += tried as u64;
+            }
 
-            // Never store Korf-pruned or budget-exceeded nodes in the TT.
-            if at_boundary && exact && !korf_pruned {
-                self.tt_store(hash, best, cards_rem as u8);
+            if !korf_pruned && best_card != NO_CARD {
+                self.record_killer(cards_rem, player, Card(best_card));
+            }
+
+            if use_tt && exact {
+                let depth_prio = ((cards_rem as u8) << 1) | (at_boundary as u8);
+                if !korf_pruned {
+                    self.tt_store_exact(hash, best, depth_prio, best_card);
+                } else if have_best {
+                    self.tt_store_korf_lb(hash, best, player, depth_prio, best_card);
+                }
             }
             return (best, exact, korf_pruned);
         }
@@ -1041,17 +1669,276 @@ impl EndgameSolver {
 }
 
 // ---------------------------------------------------------------------------
-// Provably Sound Tight Upper Bound
+// Provably Sound Exact 4-Seat Score-Envelope Bounds (UB + LB + Pairwise UB)
 // ---------------------------------------------------------------------------
 
-/// Compute a provably sound upper bound on `player`'s terminal utility over all
-/// feasible allocations of `rem_pts` remaining penalty points.
-///
-/// * Handles both dead-moon and live-moon positions cleanly.
-/// * Exact enumeration over partitions for `rem_pts <= 3` (zero phantom points).
-/// * Exact terminal-win reachability test for `rem_pts >= 4`.
-/// * Tight water-filling upper envelope when `player` is in 1st (or tied 1st)
-///   and non-terminal.
+/// Compute the 4-bit mask of seats that can still shoot the moon (`raw_hand_points == 26`)
+/// from an effective `(hand_points, rem_pts)` state.
+#[inline(always)]
+fn moon_mask_from_pts(hand_points: [u8; 4], rem_pts: u8) -> u8 {
+    let mut nz_count = 0u8;
+    let mut sole = 0usize;
+    let mut i = 0usize;
+    while i < 4 {
+        if hand_points[i] > 0 {
+            nz_count += 1;
+            sole = i;
+        }
+        i += 1;
+    }
+    if nz_count == 0 && rem_pts == 26 {
+        0b1111u8
+    } else if nz_count == 1 && hand_points[sole] + rem_pts == 26 {
+        1u8 << sole
+    } else {
+        0u8
+    }
+}
+
+/// Derive the tightest exact `(eff_hp, eff_rem_pts, eff_qs_lump, eff_moon_mask)` key
+/// for `node`: if points are on the table mid-trick (`trick_len > 0 && trick_pts > 0`)
+/// and the winner of the current trick is already mathematically locked, credit those
+/// points immediately to the locked winner!
+#[inline(always)]
+fn effective_bounds_key(node: &NodeState, player: usize) -> ([u8; 4], u8, bool, u8) {
+    let hands_pts = node.all_hands.points();
+    let qs_in_hands = (node.all_hands.0 & QS_BIT) != 0;
+
+    if node.trick_len == 0 {
+        let mask = moon_mask_from_pts(node.hand_points, hands_pts);
+        return (node.hand_points, hands_pts, qs_in_hands, mask);
+    }
+
+    if node.trick_pts > 0 {
+        let lead = Suit::from_u8(node.trick_lead_suit);
+        let win_shift = node.trick_win_rank + 1;
+        let mut can_overtake = false;
+        let mut k = node.trick_len as usize;
+        while k < 4 {
+            let s = ((node.trick_leader as usize) + k) & 3;
+            let s_bits = node.hands[s].suit_bits(lead);
+            if win_shift < 13 && (s_bits >> win_shift) != 0 {
+                can_overtake = true;
+                break;
+            }
+            k += 1;
+        }
+        if !can_overtake {
+            // `trick_win_seat` is 100% locked to take `trick_pts`!
+            let mut hp = node.hand_points;
+            hp[node.trick_win_seat as usize] =
+                hp[node.trick_win_seat as usize].saturating_add(node.trick_pts);
+            let mask = moon_mask_from_pts(hp, hands_pts);
+            return (hp, hands_pts, qs_in_hands, mask);
+        }
+
+        // At 4th seat (`trick_len == 3`), if `player` MUST follow suit and their lowest
+        // card in `lead_suit` strictly beats `trick_win_rank`, `player` is locked to win!
+        if node.trick_len == 3 {
+            let follow_bits = node.hands[player].suit_bits(lead);
+            if follow_bits != 0 {
+                let min_rank = follow_bits.trailing_zeros() as u8;
+                if min_rank > node.trick_win_rank {
+                    let mut hp = node.hand_points;
+                    let extra_heart = if lead == Suit::Hearts { 1u8 } else { 0u8 };
+                    hp[player] = hp[player]
+                        .saturating_add(node.trick_pts)
+                        .saturating_add(extra_heart);
+                    let rem = hands_pts.saturating_sub(extra_heart);
+                    let mask = moon_mask_from_pts(hp, rem);
+                    return (hp, rem, qs_in_hands, mask);
+                }
+            }
+        }
+    }
+
+    let rem_pts = hands_pts + node.trick_pts;
+    let qs_lump = qs_in_hands || node.trick_pts >= 13;
+    let mut mask = moon_mask_from_pts(node.hand_points, rem_pts);
+    if mask != 0 && node.trick_pts > 0 {
+        // Any seat that already played into this point-bearing trick and is NOT
+        // currently winning it cannot win `trick_pts`, so cannot shoot the moon.
+        let mut j = 0usize;
+        while j < node.trick_len as usize {
+            let s = ((node.trick_leader as usize) + j) & 3;
+            if s != node.trick_win_seat as usize {
+                mask &= !(1u8 << s);
+            }
+            j += 1;
+        }
+    }
+    (node.hand_points, rem_pts, qs_lump, mask)
+}
+
+/// Compute 100.000% mathematically exact 4-seat `(ub[4], lb[4], pair_ub[6])` bounds
+/// over all feasible allocations of `rem_pts` remaining penalty points, accounting for:
+/// * Live moon possibilities (`moon_mask`).
+/// * Exact 13-point Q♠ lump parity when `qs_lump` is true.
+/// * Exact pairwise sum ceiling `pair_ub[i][j] = max(u[i] + u[j])` (eliminates
+///   double-counting of remaining penalty points and Q♠ across the two non-acting seats).
+fn compute_bounds(
+    ctx: &SearchCtx,
+    hand_points: [u8; 4],
+    rem_pts: u8,
+    qs_lump: bool,
+    moon_mask: u8,
+) -> ([f32; 4], [f32; 4], [f32; 6]) {
+    if rem_pts == 0 {
+        let u = hand_outcome_utility(ctx.match_scores, hand_points, ctx.target_score);
+        let pair_ub = [
+            u[0] + u[1],
+            u[0] + u[2],
+            u[0] + u[3],
+            u[1] + u[2],
+            u[1] + u[3],
+            u[2] + u[3],
+        ];
+        return (u, u, pair_ub);
+    }
+
+    let mut ub = [0.0f32; 4];
+    let mut lb = [MAX_UTILITY; 4];
+    let mut pair_ub = [0.0f32; 6];
+
+    if qs_lump && rem_pts >= 13 {
+        let h = rem_pts - 13;
+        let mut q_seat = 0usize;
+        while q_seat < 4 {
+            let mut hp_q = hand_points;
+            hp_q[q_seat] = hp_q[q_seat].saturating_add(13);
+            enumerate_exact_bounds(
+                ctx,
+                hp_q,
+                h,
+                moon_mask,
+                &mut ub,
+                &mut lb,
+                &mut pair_ub,
+            );
+            q_seat += 1;
+        }
+    } else {
+        enumerate_exact_bounds(
+            ctx,
+            hand_points,
+            rem_pts,
+            moon_mask,
+            &mut ub,
+            &mut lb,
+            &mut pair_ub,
+        );
+    }
+
+    (ub, lb, pair_ub)
+}
+
+/// Exact enumeration of all 4-seat partitions of `rem` points added to `hp`,
+/// folding into `(ub, lb, pair_ub)`. Respects `moon_mask` (skips unreachable
+/// 26-pt moon partitions for seats already excluded mid-trick).
+#[inline]
+fn enumerate_exact_bounds(
+    ctx: &SearchCtx,
+    hp: [u8; 4],
+    rem: u8,
+    moon_mask: u8,
+    ub: &mut [f32; 4],
+    lb: &mut [f32; 4],
+    pair_ub: &mut [f32; 6],
+) {
+    let base = [
+        ctx.match_scores[0].saturating_add(hp[0] as u16),
+        ctx.match_scores[1].saturating_add(hp[1] as u16),
+        ctx.match_scores[2].saturating_add(hp[2] as u16),
+        ctx.match_scores[3].saturating_add(hp[3] as u16),
+    ];
+    let r = rem as u16;
+    let check_moon = (hp[0] as u16 + r >= 26)
+        || (hp[1] as u16 + r >= 26)
+        || (hp[2] as u16 + r >= 26)
+        || (hp[3] as u16 + r >= 26);
+
+    let mut d0 = 0u16;
+    while d0 <= r {
+        let r1 = r - d0;
+        let s0 = base[0].saturating_add(d0);
+        let mut d1 = 0u16;
+        while d1 <= r1 {
+            let r2 = r1 - d1;
+            let s1 = base[1].saturating_add(d1);
+            let mut d2 = 0u16;
+            while d2 <= r2 {
+                let d3 = r2 - d2;
+                let u = if check_moon {
+                    let p0 = hp[0].saturating_add(d0 as u8);
+                    let p1 = hp[1].saturating_add(d1 as u8);
+                    let p2 = hp[2].saturating_add(d2 as u8);
+                    let p3 = hp[3].saturating_add(d3 as u8);
+                    if p0 == 26 {
+                        if (moon_mask & 1) == 0 {
+                            d2 += 1;
+                            continue;
+                        }
+                        ctx.moon_utils[0]
+                    } else if p1 == 26 {
+                        if (moon_mask & 2) == 0 {
+                            d2 += 1;
+                            continue;
+                        }
+                        ctx.moon_utils[1]
+                    } else if p2 == 26 {
+                        if (moon_mask & 4) == 0 {
+                            d2 += 1;
+                            continue;
+                        }
+                        ctx.moon_utils[2]
+                    } else if p3 == 26 {
+                        if (moon_mask & 8) == 0 {
+                            d2 += 1;
+                            continue;
+                        }
+                        ctx.moon_utils[3]
+                    } else {
+                        match_scores_utility(
+                            [s0, s1, base[2].saturating_add(d2), base[3].saturating_add(d3)],
+                            ctx.target_score,
+                        )
+                    }
+                } else {
+                    match_scores_utility(
+                        [s0, s1, base[2].saturating_add(d2), base[3].saturating_add(d3)],
+                        ctx.target_score,
+                    )
+                };
+                if u[0] > ub[0] { ub[0] = u[0]; }
+                if u[1] > ub[1] { ub[1] = u[1]; }
+                if u[2] > ub[2] { ub[2] = u[2]; }
+                if u[3] > ub[3] { ub[3] = u[3]; }
+                if u[0] < lb[0] { lb[0] = u[0]; }
+                if u[1] < lb[1] { lb[1] = u[1]; }
+                if u[2] < lb[2] { lb[2] = u[2]; }
+                if u[3] < lb[3] { lb[3] = u[3]; }
+                let p01 = u[0] + u[1];
+                if p01 > pair_ub[0] { pair_ub[0] = p01; }
+                let p02 = u[0] + u[2];
+                if p02 > pair_ub[1] { pair_ub[1] = p02; }
+                let p03 = u[0] + u[3];
+                if p03 > pair_ub[2] { pair_ub[2] = p03; }
+                let p12 = u[1] + u[2];
+                if p12 > pair_ub[3] { pair_ub[3] = p12; }
+                let p13 = u[1] + u[3];
+                if p13 > pair_ub[4] { pair_ub[4] = p13; }
+                let p23 = u[2] + u[3];
+                if p23 > pair_ub[5] { pair_ub[5] = p23; }
+                d2 += 1;
+            }
+            d1 += 1;
+        }
+        d0 += 1;
+    }
+}
+
+/// Convenience wrapper for unit-test compatibility (computes `ub[player]` without Q♠ lump info).
+#[allow(dead_code)]
 #[inline]
 fn upper_bound_for(
     ctx: &SearchCtx,
@@ -1059,233 +1946,33 @@ fn upper_bound_for(
     player: usize,
     rem_pts: u8,
 ) -> f32 {
-    if rem_pts == 0 {
-        return hand_outcome_utility(ctx.match_scores, hand_points, ctx.target_score)[player];
-    }
-
-    // Check moon status.
-    let mut nz_count = 0u8;
-    let mut sole_scorer = 0usize;
-    let mut i = 0usize;
-    while i < 4 {
-        if hand_points[i] > 0 {
-            nz_count += 1;
-            sole_scorer = i;
-        }
-        i += 1;
-    }
-
-    let mut moon_bound = 0.0f32;
-    if nz_count == 0 && rem_pts == 26 {
-        // Any seat could shoot the moon.
-        let mut m = 0usize;
-        while m < 4 {
-            let u = ctx.moon_utils[m][player];
-            if u > moon_bound {
-                moon_bound = u;
-            }
-            m += 1;
-        }
-    } else if nz_count == 1 && hand_points[sole_scorer] + rem_pts == 26 {
-        // Only `sole_scorer` can still shoot the moon.
-        moon_bound = ctx.moon_utils[sole_scorer][player];
-    }
-
-    if moon_bound >= WIN_EPSILON {
-        return MAX_UTILITY;
-    }
-
-    let base = [
-        ctx.match_scores[0] + hand_points[0] as u16,
-        ctx.match_scores[1] + hand_points[1] as u16,
-        ctx.match_scores[2] + hand_points[2] as u16,
-        ctx.match_scores[3] + hand_points[3] as u16,
-    ];
-    let normal_ub = normal_upper_bound(base, ctx.target_score, player, rem_pts);
-    normal_ub.max(moon_bound)
-}
-
-/// Sound upper bound on `match_scores_utility(base + d, target_score)[player]`
-/// over all `d[0]+d[1]+d[2]+d[3] == rem_pts` (`d[i] >= 0`, no moon).
-#[inline]
-fn normal_upper_bound(
-    base: [u16; 4],
-    target_score: u16,
-    player: usize,
-    rem_pts: u8,
-) -> f32 {
-    let opps = [
-        (player + 1) & 3,
-        (player + 2) & 3,
-        (player + 3) & 3,
-    ];
-
-    // Exact enumeration for rem_pts == 1, 2, 3 (zero phantom points!).
-    // Note: taking points oneself (`d[player] > 0`) cannot improve `player`'s
-    // match win probability (verified by 50k-case exhaustive fuzz test), except
-    // we also check the tiny edge where `rem_pts == 1` across all 4 seats directly.
-    if rem_pts == 1 {
-        let mut best = 0.0f32;
-        let mut k = 0usize;
-        while k < 4 {
-            let mut s = base;
-            s[k] = s[k].saturating_add(1);
-            let u = match_scores_utility(s, target_score)[player];
-            if u > best {
-                best = u;
-            }
-            k += 1;
-        }
-        return best;
-    }
-
-    if rem_pts == 2 {
-        // Exact maximum over all 10 4-seat partitions of 2 (includes d[player] > 0,
-        // which can strictly help when preventing a 4th-place bust near target_score).
-        let mut best = 0.0f32;
-        let mut d0 = 0u16;
-        while d0 <= 2 {
-            let mut d1 = 0u16;
-            while d1 <= 2 - d0 {
-                let mut d2 = 0u16;
-                while d2 <= 2 - d0 - d1 {
-                    let d3 = 2 - d0 - d1 - d2;
-                    let s = [
-                        base[0].saturating_add(d0),
-                        base[1].saturating_add(d1),
-                        base[2].saturating_add(d2),
-                        base[3].saturating_add(d3),
-                    ];
-                    let u = match_scores_utility(s, target_score)[player];
-                    if u > best {
-                        best = u;
-                    }
-                    d2 += 1;
-                }
-                d1 += 1;
-            }
-            d0 += 1;
-        }
-        return best;
-    }
-
-    if rem_pts == 3 {
-        // Exact maximum over all 20 4-seat partitions of 3.
-        let mut best = 0.0f32;
-        let mut d0 = 0u16;
-        while d0 <= 3 {
-            let mut d1 = 0u16;
-            while d1 <= 3 - d0 {
-                let mut d2 = 0u16;
-                while d2 <= 3 - d0 - d1 {
-                    let d3 = 3 - d0 - d1 - d2;
-                    let s = [
-                        base[0].saturating_add(d0),
-                        base[1].saturating_add(d1),
-                        base[2].saturating_add(d2),
-                        base[3].saturating_add(d3),
-                    ];
-                    let u = match_scores_utility(s, target_score)[player];
-                    if u > best {
-                        best = u;
-                    }
-                    d2 += 1;
-                }
-                d1 += 1;
-            }
-            d0 += 1;
-        }
-        return best;
-    }
-
-    // For rem_pts >= 4: first check exact terminal-win reachability.
-    let r = rem_pts as u16;
-    let my_s = base[player];
-    let mut o = [base[opps[0]], base[opps[1]], base[opps[2]]];
-    // Sort opponent base scores ascending: o[0] <= o[1] <= o[2].
-    if o[0] > o[1] {
-        o.swap(0, 1);
-    }
-    if o[1] > o[2] {
-        o.swap(1, 2);
-    }
-    if o[0] > o[1] {
-        o.swap(0, 1);
-    }
-
-    // Minimum opponent points needed so every opponent strictly exceeds `my_s`.
-    let need_gt0 = (my_s + 1).saturating_sub(o[0]);
-    let need_gt1 = (my_s + 1).saturating_sub(o[1]);
-    let need_gt2 = (my_s + 1).saturating_sub(o[2]);
-    let need_unique_min = need_gt0 + need_gt1 + need_gt2;
-
-    if my_s >= target_score {
-        if need_unique_min <= r {
-            return MAX_UTILITY;
-        }
-    } else {
-        // Can we simultaneously make all opponents > my_s AND push some opponent >= target_score?
-        let need_k0 = target_score.saturating_sub(o[0]).max(need_gt0) + need_gt1 + need_gt2;
-        let need_k1 = need_gt0 + target_score.saturating_sub(o[1]).max(need_gt1) + need_gt2;
-        let need_k2 = need_gt0 + need_gt1 + target_score.saturating_sub(o[2]).max(need_gt2);
-        if need_k0 <= r || need_k1 <= r || need_k2 <= r {
-            return MAX_UTILITY;
-        }
-    }
-
-    // Non-terminal water-filling upper bound when `player` is 1st or tied 1st
-    // (`my_s <= o[0]`) and all seats remain safely away from the target_score cliff
-    // (`o[2] + r + 26 < target_score`, so raising 3rd/4th place cannot induce a
-    // premature 1-hand bust that hurts 1st place).
-    if my_s <= o[0] && o[2].saturating_add(r).saturating_add(26) < target_score {
-        let a = o[0] as u32;
-        let b = o[1] as u32;
-        let c = o[2] as u32;
-        let ru = r as u32;
-
-        // Exact water-filling ceiling on each sorted opponent rank (a' <= w1, b' <= w2, c' <= w3).
-        let w1 = if a + ru <= b {
-            a + ru
-        } else if a + b + ru <= 2 * c {
-            (a + b + ru) / 2
-        } else {
-            (a + b + c + ru) / 3
-        };
-        let w2 = if b + ru <= c {
-            b + ru
-        } else {
-            (b + c + ru) / 2
-        };
-        let w3 = c + ru;
-
-        let u_full = match_scores_utility([my_s, w1 as u16, w2 as u16, w3 as u16], target_score)[0];
-        let u_keep_tail =
-            match_scores_utility([my_s, w1 as u16, o[1].max(w1 as u16), o[2].max(w1 as u16)], target_score)[0];
-        return u_full.max(u_keep_tail);
-    }
-
-    MAX_UTILITY
+    let moon_mask = moon_mask_from_pts(hand_points, rem_pts);
+    compute_bounds(ctx, hand_points, rem_pts, false, moon_mask).0[player]
 }
 
 // ---------------------------------------------------------------------------
-// Move Ordering (Normal + Moon-Shooter Reversal + Killer Table)
+// Move Ordering (TT Hash Move + Per-Seat 2-Slot Killers + DD Heuristics)
 // ---------------------------------------------------------------------------
 
-/// Order the (<= 13) pruned moves to maximise Max^n and Korf cutoffs:
-/// * Killer move (from a sibling cutoff at the same depth) goes first!
-/// * If `player` is a live moon shooter (`hand_points[player] > 0`, sole scorer,
-///   all 26 pts reachable): reverse ordering — high cards / winning cards first!
+/// Order the (<= 13) pruned moves to maximise Max^n and Pairwise LB-Korf cutoffs:
+/// * TT hash move (`tt_move`) goes FIRST!
+/// * Per-seat 2-slot killer moves (`killers[0]`, `killers[1]`) go NEXT!
+/// * If `player` is a live moon shooter (`hand_points[player] > 0`, sole scorer):
+///   reverse ordering — high cards / winning cards first!
 /// * Otherwise (normal):
-///   - leading: lowest rank first;
+///   - leading: double-dummy safe ducks (opponent holds higher card in suit)
+///     before forced winners; non-hearts before hearts; avoid leading Q♠ into own win;
 ///   - following suit: highest ducking card first, then cheapest winner
 ///     (or highest card first in 4th seat when the trick currently has 0 pts);
+///     dump Q♠ immediately if an unplayed seat behind holds K♠/A♠;
 ///   - void: Q♠ first, then hearts high-to-low, then other cards high-to-low.
 #[inline]
 fn order_moves(
     pruned: CardSet,
     node: &NodeState,
     player: usize,
-    killer: Card,
+    tt_move: u8,
+    killers: [u8; 2],
 ) -> [Card; 13] {
     let mut moves = [Card::TWO_CLUBS; 13];
     let mut keys = [(0i32, 0i32, 0u8); 13];
@@ -1301,11 +1988,30 @@ fn order_moves(
         && node.hand_points[(player + 3) & 3] == 0;
 
     let fourth_clean = node.trick_len == 3 && node.trick_pts == 0;
+    let opp_hands = CardSet(node.all_hands.0 ^ node.hands[player].0);
+
+    // Precompute whether any unplayed seat behind holds K♠ or A♠ (for Q♠ follow-suit dumping).
+    let unplayed_hi_spades = if lead_suit == Some(Suit::Spades) && node.trick_len < 3 {
+        let mut bits = 0u16;
+        let mut k = (node.trick_len as usize) + 1;
+        while k < 4 {
+            let s = ((node.trick_leader as usize) + k) & 3;
+            bits |= node.hands[s].suit_bits(Suit::Spades);
+            k += 1;
+        }
+        (bits >> 11) != 0
+    } else {
+        false
+    };
 
     let mut idx = 0usize;
     for card in pruned.iter() {
-        let key = if card == killer {
-            (-10, 0, card.0)
+        let key = if card.0 == tt_move {
+            (-20, 0, card.0)
+        } else if card.0 == killers[0] {
+            (-12, 0, card.0)
+        } else if card.0 == killers[1] {
+            (-11, 0, card.0)
         } else if shooting_moon {
             match lead_suit {
                 None => (0, -(card.rank_u8() as i32), card.0), // lead high winners
@@ -1332,18 +2038,36 @@ fn order_moves(
         } else {
             match lead_suit {
                 None => {
-                    // Lead low non-hearts first, then low hearts.
-                    let heart_pen = if card.is_heart() { 1 } else { 0 };
-                    (heart_pen, card.rank_u8() as i32, card.0)
+                    // Double-dummy lead ordering: prefer cards an opponent can overtake (safe duck),
+                    // non-hearts before hearts, and avoid leading Q♠ unless opponents hold K♠/A♠.
+                    let suit = card.suit();
+                    let opp_suit = opp_hands.suit_bits(suit);
+                    let r = card.rank_u8();
+                    let opp_higher = r < 12 && (opp_suit >> (r + 1)) != 0;
+                    if card.is_queen_spades() {
+                        if opp_higher {
+                            (0, 10, card.0)
+                        } else {
+                            (4, 10, card.0)
+                        }
+                    } else {
+                        let tier = (if card.is_heart() { 1 } else { 0 })
+                            + (if opp_higher { 0 } else { 2 });
+                        (tier, r as i32, card.0)
+                    }
                 }
                 Some(suit) if card.suit() == suit => {
                     let rank = card.rank_u8() as i32;
                     let below = card.rank_u8() < win_rank;
-                    if fourth_clean {
-                        // 4th seat on a clean 0-pt trick: shed highest card first (except Q♠!).
-                        if card.is_queen_spades() {
-                            (2, 0, card.0)
-                        } else if below {
+                    if card.is_queen_spades() {
+                        if below || unplayed_hi_spades {
+                            (-1, 0, card.0) // safely shed Q♠!
+                        } else {
+                            (3, 0, card.0) // avoid eating Q♠ ourselves!
+                        }
+                    } else if fourth_clean {
+                        // 4th seat on a clean 0-pt trick: shed highest card first.
+                        if below {
                             (0, -rank, card.0)
                         } else {
                             (1, -rank, card.0)
@@ -2053,4 +2777,240 @@ mod tests {
             "expected >=120 unique-equilibrium trials, got {checked_unique}"
         );
     }
+
+    fn gen_random_endgame(rng: &mut SmallRng, tricks: usize, trial: usize) -> EndgameState {
+        let mut deck: Vec<Card> = CardSet::FULL.iter().collect();
+        for i in (1..deck.len()).rev() {
+            let j = rng.gen_range(0..=i);
+            deck.swap(i, j);
+        }
+        let mut hands = [CardSet::EMPTY; 4];
+        for p in 0..4 {
+            for k in 0..tricks {
+                hands[p].insert(deck[p * tricks + k]);
+            }
+        }
+        let rem_pts =
+            hands[0].points() + hands[1].points() + hands[2].points() + hands[3].points();
+        let already = 26u8.saturating_sub(rem_pts);
+        let mut hand_points = [0u8; 4];
+        if rng.gen_bool(0.20) {
+            hand_points[rng.gen_range(0..4)] = already;
+        } else {
+            let mut left = already;
+            for p in 0..3 {
+                let t = if left == 0 {
+                    0
+                } else {
+                    rng.gen_range(0..=left)
+                };
+                hand_points[p] = t;
+                left -= t;
+            }
+            hand_points[3] = left;
+        }
+        let match_scores = match trial % 4 {
+            0 | 1 => [
+                rng.gen_range(0..=72u16),
+                rng.gen_range(0..=72u16),
+                rng.gen_range(0..=72u16),
+                rng.gen_range(0..=72u16),
+            ],
+            2 => [
+                rng.gen_range(60..=98u16),
+                rng.gen_range(60..=98u16),
+                rng.gen_range(60..=98u16),
+                rng.gen_range(60..=98u16),
+            ],
+            _ => {
+                // Tied-score tension
+                let base = rng.gen_range(35..=85u16);
+                [
+                    base,
+                    base,
+                    base.saturating_add(rng.gen_range(0..=15)),
+                    base.saturating_sub(rng.gen_range(0..=10)),
+                ]
+            }
+        };
+        let leader = rng.gen_range(0..4u8);
+        let hb = rng.gen_bool(0.85);
+        state(
+            hands,
+            leader,
+            0,
+            dummy_trick(),
+            (13 - tricks) as u8,
+            hb,
+            hand_points,
+            match_scores,
+        )
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_endgame_6_and_7_tricks() {
+        use std::time::Instant;
+        for &(tricks, count) in &[(6usize, 40usize), (7usize, 40usize)] {
+            for &cap in &[400_000u64, 900_000u64] {
+                let mut rng = SmallRng::seed_from_u64(0x2026_0000 + (tricks as u64) * 1000);
+                let mut solved = 0usize;
+                let mut total_nodes = 0u64;
+                let mut solved_nodes = 0u64;
+                let mut solver = EndgameSolver::with_node_limit(cap);
+                let t0 = Instant::now();
+                let mut per_deal = Vec::new();
+                for trial in 0..count {
+                    let st = gen_random_endgame(&mut rng, tricks, trial);
+                    solver.clear();
+                    let (_res, exact) = solver.solve_root_checked(&st);
+                    total_nodes += solver.node_count;
+                    let rem_pts = st.all_remaining().points();
+                    let qs = (st.all_remaining().0 & QS_BIT) != 0;
+                    per_deal.push((solver.node_count, trial, exact, rem_pts, qs, st.match_scores, st.hand_points));
+                    if exact {
+                        solved += 1;
+                        solved_nodes += solver.node_count;
+                    }
+                }
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let mean_all = total_nodes as f64 / count as f64;
+                let mean_solved = if solved > 0 {
+                    solved_nodes as f64 / solved as f64
+                } else {
+                    0.0
+                };
+                println!(
+                    "[BENCH] {tricks}-trick ({} cards), cap={cap}: solved={solved}/{count} ({:.1}%), mean_nodes={mean_all:.0}, mean_solved_nodes={mean_solved:.0}, total_ms={elapsed_ms:.1}ms",
+                    tricks * 4,
+                    100.0 * solved as f64 / count as f64
+                );
+                if tricks == 6 && cap == 900_000 {
+                    println!("  PROF6: {:?}", solver.prof);
+                    per_deal.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (nodes, trial, exact, rem_pts, qs, ms, hp) in per_deal.iter().take(10) {
+                        println!(
+                            "  top6 trial={trial:2} nodes={nodes:7} exact={exact} rem={rem_pts:2} qs={qs:<5} ms={ms:?} hp={hp:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_envelope_soundness_fuzz() {
+        let mut rng = SmallRng::seed_from_u64(0x1234_5678_9ABC_DEF0);
+        for case in 0..400 {
+            let ms = [
+                rng.gen_range(0..=98u16),
+                rng.gen_range(0..=98u16),
+                rng.gen_range(0..=98u16),
+                rng.gen_range(0..=98u16),
+            ];
+            let qs_lump = case % 2 == 0;
+            let rem_pts = if qs_lump {
+                rng.gen_range(13..=20u8)
+            } else {
+                rng.gen_range(1..=10u8)
+            };
+            let already = 26u8.saturating_sub(rem_pts);
+            let mut hp = [0u8; 4];
+            if case % 5 == 0 {
+                hp[rng.gen_range(0..4)] = already;
+            } else {
+                let mut left = already;
+                for p in 0..3 {
+                    let t = if left == 0 { 0 } else { rng.gen_range(0..=left) };
+                    hp[p] = t;
+                    left -= t;
+                }
+                hp[3] = left;
+            }
+            let target = if case % 7 == 0 { 50u16 } else { 100u16 };
+            let ctx = SearchCtx::new(ms, target);
+            let moon_mask = moon_mask_from_pts(hp, rem_pts);
+            let (ub, lb, pair_ub) = compute_bounds(&ctx, hp, rem_pts, qs_lump, moon_mask);
+
+            // Independently verify over all feasible allocations via hand_outcome_utility.
+            let mut true_max = [0.0f32; 4];
+            let mut true_min = [MAX_UTILITY; 4];
+            let mut true_pair = [0.0f32; 6];
+
+            let mut check_alloc = |final_hp: [u8; 4]| {
+                let u = hand_outcome_utility(ms, final_hp, target);
+                for p in 0..4 {
+                    if u[p] > true_max[p] {
+                        true_max[p] = u[p];
+                    }
+                    if u[p] < true_min[p] {
+                        true_min[p] = u[p];
+                    }
+                }
+                let pairs = [
+                    u[0] + u[1],
+                    u[0] + u[2],
+                    u[0] + u[3],
+                    u[1] + u[2],
+                    u[1] + u[3],
+                    u[2] + u[3],
+                ];
+                for idx in 0..6 {
+                    if pairs[idx] > true_pair[idx] {
+                        true_pair[idx] = pairs[idx];
+                    }
+                }
+            };
+
+            if qs_lump {
+                let h = rem_pts - 13;
+                for q in 0..4 {
+                    for d0 in 0..=h {
+                        for d1 in 0..=(h - d0) {
+                            for d2 in 0..=(h - d0 - d1) {
+                                let d3 = h - d0 - d1 - d2;
+                                let mut f = [hp[0] + d0, hp[1] + d1, hp[2] + d2, hp[3] + d3];
+                                f[q] += 13;
+                                check_alloc(f);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for d0 in 0..=rem_pts {
+                    for d1 in 0..=(rem_pts - d0) {
+                        for d2 in 0..=(rem_pts - d0 - d1) {
+                            let d3 = rem_pts - d0 - d1 - d2;
+                            check_alloc([hp[0] + d0, hp[1] + d1, hp[2] + d2, hp[3] + d3]);
+                        }
+                    }
+                }
+            }
+
+            for p in 0..4 {
+                assert!(
+                    (ub[p] - true_max[p]).abs() < 1e-5,
+                    "case {case} ub[{p}]: got {} vs true {}",
+                    ub[p],
+                    true_max[p]
+                );
+                assert!(
+                    (lb[p] - true_min[p]).abs() < 1e-5,
+                    "case {case} lb[{p}]: got {} vs true {}",
+                    lb[p],
+                    true_min[p]
+                );
+            }
+            for idx in 0..6 {
+                assert!(
+                    (pair_ub[idx] - true_pair[idx]).abs() < 1e-5,
+                    "case {case} pair_ub[{idx}]: got {} vs true {}",
+                    pair_ub[idx],
+                    true_pair[idx]
+                );
+            }
+        }
+    }
 }
+
+
