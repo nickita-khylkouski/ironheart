@@ -76,6 +76,10 @@ pub struct PimcConfig {
     pub neural_value_leaf_trick: Option<u8>,
     /// Blend weight for neural value leaf vs rollout (`1.0` = return leaf value immediately).
     pub neural_value_leaf_blend: f64,
+    /// Use `play_net` for 50% of opponent rollout moves (`(world_idx + p) & 1 == 0`) for realistic strong defense.
+    pub neural_opp_rollout: bool,
+    /// Use `play_net` (policy + value leaf) inside MC-Passer world rollouts (`eval_pass_on_worlds`).
+    pub neural_pass_rollout: bool,
 }
 
 impl PimcConfig {
@@ -90,9 +94,11 @@ impl PimcConfig {
             pass_worlds: 42, // exact multiple of 3 for 1/3 Q♠ stratification
             parallel_worlds: false,
             neural_rollout_policy: true,
-            neural_prior_blend: 0.0,
-            neural_value_leaf_trick: None,
-            neural_value_leaf_blend: 1.0,
+            neural_prior_blend: 0.75,
+            neural_value_leaf_trick: Some(8),
+            neural_value_leaf_blend: 0.35,
+            neural_opp_rollout: false,
+            neural_pass_rollout: false,
         }
     }
 
@@ -107,9 +113,11 @@ impl PimcConfig {
             pass_worlds: 81, // exact multiple of 3 for 1/3 Q♠ stratification
             parallel_worlds: false,
             neural_rollout_policy: true,
-            neural_prior_blend: 0.0,
-            neural_value_leaf_trick: None,
-            neural_value_leaf_blend: 1.0,
+            neural_prior_blend: 0.75,
+            neural_value_leaf_trick: Some(8),
+            neural_value_leaf_blend: 0.35,
+            neural_opp_rollout: false,
+            neural_pass_rollout: false,
         }
     }
 
@@ -124,9 +132,11 @@ impl PimcConfig {
             pass_worlds: 141, // exact multiple of 3 for 1/3 Q♠ stratification
             parallel_worlds: true,
             neural_rollout_policy: true,
-            neural_prior_blend: 0.0,
-            neural_value_leaf_trick: None,
-            neural_value_leaf_blend: 1.0,
+            neural_prior_blend: 0.75,
+            neural_value_leaf_trick: Some(8),
+            neural_value_leaf_blend: 0.35,
+            neural_opp_rollout: false,
+            neural_pass_rollout: false,
         }
     }
 
@@ -143,9 +153,11 @@ impl PimcConfig {
                 pass_worlds: 282, // exact multiple of 3 for 1/3 Q♠ stratification
                 parallel_worlds: true,
                 neural_rollout_policy: true,
-                neural_prior_blend: 0.0,
-                neural_value_leaf_trick: None,
-                neural_value_leaf_blend: 1.0,
+                neural_prior_blend: 0.75,
+                neural_value_leaf_trick: Some(8),
+                neural_value_leaf_blend: 0.35,
+                neural_opp_rollout: false,
+                neural_pass_rollout: false,
             }
         }
         #[cfg(not(feature = "native"))]
@@ -159,9 +171,11 @@ impl PimcConfig {
                 pass_worlds: 282, // exact multiple of 3 for 1/3 Q♠ stratification
                 parallel_worlds: false,
                 neural_rollout_policy: true,
-                neural_prior_blend: 0.0,
-                neural_value_leaf_trick: None,
-                neural_value_leaf_blend: 1.0,
+                neural_prior_blend: 0.75,
+                neural_value_leaf_trick: Some(8),
+                neural_value_leaf_blend: 0.35,
+                neural_opp_rollout: false,
+                neural_pass_rollout: false,
             }
         }
     }
@@ -574,9 +588,12 @@ impl GrandmasterBot {
             }
             let p = st.current_player();
             // Fast neural rollout: my decisions use the play net policy when
-            // attached and `neural_rollout_policy` is enabled; opponents keep
-            // the heterogeneous heuristic ensemble.
-            let mv = if p == my && self.cfg.neural_rollout_policy {
+            // attached and `neural_rollout_policy` is enabled; when
+            // `neural_opp_rollout` is enabled, 50% of opponent rollout seats
+            // also use the neural policy for realistic strong defense.
+            let use_neural = (p == my && self.cfg.neural_rollout_policy)
+                || (p != my && self.cfg.neural_opp_rollout && ((world_idx + p) & 1 == 0));
+            let mv = if use_neural {
                 self.neural_play_from_state(&st, p).unwrap_or_else(|| {
                     self.bot_for_seat(p, my, world_idx)
                         .choose_play_from_state(&st, p)
@@ -1292,10 +1309,27 @@ impl GrandmasterBot {
                     allow_moon_minus_26,
                 );
                 st.apply_passes(passes);
+                let mut leaf_val: Option<f64> = None;
+                let leaf_blend = self.cfg.neural_value_leaf_blend.clamp(0.0, 1.0);
                 while !st.is_finished() {
                     if st.trick_len == 0 {
                         if (st.played.0 & POINTS_BITS) == POINTS_BITS {
                             break;
+                        }
+                        if self.cfg.neural_pass_rollout && leaf_val.is_none() && leaf_blend > 0.0 {
+                            if let (Some(t), Some(net)) =
+                                (self.cfg.neural_value_leaf_trick, self.play_net.as_ref())
+                            {
+                                if st.trick_idx >= t && st.trick_idx < 11 {
+                                    let pv = st.view_for(seat);
+                                    let v = eval_neural_value_utility(net, &pv, seat);
+                                    if leaf_blend >= 1.0 {
+                                        let (scored, _) = score_hand(st.hand_points);
+                                        return (v, scored[seat] as f64);
+                                    }
+                                    leaf_val = Some(v);
+                                }
+                            }
                         }
                         // 2-Trick Exact DD Leaf Cutoff (8 cards left): eliminates endgame noise in pass eval!
                         if st.trick_idx == 11 {
@@ -1305,14 +1339,30 @@ impl GrandmasterBot {
                                 solver.solve_value_fast(&eg, 3_000)
                             }) {
                                 let (scored, _) = score_hand(st.hand_points);
-                                return (vals[seat] as f64, scored[seat] as f64);
+                                let rollout_u = vals[seat] as f64;
+                                let u_final = match leaf_val {
+                                    Some(v) => leaf_blend * v + (1.0 - leaf_blend) * rollout_u,
+                                    None => rollout_u,
+                                };
+                                return (u_final, scored[seat] as f64);
                             }
                         }
                     }
                     let p = st.current_player();
-                    let mv = self
-                        .bot_for_seat(p, seat, w_idx)
-                        .choose_play_from_state(&st, p);
+                    let use_neural = self.cfg.neural_pass_rollout
+                        && ((p == seat && self.cfg.neural_rollout_policy)
+                            || (p != seat
+                                && self.cfg.neural_opp_rollout
+                                && ((w_idx + p) & 1 == 0)));
+                    let mv = if use_neural {
+                        self.neural_play_from_state(&st, p).unwrap_or_else(|| {
+                            self.bot_for_seat(p, seat, w_idx)
+                                .choose_play_from_state(&st, p)
+                        })
+                    } else {
+                        self.bot_for_seat(p, seat, w_idx)
+                            .choose_play_from_state(&st, p)
+                    };
                     st.play_card(mv);
                 }
                 let (scored, _) = score_hand(st.hand_points);
@@ -1323,7 +1373,12 @@ impl GrandmasterBot {
                     st.objective,
                     st.allow_moon_minus_26,
                 );
-                (u[seat] as f64, scored[seat] as f64)
+                let rollout_u = u[seat] as f64;
+                let u_final = match leaf_val {
+                    Some(v) => leaf_blend * v + (1.0 - leaf_blend) * rollout_u,
+                    None => rollout_u,
+                };
+                (u_final, scored[seat] as f64)
             };
 
         #[cfg(feature = "native")]
@@ -1932,7 +1987,7 @@ mod pass_tests {
     }
 
     #[test]
-    fn pimc_config_neural_defaults_are_backward_compatible() {
+    fn pimc_config_neural_defaults_are_calibrated() {
         for cfg in [
             PimcConfig::fast(),
             PimcConfig::standard(),
@@ -1940,9 +1995,11 @@ mod pass_tests {
             PimcConfig::ultra(),
         ] {
             assert!(cfg.neural_rollout_policy);
-            assert_eq!(cfg.neural_prior_blend, 0.0);
-            assert_eq!(cfg.neural_value_leaf_trick, None);
-            assert_eq!(cfg.neural_value_leaf_blend, 1.0);
+            assert_eq!(cfg.neural_prior_blend, 0.75);
+            assert_eq!(cfg.neural_value_leaf_trick, Some(8));
+            assert_eq!(cfg.neural_value_leaf_blend, 0.35);
+            assert!(!cfg.neural_opp_rollout);
+            assert!(!cfg.neural_pass_rollout);
         }
     }
 
@@ -1973,6 +2030,7 @@ mod pass_tests {
 
         let mut cfg_roll = PimcConfig::fast();
         cfg_roll.neural_rollout_policy = false;
+        cfg_roll.neural_value_leaf_trick = None;
         let bot_roll = GrandmasterBot::new("roll", HeuristicWeights::default(), cfg_roll)
             .with_play_net(play_net_pk.clone());
         let u_roll = bot_roll.rollout_move(&st, my, card, 0);

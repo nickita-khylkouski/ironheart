@@ -149,14 +149,23 @@ enum Commands {
         #[arg(long)]
         no_neural_rollout_policy: bool,
         /// Root neural policy prior blend weight (0.0 = disabled)
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.75)]
         neural_prior_blend: f64,
-        /// Optional trick index (0..11) to evaluate play_net factored value head as a rollout leaf
+        /// Optional trick index (0..11) to evaluate play_net factored value head as a rollout leaf (default: 8)
         #[arg(long)]
         neural_value_leaf_trick: Option<u8>,
+        /// Disable neural value leaf even when play_net is attached
+        #[arg(long)]
+        no_neural_value_leaf: bool,
         /// Blend weight for neural value leaf vs rollout (1.0 = return leaf immediately)
-        #[arg(long, default_value_t = 1.0)]
+        #[arg(long, default_value_t = 0.35)]
         neural_value_leaf_blend: f64,
+        /// Enable mixed neural opponent rollouts (50% play_net + 50% heuristic ensemble)
+        #[arg(long)]
+        neural_opp_rollout: bool,
+        /// Enable neural rollouts + value leaf inside MC-Passer world evaluation
+        #[arg(long)]
+        neural_pass_rollout: bool,
     },
 
     /// Run deep diagnostic analysis (Q♠ rate, moon defense, endgame blunders, worst hands)
@@ -351,15 +360,19 @@ struct NeuralSearchOpts {
     neural_prior_blend: f64,
     neural_value_leaf_trick: Option<u8>,
     neural_value_leaf_blend: f64,
+    neural_opp_rollout: bool,
+    neural_pass_rollout: bool,
 }
 
 impl Default for NeuralSearchOpts {
     fn default() -> Self {
         Self {
             neural_rollout_policy: true,
-            neural_prior_blend: 0.0,
-            neural_value_leaf_trick: None,
-            neural_value_leaf_blend: 1.0,
+            neural_prior_blend: 0.75,
+            neural_value_leaf_trick: Some(8),
+            neural_value_leaf_blend: 0.35,
+            neural_opp_rollout: false,
+            neural_pass_rollout: false,
         }
     }
 }
@@ -393,6 +406,8 @@ fn build_bot_with_neural(
             cfg.neural_prior_blend = opts.neural_prior_blend;
             cfg.neural_value_leaf_trick = opts.neural_value_leaf_trick;
             cfg.neural_value_leaf_blend = opts.neural_value_leaf_blend;
+            cfg.neural_opp_rollout = opts.neural_opp_rollout;
+            cfg.neural_pass_rollout = opts.neural_pass_rollout;
             let mut gm =
                 GrandmasterBot::with_search_weights(spec, weights.clone(), sw.clone(), cfg);
             gm = gm.with_neural_models(
@@ -565,7 +580,10 @@ fn main() {
             no_neural_rollout_policy,
             neural_prior_blend,
             neural_value_leaf_trick,
+            no_neural_value_leaf,
             neural_value_leaf_blend,
+            neural_opp_rollout,
+            neural_pass_rollout,
         } => {
             let cw = load_weights(&weights);
             let dw = load_weights(&defender_weights);
@@ -581,11 +599,18 @@ fn main() {
                 },
             )
             .unwrap_or_else(|e| panic!("arena model: {e}"));
+            let leaf_trick = if no_neural_value_leaf {
+                None
+            } else {
+                Some(neural_value_leaf_trick.unwrap_or(8))
+            };
             let neural_opts = NeuralSearchOpts {
                 neural_rollout_policy: !no_neural_rollout_policy,
                 neural_prior_blend,
-                neural_value_leaf_trick,
+                neural_value_leaf_trick: leaf_trick,
                 neural_value_leaf_blend,
+                neural_opp_rollout,
+                neural_pass_rollout,
             };
             let c_bot =
                 build_bot_with_neural(&challenger, &cw, &csw, seed, &neural, &rules, neural_opts);

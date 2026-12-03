@@ -1,6 +1,8 @@
 // IronHeart v4 MV3 Service Worker — hosts embedded Rust WASM engine + optional native bridge.
 
 let wasmInstancePromise = null;
+let wasmLoadedModels = { belief: false, play: false, pass: false };
+let nativeLoadedModels = null;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
@@ -48,6 +50,7 @@ async function loadNeuralModels(exports) {
       : `ironheart_load_${kind}_model`;
   if (typeof exports[loaderFor("belief")] !== "function") {
     console.info("[IronHeart] WASM build has no neural loaders; running heuristic/PIMC only.");
+    wasmLoadedModels = { ...loaded };
     return loaded;
   }
   for (const { kind, path } of NEURAL_MODELS) {
@@ -69,13 +72,20 @@ async function loadNeuralModels(exports) {
       console.warn(`[IronHeart] Could not load neural ${kind} model from ${path}: ${err && err.message ? err.message : err}`);
     }
   }
+  wasmLoadedModels = { ...loaded };
   const anyLoaded = loaded.belief || loaded.play || loaded.pass;
   if (anyLoaded) {
     try {
       const statusFn = exports.ironheart_loaded_models_json || exports.loaded_models_json;
       if (typeof statusFn === "function") {
         statusFn();
-        console.log(`[IronHeart] Neural models active: ${JSON.stringify(readWasmResult(exports))}`);
+        const reported = readWasmResult(exports);
+        wasmLoadedModels = {
+          belief: Boolean(reported.belief),
+          play: Boolean(reported.play),
+          pass: Boolean(reported.pass),
+        };
+        console.log(`[IronHeart] Neural models active: ${JSON.stringify(wasmLoadedModels)}`);
       }
     } catch {
       /* Status reporting is best-effort only. */
@@ -126,6 +136,9 @@ async function evalViaWasm(payload) {
     const parsed = JSON.parse(outStr);
     parsed.elapsed_ms = Math.round(performance.now() - t0);
     parsed.backend = "wasm";
+    if (!parsed.loaded_models) {
+      parsed.loaded_models = { ...wasmLoadedModels };
+    }
     return parsed;
   } finally {
     exports.ironheart_free(inPtr, encoded.length);
@@ -161,13 +174,17 @@ async function evalMoonViaWasm(payload) {
 
 let nativeDeadUntil = 0;
 
+function prefersNativeEngine(engine) {
+  return engine === "native" || engine === "auto" || !engine;
+}
+
 async function evalViaNative(nativeUrl, payload) {
   if (Date.now() < nativeDeadUntil) {
     throw new Error("Native server circuit-breaker open (retrying shortly)");
   }
   const t0 = performance.now();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 2500);
+  const timer = setTimeout(() => ctrl.abort(), 6000);
   try {
     const base = (nativeUrl || "http://127.0.0.1:7878").replace(/\/+$/, "");
     const resp = await fetch(`${base}/eval`, {
@@ -182,10 +199,19 @@ async function evalViaNative(nativeUrl, payload) {
     const parsed = await resp.json();
     parsed.elapsed_ms = Math.round(performance.now() - t0);
     parsed.backend = "native";
+    if (parsed.loaded_models && typeof parsed.loaded_models === "object") {
+      nativeLoadedModels = {
+        belief: Boolean(parsed.loaded_models.belief),
+        play: Boolean(parsed.loaded_models.play),
+        pass: Boolean(parsed.loaded_models.pass),
+      };
+    } else if (nativeLoadedModels) {
+      parsed.loaded_models = { ...nativeLoadedModels };
+    }
     nativeDeadUntil = 0;
     return parsed;
   } catch (err) {
-    nativeDeadUntil = Date.now() + 15000;
+    nativeDeadUntil = Date.now() + 10000;
     throw err;
   } finally {
     clearTimeout(timer);
@@ -200,7 +226,16 @@ async function pingNative(nativeUrl) {
     const resp = await fetch(`${base}/health`, { signal: ctrl.signal });
     if (!resp.ok) return { online: false };
     const data = await resp.json();
-    if (data && data.ok) nativeDeadUntil = 0;
+    if (data && data.ok) {
+      nativeDeadUntil = 0;
+      if (data.models && typeof data.models === "object") {
+        nativeLoadedModels = {
+          belief: Boolean(data.models.belief),
+          play: Boolean(data.models.play),
+          pass: Boolean(data.models.pass),
+        };
+      }
+    }
     return { online: !!data.ok, info: data };
   } catch {
     return { online: false };
@@ -209,26 +244,50 @@ async function pingNative(nativeUrl) {
   }
 }
 
-const MAX_STORED_HANDS = 2000;
+const MAX_STORED_HANDS = 20000;
 
 async function persistHandLocally(handRecord) {
-  if (!chrome.storage || !chrome.storage.local) return 0;
+  if (!chrome.storage || !chrome.storage.local) {
+    return { ok: false, count: 0, error: "chrome.storage.local unavailable" };
+  }
   return new Promise((resolve) => {
     chrome.storage.local.get(["ironheart_hand_log"], (res) => {
+      if (chrome.runtime && chrome.runtime.lastError) {
+        resolve({
+          ok: false,
+          count: 0,
+          error: chrome.runtime.lastError.message || "storage.get failed",
+        });
+        return;
+      }
       const list = Array.isArray(res && res.ironheart_hand_log) ? res.ironheart_hand_log : [];
       list.push(handRecord);
       if (list.length > MAX_STORED_HANDS) {
         list.splice(0, list.length - MAX_STORED_HANDS);
       }
-      chrome.storage.local.set({ ironheart_hand_log: list }, () => resolve(list.length));
+      chrome.storage.local.set({ ironheart_hand_log: list }, () => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          resolve({
+            ok: false,
+            count: list.length - 1,
+            error: chrome.runtime.lastError.message || "storage.set failed",
+          });
+          return;
+        }
+        resolve({ ok: true, count: list.length });
+      });
     });
   });
 }
 
 async function logHandToNative(nativeUrl, handRecord) {
-  const localCount = await persistHandLocally(handRecord).catch(() => 0);
+  const localRes = await persistHandLocally(handRecord).catch((err) => ({
+    ok: false,
+    count: 0,
+    error: String(err && err.message ? err.message : err),
+  }));
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 1500);
+  const timer = setTimeout(() => ctrl.abort(), 2000);
   try {
     const base = (nativeUrl || "http://127.0.0.1:7878").replace(/\/+$/, "");
     const resp = await fetch(`${base}/log`, {
@@ -237,9 +296,33 @@ async function logHandToNative(nativeUrl, handRecord) {
       body: JSON.stringify(handRecord),
       signal: ctrl.signal,
     });
-    return { ok: true, streamed: resp.ok, localCount };
-  } catch {
-    return { ok: true, streamed: false, localCount };
+    let nativeLoggedHands = null;
+    if (resp.ok) {
+      try {
+        const body = await resp.json();
+        if (body && typeof body.logged_hands === "number") {
+          nativeLoggedHands = body.logged_hands;
+        }
+      } catch {
+        /* ignore non-JSON body */
+      }
+    }
+    return {
+      ok: localRes.ok || resp.ok,
+      streamed: resp.ok,
+      streamStatus: resp.status,
+      localCount: localRes.count,
+      localError: localRes.error || null,
+      nativeLoggedHands,
+    };
+  } catch (err) {
+    return {
+      ok: localRes.ok,
+      streamed: false,
+      streamError: String(err && err.message ? err.message : err),
+      localCount: localRes.count,
+      localError: localRes.error || null,
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -253,12 +336,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       try {
         const exports = await getWasm();
         const statusFn = exports.ironheart_loaded_models_json || exports.loaded_models_json;
-        if (typeof statusFn !== "function") {
-          sendResponse({ ok: true, belief: false, play: false, pass: false });
-          return;
+        let wasmStatus = { ...wasmLoadedModels };
+        if (typeof statusFn === "function") {
+          statusFn();
+          const r = readWasmResult(exports);
+          wasmStatus = {
+            belief: Boolean(r.belief),
+            play: Boolean(r.play),
+            pass: Boolean(r.pass),
+          };
+          wasmLoadedModels = { ...wasmStatus };
         }
-        statusFn();
-        sendResponse({ ok: true, ...readWasmResult(exports) });
+        sendResponse({
+          ok: true,
+          ...wasmStatus,
+          wasm: wasmStatus,
+          native: nativeLoadedModels,
+        });
       } catch (err) {
         sendResponse({ ok: false, error: String(err && err.message ? err.message : err) });
       }
@@ -274,7 +368,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "IRONHEART_MOON_CHOICE") {
     (async () => {
       try {
-        if (msg.engine === "native") {
+        if (prefersNativeEngine(msg.engine)) {
           try {
             const res = await evalViaNative(msg.nativeUrl, {
               mode: "moon_choice",
@@ -309,6 +403,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === "IRONHEART_GET_LOGS") {
     chrome.storage.local.get(["ironheart_hand_log"], (res) => {
+      if (chrome.runtime && chrome.runtime.lastError) {
+        sendResponse({
+          ok: false,
+          count: 0,
+          hands: [],
+          error: chrome.runtime.lastError.message,
+        });
+        return;
+      }
       const list = Array.isArray(res && res.ironheart_hand_log) ? res.ironheart_hand_log : [];
       sendResponse({ ok: true, count: list.length, hands: list });
     });
@@ -318,7 +421,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "IRONHEART_EVAL") {
     (async () => {
       try {
-        if (msg.engine === "native") {
+        if (prefersNativeEngine(msg.engine)) {
           try {
             const res = await evalViaNative(msg.nativeUrl, msg.payload);
             sendResponse(res);

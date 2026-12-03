@@ -111,6 +111,9 @@
   let activeTableId = null;
   let currentOpenTableId = null;
   let activeWs = null;
+  let wsConnectedEver = false;
+  let wsDisconnectedAt = 0;
+  let lastRecoveryAt = 0;
   let myUsername = "";
   let myRating = 1200;
   let lastSig = "";
@@ -118,6 +121,23 @@
   let autoJoinStatus = "";
   let lastJoinActionAt = 0;
   let createdByUsTableId = null;
+
+  const PASS_CYCLE = ["left", "right", "across", "hold"];
+
+  function emitBridgeEvent(event, detail = {}) {
+    try {
+      window.postMessage(
+        {
+          source: "IRONHEART_PAGE",
+          type: "EVENT",
+          payload: { ts: Date.now(), event, ...detail },
+        },
+        "*"
+      );
+    } catch (_) {
+      // ignore in non-browser env
+    }
+  }
 
   function readMyRatingFromDom() {
     try {
@@ -205,12 +225,15 @@
     const entry = parseLobbyTableEntry(zArr, sArr);
     if (!entry) return null;
     lobbyTables.set(entry.tableId, entry);
-    // Also mirror unrated/J/target flags onto TableState if open
+    // Also mirror unrated/J/target/players/time metadata onto TableState if open
     const t = tables.get(entry.tableId);
     if (t) {
       t.isUnrated = entry.isUnrated;
       t.lobbyFilled = entry.filledCount;
       t.lobbyOpenSeats = entry.openSeats.slice();
+      t.players = entry.players.slice();
+      t.timeMin = entry.timeMin;
+      t.tableDesc = entry.desc;
     }
     return entry;
   }
@@ -219,6 +242,7 @@
     let t = tables.get(tableId);
     if (!t) {
       const lt = lobbyTables.get(tableId);
+      const now = Date.now();
       t = {
         tableId,
         Ka: 0,
@@ -231,9 +255,15 @@
         isUnrated: lt ? lt.isUnrated : false,
         lobbyFilled: lt ? lt.filledCount : 0,
         lobbyOpenSeats: lt ? lt.openSeats.slice() : [],
+        players: lt ? lt.players.slice() : ["", "", "", ""],
+        timeMin: lt ? lt.timeMin : null,
+        tableDesc: lt ? lt.desc : "",
         scores: [0, 0, 0, 0],
         handSerial: 0,
         passDir: "hold",
+        lastPassDir: null,
+        lastPassHandSerial: 0,
+        unknownPassLoggedSerial: -1,
         prePassHand: null,
         passedOut: [],
         received: [],
@@ -247,13 +277,15 @@
         fb: -1, // 0=play/pass, 1=moon -26/+26, 2=confirm OK, -1=none
         pc: 0,
         W: [],
-        turnStartMs: Date.now(),
+        turnStartMs: now,
         trickSweepUntil: 0,
         busyUntil: 0,
-        joinedAt: Date.now(),
+        joinedAt: now,
+        lastActivityAt: now,
         wasInGame: false,
         matchEndedAt: 0,
         startClickedAt: 0,
+        leaveAttemptedAt: 0,
         optionsConfigured: false,
       };
       tables.set(tableId, t);
@@ -278,9 +310,66 @@
     return (absSeat - t.mySeat + 4) % 4;
   }
 
-  function ingestTableTrickCards(t, obArr) {
-    if (!Array.isArray(obArr) || obArr.length === 0 || t.mySeat < 0) return;
+  function inferPassDirFromPc(t) {
+    if (t.mySeat < 0 || t.pc < 2 || t.pc > 5) return null;
+    const targetAbs = t.pc - 2;
+    const delta = (targetAbs - t.mySeat + 4) % 4;
+    // delta 0 (self) is not a real pass direction.
+    if (delta === 1) return "left";
+    if (delta === 2) return "across";
+    if (delta === 3) return "right";
+    return null;
+  }
 
+  function resolvePassDirForPassPhase(t, emitUnknownEvent = true) {
+    const fromPc = inferPassDirFromPc(t);
+    if (fromPc) {
+      t.passDir = fromPc;
+      t.lastPassDir = fromPc;
+      t.lastPassHandSerial = t.handSerial;
+      return fromPc;
+    }
+    if (t.passDir === "left" || t.passDir === "right" || t.passDir === "across") {
+      return t.passDir;
+    }
+    // If we observed an explicit pass direction earlier in this same match,
+    // advance along PlayOK's standard Left -> Right -> Across -> Hold cycle.
+    if (t.lastPassDir && t.handSerial > t.lastPassHandSerial) {
+      const baseIdx = PASS_CYCLE.indexOf(t.lastPassDir);
+      if (baseIdx >= 0) {
+        const candidate = PASS_CYCLE[(baseIdx + (t.handSerial - t.lastPassHandSerial)) % 4];
+        if (candidate !== "hold") {
+          t.passDir = candidate;
+          t.lastPassDir = candidate;
+          t.lastPassHandSerial = t.handSerial;
+          emitBridgeEvent("pass_dir_inferred_cycle", {
+            tableId: t.tableId,
+            handSerial: t.handSerial,
+            inferred: candidate,
+            pc: t.pc,
+          });
+          return candidate;
+        }
+      }
+    }
+    // Still unknown: keep "hold" so play mode never locks wrong pass clues,
+    // and let the Rust API handle pass mode with a direction-agnostic pass.
+    t.passDir = "hold";
+    if (emitUnknownEvent && t.unknownPassLoggedSerial !== t.handSerial) {
+      t.unknownPassLoggedSerial = t.handSerial;
+      emitBridgeEvent("pass_dir_unknown", {
+        tableId: t.tableId,
+        handSerial: t.handSerial,
+        mySeat: t.mySeat,
+        pc: t.pc,
+        lastPassDir: t.lastPassDir,
+      });
+    }
+    return "hold";
+  }
+
+  function decodeObCards(t, obArr) {
+    if (!Array.isArray(obArr) || obArr.length === 0 || t.mySeat < 0) return [];
     const decoded = [];
     for (const val of obArr) {
       const absSeat = Math.floor(val / 128);
@@ -290,6 +379,11 @@
         decoded.push({ seat: toRelSeat(t, absSeat), code });
       }
     }
+    return decoded;
+  }
+
+  function ingestTableTrickCards(t, obArr) {
+    const decoded = decodeObCards(t, obArr);
     if (decoded.length === 0) return;
 
     const newlyPlayed = decoded.filter((x) => !t.seenPlayedCodes.has(x.code));
@@ -453,6 +547,7 @@
       if (b.length < 5) return;
       const tableId = b[1];
       const t = getOrCreateTable(tableId);
+      t.lastActivityAt = Date.now();
       const prevSeat = t.mySeat;
       const prevInGame = (t.ja & 1) !== 0;
       t.Ka = b[2];
@@ -461,9 +556,15 @@
       const nowInGame = (t.ja & 1) !== 0;
 
       if (nowInGame) {
+        if (!prevInGame) {
+          t.lastPassDir = null;
+          t.lastPassHandSerial = 0;
+          t.unknownPassLoggedSerial = -1;
+        }
         t.wasInGame = true;
         t.matchEndedAt = 0;
         t.startClickedAt = 0;
+        t.leaveAttemptedAt = 0;
       } else if (prevInGame && !nowInGame) {
         // Match just ended!
         t.matchEndedAt = Date.now();
@@ -480,6 +581,9 @@
       }
       if (prevSeat !== t.mySeat && t.mySeat >= 0) {
         resetHandState(t);
+        t.lastPassDir = null;
+        t.lastPassHandSerial = 0;
+        t.unknownPassLoggedSerial = -1;
         t.joinedAt = Date.now();
       }
 
@@ -504,6 +608,7 @@
       // Table options: [89, tableId, ...vals], s = [...keys]
       const tableId = b[1];
       const t = getOrCreateTable(tableId);
+      t.lastActivityAt = Date.now();
       for (let d = 0; d < b.length - 2 && d < s.length; d++) {
         const key = s[d];
         const val = parseInt(b[d + 2], 10);
@@ -534,6 +639,7 @@
       if (b.length < 4 || b.length < b[2] + 4) return;
       const tableId = b[1];
       const t = getOrCreateTable(tableId);
+      t.lastActivityAt = Date.now();
       if (t.mySeat >= 0) activeTableId = tableId;
 
       const numAttrs = b[3 + b[2]];
@@ -562,10 +668,14 @@
         }
       }
 
+      // Collect all TLV fields first so Trick 13 cards (`tag === 11`) belonging to
+      // the previous hand are processed BEFORE `resetHandState(t)` runs for a new
+      // 13-card deal (`tag === 13`), preventing Trick 13 from leaking into Trick 1.
       const end = 3 + b[2];
       let idx = 5;
       let obCards = null;
-      let sawHand13 = false;
+      let myHandUpdate = null;
+      const tag14Events = [];
 
       while (idx < end) {
         const tag = b[idx];
@@ -602,30 +712,17 @@
               const c = decodePlayOkCard(raw);
               if (c) codes.push(c);
             }
-            if (
-              codes.length === 13 &&
-              (t.completedTricks.length > 0 ||
-                t.seenPlayedCodes.size > 0 ||
-                (t.prevHandLen > 0 && t.prevHandLen < 13))
-            ) {
-              resetHandState(t);
-            }
-            t.prevHandLen = codes.length;
-            t.myHandRaw = rawCards;
-            t.myHandCodes = codes;
-            sawHand13 = true;
+            myHandUpdate = { rawCards, codes };
           }
           idx += 4 + visCnt;
         } else if (tag === 14) {
           if (idx + 2 > end) break;
           const subType = b[idx + 1];
-          t.pc = 0;
           if (subType === 0) {
             if (idx + 5 > end) break;
             const totalLen = b[idx + 4];
             if (idx + 4 + totalLen > end) break;
-            t.fb = 0;
-            t.pc = b[idx + 2];
+            const pc = b[idx + 2];
             const wStart = idx + 6;
             let e = wStart;
             const numSeats = b[idx + 5];
@@ -638,32 +735,102 @@
                 e += 2 + b[e + 1];
               }
             }
-            t.W = b.slice(wStart, e);
-            t.turnStartMs = Date.now();
+            tag14Events.push({ subType: 0, pc, W: b.slice(wStart, e) });
             idx += 4 + totalLen;
           } else if (subType === 1) {
             if (idx + 4 > end) break;
-            t.fb = 1;
-            t.W = [];
-            t.turnStartMs = Date.now();
+            tag14Events.push({ subType: 1, pc: 0, W: [] });
             idx += 4;
           } else if (subType === 2) {
             if (idx + 4 > end) break;
-            t.fb = 2;
-            t.pc = b[idx + 2];
-            t.W = [];
-            t.turnStartMs = Date.now();
+            tag14Events.push({ subType: 2, pc: b[idx + 2], W: [] });
             idx += 4;
           } else if (subType === 1978) {
-            t.fb = -1;
-            t.W = [];
-            t.trickSweepUntil = Date.now() + 650;
+            tag14Events.push({ subType: 1978, pc: 0, W: [] });
             idx += 2;
           } else {
             break;
           }
         } else {
           break;
+        }
+      }
+
+      const isNewDeal =
+        myHandUpdate !== null &&
+        myHandUpdate.codes.length === 13 &&
+        (t.completedTricks.length > 0 ||
+          t.seenPlayedCodes.size > 0 ||
+          (t.prevHandLen > 0 && t.prevHandLen < 13));
+
+      if (isNewDeal) {
+        if (obCards && obCards.length > 0) {
+          const decodedOb = decodeObCards(t, obCards);
+          const obHas2C = decodedOb.some((x) => x.code === "2C");
+          const newHandHas2C = myHandUpdate.codes.includes("2C");
+          const hasUnseenPrevTrick =
+            decodedOb.length > 0 &&
+            !obHas2C &&
+            t.completedTricks.length < 13 &&
+            decodedOb.some((x) => !t.seenPlayedCodes.has(x.code));
+
+          if (hasUnseenPrevTrick) {
+            // Final trick (e.g. Trick 13) of the previous hand arrived alongside the new deal.
+            // Ingest it into the previous hand and publish a snapshot with updated scores
+            // BEFORE resetting for the new hand.
+            ingestTableTrickCards(t, obCards);
+            const savedFb = t.fb;
+            t.fb = -1;
+            publishState(true);
+            t.fb = savedFb;
+            obCards = null;
+          } else if (!(obHas2C && !newHandHas2C)) {
+            // Stale table cards from the finished previous hand — do NOT inject into the new hand.
+            obCards = null;
+          }
+        }
+        resetHandState(t);
+      }
+
+      let sawHand13 = false;
+      if (myHandUpdate !== null) {
+        t.prevHandLen = myHandUpdate.codes.length;
+        t.myHandRaw = myHandUpdate.rawCards;
+        t.myHandCodes = myHandUpdate.codes;
+        sawHand13 = true;
+      }
+
+      for (const ev14 of tag14Events) {
+        t.pc = 0;
+        if (ev14.subType === 0) {
+          t.fb = 0;
+          t.pc = ev14.pc;
+          t.W = ev14.W;
+          t.turnStartMs = Date.now();
+          if (t.mySeat >= 0 && t.completedTricks.length === 0) {
+            const { reqCount } = parseWRules(t.W, t.mySeat);
+            if (reqCount === 3) {
+              const inferred = inferPassDirFromPc(t);
+              if (inferred) {
+                t.passDir = inferred;
+                t.lastPassDir = inferred;
+                t.lastPassHandSerial = t.handSerial;
+              }
+            }
+          }
+        } else if (ev14.subType === 1) {
+          t.fb = 1;
+          t.W = [];
+          t.turnStartMs = Date.now();
+        } else if (ev14.subType === 2) {
+          t.fb = 2;
+          t.pc = ev14.pc;
+          t.W = [];
+          t.turnStartMs = Date.now();
+        } else if (ev14.subType === 1978) {
+          t.fb = -1;
+          t.W = [];
+          t.trickSweepUntil = Date.now() + 650;
         }
       }
 
@@ -798,9 +965,36 @@
     return cnt;
   }
 
+  const recentLeaveAttempts = new Map(); // tableId -> firstLeaveAttemptTs
+
+  function recoverToLobby(reason, detail = {}) {
+    const now = Date.now();
+    if (now - lastRecoveryAt < 30000) return;
+    lastRecoveryAt = now;
+    autoJoinStatus = `Recovering (${reason})…`;
+    emitBridgeEvent("watchdog_recovery", { reason, ...detail });
+    publishState(true);
+    setTimeout(() => {
+      try {
+        const cleanUrl = `${window.location.origin}${window.location.pathname}`;
+        if (window.location.hash) {
+          window.location.href = cleanUrl;
+        } else {
+          window.location.reload();
+        }
+      } catch (_) {
+        // ignore in non-browser env
+      }
+    }, 450);
+  }
+
   function leaveTable(tableId, cooldownMs = 35000) {
     if (!tableId) return;
-    blockedTables.set(tableId, Date.now() + cooldownMs);
+    const now = Date.now();
+    if (!recentLeaveAttempts.has(tableId)) {
+      recentLeaveAttempts.set(tableId, now);
+    }
+    blockedTables.set(tableId, now + cooldownMs);
     sendWsInts([73, tableId]);
     if (currentOpenTableId === tableId) currentOpenTableId = null;
     if (activeTableId === tableId) activeTableId = null;
@@ -821,16 +1015,62 @@
       autoJoinStatus = "";
       return;
     }
-    if (!activeWs || activeWs.readyState !== WebSocket.OPEN) return;
 
     const now = Date.now();
+
+    // Watchdog 0: WebSocket closed / dropped unexpectedly (e.g. post-abandonment kick or network drop)
+    if (!activeWs || activeWs.readyState !== WebSocket.OPEN) {
+      if (wsConnectedEver) {
+        if (!wsDisconnectedAt) wsDisconnectedAt = now;
+        const downSec = Math.round((now - wsDisconnectedAt) / 1000);
+        autoJoinStatus = `WS disconnected (${downSec}s) — waiting…`;
+        if (now - wsDisconnectedAt > 45000) {
+          recoverToLobby("ws_disconnected", {
+            disconnectedMs: now - wsDisconnectedAt,
+            tableId: activeTableId,
+          });
+        } else {
+          publishState(false);
+        }
+      }
+      return;
+    }
+
     if (now - lastJoinActionAt < 1800) return;
 
     const t = selectActiveTable();
     const rating = readMyRatingFromDom();
 
-    // Case 1: Active game in progress — NEVER disturb!
+    // Case 1: Active game in progress — NEVER disturb unless table is truly dead/post-abandonment stuck!
     if (t && t.mySeat >= 0 && (t.ja & 1) !== 0) {
+      // Watchdog 1a: Terminal gameOutcome reported (e.g. abandonment/finish) but table stayed stuck > 45s
+      if (t.gameOutcome !== 8 && t.matchEndedAt > 0 && now - t.matchEndedAt > 45000) {
+        autoJoinStatus = `Post-match stuck #${t.tableId} → recovering`;
+        lastJoinActionAt = now;
+        emitBridgeEvent("watchdog_recovery", {
+          reason: "post_match_stuck_in_game",
+          tableId: t.tableId,
+          gameOutcome: t.gameOutcome,
+          stuckMs: now - t.matchEndedAt,
+        });
+        leaveTable(t.tableId, 45000);
+        publishState(true);
+        return;
+      }
+      // Watchdog 1b: Completely silent/frozen table in-game for > 180s (beyond PlayOK turn timeout)
+      const silentMs = now - (t.lastActivityAt || t.joinedAt || now);
+      if (silentMs > 180000) {
+        autoJoinStatus = `Frozen table #${t.tableId} (${Math.round(silentMs / 1000)}s) → recovering`;
+        lastJoinActionAt = now;
+        emitBridgeEvent("watchdog_recovery", {
+          reason: "frozen_table_in_game",
+          tableId: t.tableId,
+          silentMs,
+        });
+        leaveTable(t.tableId, 45000);
+        publishState(true);
+        return;
+      }
       autoJoinStatus = `Playing #${t.tableId} (Elo ${rating})`;
       return;
     }
@@ -842,6 +1082,26 @@
       const canClickStart =
         isSeated && (t.ja & 8) !== 0 && (t.Ka & 8) === 0 && (t.ja & 16) === 0;
       const alreadyClickedStart = isSeated && (t.Ka & 8) !== 0;
+
+      // Watchdog 2: If a previous leaveTable attempt failed to close this table after 30s, hard-recover to lobby
+      const firstLeaveAt = recentLeaveAttempts.get(t.tableId) || 0;
+      if (firstLeaveAt > 0 && now - firstLeaveAt > 30000) {
+        recoverToLobby("leave_table_stuck", {
+          tableId: t.tableId,
+          stuckMs: now - firstLeaveAt,
+        });
+        return;
+      }
+
+      // Watchdog 2b: Match ended > 45s ago and we're still trapped at the table -> hard-recover to lobby
+      if (t.matchEndedAt > 0 && now - t.matchEndedAt > 45000) {
+        recoverToLobby("post_match_stuck", {
+          tableId: t.tableId,
+          gameOutcome: t.gameOutcome,
+          stuckMs: now - t.matchEndedAt,
+        });
+        return;
+      }
 
       // 2a. Wrong rules? Leave (or fix if host)
       if (t.isUnrated || (t.jackMinus10 && !autoJoinConfig.allowJack)) {
@@ -906,7 +1166,7 @@
         }
       }
 
-      // 2f. Alone at table > 45s -> refresh / check lobby
+      // 2f. Alone at table > 45s -> refresh / check lobby (or leave ghost table after 120s)
       if (myFilled <= 1 && waitedMs > 45000) {
         const anyTable = findBestJoinableTable(autoJoinConfig.allowJack, 1, t.tableId);
         if (anyTable) {
@@ -917,6 +1177,18 @@
             sendWsInts([72, anyTable.tableId, 1]);
           }, 500);
           publishState(false);
+          return;
+        }
+        if (waitedMs > 120000) {
+          autoJoinStatus = `Ghost table #${t.tableId} → returning to lobby`;
+          lastJoinActionAt = now;
+          emitBridgeEvent("watchdog_recovery", {
+            reason: "ghost_table_timeout",
+            tableId: t.tableId,
+            waitedMs,
+          });
+          leaveTable(t.tableId, 45000);
+          publishState(true);
           return;
         }
       }
@@ -989,6 +1261,7 @@
   function snapshotState() {
     const rating = readMyRatingFromDom();
     const openStdCount = countOpenStandardRatedTables();
+    const wsConnected = Boolean(activeWs && activeWs.readyState === WebSocket.OPEN);
     const t = selectActiveTable();
     if (!t || t.mySeat < 0) {
       return {
@@ -1001,7 +1274,13 @@
         match_scores: [0, 0, 0, 0],
         target_score: 100,
         jack_minus_10: false,
+        my_username: myUsername || "",
         my_rating: rating,
+        opponents: [],
+        time_control_min: null,
+        table_desc: "",
+        game_outcome: 8,
+        ws_connected: wsConnected,
         lobby_std_open: openStdCount,
         auto_join_status: autoJoinStatus,
         hand: [],
@@ -1044,18 +1323,7 @@
         const { reqCount, legalCodes } = computeLegalCodesFromW(t.myHandRaw, t.W, t.mySeat);
         if (reqCount === 3 && t.myHandCodes.length === 13) {
           phase = "pass";
-          if (t.pc >= 2 && t.pc <= 5) {
-            const targetAbs = t.pc - 2;
-            const delta = (targetAbs - t.mySeat + 4) % 4;
-            // delta 0 (self) is not a real pass direction: leave as "hold"
-            // (unknown) instead of guessing "left", which would lock 3 passed
-            // cards onto the wrong seat in the engine's pass clues.
-            t.passDir = delta === 1 ? "left" : delta === 2 ? "across" : delta === 3 ? "right" : "hold";
-          } else if (t.passDir !== "left" && t.passDir !== "right" && t.passDir !== "across") {
-            // Unknown/unobserved pass direction: keep "hold" so the engine
-            // infers no pass clues and locks no cards. Never default to "left".
-            t.passDir = "hold";
-          }
+          resolvePassDirForPassPhase(t, true);
           if (!t.prePassHand) {
             t.prePassHand = t.myHandCodes.slice();
           }
@@ -1088,6 +1356,19 @@
       t.scores[(t.mySeat + 3) & 3] || 0,
     ];
 
+    const ltMeta = lobbyTables.get(t.tableId);
+    const seatNames = (ltMeta && ltMeta.players) || t.players || ["", "", "", ""];
+    const opponents = [];
+    for (let rel = 1; rel <= 3; rel++) {
+      const abs = (t.mySeat + rel) & 3;
+      const uname = seatNames[abs] || "";
+      opponents.push({
+        seat: rel,
+        username: uname,
+        rating: uname && playerRatings.has(uname) ? playerRatings.get(uname) : null,
+      });
+    }
+
     let currentTrick = null;
     if (t.currentTrickMap.size > 0 && t.expectedLeader !== null) {
       const cards = [];
@@ -1113,7 +1394,13 @@
       match_scores: matchScores,
       target_score: t.targetScore || 100,
       jack_minus_10: Boolean(t.jackMinus10),
+      my_username: myUsername || "",
       my_rating: rating,
+      opponents,
+      time_control_min: (ltMeta && ltMeta.timeMin) || t.timeMin || null,
+      table_desc: (ltMeta && ltMeta.desc) || t.tableDesc || "",
+      game_outcome: t.gameOutcome,
+      ws_connected: wsConnected,
       lobby_std_open: openStdCount,
       auto_join_status: autoJoinStatus,
       hand: t.myHandCodes.slice(),
@@ -1228,6 +1515,8 @@
       ts: snap.target_score,
       jr: snap.jack_minus_10,
       mr: snap.my_rating,
+      go: snap.game_outcome,
+      ws: snap.ws_connected,
       lo: snap.lobby_std_open,
       aj: snap.auto_join_status,
     });
@@ -1250,12 +1539,37 @@
 
     const urlStr = String(url || "");
     if (urlStr.includes("/ws/") || urlStr.includes("playok") || urlStr.includes("kurnik")) {
-      ws.addEventListener("close", () => {
-        if (activeWs === ws) activeWs = null;
+      ws.addEventListener("open", () => {
+        activeWs = ws;
+        const wasDisconnected = wsDisconnectedAt > 0;
+        const downMs = wasDisconnected ? Date.now() - wsDisconnectedAt : 0;
+        wsConnectedEver = true;
+        wsDisconnectedAt = 0;
+        if (wasDisconnected) {
+          emitBridgeEvent("ws_reconnected", { downMs, tableId: activeTableId });
+          publishState(true);
+        }
+      });
+      ws.addEventListener("close", (ev) => {
+        if (activeWs === ws) {
+          activeWs = null;
+          if (!wsDisconnectedAt) wsDisconnectedAt = Date.now();
+          emitBridgeEvent("ws_disconnected", {
+            code: ev && typeof ev.code === "number" ? ev.code : null,
+            reason: ev && ev.reason ? String(ev.reason) : "",
+            tableId: activeTableId,
+          });
+          publishState(true);
+        }
+      });
+      ws.addEventListener("error", () => {
+        emitBridgeEvent("ws_error", { tableId: activeTableId });
       });
       ws.addEventListener("message", (ev) => {
         if (typeof ev.data !== "string") return;
         activeWs = ws;
+        wsConnectedEver = true;
+        wsDisconnectedAt = 0;
         const lines = ev.data.split("\n");
         for (const line of lines) {
           const trimmed = line.trim();

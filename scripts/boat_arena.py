@@ -179,6 +179,8 @@ def run_distributed_arena(args: argparse.Namespace) -> None:
             flags.append(f"--play-model /home/user/ironheart/models/{os.path.basename(args.play_model)}")
         if args.pass_model:
             flags.append(f"--pass-model /home/user/ironheart/models/{os.path.basename(args.pass_model)}")
+        if args.extra_flags:
+            flags.append(args.extra_flags)
         flag_str = " ".join(flags)
         t0 = time.time()
         out = ssh_script(
@@ -288,6 +290,7 @@ def main() -> None:
     ap.add_argument("--pass-model", default=None)
     ap.add_argument("--rebuild", action="store_true", help="git pull + cargo build --release on master first")
     ap.add_argument("--skip-sync", action="store_true", help="Skip distributing binary/models to worker boxes")
+    ap.add_argument("--extra-flags", default="", help="Extra CLI flags passed verbatim to `ironheart arena`")
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
     run_distributed_arena(args)

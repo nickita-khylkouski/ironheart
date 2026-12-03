@@ -4,6 +4,9 @@ use crate::api::{
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Env vars (override) and default paths for the optional neural `.ihbn`
 /// models auto-loaded by [`run_local_server`]. Drop trained files at the
@@ -15,6 +18,141 @@ const PASS_ENV: &str = "IRONHEART_PASS_MODEL";
 const BELIEF_DEFAULT: &str = "models/belief.ihbn";
 const PLAY_DEFAULT: &str = "models/play.ihbn";
 const PASS_DEFAULT: &str = "models/pass.ihbn";
+
+/// Directory for server-side telemetry JSONL files (`live_hands.jsonl`,
+/// `live_evals.jsonl`). Override via `IRONHEART_LOG_DIR`.
+const LOG_DIR_ENV: &str = "IRONHEART_LOG_DIR";
+const LOG_DIR_DEFAULT: &str = "ml/data";
+
+static LOGGED_HANDS: AtomicU64 = AtomicU64::new(0);
+static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn resolve_log_dir() -> PathBuf {
+    match std::env::var(LOG_DIR_ENV) {
+        Ok(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+        _ => PathBuf::from(LOG_DIR_DEFAULT),
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn append_jsonl_line(dir: &Path, filename: &str, line: &str) -> std::io::Result<()> {
+    let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(filename);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    f.write_all(&buf)?;
+    Ok(())
+}
+
+fn write_log_hand(dir: &Path, raw_body: &str) -> std::io::Result<u64> {
+    let sanitized = raw_body.replace(['\r', '\n'], " ");
+    append_jsonl_line(dir, "live_hands.jsonl", sanitized.trim())?;
+    let count = LOGGED_HANDS.fetch_add(1, Ordering::Relaxed) + 1;
+    Ok(count)
+}
+
+fn format_eval_trace_line(req_json: &str, resp_json: &str, latency_ms: u64) -> String {
+    let req_val: serde_json::Value =
+        serde_json::from_str(req_json).unwrap_or(serde_json::Value::Null);
+    let resp_val: serde_json::Value =
+        serde_json::from_str(resp_json).unwrap_or(serde_json::Value::Null);
+
+    let req_summary = serde_json::json!({
+        "mode": req_val.get("mode").cloned().unwrap_or(serde_json::Value::Null),
+        "bot": req_val.get("bot").cloned().unwrap_or(serde_json::Value::Null),
+        "pass_dir": req_val.get("pass_dir").cloned().unwrap_or(serde_json::Value::Null),
+        "objective": req_val.get("objective").cloned().unwrap_or(serde_json::Value::Null),
+        "target_score": req_val.get("target_score").cloned().unwrap_or(serde_json::Value::Null),
+        "match_scores": req_val.get("match_scores").cloned().unwrap_or(serde_json::Value::Null),
+        "hand_len": req_val.get("hand").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+        "completed_tricks": req_val.get("completed_tricks").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+        "current_trick_len": req_val
+            .get("current_trick")
+            .and_then(|ct| ct.get("cards"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0),
+    });
+
+    let top_score = resp_val
+        .get("move_candidates")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("score"))
+        .or_else(|| {
+            resp_val
+                .get("pass_candidates")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("score"))
+        })
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+
+    let second_score = resp_val
+        .get("move_candidates")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.get(1))
+        .and_then(|c| c.get("score"))
+        .or_else(|| {
+            resp_val
+                .get("pass_candidates")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.get(1))
+                .and_then(|c| c.get("score"))
+        })
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+
+    let resp_summary = serde_json::json!({
+        "ok": resp_val.get("ok").cloned().unwrap_or(serde_json::Value::Bool(false)),
+        "error": resp_val.get("error").cloned().unwrap_or(serde_json::Value::Null),
+        "bot": resp_val.get("bot").cloned().unwrap_or(serde_json::Value::Null),
+        "best_card": resp_val.get("best_card").cloned().unwrap_or(serde_json::Value::Null),
+        "best_pass": resp_val.get("best_pass").cloned().unwrap_or(serde_json::Value::Null),
+        "pass_dir_fallback": resp_val.get("pass_dir_fallback").cloned().unwrap_or(serde_json::Value::Null),
+        "is_endgame_dd": resp_val.get("is_endgame_dd").cloned().unwrap_or(serde_json::Value::Null),
+        "top_score": top_score,
+        "second_score": second_score,
+        "legal_moves_len": resp_val.get("legal_moves").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+        "moon_choice": resp_val.get("moon_choice").cloned().unwrap_or(serde_json::Value::Null),
+    });
+
+    let models_val: serde_json::Value =
+        serde_json::from_str(&loaded_models_json()).unwrap_or(serde_json::Value::Null);
+
+    serde_json::json!({
+        "ts_ms": now_unix_ms(),
+        "latency_ms": latency_ms,
+        "models": models_val,
+        "request": req_summary,
+        "response": resp_summary,
+    })
+    .to_string()
+}
+
+fn append_eval_trace(dir: &Path, req_json: &str, resp_json: &str, latency_ms: u64) {
+    let line = format_eval_trace_line(req_json, resp_json, latency_ms);
+    if let Err(e) = append_jsonl_line(dir, "live_evals.jsonl", &line) {
+        eprintln!(
+            "  WARNING: failed to append eval trace to {}/live_evals.jsonl: {}",
+            dir.display(),
+            e
+        );
+    }
+}
 
 /// Resolve one model's path: explicit env var if set (even if the file is
 /// missing, so a typo is reported), else the default path if it exists.
@@ -66,10 +204,13 @@ fn auto_load_neural_models() {
 
 /// Body of `GET /health`. All pre-existing fields are preserved verbatim;
 /// `models` reports which neural `.ihbn` models are currently loaded
-/// (same `{belief,play,pass}` booleans as `crate::api::loaded_models_json`).
+/// (same `{belief,play,pass}` booleans as `crate::api::loaded_models_json`),
+/// plus `version` and `logged_hands` telemetry.
 fn health_json() -> String {
     format!(
-        "{{\"ok\":true,\"engine\":\"ironheart-v4\",\"mode\":\"native-multicore\",\"models\":{}}}",
+        "{{\"ok\":true,\"engine\":\"ironheart-v4\",\"mode\":\"native-multicore\",\"version\":\"{}\",\"logged_hands\":{},\"models\":{}}}",
+        env!("CARGO_PKG_VERSION"),
+        LOGGED_HANDS.load(Ordering::Relaxed),
         loaded_models_json()
     )
 }
@@ -81,6 +222,7 @@ pub fn run_local_server(port: u16) {
     // Hot-load trained neural models (env vars / models/*.ihbn) before
     // serving, so every `GrandmasterBot` built by `crate::api` uses them.
     auto_load_neural_models();
+    let log_dir = resolve_log_dir();
     let addr = format!("127.0.0.1:{}", port);
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         panic!("Failed to bind IronHeart local server on {}: {}", addr, e);
@@ -89,8 +231,9 @@ pub fn run_local_server(port: u16) {
         "IronHeart v5 Local Native Server listening on http://{}",
         addr
     );
-    println!("  GET  /health  -> status check (includes loaded neural models)");
+    println!("  GET  /health  -> status check (includes loaded neural models & log counts)");
     println!("  POST /eval    -> evaluate Hearts hand/pass JSON (persistent TT pool)");
+    println!("  POST /log     -> append completed live hand JSONL ({}/live_hands.jsonl)", log_dir.display());
     println!("Press Ctrl+C to stop.");
 
     for stream in listener.incoming() {
@@ -187,13 +330,17 @@ fn handle_client(mut stream: TcpStream) {
             return;
         }
         let body_str = String::from_utf8_lossy(&buf);
+        let t0 = Instant::now();
         let resp_json = evaluate_json(&body_str);
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        let log_dir = resolve_log_dir();
+        append_eval_trace(&log_dir, &body_str, &resp_json, latency_ms);
         write_response(&mut stream, "200 OK", "application/json", &resp_json);
         return;
     }
 
     if method == "POST" && path == "/log" {
-        if content_length > 256 * 1024 {
+        if content_length > 1024 * 1024 {
             write_response(
                 &mut stream,
                 "413 Payload Too Large",
@@ -203,18 +350,36 @@ fn handle_client(mut stream: TcpStream) {
             return;
         }
         let mut buf = vec![0u8; content_length];
-        if reader.read_exact(&mut buf).is_ok() {
-            let line = String::from_utf8_lossy(&buf).replace('\n', " ");
-            let _ = std::fs::create_dir_all("ml/data");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("ml/data/live_hands.jsonl")
-            {
-                let _ = writeln!(f, "{}", line);
+        if reader.read_exact(&mut buf).is_err() {
+            write_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"ok":false,"error":"Failed to read log body"}"#,
+            );
+            return;
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let log_dir = resolve_log_dir();
+        match write_log_hand(&log_dir, &body_str) {
+            Ok(logged_hands) => {
+                let body = format!("{{\"ok\":true,\"logged_hands\":{}}}", logged_hands);
+                write_response(&mut stream, "200 OK", "application/json", &body);
+            }
+            Err(e) => {
+                let err_json = serde_json::json!({
+                    "ok": false,
+                    "error": format!("Failed to write live hand log: {}", e),
+                })
+                .to_string();
+                write_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "application/json",
+                    &err_json,
+                );
             }
         }
-        write_response(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#);
         return;
     }
 
@@ -237,6 +402,11 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["engine"], "ironheart-v4");
         assert_eq!(v["mode"], "native-multicore");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            v["logged_hands"].is_u64(),
+            "health must include logged_hands u64: {body}"
+        );
         assert!(
             v["models"].is_object(),
             "health must include models: {body}"
@@ -247,5 +417,61 @@ mod tests {
                 "models.{kind} must be bool: {body}"
             );
         }
+    }
+
+    #[test]
+    fn log_hand_writes_jsonl_and_reports_errors() {
+        let unique = format!(
+            "ironheart_server_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let before = LOGGED_HANDS.load(Ordering::Relaxed);
+        let after = write_log_hand(&dir, "{\"id\":\"playok:1:1\",\"tricks\":13}\n")
+            .expect("write_log_hand must succeed in temp dir");
+        assert!(after > before);
+
+        let content = std::fs::read_to_string(dir.join("live_hands.jsonl"))
+            .expect("live_hands.jsonl must exist");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let parsed: serde_json::Value =
+            serde_json::from_str(lines[0]).expect("logged line must be valid JSON");
+        assert_eq!(parsed["id"], "playok:1:1");
+
+        // Writing under a path that is a regular file must fail (not silently succeed).
+        let blocking_file = dir.join("live_hands.jsonl");
+        assert!(write_log_hand(&blocking_file, "{\"id\":\"bad\"}").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eval_trace_formats_and_appends_jsonl() {
+        let unique = format!(
+            "ironheart_eval_trace_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let req = r#"{"bot":"gen7","mode":"pass","pass_dir":"hold","match_scores":[0,0,0,0],"target_score":75,"hand":["2C","3C","4C","5C","6C","7C","8C","9C","TC","JC","QC","KC","AC"]}"#;
+        let resp = evaluate_json(req);
+        append_eval_trace(&dir, req, &resp, 42);
+
+        let content = std::fs::read_to_string(dir.join("live_evals.jsonl"))
+            .expect("live_evals.jsonl must exist");
+        let line = content.lines().next().expect("one trace line");
+        let v: serde_json::Value =
+            serde_json::from_str(line).expect("eval trace must be valid JSON");
+        assert_eq!(v["latency_ms"], 42);
+        assert_eq!(v["request"]["mode"], "pass");
+        assert_eq!(v["request"]["pass_dir"], "hold");
+        assert_eq!(v["request"]["hand_len"], 13);
+        assert_eq!(v["response"]["ok"], true);
+        assert_eq!(v["response"]["pass_dir_fallback"], true);
+        assert!(v["models"].is_object());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -67,8 +67,8 @@ def run_box_slices(
     if args.pass_model:
         model_flags.append(f"--pass-model {shlex.quote(args.pass_model)}")
     mstr = " ".join(model_flags)
-    vstr = " ".join(args.variants)
-    cstr = " ".join(str(c) for c in args.clocks)
+    vstr = ",".join(args.variants)
+    cstr = ",".join(str(c) for c in args.clocks)
 
     lines = [
         "set -euo pipefail",

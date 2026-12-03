@@ -1,4 +1,4 @@
-// IronHeart v4.2 — ISOLATED content script (HUD overlay, evaluation scheduler, auto-play + auto-join Elo grind)
+// IronHeart v5.0 — ISOLATED content script (HUD overlay, evaluation scheduler, auto-play + auto-join Elo grind)
 // Supports both CardGames.io Hearts and PlayOK Hearts seamlessly.
 (() => {
   if (window.__IRONHEART_HUD_LOADED__) return;
@@ -6,7 +6,7 @@
 
   const DEFAULT_SETTINGS = {
     bot: "gm-ultra",      // gen7 | gm-fast | gm | gm-deep | gm-ultra
-    engine: "wasm",       // wasm | native
+    engine: "native",     // native (with silent WASM fallback) | wasm
     nativeUrl: "http://127.0.0.1:7878",
     autoPlay: false,
     autoDeal: false,      // On PlayOK: Auto-Join & Auto-Start new rated standard games!
@@ -14,6 +14,16 @@
     highlights: true,
     delayMs: 280,
     collapsed: false,
+  };
+
+  const EVAL_WATCHDOG_MS = 12000;
+  const EVAL_MAX_RETRIES = 2;
+  const EVAL_RETRY_BACKOFF_MS = 500;
+  const TRICK13_FLUSH_TIMEOUT_MS = 6000;
+  const MAX_DIRECT_STORED_HANDS = 20000;
+  const RANK_VALUE = {
+    "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8,
+    "9": 9, "T": 10, "J": 11, "Q": 12, "K": 13, "A": 14,
   };
 
   let settings = { ...DEFAULT_SETTINGS };
@@ -24,7 +34,15 @@
   let autoTimer = null;
   let retryTimer = null;
   let retryCount = 0;
+  let evalWatchdogTimer = null;
+  let evalRetryTimer = null;
+  let evalFailureKey = "";
+  let evalFailureCount = 0;
   let nativeOnline = false;
+  let nativeModels = null;
+  let wasmModels = { belief: false, play: false, pass: false };
+  let swWarning = "";
+  let nativeLoggedHandsCount = null;
 
   const isPlayOk = window.location.hostname.includes("playok.com");
 
@@ -35,14 +53,28 @@
         return;
       }
       chrome.storage.local.get(["ironheart_settings"], (res) => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          resolve();
+          return;
+        }
         if (res && res.ironheart_settings) {
           settings = { ...DEFAULT_SETTINGS, ...res.ironheart_settings };
+          let dirty = false;
           // Automatically upgrade older default "gm" to "gm-ultra" unless user deliberately chose another tier
           if (!res.ironheart_settings.upgradedToUltraV42) {
             settings.bot = "gm-ultra";
             settings.upgradedToUltraV42 = true;
-            saveSettings();
+            dirty = true;
           }
+          // Clean v5 upgrade path: switch legacy "wasm" users to "native" (with instant silent WASM fallback)
+          if (!res.ironheart_settings.upgradedToV5Engine) {
+            if (settings.engine === "wasm") {
+              settings.engine = "native";
+            }
+            settings.upgradedToV5Engine = true;
+            dirty = true;
+          }
+          if (dirty) saveSettings();
         }
         resolve();
       });
@@ -51,7 +83,22 @@
 
   function saveSettings() {
     if (chrome.storage && chrome.storage.local) {
-      chrome.storage.local.set({ ironheart_settings: settings });
+      try {
+        chrome.storage.local.set({ ironheart_settings: settings });
+      } catch (_) {
+        // ignore if extension context invalidated
+      }
+    }
+  }
+
+  function clearEvalTimers() {
+    if (evalWatchdogTimer) {
+      clearTimeout(evalWatchdogTimer);
+      evalWatchdogTimer = null;
+    }
+    if (evalRetryTimer) {
+      clearTimeout(evalRetryTimer);
+      evalRetryTimer = null;
     }
   }
 
@@ -89,11 +136,43 @@
     }
   }
 
+  function pickSafeFallbackPlay(state) {
+    const pool =
+      state && Array.isArray(state.legal_moves) && state.legal_moves.length > 0
+        ? state.legal_moves.slice()
+        : state && Array.isArray(state.hand) && state.hand.length > 0
+        ? state.hand.slice()
+        : [];
+    if (pool.length === 0) return null;
+    const penaltyTier = (c) => (c === "QS" ? 2 : c[1] === "H" ? 1 : 0);
+    pool.sort((a, b) => {
+      const pa = penaltyTier(a);
+      const pb = penaltyTier(b);
+      if (pa !== pb) return pa - pb;
+      return (RANK_VALUE[a[0]] || 0) - (RANK_VALUE[b[0]] || 0);
+    });
+    return pool[0];
+  }
+
+  function pickSafeFallbackPass(state) {
+    const pool = state && Array.isArray(state.hand) ? state.hand.slice() : [];
+    if (pool.length < 3) return null;
+    const passWeight = (c) => {
+      const rv = RANK_VALUE[c[0]] || 0;
+      if (c === "QS") return 100;
+      if (c === "AS") return 99;
+      if (c === "KS") return 98;
+      return rv * 4 + (c[1] === "H" ? 2 : c[1] === "S" ? 1 : 0);
+    };
+    pool.sort((a, b) => passWeight(b) - passWeight(a));
+    return pool.slice(0, 3);
+  }
+
   // Optimal Shoot-the-Moon choice for PlayOK (-1 = -26 to self, +1 = +26 to opponents).
   // Exact decision comes from the Rust DP via background (IRONHEART_MOON_CHOICE,
   // `ironheart_eval_moon_choice`); the synchronous fallback below is the exact
   // terminal pairwise analysis plus a rank/r-distance heuristic, used only
-  // until the WASM answer lands (and cached per score vector thereafter).
+  // until the WASM/native answer lands (and cached per score vector thereafter).
   const moonChoiceCache = new Map();
   const moonChoicePending = new Set();
 
@@ -141,39 +220,81 @@
     if (moonChoiceCache.has(key) || moonChoicePending.has(key)) return;
     if (!chrome.runtime || !chrome.runtime.sendMessage) return;
     moonChoicePending.add(key);
-    chrome.runtime.sendMessage(
-      {
-        type: "IRONHEART_MOON_CHOICE",
-        engine: settings.engine,
-        nativeUrl: settings.nativeUrl,
-        payload: {
-          match_scores: scores,
-          target_score: target,
-          objective,
-          shooter: 0,
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "IRONHEART_MOON_CHOICE",
+          engine: settings.engine,
+          nativeUrl: settings.nativeUrl,
+          payload: {
+            match_scores: scores,
+            target_score: target,
+            objective,
+            shooter: 0,
+          },
         },
-      },
-      (resp) => {
-        moonChoicePending.delete(key);
-        if (chrome.runtime.lastError) return;
-        if (resp && resp.ok && (resp.choice === 1 || resp.choice === -1)) {
-          moonChoiceCache.set(key, resp.choice);
-          // Refresh the moon UI / autoplay with the exact choice if still relevant.
-          if (latestState && latestState.phase === "moon_choice") {
-            handleState(latestState);
+        (resp) => {
+          moonChoicePending.delete(key);
+          if (chrome.runtime.lastError) {
+            swWarning = chrome.runtime.lastError.message || "SW error";
+            updateBackendFooter();
+            return;
+          }
+          const choiceVal =
+            resp && resp.ok
+              ? resp.choice === 1 || resp.choice === -1
+                ? resp.choice
+                : resp.moon_choice === 1 || resp.moon_choice === -1
+                ? resp.moon_choice
+                : null
+              : null;
+          if (choiceVal !== null) {
+            moonChoiceCache.set(key, {
+              choice: choiceVal,
+              source: "dp",
+              backend: resp.backend || settings.engine,
+              native_fallback_reason: resp.native_fallback_reason || null,
+              minus_26_utility: resp.minus_26_utility || null,
+              plus_26_utility: resp.plus_26_utility || null,
+              best_utility: resp.best_utility || null,
+              elapsed_ms: typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : null,
+            });
+            // Refresh the moon UI / autoplay with the exact choice if still relevant.
+            if (latestState && latestState.phase === "moon_choice") {
+              handleState(latestState);
+            }
           }
         }
-      }
-    );
+      );
+    } catch (err) {
+      moonChoicePending.delete(key);
+      swWarning = String(err && err.message ? err.message : err);
+      updateBackendFooter();
+    }
   }
 
-  function chooseOptimalMoonOption(scores, targetScore, objective) {
+  function getOptimalMoonDecision(scores, targetScore, objective) {
     const target = targetScore || 100;
     const obj = objective || "playok_pairwise";
     const key = `${scores.join(",")}@${target}:${obj}`;
-    if (moonChoiceCache.has(key)) return moonChoiceCache.get(key);
+    if (moonChoiceCache.has(key)) {
+      return moonChoiceCache.get(key);
+    }
     queryMoonChoiceWasm(scores, target, obj);
-    return moonFallback(scores, target);
+    return {
+      choice: moonFallback(scores, target),
+      source: "js_fallback",
+      backend: "js",
+      native_fallback_reason: null,
+      minus_26_utility: null,
+      plus_26_utility: null,
+      best_utility: null,
+      elapsed_ms: 0,
+    };
+  }
+
+  function chooseOptimalMoonOption(scores, targetScore, objective) {
+    return getOptimalMoonDecision(scores, targetScore, objective).choice;
   }
 
   function pickLegalBestCard(ev, state) {
@@ -205,7 +326,7 @@
       <div class="ih-header" id="ih-drag-handle">
         <div class="ih-brand">
           <span class="ih-brand-icon">♠️</span>
-          <span>IronHeart v4.2</span>
+          <span>IronHeart v5.0</span>
           <span class="ih-pill" id="ih-mode-pill">ADVISOR</span>
         </div>
         <button class="ih-min-btn" id="ih-min-btn" title="Minimize">−</button>
@@ -230,8 +351,8 @@
         <div class="ih-row">
           <span class="ih-label">Engine</span>
           <select class="ih-select" id="ih-engine-select">
-            <option value="wasm">Built-in WASM (Zero setup)</option>
-            <option value="native">Local Native (:7878)</option>
+            <option value="native">Native (:7878) → WASM</option>
+            <option value="wasm">Built-in WASM only</option>
           </select>
         </div>
 
@@ -254,6 +375,8 @@
         <button class="ih-btn ih-btn-primary" id="ih-btn-play-now" disabled>
           ${isPlayOk ? "Join Best Rated Table" : "Execute Best Move"}
         </button>
+
+        <div class="ih-telemetry" id="ih-telemetry-status">Logged: 0 hands | WASM | NN: off</div>
 
         <div class="ih-foot">
           <span id="ih-backend-status"><span class="ih-dot"></span>WASM Ready</span>
@@ -318,7 +441,7 @@
       dealBtn.classList.toggle("ih-active-on", settings.autoDeal);
 
       botSel.value = settings.bot;
-      engSel.value = settings.engine;
+      engSel.value = settings.engine === "wasm" ? "wasm" : "native";
       delaySlider.value = String(settings.delayMs);
       delayVal.textContent = `${settings.delayMs}ms`;
       if (chkHl) chkHl.checked = settings.highlights;
@@ -375,7 +498,10 @@
     botSel.addEventListener("change", () => {
       settings.bot = botSel.value;
       saveSettings();
+      clearEvalTimers();
       lastEvalKey = "";
+      evalFailureKey = "";
+      evalFailureCount = 0;
       if (latestState) handleState(latestState);
     });
 
@@ -383,7 +509,10 @@
       settings.engine = engSel.value;
       saveSettings();
       pingNativeServer();
+      clearEvalTimers();
       lastEvalKey = "";
+      evalFailureKey = "";
+      evalFailureCount = 0;
       if (latestState) handleState(latestState);
     });
 
@@ -422,37 +551,146 @@
     return hud;
   }
 
+  function formatLoadedModelsTag(m) {
+    if (!m || typeof m !== "object") return "off";
+    const parts = [];
+    if (m.belief) parts.push("B");
+    if (m.play) parts.push("P");
+    if (m.pass) parts.push("Pass");
+    return parts.length > 0 ? parts.join("/") : "off";
+  }
+
   function updateBackendFooter() {
     const el = document.getElementById("ih-backend-status");
-    if (!el) return;
+    const telEl = document.getElementById("ih-telemetry-status");
     let extraTag = "";
     if (latestState && latestState.site === "playok") {
       const elo = latestState.my_rating ? `Elo ${latestState.my_rating}` : "";
       const pts = latestState.tableId ? ` · ${latestState.target_score || 100}pt` : "";
       const jw = latestState.jack_minus_10 ? " ⚠J♦" : "";
-      extraTag = ` · ${elo}${pts}${jw}`;
+      const wsTag = latestState.ws_connected === false ? " · WS OFF" : "";
+      extraTag = ` · ${elo}${pts}${jw}${wsTag}`;
     }
-    if (settings.engine === "native") {
-      if (nativeOnline) {
-        el.innerHTML = `<span class="ih-dot"></span>Native${extraTag}`;
+    const usingNative = settings.engine !== "wasm" && nativeOnline;
+    if (el) {
+      if (swWarning) {
+        el.innerHTML = `<span class="ih-dot ih-dot-warn"></span>SW stale${extraTag}`;
+      } else if (settings.engine !== "wasm") {
+        if (nativeOnline) {
+          el.innerHTML = `<span class="ih-dot"></span>Native${extraTag}`;
+        } else {
+          el.innerHTML = `<span class="ih-dot ih-dot-off"></span>WASM (fallback)${extraTag}`;
+        }
       } else {
-        el.innerHTML = `<span class="ih-dot ih-dot-off"></span>WASM${extraTag}`;
+        el.innerHTML = `<span class="ih-dot"></span>WASM${extraTag}`;
       }
-    } else {
-      el.innerHTML = `<span class="ih-dot"></span>WASM${extraTag}`;
+    }
+    if (telEl) {
+      const handWord = loggedHandsCount === 1 ? "hand" : "hands";
+      if (swWarning) {
+        telEl.className = "ih-telemetry ih-telemetry-warn";
+        telEl.textContent = `⚠ SW stale — reload ext! | Logged: ${loggedHandsCount}`;
+        telEl.title = swWarning;
+      } else {
+        const effBackend = usingNative ? "Native" : "WASM";
+        const effModels = usingNative ? nativeModels || wasmModels : wasmModels;
+        const nnTag = formatLoadedModelsTag(effModels);
+        const srvSuffix =
+          usingNative && typeof nativeLoggedHandsCount === "number"
+            ? ` (srv:${nativeLoggedHandsCount})`
+            : "";
+        telEl.className = "ih-telemetry";
+        telEl.textContent = `Logged: ${loggedHandsCount} ${handWord}${srvSuffix} | ${effBackend} | NN: ${nnTag}`;
+        telEl.title = `Local buffer: ${loggedHandsCount} hands · Backend: ${effBackend} · Neural models: ${JSON.stringify(effModels)}`;
+      }
     }
   }
 
   function pingNativeServer() {
     if (!chrome.runtime || !chrome.runtime.sendMessage) return;
-    chrome.runtime.sendMessage(
-      { type: "IRONHEART_PING_NATIVE", nativeUrl: settings.nativeUrl },
-      (res) => {
-        if (chrome.runtime.lastError) return;
-        nativeOnline = !!(res && res.online);
-        updateBackendFooter();
-      }
-    );
+    try {
+      chrome.runtime.sendMessage(
+        { type: "IRONHEART_PING_NATIVE", nativeUrl: settings.nativeUrl },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            swWarning = chrome.runtime.lastError.message || "SW unavailable";
+            updateBackendFooter();
+            return;
+          }
+          swWarning = "";
+          nativeOnline = !!(res && res.online);
+          if (res && res.info) {
+            if (res.info.models && typeof res.info.models === "object") {
+              nativeModels = {
+                belief: Boolean(res.info.models.belief),
+                play: Boolean(res.info.models.play),
+                pass: Boolean(res.info.models.pass),
+              };
+            }
+            if (typeof res.info.logged_hands === "number") {
+              nativeLoggedHandsCount = res.info.logged_hands;
+            }
+          }
+          updateBackendFooter();
+        }
+      );
+    } catch (err) {
+      swWarning = String(err && err.message ? err.message : err);
+      updateBackendFooter();
+    }
+  }
+
+  function queryLoadedModelsAndLogCount() {
+    if (!chrome.runtime || !chrome.runtime.sendMessage) return;
+    try {
+      chrome.runtime.sendMessage({ type: "IRONHEART_LOADED_MODELS" }, (res) => {
+        if (chrome.runtime.lastError) {
+          swWarning = chrome.runtime.lastError.message || "SW unavailable";
+          updateBackendFooter();
+          return;
+        }
+        if (res && res.ok) {
+          wasmModels = {
+            belief: Boolean(res.belief),
+            play: Boolean(res.play),
+            pass: Boolean(res.pass),
+          };
+          if (res.native && typeof res.native === "object") {
+            nativeModels = {
+              belief: Boolean(res.native.belief),
+              play: Boolean(res.native.play),
+              pass: Boolean(res.native.pass),
+            };
+          }
+          updateBackendFooter();
+        }
+      });
+    } catch (err) {
+      swWarning = String(err && err.message ? err.message : err);
+      updateBackendFooter();
+    }
+
+    try {
+      chrome.runtime.sendMessage({ type: "IRONHEART_GET_LOGS" }, (res) => {
+        if (chrome.runtime.lastError) {
+          if (chrome.storage && chrome.storage.local) {
+            chrome.storage.local.get(["ironheart_hand_log"], (st) => {
+              if (!chrome.runtime.lastError && st && Array.isArray(st.ironheart_hand_log)) {
+                loggedHandsCount = st.ironheart_hand_log.length;
+                updateBackendFooter();
+              }
+            });
+          }
+          return;
+        }
+        if (res && typeof res.count === "number") {
+          loggedHandsCount = res.count;
+          updateBackendFooter();
+        }
+      });
+    } catch (_) {
+      // ignore
+    }
   }
 
   function pushHighlights(ev) {
@@ -471,6 +709,48 @@
     }
   }
 
+  function markExecutedAction(mode, value) {
+    if (!activeHandLog || activeHandLog.flushed || !Array.isArray(activeHandLog.decisions)) return;
+    for (let i = activeHandLog.decisions.length - 1; i >= 0; i--) {
+      const d = activeHandLog.decisions[i];
+      if (d.mode === mode) {
+        if (mode === "play") d.actual_card_executed = value;
+        else if (mode === "pass") d.actual_pass_executed = Array.isArray(value) ? value.slice() : value;
+        return;
+      }
+    }
+  }
+
+  function recordMoonChoiceTelemetry(state, decision, chosenVal) {
+    if (!activeHandLog || activeHandLog.flushed) return;
+    if (!Array.isArray(activeHandLog.moon_choices)) activeHandLog.moon_choices = [];
+    const last = activeHandLog.moon_choices[activeHandLog.moon_choices.length - 1];
+    // Avoid duplicate spam during auto-retry for the exact same decision
+    if (
+      last &&
+      last.choice === chosenVal &&
+      last.source === (decision ? decision.source : "manual") &&
+      Date.now() - last.ts < 4000
+    ) {
+      return;
+    }
+    activeHandLog.moon_choices.push({
+      ts: Date.now(),
+      match_scores: Array.isArray(state.match_scores) ? state.match_scores.slice() : null,
+      target_score: state.target_score || 100,
+      objective: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
+      choice: chosenVal,
+      choice_name: chosenVal === 1 ? "plus_26" : "minus_26",
+      source: decision ? decision.source : "manual",
+      backend: decision ? decision.backend : "manual",
+      native_fallback_reason: decision ? decision.native_fallback_reason : null,
+      minus_26_utility: decision ? decision.minus_26_utility : null,
+      plus_26_utility: decision ? decision.plus_26_utility : null,
+      best_utility: decision ? decision.best_utility : null,
+      elapsed_ms: decision ? decision.elapsed_ms : null,
+    });
+  }
+
   function executeRecommended() {
     if (!latestState) return;
     if (latestState.phase === "lobby") {
@@ -486,16 +766,22 @@
       return;
     }
     if (latestState.phase === "moon_choice") {
-      const opt = chooseOptimalMoonOption(latestState.match_scores, latestState.target_score, latestState.site === "playok" ? "playok_pairwise" : latestState.objective);
-      sendToPage("MOON_CHOICE", { choice: opt });
+      const obj = latestState.site === "playok" ? "playok_pairwise" : latestState.objective;
+      const decision = getOptimalMoonDecision(latestState.match_scores, latestState.target_score, obj);
+      recordMoonChoiceTelemetry(latestState, decision, decision.choice);
+      sendToPage("MOON_CHOICE", { choice: decision.choice });
       return;
     }
     if (!latestEval || !latestEval.ok) return;
     if (latestState.phase === "pass" && latestEval.mode === "pass" && latestEval.best_pass) {
+      markExecutedAction("pass", latestEval.best_pass);
       sendToPage("PASS_CARDS", { cards: latestEval.best_pass });
     } else if (latestState.phase === "play" && latestEval.mode === "play") {
       const card = pickLegalBestCard(latestEval, latestState);
-      if (card) sendToPage("PLAY_CARD", { card });
+      if (card) {
+        markExecutedAction("play", card);
+        sendToPage("PLAY_CARD", { card });
+      }
     }
   }
 
@@ -588,11 +874,14 @@
       return;
     }
 
-    const tag = ev.is_endgame_dd ? "Exact DD" : ev.bot;
+    const tag = ev.fallback ? "FALLBACK" : ev.is_endgame_dd ? "Exact DD" : ev.bot;
     timeEl.textContent = `${tag} · ${ev.elapsed_ms ?? 0}ms (${ev.backend || "wasm"})`;
 
     if (ev.mode === "pass" && ev.pass_candidates) {
-      phaseEl.textContent = `Pass 3 (${(latestState.pass_dir || "hold").toUpperCase()})`;
+      const dirLabel = ev.pass_dir_fallback
+        ? "UNKNOWN→AGNOSTIC"
+        : (latestState.pass_dir || "hold").toUpperCase();
+      phaseEl.textContent = `Pass 3 (${dirLabel})`;
       candsEl.innerHTML = "";
       ev.pass_candidates.slice(0, 3).forEach((p, idx) => {
         const row = document.createElement("div");
@@ -602,7 +891,10 @@
           <span class="ih-cand-cards">${p.cards.map(formatCardHtml).join(" ")}</span>
           <span class="ih-cand-ev">EV ${p.score.toFixed(2)}</span>
         `;
-        row.addEventListener("click", () => sendToPage("PASS_CARDS", { cards: p.cards }));
+        row.addEventListener("click", () => {
+          markExecutedAction("pass", p.cards);
+          sendToPage("PASS_CARDS", { cards: p.cards });
+        });
         candsEl.appendChild(row);
       });
       playBtn.textContent = `Pass ${ev.best_pass.join(" ")}`;
@@ -627,7 +919,10 @@
           <span class="ih-cand-cards">${idx === 0 ? "★ " : ""}${formatCardHtml(m.card)}</span>
           <span class="ih-cand-ev">EV ${m.score.toFixed(2)}</span>
         `;
-        row.addEventListener("click", () => sendToPage("PLAY_CARD", { card: m.card }));
+        row.addEventListener("click", () => {
+          markExecutedAction("play", m.card);
+          sendToPage("PLAY_CARD", { card: m.card });
+        });
         candsEl.appendChild(row);
       });
       const bestCard = pickLegalBestCard(ev, latestState) || ev.best_card;
@@ -638,22 +933,81 @@
     if (hud && hud._syncUI) hud._syncUI();
   }
 
-  // Live hand recorder: captures every public trick, pass, score, rating, and engine decision
-  // (strictly fair public info) and flushes to background (chrome.storage.local + native /log).
+  // Live hand recorder: captures every public trick, pass, score, rating, opponent metadata,
+  // engine decisions, moon choices, errors, and bridge WS/recovery events (strictly fair public
+  // info) and flushes to background (chrome.storage.local + native /log), with direct storage
+  // fallback if the service worker is stale/unreachable.
   let activeHandLog = null;
   let lastLoggedHandId = "";
   let loggedHandsCount = 0;
+  let trick13FlushTimer = null;
+  const recentBridgeEvents = [];
+
+  function clearTrick13FlushTimer() {
+    if (trick13FlushTimer) {
+      clearTimeout(trick13FlushTimer);
+      trick13FlushTimer = null;
+    }
+  }
 
   function makeHandId(state) {
     return `${state.site || "web"}:${state.tableId || "0"}:${state.handSerial || 0}`;
   }
 
-  function flushActiveHandLog(reason, endScores, endRating) {
+  function scoresChanged(startScores, curScores) {
+    if (!Array.isArray(startScores) || !Array.isArray(curScores)) return false;
+    if (startScores.length !== 4 || curScores.length !== 4) return false;
+    for (let i = 0; i < 4; i++) {
+      if (startScores[i] !== curScores[i]) return true;
+    }
+    return false;
+  }
+
+  function persistHandDirectToStorage(record) {
+    if (!chrome.storage || !chrome.storage.local) return;
+    try {
+      chrome.storage.local.get(["ironheart_hand_log"], (res) => {
+        if (chrome.runtime && chrome.runtime.lastError) return;
+        const list = Array.isArray(res && res.ironheart_hand_log) ? res.ironheart_hand_log : [];
+        list.push(record);
+        if (list.length > MAX_DIRECT_STORED_HANDS) {
+          list.splice(0, list.length - MAX_DIRECT_STORED_HANDS);
+        }
+        chrome.storage.local.set({ ironheart_hand_log: list }, () => {
+          if (!chrome.runtime || !chrome.runtime.lastError) {
+            loggedHandsCount = list.length;
+            updateBackendFooter();
+          }
+        });
+      });
+    } catch (_) {
+      // storage inaccessible (context invalidated)
+    }
+  }
+
+  function recordBridgeEvent(evt) {
+    if (!evt || typeof evt !== "object") return;
+    if (activeHandLog && !activeHandLog.flushed) {
+      if (!Array.isArray(activeHandLog.events)) activeHandLog.events = [];
+      activeHandLog.events.push(evt);
+    } else {
+      recentBridgeEvents.push(evt);
+      if (recentBridgeEvents.length > 30) {
+        recentBridgeEvents.splice(0, recentBridgeEvents.length - 30);
+      }
+    }
+  }
+
+  function flushActiveHandLog(reason, endScores, endRating, gameOutcome) {
     if (!activeHandLog) return;
     if (activeHandLog.flushed) return;
-    if (!activeHandLog.completed_tricks || activeHandLog.completed_tricks.length === 0) return;
+    const hasTricks = Array.isArray(activeHandLog.completed_tricks) && activeHandLog.completed_tricks.length > 0;
+    const hasErrors = Array.isArray(activeHandLog.errors) && activeHandLog.errors.length > 0;
+    const hasDecisions = Array.isArray(activeHandLog.decisions) && activeHandLog.decisions.length > 0;
+    if (!hasTricks && !hasErrors && !hasDecisions) return;
     if (activeHandLog.id === lastLoggedHandId) return;
 
+    clearTrick13FlushTimer();
     activeHandLog.flushed = true;
     lastLoggedHandId = activeHandLog.id;
     activeHandLog.ts_end = Date.now();
@@ -662,22 +1016,46 @@
       activeHandLog.end_match_scores = endScores.slice();
     }
     if (endRating) activeHandLog.end_rating = endRating;
+    if (typeof gameOutcome === "number") activeHandLog.game_outcome = gameOutcome;
 
     const record = { ...activeHandLog };
     delete record.flushed;
+
     if (chrome.runtime && chrome.runtime.sendMessage) {
-      chrome.runtime.sendMessage(
-        {
-          type: "IRONHEART_LOG_HAND",
-          nativeUrl: settings.nativeUrl,
-          payload: record,
-        },
-        (res) => {
-          if (!chrome.runtime.lastError && res && typeof res.localCount === "number") {
-            loggedHandsCount = res.localCount;
+      try {
+        chrome.runtime.sendMessage(
+          {
+            type: "IRONHEART_LOG_HAND",
+            nativeUrl: settings.nativeUrl,
+            payload: record,
+          },
+          (res) => {
+            if (chrome.runtime.lastError || !res || !res.ok) {
+              swWarning =
+                (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
+                (res && (res.localError || res.streamError)) ||
+                "SW dropped hand log";
+              persistHandDirectToStorage(record);
+              updateBackendFooter();
+              return;
+            }
+            swWarning = "";
+            if (typeof res.localCount === "number") {
+              loggedHandsCount = res.localCount;
+            }
+            if (typeof res.nativeLoggedHands === "number") {
+              nativeLoggedHandsCount = res.nativeLoggedHands;
+            }
+            updateBackendFooter();
           }
-        }
-      );
+        );
+      } catch (err) {
+        swWarning = String(err && err.message ? err.message : err);
+        persistHandDirectToStorage(record);
+        updateBackendFooter();
+      }
+    } else {
+      persistHandDirectToStorage(record);
     }
   }
 
@@ -691,12 +1069,16 @@
 
     if (isTerminalPhase) {
       if (activeHandLog && !activeHandLog.flushed) {
-        if (Array.isArray(state.completed_tricks) && state.completed_tricks.length > activeHandLog.completed_tricks.length) {
+        if (
+          Array.isArray(state.completed_tricks) &&
+          state.completed_tricks.length > activeHandLog.completed_tricks.length
+        ) {
           activeHandLog.completed_tricks = state.completed_tricks.slice();
         }
-        flushActiveHandLog(state.phase, state.match_scores, state.my_rating);
+        flushActiveHandLog(state.phase, state.match_scores, state.my_rating, state.game_outcome);
       }
       if (state.phase === "lobby" || state.phase === "waiting_table") {
+        clearTrick13FlushTimer();
         activeHandLog = null;
       }
       return;
@@ -705,15 +1087,21 @@
     const hid = makeHandId(state);
     if (!activeHandLog || activeHandLog.id !== hid) {
       if (activeHandLog && !activeHandLog.flushed) {
-        flushActiveHandLog("next_hand", state.match_scores, state.my_rating);
+        flushActiveHandLog("next_hand", state.match_scores, state.my_rating, state.game_outcome);
       }
+      clearTrick13FlushTimer();
       activeHandLog = {
         id: hid,
         site: state.site || (isPlayOk ? "playok" : "cardgames"),
         tableId: state.tableId || null,
         handSerial: state.handSerial || 0,
         ts_start: Date.now(),
+        my_username: state.my_username || null,
         my_rating: state.my_rating || null,
+        opponents: Array.isArray(state.opponents) ? state.opponents.slice() : [],
+        time_control_min: state.time_control_min || null,
+        table_desc: state.table_desc || "",
+        game_outcome: typeof state.game_outcome === "number" ? state.game_outcome : 8,
         target_score: state.target_score || 100,
         objective: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
         allow_moon_minus_26: state.site === "playok" ? true : Boolean(state.allow_moon_minus_26),
@@ -726,6 +1114,9 @@
         received: Array.isArray(state.received) ? state.received.slice() : [],
         completed_tricks: Array.isArray(state.completed_tricks) ? state.completed_tricks.slice() : [],
         decisions: [],
+        errors: [],
+        moon_choices: [],
+        events: recentBridgeEvents.splice(0, recentBridgeEvents.length),
         bot: settings.bot,
         engine: settings.engine,
         flushed: false,
@@ -733,6 +1124,12 @@
     }
 
     if (state.pass_dir && state.pass_dir !== "hold") activeHandLog.pass_dir = state.pass_dir;
+    if (Array.isArray(state.opponents) && state.opponents.length > 0) {
+      activeHandLog.opponents = state.opponents.slice();
+    }
+    if (state.time_control_min) activeHandLog.time_control_min = state.time_control_min;
+    if (state.table_desc) activeHandLog.table_desc = state.table_desc;
+    if (typeof state.game_outcome === "number") activeHandLog.game_outcome = state.game_outcome;
     if (Array.isArray(state.passed_out) && state.passed_out.length > 0) {
       activeHandLog.passed_out = state.passed_out.slice();
     }
@@ -748,29 +1145,234 @@
     ) {
       activeHandLog.post_pass_hand = state.hand.slice();
     }
-    if (Array.isArray(state.completed_tricks) && state.completed_tricks.length >= activeHandLog.completed_tricks.length) {
+    if (
+      Array.isArray(state.completed_tricks) &&
+      state.completed_tricks.length >= activeHandLog.completed_tricks.length
+    ) {
       activeHandLog.completed_tricks = state.completed_tricks.slice();
     }
-    if (activeHandLog.completed_tricks.length >= 13) {
-      flushActiveHandLog("13_tricks", state.match_scores, state.my_rating);
+
+    // Do NOT flush prematurely the instant Trick 13 lands — wait for PlayOK's
+    // updated match_scores (including moon -26/+26 branch) or next_hand/hand_over,
+    // backed by a 6s safety timer so we never lose the last hand of a match.
+    if (activeHandLog.completed_tricks.length >= 13 && !activeHandLog.flushed) {
+      if (state.phase === "moon_choice") {
+        // Moon choice dialog is open; defer flush until choice resolves and scores update.
+        clearTrick13FlushTimer();
+      } else if (scoresChanged(activeHandLog.start_match_scores, state.match_scores)) {
+        flushActiveHandLog("scores_updated", state.match_scores, state.my_rating, state.game_outcome);
+      } else if (!trick13FlushTimer) {
+        const expectedHid = activeHandLog.id;
+        trick13FlushTimer = setTimeout(() => {
+          trick13FlushTimer = null;
+          if (!activeHandLog || activeHandLog.flushed || activeHandLog.id !== expectedHid) return;
+          const st = latestState || state;
+          flushActiveHandLog("13_tricks_timeout", st.match_scores, st.my_rating, st.game_outcome);
+        }, TRICK13_FLUSH_TIMEOUT_MS);
+      }
     }
   }
 
-  function recordEvalDecision(payload, resp) {
-    if (!activeHandLog || activeHandLog.flushed || !resp || !resp.ok) return;
+  function recordEvalDecision(payload, resp, state) {
+    if (!activeHandLog || activeHandLog.flushed || !resp) return;
+    const moveCands = Array.isArray(resp.move_candidates)
+      ? resp.move_candidates.slice(0, 5).map((m) => ({
+          card: m.card,
+          score: m.score,
+          reason: m.reason || "",
+        }))
+      : null;
+    const passCands = Array.isArray(resp.pass_candidates)
+      ? resp.pass_candidates.slice(0, 5).map((p) => ({
+          cards: Array.isArray(p.cards) ? p.cards.slice() : p.cards,
+          score: p.score,
+          reason: p.reason || "",
+        }))
+      : null;
+
     activeHandLog.decisions.push({
       ts: Date.now(),
+      ok: Boolean(resp.ok),
       mode: payload.mode,
       trick_idx: (payload.completed_tricks || []).length,
-      trick_len: payload.current_trick && Array.isArray(payload.current_trick.cards) ? payload.current_trick.cards.length : 0,
+      trick_len:
+        payload.current_trick && Array.isArray(payload.current_trick.cards)
+          ? payload.current_trick.cards.length
+          : 0,
       bot: payload.bot,
       backend: resp.backend || settings.engine,
+      native_fallback_reason: resp.native_fallback_reason || null,
+      loaded_models: resp.loaded_models || (resp.backend === "native" ? nativeModels : wasmModels) || null,
+      elapsed_ms: typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : null,
+      pass_dir: payload.pass_dir || "hold",
+      pass_dir_fallback: Boolean(resp.pass_dir_fallback),
+      hand: Array.isArray(payload.hand) ? payload.hand.slice() : [],
+      current_trick: payload.current_trick
+        ? {
+            leader: payload.current_trick.leader,
+            cards: Array.isArray(payload.current_trick.cards)
+              ? payload.current_trick.cards.slice()
+              : [],
+          }
+        : null,
+      legal_moves:
+        Array.isArray(resp.legal_moves) && resp.legal_moves.length > 0
+          ? resp.legal_moves.slice()
+          : state && Array.isArray(state.legal_moves)
+          ? state.legal_moves.slice()
+          : [],
       best_card: resp.best_card || null,
       best_pass: resp.best_pass || null,
-      top_ev: resp.move_candidates && resp.move_candidates[0] ? resp.move_candidates[0].score : (resp.pass_candidates && resp.pass_candidates[0] ? resp.pass_candidates[0].score : null),
-      second_ev: resp.move_candidates && resp.move_candidates[1] ? resp.move_candidates[1].score : (resp.pass_candidates && resp.pass_candidates[1] ? resp.pass_candidates[1].score : null),
+      actual_card_executed: resp.actual_card_executed || null,
+      actual_pass_executed: resp.actual_pass_executed || null,
+      move_candidates: moveCands,
+      pass_candidates: passCands,
+      top_ev:
+        moveCands && moveCands[0]
+          ? moveCands[0].score
+          : passCands && passCands[0]
+          ? passCands[0].score
+          : null,
+      second_ev:
+        moveCands && moveCands[1]
+          ? moveCands[1].score
+          : passCands && passCands[1]
+          ? passCands[1].score
+          : null,
       is_dd: Boolean(resp.is_endgame_dd),
+      fallback: Boolean(resp.fallback),
+      error_kind: resp.error_kind || null,
+      error: resp.error || null,
     });
+  }
+
+  function recordEvalError(errKind, errMsg, payload, state, elapsedMs, extra = {}) {
+    if (!activeHandLog || activeHandLog.flushed) return;
+    if (!Array.isArray(activeHandLog.errors)) activeHandLog.errors = [];
+    activeHandLog.errors.push({
+      ts: Date.now(),
+      kind: errKind,
+      error: errMsg,
+      mode: payload ? payload.mode : state ? state.phase : null,
+      trick_idx: payload && Array.isArray(payload.completed_tricks) ? payload.completed_tricks.length : null,
+      pass_dir: payload ? payload.pass_dir : null,
+      bot: payload ? payload.bot : settings.bot,
+      engine: settings.engine,
+      elapsed_ms: elapsedMs,
+      ...extra,
+    });
+  }
+
+  function handleEvalFailure(mySeq, evalKey, state, payload, errKind, errMsg, elapsedMs) {
+    if (mySeq !== evalSeq) return;
+    clearEvalTimers();
+
+    if (errKind === "sw_error") {
+      swWarning = errMsg || "Service worker error";
+      updateBackendFooter();
+    }
+
+    if (evalFailureKey !== evalKey) {
+      evalFailureKey = evalKey;
+      evalFailureCount = 0;
+    }
+    evalFailureCount += 1;
+
+    recordEvalError(errKind, errMsg, payload, state, elapsedMs, { attempt: evalFailureCount });
+    recordEvalDecision(
+      payload,
+      {
+        ok: false,
+        backend: settings.engine,
+        elapsed_ms: elapsedMs,
+        error_kind: errKind,
+        error: errMsg,
+      },
+      state
+    );
+
+    if (evalFailureCount <= EVAL_MAX_RETRIES) {
+      const backoffMs = EVAL_RETRY_BACKOFF_MS * evalFailureCount;
+      renderEval({
+        ok: false,
+        error: `${errMsg} — retrying (${evalFailureCount}/${EVAL_MAX_RETRIES})…`,
+      });
+      evalRetryTimer = setTimeout(() => {
+        evalRetryTimer = null;
+        if (mySeq !== evalSeq || !latestState || latestState.phase !== state.phase) return;
+        lastEvalKey = "";
+        handleState(latestState);
+      }, backoffMs);
+      return;
+    }
+
+    // Retries exhausted: if Auto-Play is enabled, NEVER freeze/timeout on PlayOK —
+    // execute a safe legal fallback immediately and log full error/fallback telemetry.
+    if (settings.autoPlay && latestState && latestState.phase === state.phase) {
+      if (state.phase === "play") {
+        const fbCard = pickSafeFallbackPlay(latestState);
+        if (fbCard) {
+          const fbResp = {
+            ok: true,
+            mode: "play",
+            bot: "fallback",
+            backend: "fallback",
+            best_card: fbCard,
+            actual_card_executed: fbCard,
+            move_candidates: [
+              { card: fbCard, score: 0, reason: `Emergency legal fallback (${errKind}: ${errMsg})` },
+            ],
+            tricks_played: (latestState.completed_tricks || []).length,
+            hearts_broken: false,
+            is_endgame_dd: false,
+            legal_moves: latestState.legal_moves || [],
+            elapsed_ms: elapsedMs,
+            fallback: true,
+            error_kind: errKind,
+            error: errMsg,
+          };
+          latestEval = fbResp;
+          recordEvalError("fallback_play", `Played safe fallback ${fbCard} after ${errKind}: ${errMsg}`, payload, latestState, elapsedMs, {
+            actual_card_executed: fbCard,
+          });
+          recordEvalDecision(payload, fbResp, latestState);
+          renderEval(fbResp);
+          sendToPage("PLAY_CARD", { card: fbCard });
+          scheduleAutoRetry("play", evalKey);
+          return;
+        }
+      } else if (state.phase === "pass") {
+        const fbPass = pickSafeFallbackPass(latestState);
+        if (fbPass) {
+          const fbResp = {
+            ok: true,
+            mode: "pass",
+            bot: "fallback",
+            backend: "fallback",
+            best_pass: fbPass,
+            actual_pass_executed: fbPass,
+            pass_candidates: [
+              { cards: fbPass, score: 0, reason: `Emergency high-card pass fallback (${errKind}: ${errMsg})` },
+            ],
+            elapsed_ms: elapsedMs,
+            fallback: true,
+            error_kind: errKind,
+            error: errMsg,
+          };
+          latestEval = fbResp;
+          recordEvalError("fallback_pass", `Passed safe fallback ${fbPass.join(" ")} after ${errKind}: ${errMsg}`, payload, latestState, elapsedMs, {
+            actual_pass_executed: fbPass,
+          });
+          recordEvalDecision(payload, fbResp, latestState);
+          renderEval(fbResp);
+          sendToPage("PASS_CARDS", { cards: fbPass });
+          scheduleAutoRetry("pass", evalKey);
+          return;
+        }
+      }
+    }
+
+    renderEval({ ok: false, error: `${errMsg} (retries exhausted)` });
   }
 
   function handleState(state) {
@@ -785,8 +1387,11 @@
 
     if (state.phase === "lobby" || state.phase === "waiting_table") {
       clearAutoTimers();
+      clearEvalTimers();
       latestEval = null;
       lastEvalKey = "";
+      evalFailureKey = "";
+      evalFailureCount = 0;
       sendToPage("CLEAR_HIGHLIGHTS");
       if (phaseEl) {
         phaseEl.textContent =
@@ -818,8 +1423,11 @@
     }
 
     if (state.phase === "deal" || state.phase === "hand_over") {
+      clearEvalTimers();
       latestEval = null;
       lastEvalKey = "";
+      evalFailureKey = "";
+      evalFailureCount = 0;
       sendToPage("CLEAR_HIGHLIGHTS");
       if (phaseEl) {
         phaseEl.textContent =
@@ -842,8 +1450,11 @@
     }
 
     if (state.phase === "confirm_ok") {
+      clearEvalTimers();
       latestEval = null;
       lastEvalKey = "";
+      evalFailureKey = "";
+      evalFailureCount = 0;
       if (phaseEl) phaseEl.textContent = "Pass Complete";
       if (candsEl) {
         const rec = state.received && state.received.length > 0
@@ -860,9 +1471,14 @@
     }
 
     if (state.phase === "moon_choice") {
+      clearEvalTimers();
       latestEval = null;
       lastEvalKey = "";
-      const opt = chooseOptimalMoonOption(state.match_scores, state.target_score, state.site === "playok" ? "playok_pairwise" : state.objective);
+      evalFailureKey = "";
+      evalFailureCount = 0;
+      const obj = state.site === "playok" ? "playok_pairwise" : state.objective;
+      const decision = getOptimalMoonDecision(state.match_scores, state.target_score, obj);
+      const opt = decision.choice;
       if (phaseEl) phaseEl.textContent = "Shoot the Moon!";
       if (candsEl) {
         candsEl.innerHTML = "";
@@ -876,7 +1492,10 @@
             <span class="ih-cand-cards">${item.val === opt ? "★ " : ""}${item.label}</span>
             <span class="ih-cand-ev">${item.val === opt ? "BEST" : "ALT"}</span>
           `;
-          row.addEventListener("click", () => sendToPage("MOON_CHOICE", { choice: item.val }));
+          row.addEventListener("click", () => {
+            recordMoonChoiceTelemetry(state, decision, item.val);
+            sendToPage("MOON_CHOICE", { choice: item.val });
+          });
           candsEl.appendChild(row);
         });
       }
@@ -890,8 +1509,11 @@
 
     if (state.phase !== "pass" && state.phase !== "play") {
       clearAutoTimers();
+      clearEvalTimers();
       latestEval = null;
       lastEvalKey = "";
+      evalFailureKey = "";
+      evalFailureCount = 0;
       sendToPage("CLEAR_HIGHLIGHTS");
       if (phaseEl) {
         phaseEl.textContent =
@@ -920,9 +1542,11 @@
     });
     if (evalKey === lastEvalKey) return;
     clearAutoTimers();
+    clearEvalTimers();
     lastEvalKey = evalKey;
 
     const mySeq = ++evalSeq;
+    const evalStartedAt = Date.now();
     if (phaseEl) {
       phaseEl.textContent =
         state.phase === "pass"
@@ -945,40 +1569,113 @@
       current_trick: state.current_trick || null,
     };
 
-    chrome.runtime.sendMessage(
-      {
-        type: "IRONHEART_EVAL",
-        engine: settings.engine,
-        nativeUrl: settings.nativeUrl,
+    let evalSettled = false;
+    evalWatchdogTimer = setTimeout(() => {
+      if (evalSettled || mySeq !== evalSeq) return;
+      evalSettled = true;
+      handleEvalFailure(
+        mySeq,
+        evalKey,
+        state,
         payload,
-      },
-      (resp) => {
-        if (chrome.runtime.lastError) return;
-        if (mySeq !== evalSeq) return;
-        if (!resp) return;
-        latestEval = resp;
-        if (resp.backend === "native") nativeOnline = true;
-        else if (resp.native_fallback_reason) nativeOnline = false;
-        renderEval(resp);
-        if (resp.ok) {
-          recordEvalDecision(payload, resp);
+        "timeout",
+        `Eval watchdog timed out after ${EVAL_WATCHDOG_MS}ms`,
+        Date.now() - evalStartedAt
+      );
+    }, EVAL_WATCHDOG_MS);
+
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "IRONHEART_EVAL",
+          engine: settings.engine,
+          nativeUrl: settings.nativeUrl,
+          payload,
+        },
+        (resp) => {
+          if (evalSettled) return;
+          evalSettled = true;
+          clearEvalTimers();
+          if (chrome.runtime.lastError) {
+            handleEvalFailure(
+              mySeq,
+              evalKey,
+              state,
+              payload,
+              "sw_error",
+              chrome.runtime.lastError.message || "Service worker error",
+              Date.now() - evalStartedAt
+            );
+            return;
+          }
+          if (mySeq !== evalSeq) return;
+          if (!resp || !resp.ok) {
+            handleEvalFailure(
+              mySeq,
+              evalKey,
+              state,
+              payload,
+              "eval_error",
+              (resp && resp.error) || "Empty eval response",
+              (resp && typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : Date.now() - evalStartedAt)
+            );
+            return;
+          }
+
+          swWarning = "";
+          evalFailureKey = "";
+          evalFailureCount = 0;
+          latestEval = resp;
+          if (resp.backend === "native") {
+            nativeOnline = true;
+            if (resp.loaded_models) nativeModels = resp.loaded_models;
+          } else {
+            if (resp.native_fallback_reason) nativeOnline = false;
+            if (resp.loaded_models) wasmModels = resp.loaded_models;
+          }
+          renderEval(resp);
+          recordEvalDecision(payload, resp, state);
           pushHighlights(resp);
           maybeAutoAct();
         }
+      );
+    } catch (err) {
+      if (!evalSettled) {
+        evalSettled = true;
+        clearEvalTimers();
+        handleEvalFailure(
+          mySeq,
+          evalKey,
+          state,
+          payload,
+          "sw_error",
+          String(err && err.message ? err.message : err),
+          Date.now() - evalStartedAt
+        );
       }
-    );
+    }
   }
 
   window.addEventListener("message", (ev) => {
     if (ev.source !== window || !ev.data || ev.data.source !== "IRONHEART_PAGE") return;
     if (ev.data.type === "STATE") {
       handleState(ev.data.payload);
+    } else if (ev.data.type === "EVENT") {
+      recordBridgeEvent(ev.data.payload);
+    }
+  });
+
+  window.addEventListener("pagehide", () => {
+    if (activeHandLog && !activeHandLog.flushed) {
+      const st = latestState || {};
+      flushActiveHandLog("page_unload", st.match_scores, st.my_rating, st.game_outcome);
     }
   });
 
   loadSettings().then(() => {
     buildHud();
     pingNativeServer();
+    queryLoadedModelsAndLogCount();
     setInterval(pingNativeServer, 8000);
     syncAutoJoinToPage();
     sendToPage("FORCE_SYNC");

@@ -188,6 +188,8 @@ pub struct EvalResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pass_candidates: Option<Vec<PassCandidateDto>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_dir_fallback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub best_card: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub move_candidates: Option<Vec<MoveCandidateDto>>,
@@ -206,6 +208,8 @@ pub struct EvalResponse {
     pub minus_26_utility: Option<[f32; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plus_26_utility: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loaded_models: Option<LoadedModels>,
 }
 
 impl EvalResponse {
@@ -217,6 +221,7 @@ impl EvalResponse {
             bot,
             best_pass: None,
             pass_candidates: None,
+            pass_dir_fallback: None,
             best_card: None,
             move_candidates: None,
             hearts_broken: false,
@@ -229,6 +234,7 @@ impl EvalResponse {
             moon_choice: None,
             minus_26_utility: None,
             plus_26_utility: None,
+            loaded_models: Some(loaded_models()),
         }
     }
 }
@@ -259,7 +265,7 @@ static PLAY_MODEL: Mutex<Option<Arc<PlayPolicyValueNet>>> = Mutex::new(None);
 static PASS_MODEL: Mutex<Option<Arc<PassRankerNet>>> = Mutex::new(None);
 
 /// Which optional neural models are currently loaded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct LoadedModels {
     pub belief: bool,
     pub play: bool,
@@ -455,6 +461,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             bot: bot.name().to_string(),
             best_pass: None,
             pass_candidates: None,
+            pass_dir_fallback: None,
             best_card: None,
             move_candidates: None,
             hearts_broken: false,
@@ -467,6 +474,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             moon_choice: Some(choice),
             minus_26_utility: Some(minus_u),
             plus_26_utility: Some(plus_u),
+            loaded_models: Some(loaded_models()),
         };
     }
 
@@ -478,10 +486,16 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                 format!("Pass mode requires 13 cards in hand, got {}", hand.len()),
             );
         }
-        if pass_dir == PassDirection::Hold {
-            return EvalResponse::err(mode, bot_name, "Pass mode called on Hold hand");
-        }
-        let ranked = bot.explain_pass(0, hand, pass_dir, req.match_scores, target);
+        // PlayOK can prompt a 3-card pass without revealing `t.pc` in time (so the
+        // bridge sends `pass_dir: "hold"` / `"unknown"`). Never hard-fail: evaluate
+        // with the direction-symmetric `Across` pass and tag the response/reason.
+        let pass_dir_fallback = pass_dir == PassDirection::Hold;
+        let eval_pass_dir = if pass_dir_fallback {
+            PassDirection::Across
+        } else {
+            pass_dir
+        };
+        let ranked = bot.explain_pass(0, hand, eval_pass_dir, req.match_scores, target);
         if ranked.is_empty() {
             return EvalResponse::err(mode, bot_name, "No pass candidates returned");
         }
@@ -493,14 +507,28 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         let cands: Vec<PassCandidateDto> = ranked
             .into_iter()
             .take(5)
-            .map(|p| PassCandidateDto {
-                cards: [
-                    card_to_ascii(p.cards[0]),
-                    card_to_ascii(p.cards[1]),
-                    card_to_ascii(p.cards[2]),
-                ],
-                score: p.score,
-                reason: p.reason,
+            .map(|p| {
+                let reason = if pass_dir_fallback {
+                    if p.reason.is_empty() {
+                        "direction-agnostic pass fallback (pass_dir=hold/unknown)".to_string()
+                    } else {
+                        format!(
+                            "{} [direction-agnostic pass fallback: pass_dir=hold/unknown]",
+                            p.reason
+                        )
+                    }
+                } else {
+                    p.reason
+                };
+                PassCandidateDto {
+                    cards: [
+                        card_to_ascii(p.cards[0]),
+                        card_to_ascii(p.cards[1]),
+                        card_to_ascii(p.cards[2]),
+                    ],
+                    score: p.score,
+                    reason,
+                }
             })
             .collect();
         return EvalResponse {
@@ -510,6 +538,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             bot: bot.name().to_string(),
             best_pass: Some(best),
             pass_candidates: Some(cands),
+            pass_dir_fallback: if pass_dir_fallback { Some(true) } else { None },
             best_card: None,
             move_candidates: None,
             hearts_broken: false,
@@ -522,6 +551,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             moon_choice: None,
             minus_26_utility: None,
             plus_26_utility: None,
+            loaded_models: Some(loaded_models()),
         };
     }
 
@@ -728,6 +758,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         bot: bot.name().to_string(),
         best_pass: None,
         pass_candidates: None,
+        pass_dir_fallback: None,
         best_card: Some(best_card),
         move_candidates: Some(move_candidates),
         hearts_broken,
@@ -740,6 +771,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         moon_choice: None,
         minus_26_utility: None,
         plus_26_utility: None,
+        loaded_models: Some(loaded_models()),
     }
 }
 
@@ -888,5 +920,53 @@ mod tests {
         assert_eq!(parse_pass_dir("unknown"), PassDirection::Hold);
         assert_eq!(parse_pass_dir(""), PassDirection::Hold);
         assert_eq!(parse_pass_dir("left"), PassDirection::Left);
+    }
+
+    #[test]
+    fn pass_mode_on_hold_falls_back_gracefully() {
+        let hand = [
+            "2C", "5C", "9C", "AC", "3D", "8D", "KD", "4S", "QS", "AS", "6H", "TH", "AH",
+        ];
+        let hand_json = serde_json::to_string(&hand).unwrap();
+        for (bot, pass_dir) in [
+            ("gen7", "hold"),
+            ("gm-fast", "hold"),
+            ("gen7", "unknown"),
+            ("gen7", ""),
+        ] {
+            let req = format!(
+                r#"{{"bot":"{bot}","mode":"pass","match_scores":[12,24,18,6],"target_score":75,"pass_dir":"{pass_dir}","hand":{hand_json},"objective":"playok_pairwise","allow_moon_minus_26":true}}"#
+            );
+            let out = evaluate_json(&req);
+            let v: serde_json::Value =
+                serde_json::from_str(&out).expect("response must be valid JSON");
+            assert_eq!(
+                v["ok"], true,
+                "mode=pass with pass_dir={pass_dir} (bot={bot}) must never fail: {out}"
+            );
+            assert_eq!(v["pass_dir_fallback"], true, "{out}");
+            let best = v["best_pass"]
+                .as_array()
+                .expect("best_pass must be a 3-card array");
+            assert_eq!(best.len(), 3, "{out}");
+            let mut seen = std::collections::HashSet::new();
+            for item in best {
+                let code = item.as_str().expect("card code string");
+                assert!(
+                    hand.contains(&code),
+                    "passed card {code} must be in hand: {out}"
+                );
+                assert!(seen.insert(code), "passed cards must be distinct: {out}");
+            }
+            let cands = v["pass_candidates"]
+                .as_array()
+                .expect("pass_candidates must be present");
+            assert!(!cands.is_empty(), "{out}");
+            let reason = cands[0]["reason"].as_str().unwrap_or("");
+            assert!(
+                reason.contains("fallback"),
+                "candidate reason must note direction-agnostic fallback: {reason}"
+            );
+        }
     }
 }

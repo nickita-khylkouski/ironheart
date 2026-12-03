@@ -27,15 +27,27 @@
     if (els.clear) els.clear.disabled = count === 0;
   }
 
-  function refreshLogs() {
-    setStatus("Loading…", false);
-    if (!chrome.runtime || !chrome.runtime.sendMessage) {
-      setStatus("Extension runtime unavailable.", true);
+  function applyLoadedHands(hands, count, note) {
+    const safeHands = Array.isArray(hands) ? hands : [];
+    const safeCount = typeof count === "number" ? count : safeHands.length;
+    cachedHands = safeHands;
+    renderCount(safeCount);
+    setStatus(
+      safeCount === 0
+        ? "No hands logged yet — play a hand on PlayOK / CardGames.io."
+        : note || "Stored locally in Chrome. Download to feed ml/analyze_live.py.",
+      false
+    );
+  }
+
+  function readDirectFromStorage(swErrMsg) {
+    if (!chrome.storage || !chrome.storage.local) {
+      setStatus(`Could not read logs: ${swErrMsg}`, true);
       renderCount(0);
       return;
     }
-    chrome.runtime.sendMessage({ type: "IRONHEART_GET_LOGS" }, (res) => {
-      if (chrome.runtime.lastError) {
+    chrome.storage.local.get(["ironheart_hand_log"], (items) => {
+      if (chrome.runtime && chrome.runtime.lastError) {
         setStatus(
           `Could not read logs: ${chrome.runtime.lastError.message}`,
           true
@@ -43,17 +55,33 @@
         renderCount(0);
         return;
       }
-      const hands = res && Array.isArray(res.hands) ? res.hands : [];
-      const count =
-        res && typeof res.count === "number" ? res.count : hands.length;
-      cachedHands = hands;
-      renderCount(count);
-      setStatus(
-        count === 0
-          ? "No hands logged yet — play a hand on PlayOK / CardGames.io."
-          : "Stored locally in Chrome. Download to feed ml/analyze_live.py.",
-        false
+      const hands =
+        items && Array.isArray(items.ironheart_hand_log)
+          ? items.ironheart_hand_log
+          : [];
+      applyLoadedHands(
+        hands,
+        hands.length,
+        "Loaded directly from Chrome storage (service worker fallback)."
       );
+    });
+  }
+
+  function refreshLogs() {
+    setStatus("Loading…", false);
+    if (!chrome.runtime || !chrome.runtime.sendMessage) {
+      readDirectFromStorage("Extension runtime unavailable.");
+      return;
+    }
+    chrome.runtime.sendMessage({ type: "IRONHEART_GET_LOGS" }, (res) => {
+      if (chrome.runtime.lastError || !res) {
+        const msg = chrome.runtime.lastError
+          ? chrome.runtime.lastError.message
+          : "Empty response from service worker";
+        readDirectFromStorage(msg);
+        return;
+      }
+      applyLoadedHands(res.hands, res.count);
     });
   }
 

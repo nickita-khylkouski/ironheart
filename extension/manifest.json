@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "IronHeart v4 — Grandmaster Hearts Engine",
-  "version": "4.3.0",
-  "description": "Zero-NN Rust Grandmaster Hearts AI (Gen 7 + Posterior MH-PIMC + 7-trick Exact DD) running locally via WebAssembly on CardGames.io & PlayOK Hearts.",
+  "name": "IronHeart v5 — Grandmaster Hearts Engine",
+  "version": "5.0.0",
+  "description": "Rust Grandmaster Hearts AI (Posterior MH-PIMC + 7-trick Exact DD + optional neural .ihbn models) running locally via Native (:7878) or WebAssembly on CardGames.io & PlayOK Hearts.",
   "permissions": [
-    "storage"
+    "storage",
+    "unlimitedStorage"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
@@ -19,7 +20,7 @@
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "IronHeart v4 — Grandmaster Hearts AI",
+    "default_title": "IronHeart v5 — Grandmaster Hearts AI",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",

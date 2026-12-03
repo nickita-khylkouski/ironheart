@@ -243,6 +243,25 @@
   padding-top: 2px;
 }
 
+.ih-telemetry {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: #9ca3af;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 6px;
+  padding: 4px 7px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ih-telemetry.ih-telemetry-warn {
+  color: #fecaca;
+  background: rgba(220, 38, 38, 0.2);
+  border-color: rgba(248, 113, 113, 0.55);
+  font-weight: 600;
+}
+
 .ih-dot {
   display: inline-block;
   width: 7px;
@@ -252,6 +271,7 @@
   background: #10b981;
 }
 .ih-dot.ih-dot-off { background: #6b7280; }
+.ih-dot.ih-dot-warn { background: #ef4444; }
 
 /* Board Card Highlights */
 .card.ih-card-best {
