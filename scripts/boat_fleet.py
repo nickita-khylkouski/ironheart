@@ -74,6 +74,9 @@ DEST = pathlib.Path({dest_dir!r}).expanduser()
 DEST.mkdir(parents=True, exist_ok=True)
 TOKEN = {token!r}
 
+class ReusableServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.headers.get("X-Token") != TOKEN:
@@ -98,28 +101,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(f"OK {{n}}\\n".encode())
     def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"READY\\n")
+        if self.headers.get("X-Token") == TOKEN:
+            self.send_response(200); self.end_headers(); self.wfile.write(b"TOKEN_OK\\n")
+        else:
+            self.send_response(403); self.end_headers(); self.wfile.write(b"BAD_TOKEN\\n")
     def log_message(self, fmt, *args):
         pass
 
-http.server.ThreadingHTTPServer(("0.0.0.0", {port}), Handler).serve_forever()
+ReusableServer(("0.0.0.0", {port}), Handler).serve_forever()
 """
     b64 = base64.b64encode(receiver_py.encode()).decode()
     cmd = (
-        f"pkill -f '[i]ronheart_shard_receiver.py' 2>/dev/null || true; "
+        f"pkill -9 -f '[i]ronheart_shard_receiver.py' 2>/dev/null || true; "
+        f"sleep 0.5; "
         f"echo {b64} | base64 -d > /tmp/ironheart_shard_receiver.py; "
         f"nohup python3 /tmp/ironheart_shard_receiver.py > /tmp/ironheart_receiver.log 2>&1 </dev/null & "
-        f"sleep 0.6 && curl -sf http://127.0.0.1:{port}/"
+        f"sleep 0.8 && curl -sf -H 'X-Token: {token}' http://127.0.0.1:{port}/ | grep -q TOKEN_OK"
     )
     run_box(["exec", "--timeout", "60", master_id, "--", "bash", "-lc", cmd], timeout=90)
     host_out = run_box(["host", "--public", "--json", master_id, str(port)], timeout=60)
     events = parse_json_lines(host_out)
     for ev in reversed(events):
         if "url" in ev:
-            return ev["url"].rstrip("/")
+            url = ev["url"].rstrip("/")
+            # Verify public URL also responds with our exact token
+            subprocess.run(["curl", "-sf", "-H", f"X-Token: {token}", f"{url}/"], check=True, stdout=subprocess.DEVNULL, timeout=30)
+            return url
     for tok in host_out.split():
         if tok.startswith("https://"):
-            return tok.rstrip("/")
+            url = tok.rstrip("/")
+            subprocess.run(["curl", "-sf", "-H", f"X-Token: {token}", f"{url}/"], check=True, stdout=subprocess.DEVNULL, timeout=30)
+            return url
     raise RuntimeError(f"Could not extract public URL from box host:\n{host_out}")
 
 
