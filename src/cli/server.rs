@@ -1,25 +1,24 @@
 use crate::api::evaluate_json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::thread;
 
-/// Start a lightweight, zero-dependency local HTTP JSON server for multi-core native `gm-deep`.
-/// The IronHeart Chrome Extension works standalone via built-in WebAssembly, and optionally
-/// connects here (`http://127.0.0.1:<port>/eval`) for multi-threaded native speed.
+/// Start a lightweight, zero-dependency local HTTP JSON server for multi-core native `gm-ultra`.
+/// Uses Rayon's persistent worker pool so each worker retains its warm 4 MB exact-DD transposition
+/// table across consecutive tricks instead of allocating/destroying it per HTTP request.
 pub fn run_local_server(port: u16) {
     let addr = format!("127.0.0.1:{}", port);
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         panic!("Failed to bind IronHeart local server on {}: {}", addr, e);
     });
-    println!("IronHeart v4 Local Native Server listening on http://{}", addr);
+    println!("IronHeart v5 Local Native Server listening on http://{}", addr);
     println!("  GET  /health  -> status check");
-    println!("  POST /eval    -> evaluate CardGames.io hand/pass JSON");
+    println!("  POST /eval    -> evaluate Hearts hand/pass JSON (persistent TT pool)");
     println!("Press Ctrl+C to stop.");
 
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                thread::spawn(move || handle_client(stream));
+                rayon::spawn(move || handle_client(stream));
             }
             Err(e) => eprintln!("Accept error: {}", e),
         }
