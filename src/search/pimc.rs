@@ -44,7 +44,7 @@ impl PimcConfig {
             endgame_exact_cards: 20, // 5 tricks
             endgame_node_limit: 120_000,
             pass_top_k: 8,
-            pass_worlds: 40,
+            pass_worlds: 42, // exact multiple of 3 for 1/3 Q♠ stratification
             parallel_worlds: false,
         }
     }
@@ -57,7 +57,7 @@ impl PimcConfig {
             endgame_exact_cards: 24, // 6 tricks
             endgame_node_limit: 400_000,
             pass_top_k: 10,
-            pass_worlds: 80,
+            pass_worlds: 81, // exact multiple of 3 for 1/3 Q♠ stratification
             parallel_worlds: false,
         }
     }
@@ -70,7 +70,7 @@ impl PimcConfig {
             endgame_exact_cards: 28, // 7 tricks
             endgame_node_limit: 900_000,
             pass_top_k: 12,
-            pass_worlds: 140,
+            pass_worlds: 141, // exact multiple of 3 for 1/3 Q♠ stratification
             parallel_worlds: true,
         }
     }

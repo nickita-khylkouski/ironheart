@@ -156,7 +156,7 @@ fn default_pass_endgame_target_scale() -> f64 {
 
 impl Default for HeuristicWeights {
     fn default() -> Self {
-        Self::gen7_champion()
+        Self::gen8_champion()
     }
 }
 

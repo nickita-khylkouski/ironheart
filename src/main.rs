@@ -263,6 +263,7 @@ fn build_bot_with_sw(
         "gen5" => Box::new(HeuristicBot::gen5()),
         "gen6" => Box::new(HeuristicBot::gen6()),
         "gen7" => Box::new(HeuristicBot::gen7()),
+        "gen8" => Box::new(HeuristicBot::gen8()),
         "heuristic" | "h" => Box::new(HeuristicBot::new("heuristic", weights.clone())),
         "gm-fast" => Box::new(GrandmasterBot::with_search_weights(
             "gm-fast",

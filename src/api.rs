@@ -231,10 +231,11 @@ impl EvalResponse {
 }
 
 fn build_bot(tier: &str) -> (Box<dyn Bot>, u8) {
-    let w = HeuristicWeights::gen7_champion();
+    let w = HeuristicWeights::gen8_champion();
     let sw = SearchWeights::v4_champion();
     match tier.trim().to_ascii_lowercase().as_str() {
-        "gen7" | "heuristic" | "fast" => (Box::new(HeuristicBot::new("gen7", w)), 0),
+        "gen7" => (Box::new(HeuristicBot::gen7()), 0),
+        "gen8" | "heuristic" | "fast" => (Box::new(HeuristicBot::new("gen8", w)), 0),
         "gm-fast" => {
             let cfg = PimcConfig::fast();
             let dd = cfg.endgame_exact_cards;
