@@ -370,7 +370,7 @@ fn attach_neural_models(bot: GrandmasterBot) -> GrandmasterBot {
     bot.with_neural_models(belief, play, pass)
 }
 
-fn build_bot(tier: &str) -> (Box<dyn Bot>, u8) {
+fn build_bot(tier: &str, objective: MatchObjective, allow_moon_minus_26: bool) -> (Box<dyn Bot>, u8) {
     let w = HeuristicWeights::gen8_champion();
     let sw = SearchWeights::v4_champion();
     match tier.trim().to_ascii_lowercase().as_str() {
@@ -379,28 +379,37 @@ fn build_bot(tier: &str) -> (Box<dyn Bot>, u8) {
         "gm-fast" => {
             let cfg = PimcConfig::fast();
             let dd = cfg.endgame_exact_cards;
-            let bot =
-                attach_neural_models(GrandmasterBot::with_search_weights("gm-fast", w, sw, cfg));
+            let bot = attach_neural_models(
+                GrandmasterBot::with_search_weights("gm-fast", w, sw, cfg)
+                    .with_pass_rules(objective, allow_moon_minus_26),
+            );
             (Box::new(bot), dd)
         }
         "gm-deep" | "deep" => {
             let cfg = PimcConfig::deep();
             let dd = cfg.endgame_exact_cards;
-            let bot =
-                attach_neural_models(GrandmasterBot::with_search_weights("gm-deep", w, sw, cfg));
+            let bot = attach_neural_models(
+                GrandmasterBot::with_search_weights("gm-deep", w, sw, cfg)
+                    .with_pass_rules(objective, allow_moon_minus_26),
+            );
             (Box::new(bot), dd)
         }
         "gm-ultra" | "ultra" | "max" => {
             let cfg = PimcConfig::ultra();
             let dd = cfg.endgame_exact_cards;
-            let bot =
-                attach_neural_models(GrandmasterBot::with_search_weights("gm-ultra", w, sw, cfg));
+            let bot = attach_neural_models(
+                GrandmasterBot::with_search_weights("gm-ultra", w, sw, cfg)
+                    .with_pass_rules(objective, allow_moon_minus_26),
+            );
             (Box::new(bot), dd)
         }
         _ => {
             let cfg = PimcConfig::standard();
             let dd = cfg.endgame_exact_cards;
-            let bot = attach_neural_models(GrandmasterBot::with_search_weights("gm", w, sw, cfg));
+            let bot = attach_neural_models(
+                GrandmasterBot::with_search_weights("gm", w, sw, cfg)
+                    .with_pass_rules(objective, allow_moon_minus_26),
+            );
             (Box::new(bot), dd)
         }
     }
@@ -433,7 +442,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         Err(e) => return EvalResponse::err(mode, bot_name, e),
     };
 
-    let (bot, dd_cards_thresh) = build_bot(&bot_name);
+    let (bot, dd_cards_thresh) = build_bot(&bot_name, objective, req.allow_moon_minus_26);
 
     if mode == "moon_choice" || mode == "moon" {
         let shooter = 0usize;
