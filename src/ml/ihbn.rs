@@ -174,6 +174,20 @@ mod simd {
     use super::{bag_sum_scalar, dot_i8_scalar};
     use std::arch::aarch64::*;
 
+    #[inline(always)]
+    unsafe fn neon_sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        unsafe {
+            std::arch::asm!(
+                "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+                acc = inout(vreg) acc,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(pure, nomem, nostack),
+            );
+        }
+        acc
+    }
+
     #[target_feature(enable = "dotprod")]
     #[inline]
     unsafe fn dot_dotprod(a: &[i8], b: &[i8]) -> i32 {
@@ -188,10 +202,10 @@ mod simd {
             let bp = bc.as_ptr();
             // SAFETY: Each 64-byte chunk covers ap[0..64] and bp[0..64].
             unsafe {
-                acc0 = vdotq_s32(acc0, vld1q_s8(ap), vld1q_s8(bp));
-                acc1 = vdotq_s32(acc1, vld1q_s8(ap.add(16)), vld1q_s8(bp.add(16)));
-                acc2 = vdotq_s32(acc2, vld1q_s8(ap.add(32)), vld1q_s8(bp.add(32)));
-                acc3 = vdotq_s32(acc3, vld1q_s8(ap.add(48)), vld1q_s8(bp.add(48)));
+                acc0 = neon_sdot(acc0, vld1q_s8(ap), vld1q_s8(bp));
+                acc1 = neon_sdot(acc1, vld1q_s8(ap.add(16)), vld1q_s8(bp.add(16)));
+                acc2 = neon_sdot(acc2, vld1q_s8(ap.add(32)), vld1q_s8(bp.add(32)));
+                acc3 = neon_sdot(acc3, vld1q_s8(ap.add(48)), vld1q_s8(bp.add(48)));
             }
         }
         let (a16, a_tail) = a_rem.as_chunks::<16>();
@@ -199,7 +213,7 @@ mod simd {
         for (ac, bc) in a16.iter().zip(b16) {
             // SAFETY: Each 16-byte chunk covers ac[0..16] and bc[0..16].
             unsafe {
-                acc0 = vdotq_s32(acc0, vld1q_s8(ac.as_ptr()), vld1q_s8(bc.as_ptr()));
+                acc0 = neon_sdot(acc0, vld1q_s8(ac.as_ptr()), vld1q_s8(bc.as_ptr()));
             }
         }
         let sum = vaddvq_s32(vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3)));
