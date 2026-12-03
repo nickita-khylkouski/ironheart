@@ -1115,7 +1115,7 @@ def pass_scores_full(a, g, pair_scores, hand_cards, triples):
          + a.gather(1, hand_cards[:, k])
          + pair_of[:, i, j] + pair_of[:, i, k] + pair_of[:, j, k])
     feats = interaction_features_torch(hand_cards, triples)
-    s = s + torch.einsum("bg,btd->bt", g, feats)
+    s = s + torch.einsum("bg,btg->bt", g, feats)
     return s
 
 

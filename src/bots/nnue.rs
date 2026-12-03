@@ -28,7 +28,8 @@ use crate::core::card::{Card, CardSet, PassDirection};
 use crate::core::rules::MatchObjective;
 use crate::core::{Bot, PlayerView};
 use crate::ml::ihbn::{
-    ARCH_ID_PLAY_V1, ARCH_ID_PLAY_V2, IhbnModel, MODEL_KIND_PASS, MODEL_KIND_PLAY, OP_AFFINE,
+    ARCH_ID_PLAY_V1, ARCH_ID_PLAY_V2, ARCH_ID_PLAY_V3, IhbnModel, MODEL_KIND_PASS,
+    MODEL_KIND_PLAY, OP_AFFINE,
 };
 use crate::ml::obs::{
     CanonicalObs, PASS_BAG_ROWS, PLAY_BAG_ROWS, RulesId, sparse_indices_pass, sparse_indices_play,
@@ -1192,27 +1193,40 @@ impl PlayNet {
             ));
         }
         let n_desc = model.descriptors().len();
-        let has_tactical = match (model.arch_id, n_desc) {
-            (ARCH_ID_PLAY_V1, 5) => false,
-            (ARCH_ID_PLAY_V2, 6) => true,
+        let (has_tactical, dynamic_widths) = match (model.arch_id, n_desc) {
+            (ARCH_ID_PLAY_V1, 5) => (false, false),
+            (ARCH_ID_PLAY_V2, 6) => (true, false),
+            (ARCH_ID_PLAY_V3, 6) => (true, true),
             _ => {
                 return Err(format!(
-                    "play: expected 5 (v1) or 6 (v2) descriptors, got arch={:#x} n={n_desc}",
+                    "play: expected 5 (v1) or 6 (v2/v3) descriptors, got arch={:#x} n={n_desc}",
                     model.arch_id
                 ));
             }
         };
-        check_desc(&model, 0, PLAY_BAG_ROWS, PLAY_BAG_D, "bag")?;
-        check_desc(&model, 1, 128, 144, "linear1")?;
-        check_desc(&model, 2, 96, 128, "linear2")?;
-        check_desc(&model, 3, 52, 96, "policy")?;
-        check_desc(&model, 4, NUM_VALUE_LOGITS, 96, "value")?;
+        let (bag_d, h1_d, h2_d) = if dynamic_widths {
+            let d0 = model.descriptor(0).map_err(|e| format!("ihbn: bag: {e}"))?;
+            let d1 = model
+                .descriptor(1)
+                .map_err(|e| format!("ihbn: linear1: {e}"))?;
+            let d2 = model
+                .descriptor(2)
+                .map_err(|e| format!("ihbn: linear2: {e}"))?;
+            (d0.cols, d1.rows, d2.rows)
+        } else {
+            (PLAY_BAG_D, 128, 96)
+        };
+        check_desc(&model, 0, PLAY_BAG_ROWS, bag_d, "bag")?;
+        check_desc(&model, 1, h1_d, bag_d, "linear1")?;
+        check_desc(&model, 2, h2_d, h1_d, "linear2")?;
+        check_desc(&model, 3, 52, h2_d, "policy")?;
+        check_desc(&model, 4, NUM_VALUE_LOGITS, h2_d, "value")?;
         if has_tactical {
             check_desc(
                 &model,
                 5,
                 NUM_PLAY_TACTICAL_FEATURES,
-                96,
+                h2_d,
                 "policy_tactical",
             )?;
             if model.descriptors()[5].op != OP_AFFINE {

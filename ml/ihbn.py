@@ -20,6 +20,7 @@ MODEL_KIND_PLAY = 2
 MODEL_KIND_PASS = 3
 ARCH_ID_PLAY_V1 = 0x0001_0002
 ARCH_ID_PLAY_V2 = 0x0001_0003
+ARCH_ID_PLAY_V3 = 0x0001_0004
 OP_EMBED_BAG = 1
 OP_AFFINE = 2
 HEADER_LEN = 32
@@ -83,7 +84,10 @@ def write_ihbn(model_kind: int, rules_id: int, descriptors, arch_id: int | None 
         else:
             arch_id = 0x0001_0000 + model_kind
     if model_kind == MODEL_KIND_PLAY:
-        if not ((arch_id == ARCH_ID_PLAY_V1 and n == 5) or (arch_id == ARCH_ID_PLAY_V2 and n == 6)):
+        if not (
+            (arch_id == ARCH_ID_PLAY_V1 and n == 5)
+            or (arch_id in (ARCH_ID_PLAY_V2, ARCH_ID_PLAY_V3) and n == 6)
+        ):
             raise ValueError(f"play arch_id/layer count mismatch: arch={arch_id:#x} n={n}")
     elif arch_id != 0x0001_0000 + model_kind:
         raise ValueError(f"arch_id mismatch: kind={model_kind} arch={arch_id:#x}")
@@ -156,7 +160,9 @@ def read_ihbn(data: bytes) -> dict:
     if schema != OBS_SCHEMA:
         raise ValueError(f"schema mismatch {schema:#x}")
     if model_kind == MODEL_KIND_PLAY:
-        arch_ok = (arch_id == ARCH_ID_PLAY_V1 and count == 5) or (arch_id == ARCH_ID_PLAY_V2 and count == 6)
+        arch_ok = (arch_id == ARCH_ID_PLAY_V1 and count == 5) or (
+            arch_id in (ARCH_ID_PLAY_V2, ARCH_ID_PLAY_V3) and count == 6
+        )
     else:
         arch_ok = arch_id == 0x0001_0000 + model_kind
     if not arch_ok:
