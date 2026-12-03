@@ -239,7 +239,22 @@ pub fn run_local_server(port: u16) {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                rayon::spawn(move || handle_client(stream));
+                rayon::spawn(move || {
+                    if let Err(err) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handle_client(stream);
+                        }))
+                    {
+                        let msg = if let Some(s) = err.downcast_ref::<&str>() {
+                            *s
+                        } else if let Some(s) = err.downcast_ref::<String>() {
+                            s.as_str()
+                        } else {
+                            "unknown panic"
+                        };
+                        eprintln!("  ERROR: caught panic in HTTP worker: {}", msg);
+                    }
+                });
             }
             Err(e) => eprintln!("Accept error: {}", e),
         }

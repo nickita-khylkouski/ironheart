@@ -583,6 +583,11 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
     let mut history = [CompletedTrick::default(); 13];
     let mut history_len = 0u8;
 
+    // If the client refreshed/attached mid-hand, `completed_tricks` missed one or more
+    // earlier tricks, so `hand.len() + completed_tricks.len() < 13`. In that case we must
+    // not infer Trick-0 penalty-only or unbroken-heart voids from earlier unobserved tricks.
+    let is_mid_hand_reconnect = (hand.len() as usize + req.completed_tricks.len()) < 13;
+
     for (t_idx, tr) in req.completed_tricks.iter().enumerate() {
         if t_idx >= 13 || tr.cards.len() != 4 {
             return EvalResponse::err(
@@ -600,7 +605,8 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             };
             let p = (leader + i) & 3;
             if i == 0 {
-                if t_idx >= 1 && !hearts_broken && c.suit() == Suit::Hearts {
+                if !is_mid_hand_reconnect && t_idx >= 1 && !hearts_broken && c.suit() == Suit::Hearts
+                {
                     void_mask[p] |= (1u8 << (Suit::Clubs as u8))
                         | (1u8 << (Suit::Diamonds as u8))
                         | (1u8 << (Suit::Spades as u8));
@@ -609,7 +615,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                 let lead_suit = cards[0].suit();
                 if c.suit() != lead_suit {
                     void_mask[p] |= 1u8 << (lead_suit as u8);
-                    if t_idx == 0 && c.is_penalty() {
+                    if !is_mid_hand_reconnect && t_idx == 0 && c.is_penalty() {
                         only_penalty_trick0[p] = true;
                     }
                 }
@@ -633,7 +639,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         history_len += 1;
     }
 
-    let trick_idx = history_len;
+    let mut trick_idx = history_len;
     let mut trick_leader = if history_len > 0 {
         history[history_len as usize - 1].winner as usize
     } else {
@@ -661,7 +667,11 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                 };
                 let p = (trick_leader + i) & 3;
                 if i == 0 {
-                    if trick_idx >= 1 && !hearts_broken && c.suit() == Suit::Hearts {
+                    if !is_mid_hand_reconnect
+                        && trick_idx >= 1
+                        && !hearts_broken
+                        && c.suit() == Suit::Hearts
+                    {
                         void_mask[p] |= (1u8 << (Suit::Clubs as u8))
                             | (1u8 << (Suit::Diamonds as u8))
                             | (1u8 << (Suit::Spades as u8));
@@ -670,7 +680,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                     let lead_suit = trick_cards[0].suit();
                     if c.suit() != lead_suit {
                         void_mask[p] |= 1u8 << (lead_suit as u8);
-                        if trick_idx == 0 && c.is_penalty() {
+                        if !is_mid_hand_reconnect && trick_idx == 0 && c.is_penalty() {
                             only_penalty_trick0[p] = true;
                         }
                     }
@@ -693,6 +703,18 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         return EvalResponse::err(mode, bot_name, "No unplayed cards left in hand");
     }
     hand_sizes[0] = clean_hand.len() as u8;
+
+    // Exact mid-hand reconnect normalization: account for unobserved prior tricks so all 4
+    // seats have consistent remaining hand sizes and `trick_idx` matches remaining tricks.
+    let seat0_observed = (clean_hand.len() as u8).saturating_add(played_by[0].len() as u8);
+    let missing_tricks = 13u8.saturating_sub(seat0_observed);
+    if missing_tricks > 0 {
+        for p in 1..4 {
+            hand_sizes[p] = hand_sizes[p].saturating_sub(missing_tricks);
+        }
+        only_penalty_trick0 = [false; 4];
+        trick_idx = history_len.saturating_add(missing_tricks).min(12);
+    }
 
     let initial_hand = clean_hand.union(played_by[0]);
     let view = PlayerView {
@@ -803,48 +825,79 @@ pub fn evaluate_moon_choice(req: &MoonChoiceRequest) -> MoonChoiceResponse {
     }
 }
 
+fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown internal panic".to_string()
+    }
+}
+
 /// JSON-in / JSON-out moon-choice entry point shared by WASM and the server.
 pub fn evaluate_moon_choice_json(input: &str) -> String {
-    match serde_json::from_str::<MoonChoiceRequest>(input) {
-        Ok(req) => {
-            let resp = evaluate_moon_choice(&req);
-            serde_json::to_string(&resp)
-                .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e))
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match serde_json::from_str::<MoonChoiceRequest>(input) {
+            Ok(req) => {
+                let resp = evaluate_moon_choice(&req);
+                serde_json::to_string(&resp)
+                    .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e))
+            }
+            Err(e) => {
+                let resp = MoonChoiceResponse {
+                    ok: false,
+                    error: Some(format!("Bad JSON: {}", e)),
+                    choice: 0,
+                    choice_name: String::new(),
+                    objective: "winner_take_all".to_string(),
+                    shooter: 0,
+                    minus_26_utility: [0.0; 4],
+                    plus_26_utility: [0.0; 4],
+                    best_utility: [0.0; 4],
+                };
+                serde_json::to_string(&resp)
+                    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Serialization error\"}".into())
+            }
         }
-        Err(e) => {
-            let resp = MoonChoiceResponse {
-                ok: false,
-                error: Some(format!("Bad JSON: {}", e)),
-                choice: 0,
-                choice_name: String::new(),
-                objective: "winner_take_all".to_string(),
-                shooter: 0,
-                minus_26_utility: [0.0; 4],
-                plus_26_utility: [0.0; 4],
-                best_utility: [0.0; 4],
-            };
-            serde_json::to_string(&resp)
-                .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Serialization error\"}".into())
+    })) {
+        Ok(json) => json,
+        Err(payload) => {
+            let msg = format!("Internal solver panic: {}", panic_payload_to_string(payload));
+            serde_json::json!({ "ok": false, "error": msg }).to_string()
         }
     }
 }
 
 /// Convenience JSON-in / JSON-out entry point shared by WASM and local HTTP server.
 pub fn evaluate_json(input: &str) -> String {
-    match serde_json::from_str::<EvalRequest>(input) {
-        Ok(req) => {
-            let resp = evaluate_request(&req);
-            serde_json::to_string(&resp)
-                .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e))
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match serde_json::from_str::<EvalRequest>(input) {
+            Ok(req) => {
+                let resp = evaluate_request(&req);
+                serde_json::to_string(&resp)
+                    .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e))
+            }
+            Err(e) => {
+                let resp = EvalResponse::err(
+                    "unknown".into(),
+                    "unknown".into(),
+                    format!("Bad JSON: {}", e),
+                );
+                serde_json::to_string(&resp)
+                    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Serialization error\"}".into())
+            }
         }
-        Err(e) => {
-            let resp = EvalResponse::err(
+    })) {
+        Ok(json) => json,
+        Err(payload) => {
+            let msg = format!("Internal solver panic: {}", panic_payload_to_string(payload));
+            serde_json::to_string(&EvalResponse::err(
                 "unknown".into(),
                 "unknown".into(),
-                format!("Bad JSON: {}", e),
-            );
-            serde_json::to_string(&resp)
-                .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Serialization error\"}".into())
+                msg,
+            ))
+            .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Internal solver panic\"}".into())
         }
     }
 }
@@ -968,5 +1021,78 @@ mod tests {
                 "candidate reason must note direction-agnostic fallback: {reason}"
             );
         }
+    }
+
+    #[test]
+    fn mid_hand_reconnect_without_completed_tricks_does_not_panic() {
+        // Reproduces exact live PlayOK mid-hand page reload where Trick 1 was missed:
+        // 12 cards in hand, completed_tricks=[], leading Trick 2 -> 40 cards in rem_pool!
+        // Previously panicked at sampler.rs:378 (`index out of bounds: the len is 39`).
+        let lead_trick2 = r#"{
+            "bot": "gm-fast",
+            "mode": "play",
+            "match_scores": [0, 0, 0, 0],
+            "target_score": 75,
+            "pass_dir": "hold",
+            "objective": "playok_pairwise",
+            "allow_moon_minus_26": true,
+            "hand": ["4C","9C","4D","8D","9D","KD","5S","7S","JS","3H","7H","QH"],
+            "completed_tricks": [],
+            "current_trick": null
+        }"#;
+        let out_lead = evaluate_json(lead_trick2);
+        let v_lead: serde_json::Value = serde_json::from_str(&out_lead).unwrap();
+        assert_eq!(v_lead["ok"], true, "Trick 2 mid-hand lead failed: {out_lead}");
+        assert!(v_lead["best_card"].is_string(), "{out_lead}");
+
+        // Mid-hand reconnect following 3 cards on Trick 2 (exact screenshot state!)
+        let follow_trick2 = r#"{
+            "bot": "gm-fast",
+            "mode": "play",
+            "match_scores": [0, 0, 0, 0],
+            "target_score": 75,
+            "pass_dir": "hold",
+            "objective": "playok_pairwise",
+            "allow_moon_minus_26": true,
+            "hand": ["4C","9C","4D","8D","9D","KD","5S","7S","JS","3H","7H","QH"],
+            "completed_tricks": [],
+            "current_trick": {"leader": 1, "cards": ["2S","TS","KS"]}
+        }"#;
+        let out_follow = evaluate_json(follow_trick2);
+        let v_follow: serde_json::Value = serde_json::from_str(&out_follow).unwrap();
+        assert_eq!(
+            v_follow["ok"], true,
+            "Trick 2 mid-hand follow failed: {out_follow}"
+        );
+        let best = v_follow["best_card"].as_str().unwrap();
+        assert!(
+            ["5S", "7S", "JS"].contains(&best),
+            "must follow spades on Trick 2: {best}"
+        );
+
+        // Late-hand reconnect (Trick 9, 5 cards left, 0 completed tricks -> 47 cards in rem_pool, triggers endgame DD!)
+        let late_reconnect = r#"{
+            "bot": "gm-fast",
+            "mode": "play",
+            "match_scores": [15, 22, 30, 8],
+            "target_score": 75,
+            "pass_dir": "hold",
+            "objective": "playok_pairwise",
+            "allow_moon_minus_26": true,
+            "hand": ["4D","9D","5S","7H","QH"],
+            "completed_tricks": [],
+            "current_trick": {"leader": 2, "cards": ["3H","AH"]}
+        }"#;
+        let out_late = evaluate_json(late_reconnect);
+        let v_late: serde_json::Value = serde_json::from_str(&out_late).unwrap();
+        assert_eq!(
+            v_late["ok"], true,
+            "Late mid-hand reconnect failed: {out_late}"
+        );
+        let best_late = v_late["best_card"].as_str().unwrap();
+        assert!(
+            ["7H", "QH"].contains(&best_late),
+            "must follow hearts on late reconnect: {best_late}"
+        );
     }
 }

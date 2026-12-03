@@ -241,7 +241,7 @@ pub(crate) struct PreparedSampler<'a> {
     free_allowed: [u64; 3],
     clues: PlayClues,
     effective_mh: usize,
-    free_cards: [(Card, u8); 39],
+    free_cards: [(Card, u8); 52],
     n_free: usize,
     c1_end: usize,
     c2_end: usize,
@@ -303,62 +303,77 @@ pub(crate) fn prepare_sampler<'a>(
         }
     }
 
-    // Fixed-point constraint propagation: lock all mathematically forced cards once!
-    loop {
-        let mut changed = false;
+    // Fixed-point constraint propagation assumes every card in `rem_pool` belongs to one of
+    // the 3 opponents (`sum(need) == rem_pool.len()`). When reconnecting mid-hand with
+    // unobserved earlier tricks (`rem_pool.len() > sum(need)`), some cards in `rem_pool` are
+    // already dead/played, so skip forcing rules and only clear zero-need masks.
+    let initial_total_need: u8 = need[0].saturating_add(need[1]).saturating_add(need[2]);
+    let has_unobserved_dead = (rem_pool.len() as u8) > initial_total_need;
 
-        // Clear allowed masks for opponents who need 0 cards
+    if has_unobserved_dead {
         for idx in 0..3 {
-            if need[idx] == 0 && allowed[idx] != 0 {
+            if need[idx] == 0 {
                 allowed[idx] = 0;
-                changed = true;
             }
         }
+    } else {
+        // Fixed-point constraint propagation: lock all mathematically forced cards once!
+        loop {
+            let mut changed = false;
 
-        // Rule A: Opponent's remaining need equals their count of allowed cards -> assign ALL!
-        for idx in 0..3 {
-            let a_bits = allowed[idx] & rem_pool.0;
-            let cnt = a_bits.count_ones() as u8;
-            if need[idx] > 0 && cnt > 0 && cnt == need[idx] {
-                base_hands[opps[idx]].0 |= a_bits;
-                rem_pool.0 &= !a_bits;
-                need[idx] = 0;
-                allowed[0] &= !a_bits;
-                allowed[1] &= !a_bits;
-                allowed[2] &= !a_bits;
-                allowed[idx] = 0;
-                changed = true;
+            // Clear allowed masks for opponents who need 0 cards
+            for idx in 0..3 {
+                if need[idx] == 0 && allowed[idx] != 0 {
+                    allowed[idx] = 0;
+                    changed = true;
+                }
             }
-        }
 
-        // Rule B: Card with only 1 allowed opponent -> assign immediately!
-        let only0 = allowed[0] & !allowed[1] & !allowed[2] & rem_pool.0;
-        let only1 = allowed[1] & !allowed[0] & !allowed[2] & rem_pool.0;
-        let only2 = allowed[2] & !allowed[0] & !allowed[1] & rem_pool.0;
-        let singles = [only0, only1, only2];
-        for idx in 0..3 {
-            let mut bits = singles[idx];
-            while bits != 0 && need[idx] > 0 {
-                let c_idx = bits.trailing_zeros() as u8;
-                let bit = 1u64 << c_idx;
-                bits &= bits - 1;
-                base_hands[opps[idx]].0 |= bit;
-                rem_pool.0 &= !bit;
-                need[idx] -= 1;
-                allowed[0] &= !bit;
-                allowed[1] &= !bit;
-                allowed[2] &= !bit;
-                changed = true;
+            // Rule A: Opponent's remaining need equals their count of allowed cards -> assign ALL!
+            for idx in 0..3 {
+                let a_bits = allowed[idx] & rem_pool.0;
+                let cnt = a_bits.count_ones() as u8;
+                if need[idx] > 0 && cnt > 0 && cnt == need[idx] {
+                    base_hands[opps[idx]].0 |= a_bits;
+                    rem_pool.0 &= !a_bits;
+                    need[idx] = 0;
+                    allowed[0] &= !a_bits;
+                    allowed[1] &= !a_bits;
+                    allowed[2] &= !a_bits;
+                    allowed[idx] = 0;
+                    changed = true;
+                }
             }
-        }
 
-        if !changed {
-            break;
+            // Rule B: Card with only 1 allowed opponent -> assign immediately!
+            let only0 = allowed[0] & !allowed[1] & !allowed[2] & rem_pool.0;
+            let only1 = allowed[1] & !allowed[0] & !allowed[2] & rem_pool.0;
+            let only2 = allowed[2] & !allowed[0] & !allowed[1] & rem_pool.0;
+            let singles = [only0, only1, only2];
+            for idx in 0..3 {
+                let mut bits = singles[idx];
+                while bits != 0 && need[idx] > 0 {
+                    let c_idx = bits.trailing_zeros() as u8;
+                    let bit = 1u64 << c_idx;
+                    bits &= bits - 1;
+                    base_hands[opps[idx]].0 |= bit;
+                    rem_pool.0 &= !bit;
+                    need[idx] -= 1;
+                    allowed[0] &= !bit;
+                    allowed[1] &= !bit;
+                    allowed[2] &= !bit;
+                    changed = true;
+                }
+            }
+
+            if !changed {
+                break;
+            }
         }
     }
 
-    // Build compact free-card list (cards with 2 or 3 allowed opponents)
-    let mut free_cards = [(Card::TWO_CLUBS, 0u8); 39];
+    // Build compact free-card list (capacity 52 so partial/mid-hand pools never overflow)
+    let mut free_cards = [(Card::TWO_CLUBS, 0u8); 52];
     let mut n_free = 0usize;
     for c in rem_pool.iter() {
         let bit = c.bit();
@@ -435,9 +450,97 @@ fn sample_prepared<R: Rng + ?Sized>(
         ref clues, effective_mh, mut free_cards, n_free, c1_end, c2_end,
     } = *prepared;
     let target_worlds = num_worlds.max(1);
-    if n_free == 0 {
+    let total_need: usize = (need[0] as usize) + (need[1] as usize) + (need[2] as usize);
+    if n_free == 0 || total_need == 0 {
         return vec![SampledWorld { hands: base_hands, weight: 1.0 }];
     }
+
+    // Partial-pool path (mid-hand reconnect where earlier tricks were unobserved, so
+    // `n_free > total_need` and `n_free - total_need` cards in `free_cards` are dead):
+    // deal `total_need` cards respecting observed voids & hand sizes, leaving the rest dead.
+    if total_need < n_free {
+        let mut worlds = Vec::with_capacity(target_worlds);
+        let max_attempts = target_worlds * 8 + 24;
+        let mut attempts = 0usize;
+        while worlds.len() < target_worlds && attempts < max_attempts {
+            attempts += 1;
+            shuffle_slice(&mut free_cards[..n_free], rng);
+            let mut hands = base_hands;
+            let mut rem_need = need;
+            let mut left = total_need;
+            for i in 0..n_free {
+                if left == 0 {
+                    break;
+                }
+                let (card, mask) = free_cards[i];
+                let mut choices = [0usize; 3];
+                let mut weights = [0u32; 3];
+                let mut total_w = 0u32;
+                let mut m = 0usize;
+                for idx in 0..3 {
+                    if ((mask >> idx) & 1) != 0 && rem_need[idx] > 0 {
+                        choices[m] = idx;
+                        let w = rem_need[idx] as u32;
+                        weights[m] = w;
+                        total_w += w;
+                        m += 1;
+                    }
+                }
+                if m == 0 {
+                    // Treat this card as one of the unobserved already-played cards.
+                    continue;
+                }
+                let pick_idx = if m == 1 {
+                    choices[0]
+                } else {
+                    let mut r = rng.gen_range(0..total_w);
+                    let mut chosen = choices[0];
+                    for j in 0..m {
+                        if r < weights[j] {
+                            chosen = choices[j];
+                            break;
+                        }
+                        r -= weights[j];
+                    }
+                    chosen
+                };
+                hands[opps[pick_idx]].insert(card);
+                rem_need[pick_idx] -= 1;
+                left -= 1;
+            }
+            if left == 0 {
+                let world = rejuvenate_world(
+                    view,
+                    hands,
+                    &opps,
+                    &locked_by_opp,
+                    &free_allowed,
+                    clues,
+                    sw,
+                    effective_mh,
+                    rng,
+                );
+                worlds.push(world);
+            }
+        }
+        if worlds.is_empty() {
+            shuffle_slice(&mut free_cards[..n_free], rng);
+            let mut hands = base_hands;
+            let mut rem_need = need;
+            for &(card, _) in &free_cards[..n_free] {
+                for idx in 0..3 {
+                    if rem_need[idx] > 0 {
+                        hands[opps[idx]].insert(card);
+                        rem_need[idx] -= 1;
+                        break;
+                    }
+                }
+            }
+            worlds.push(SampledWorld { hands, weight: 1.0 });
+        }
+        return worlds;
+    }
+
     // Ergodic multi-chain fast path (used whenever MH is enabled): 4 chains
     // with burn-in + thinning. Falls through to the per-world paths below
     // when MH is disabled (effective_mh == 0) or no chain could start.

@@ -343,12 +343,16 @@
     for (let i = 0; i < lines.length; i++) {
       const raw = String(lines[i] || "").trim();
       if (!raw || raw === "-") continue;
-      const m = raw.match(/^([^\s(]+)(?:\s*\((\d+)\))?/);
-      if (!m) continue;
-      const name = m[1];
-      const count = m[2] ? parseInt(m[2], 10) : 0;
+      // Mirrors hr.js: `/join ` + option.text.split(" ")[0]
+      const firstToken = raw.split(/\s+/)[0] || "";
+      const name = firstToken.replace(/\(.*$/, "").trim();
+      if (!name || name === "-") continue;
+      const countMatch = raw.match(/\((\d+)\)\s*$/);
+      const count = countMatch ? parseInt(countMatch[1], 10) : 0;
+      // PlayOK normal Hearts rooms include city names ("amsterdam") AND numbered lobby rooms ("#100...", "#200...").
+      // Skip "-", explicit tournament labels, and 4+ digit tournament IDs ("#99999").
       const isTournament =
-        name.startsWith("#") || name === "-" || /\btourn/i.test(raw) || /^\d+$/.test(name);
+        name === "-" || /\btourn/i.test(raw) || /^#t\d/i.test(name) || /^#\d{4,}$/.test(name);
       const isCurrent = i === activeIdx;
       parsed.push({ name, count, raw, isTournament, isCurrent });
       if (isCurrent) {

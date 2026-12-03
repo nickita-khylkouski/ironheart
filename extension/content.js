@@ -609,31 +609,36 @@
   }
 
   function pingNativeServer() {
-    if (!chrome.runtime || !chrome.runtime.sendMessage) return;
+    if (!chrome.runtime || !chrome.runtime.id || !chrome.runtime.sendMessage) return;
     try {
       chrome.runtime.sendMessage(
         { type: "IRONHEART_PING_NATIVE", nativeUrl: settings.nativeUrl },
         (res) => {
-          if (chrome.runtime.lastError) {
-            swWarning = chrome.runtime.lastError.message || "SW unavailable";
+          try {
+            if (!chrome.runtime || !chrome.runtime.id) return;
+            if (chrome.runtime.lastError) {
+              swWarning = chrome.runtime.lastError.message || "SW unavailable";
+              updateBackendFooter();
+              return;
+            }
+            swWarning = "";
+            nativeOnline = !!(res && res.online);
+            if (res && res.info) {
+              if (res.info.models && typeof res.info.models === "object") {
+                nativeModels = {
+                  belief: Boolean(res.info.models.belief),
+                  play: Boolean(res.info.models.play),
+                  pass: Boolean(res.info.models.pass),
+                };
+              }
+              if (typeof res.info.logged_hands === "number") {
+                nativeLoggedHandsCount = res.info.logged_hands;
+              }
+            }
             updateBackendFooter();
-            return;
+          } catch (_) {
+            // Extension context invalidated during reload
           }
-          swWarning = "";
-          nativeOnline = !!(res && res.online);
-          if (res && res.info) {
-            if (res.info.models && typeof res.info.models === "object") {
-              nativeModels = {
-                belief: Boolean(res.info.models.belief),
-                play: Boolean(res.info.models.play),
-                pass: Boolean(res.info.models.pass),
-              };
-            }
-            if (typeof res.info.logged_hands === "number") {
-              nativeLoggedHandsCount = res.info.logged_hands;
-            }
-          }
-          updateBackendFooter();
         }
       );
     } catch (err) {
@@ -643,28 +648,33 @@
   }
 
   function queryLoadedModelsAndLogCount() {
-    if (!chrome.runtime || !chrome.runtime.sendMessage) return;
+    if (!chrome.runtime || !chrome.runtime.id || !chrome.runtime.sendMessage) return;
     try {
       chrome.runtime.sendMessage({ type: "IRONHEART_LOADED_MODELS" }, (res) => {
-        if (chrome.runtime.lastError) {
-          swWarning = chrome.runtime.lastError.message || "SW unavailable";
-          updateBackendFooter();
-          return;
-        }
-        if (res && res.ok) {
-          wasmModels = {
-            belief: Boolean(res.belief),
-            play: Boolean(res.play),
-            pass: Boolean(res.pass),
-          };
-          if (res.native && typeof res.native === "object") {
-            nativeModels = {
-              belief: Boolean(res.native.belief),
-              play: Boolean(res.native.play),
-              pass: Boolean(res.native.pass),
-            };
+        try {
+          if (!chrome.runtime || !chrome.runtime.id) return;
+          if (chrome.runtime.lastError) {
+            swWarning = chrome.runtime.lastError.message || "SW unavailable";
+            updateBackendFooter();
+            return;
           }
-          updateBackendFooter();
+          if (res && res.ok) {
+            wasmModels = {
+              belief: Boolean(res.belief),
+              play: Boolean(res.play),
+              pass: Boolean(res.pass),
+            };
+            if (res.native && typeof res.native === "object") {
+              nativeModels = {
+                belief: Boolean(res.native.belief),
+                play: Boolean(res.native.play),
+                pass: Boolean(res.native.pass),
+              };
+            }
+            updateBackendFooter();
+          }
+        } catch (_) {
+          // Extension context invalidated during reload
         }
       });
     } catch (err) {
@@ -674,20 +684,34 @@
 
     try {
       chrome.runtime.sendMessage({ type: "IRONHEART_GET_LOGS" }, (res) => {
-        if (chrome.runtime.lastError) {
-          if (chrome.storage && chrome.storage.local) {
-            chrome.storage.local.get(["ironheart_hand_log"], (st) => {
-              if (!chrome.runtime.lastError && st && Array.isArray(st.ironheart_hand_log)) {
-                loggedHandsCount = st.ironheart_hand_log.length;
-                updateBackendFooter();
+        try {
+          if (!chrome.runtime || !chrome.runtime.id) return;
+          if (chrome.runtime.lastError) {
+            if (chrome.storage && chrome.storage.local) {
+              try {
+                chrome.storage.local.get(["ironheart_hand_log"], (st) => {
+                  try {
+                    if (!chrome.runtime || !chrome.runtime.id) return;
+                    if (!chrome.runtime.lastError && st && Array.isArray(st.ironheart_hand_log)) {
+                      loggedHandsCount = st.ironheart_hand_log.length;
+                      updateBackendFooter();
+                    }
+                  } catch (_) {
+                    // ignore invalidated context
+                  }
+                });
+              } catch (_) {
+                // ignore invalidated context
               }
-            });
+            }
+            return;
           }
-          return;
-        }
-        if (res && typeof res.count === "number") {
-          loggedHandsCount = res.count;
-          updateBackendFooter();
+          if (res && typeof res.count === "number") {
+            loggedHandsCount = res.count;
+            updateBackendFooter();
+          }
+        } catch (_) {
+          // ignore invalidated context
         }
       });
     } catch (_) {
