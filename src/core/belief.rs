@@ -11,7 +11,7 @@ pub struct CompletedTrick {
 
 /// Complete, zero-allocation imperfect-information view available to `seat`.
 /// Strictly contains ONLY information legally observable by `seat`.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PlayerView {
     pub seat: usize,
     pub hand: CardSet,

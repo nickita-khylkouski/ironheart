@@ -1,6 +1,8 @@
 pub mod api;
 #[cfg(feature = "native")]
 pub mod arena;
+#[cfg(feature = "native")]
+pub mod arena_v5;
 pub mod bots;
 #[cfg(feature = "native")]
 pub mod cli;

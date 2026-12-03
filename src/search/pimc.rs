@@ -232,7 +232,7 @@ impl GrandmasterBot {
     }
 
     /// Build a determinized `HandState` from an imperfect-information `PlayerView` and sampled `hands`.
-    fn build_determinized_state(view: &PlayerView, hands: [CardSet; 4]) -> HandState {
+    pub(crate) fn build_determinized_state(view: &PlayerView, hands: [CardSet; 4]) -> HandState {
         let mut initial_hands = [CardSet::EMPTY; 4];
         for p in 0..4 {
             initial_hands[p] = hands[p].union(view.played_by[p]);
@@ -292,10 +292,26 @@ impl GrandmasterBot {
     /// Roll out one candidate move from `base_state` to end of hand using direct `&HandState`
     /// policies, zero-point early exit, and a 2-trick exact DD leaf cutoff at trick 11.
     #[inline]
-    fn rollout_move(&self, base_state: &HandState, my: usize, card: Card, world_idx: usize) -> f64 {
+    pub(crate) fn rollout_move(&self, base_state: &HandState, my: usize, card: Card, world_idx: usize) -> f64 {
+        self.rollout_until(base_state, my, card, world_idx, || false)
+            .expect("unlimited rollout")
+    }
+
+    #[inline]
+    pub(crate) fn rollout_until(
+        &self,
+        base_state: &HandState,
+        my: usize,
+        card: Card,
+        world_idx: usize,
+        expired: impl Fn() -> bool,
+    ) -> Option<f64> {
         let mut st = *base_state;
         st.play_card(card);
         while !st.is_finished() {
+            if expired() {
+                return None;
+            }
             if st.trick_len == 0 {
                 // Zero-point rollout exit: all 26 penalty points are already scored in `hand_points`!
                 if (st.played.0 & POINTS_BITS) == POINTS_BITS {
@@ -308,7 +324,7 @@ impl GrandmasterBot {
                     if let Some(vals) = with_thread_local_solver(3_000, |solver| {
                         solver.solve_value_fast(&eg, 3_000)
                     }) {
-                        return vals[my] as f64;
+                        return Some(vals[my] as f64);
                     }
                 }
             }
@@ -318,7 +334,7 @@ impl GrandmasterBot {
                 .choose_play_from_state(&st, p);
             st.play_card(mv);
         }
-        crate::core::utility::hand_outcome_utility_with_rules(st.match_scores, st.hand_points, st.target_score, st.objective, st.allow_moon_minus_26)[my] as f64
+        Some(crate::core::utility::hand_outcome_utility_with_rules(st.match_scores, st.hand_points, st.target_score, st.objective, st.allow_moon_minus_26)[my] as f64)
     }
 
     /// Evaluate a subset of candidate moves across shared CRN worlds, returning per-move

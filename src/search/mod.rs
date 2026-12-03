@@ -1,4 +1,5 @@
 pub mod endgame;
+pub mod is_search;
 pub mod pimc;
 pub mod sampler;
 
