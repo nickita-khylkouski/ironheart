@@ -920,7 +920,7 @@ impl<'a> PlayCtx<'a> {
         let known_qs_holder = if hand.has_qs() {
             Some(seat)
         } else if let Some(to) = passed_to {
-            if passed_out.difference(played).has_qs() {
+            if history.len() == usize::from(trick_idx) && passed_out.difference(played).has_qs() {
                 Some(to)
             } else {
                 None
@@ -989,9 +989,9 @@ impl<'a> PlayCtx<'a> {
             }
         }
 
-        let thresh = target_score.saturating_sub(24) as i16;
-        let eg_mult = if max_live >= thresh {
-            let frac = ((max_live - thresh) as f64 / 24.0).clamp(0.0, 1.0);
+        let thresh = i32::from(target_score.saturating_sub(24));
+        let eg_mult = if i32::from(max_live) >= thresh {
+            let frac = ((i32::from(max_live) - thresh) as f64 / 24.0).clamp(0.0, 1.0);
             1.0 + frac * (w.endgame_utility_boost - 1.0)
         } else {
             1.0
@@ -1248,7 +1248,7 @@ impl HeuristicBot {
         let min_s = *match_scores.iter().min().unwrap() as f64;
         let max_s = *match_scores.iter().max().unwrap() as f64;
         let behind = (my - min_s).max(0.0);
-        let urgency = ((max_s / target_score as f64) - 0.55).max(0.0) / 0.45;
+        let urgency = ((max_s / target_score.max(1) as f64) - 0.55).max(0.0) / 0.45;
         ((behind / 35.0) * urgency).clamp(0.0, 1.0)
     }
 
@@ -1257,7 +1257,7 @@ impl HeuristicBot {
         let my = match_scores[seat];
         let min_s = *match_scores.iter().min().unwrap();
         let max_s = *match_scores.iter().max().unwrap();
-        my == min_s && max_s >= (target_score * 65 / 100) as i16
+        my == min_s && i32::from(max_s) >= i32::from(target_score) * 65 / 100
     }
 
     #[inline]
@@ -1435,8 +1435,8 @@ impl HeuristicBot {
             .max(match_scores[1])
             .max(match_scores[2])
             .max(match_scores[3]);
-        let thresh = target_score.saturating_sub(28) as i16;
-        if max_s < thresh {
+        let thresh = i32::from(target_score.saturating_sub(28));
+        if i32::from(max_s) < thresh {
             return (0.0, 0.0, 0.0);
         }
         let Some(recip) = pass_dir.recipient(seat) else {
@@ -1447,7 +1447,7 @@ impl HeuristicBot {
         } else {
             1.0
         };
-        let ramp = ((max_s - thresh) as f64 / 28.0).clamp(0.25, 1.0);
+        let ramp = ((i32::from(max_s) - thresh) as f64 / 28.0).clamp(0.25, 1.0);
         let u_qs = marginal_point_value_for(
             seat,
             recip,
@@ -1853,7 +1853,8 @@ impl HeuristicBot {
             .max(match_scores[1])
             .max(match_scores[2])
             .max(match_scores[3]);
-        let in_endgame = max_s >= target_score.saturating_sub(30) as i16 && pass_dir.recipient(seat).is_some();
+        let in_endgame = i32::from(max_s) >= i32::from(target_score.saturating_sub(30))
+            && pass_dir.recipient(seat).is_some();
         let eg_extra_u_qs = if in_endgame {
             let recip = pass_dir.recipient(seat).unwrap();
             marginal_point_value_for(
@@ -2632,7 +2633,20 @@ impl HeuristicBot {
 
     pub fn score_play(&self, view: &PlayerView, card: Card, mode: PlayMode) -> (f64, &'static str) {
         let ctx = PlayCtx::from_view(view, &self.w);
+        if matches!(mode, PlayMode::StopMoon(_)) {
+            self.detect_mode_ctx(&ctx);
+        }
         self.score_play_ctx(&ctx, card, mode)
+    }
+
+    pub(crate) fn root_priors(&self, view: &PlayerView) -> (PlayMode, [(f64, &'static str); 52]) {
+        let ctx = PlayCtx::from_view(view, &self.w);
+        let mode = self.detect_mode_ctx(&ctx);
+        let mut priors = [(f64::NEG_INFINITY, ""); 52];
+        for card in view.legal_moves().iter() {
+            priors[card.index()] = self.score_play_ctx(&ctx, card, mode);
+        }
+        (mode, priors)
     }
 
     #[inline]
@@ -2957,7 +2971,7 @@ impl HeuristicBot {
                     "flush-hearts-void"
                 };
 
-                if ctx.max_live >= ctx.target_score.saturating_sub(18) as i16 {
+                if i32::from(ctx.max_live) >= i32::from(ctx.target_score.saturating_sub(18)) {
                     let flush_pts: u8 = if qs_void_threat { 13 } else { 3 };
                     let i_am_first = ctx.base_scores[ctx.seat] == ctx.min_live;
                     let mut nv_cnt = 0u32;
@@ -3785,6 +3799,28 @@ impl Bot for HeuristicBot {
         match_scores: [i16; 4],
         target_score: u16,
     ) -> Vec<PassEval> {
+        self.explain_pass_for(PassView {
+            seat,
+            hand,
+            pass_dir,
+            match_scores,
+            target_score,
+            objective: MatchObjective::WinnerTakeAll,
+            allow_moon_minus_26: false,
+            qs_breaks_hearts: false,
+        })
+    }
+
+    fn explain_pass_for(&self, view: PassView) -> Vec<PassEval> {
+        let PassView {
+            seat,
+            hand,
+            pass_dir,
+            match_scores,
+            target_score,
+            objective,
+            ..
+        } = view;
         let mut cards = [Card::TWO_CLUBS; 13];
         let mut n = 0usize;
         for c in hand.iter() {
@@ -3793,7 +3829,8 @@ impl Bot for HeuristicBot {
         }
         let desp = Self::desperation(seat, match_scores, target_score);
         let protecting = Self::is_protecting_lead(seat, match_scores, target_score);
-        let eg = Self::endgame_pass_marginals(seat, pass_dir, match_scores, target_score);
+        let eg =
+            Self::endgame_pass_marginals_for(seat, pass_dir, match_scores, target_score, objective);
 
         let mut evals = Vec::with_capacity(286);
         for i in 0..11 {
@@ -3911,10 +3948,22 @@ mod tests {
             match_scores: [0; 4],
             target_score: 100,
             allow_moon_minus_26: false,
+            qs_breaks_hearts: false,
             objective: crate::core::rules::MatchObjective::WinnerTakeAll,
             history: [CompletedTrick::default(); 13],
             history_len: 0,
         }
+    }
+
+    #[test]
+    fn lead_thresholds_handle_full_score_range() {
+        assert!(HeuristicBot::is_protecting_lead(0, [0, 5000, 2, 3], 5000));
+        assert!(!HeuristicBot::is_protecting_lead(
+            0,
+            [0, 5000, 2, 3],
+            u16::MAX
+        ));
+        assert!(HeuristicBot::desperation(0, [0; 4], 0).is_finite());
     }
 
     #[test]
@@ -4077,7 +4126,12 @@ mod tests {
 
         // Contrast: when opponent's moon hurts us ([68, 70, 80, 90]), StopMoon MUST trigger!
         view.match_scores = [68, 70, 80, 90];
-        assert_eq!(bot.detect_mode(&view), PlayMode::StopMoon(1));
+        let (mode, priors) = bot.root_priors(&view);
+        assert_eq!(mode, PlayMode::StopMoon(1));
+        for ev in bot.explain_play(&view) {
+            assert_eq!(ev.score, priors[ev.card.index()].0);
+            assert_eq!(ev.score, bot.score_play(&view, ev.card, mode).0);
+        }
     }
 
     #[test]
@@ -4211,6 +4265,18 @@ mod tests {
             (Suit::Hearts, Rank::Eight),
             (Suit::Hearts, Rank::Four),
         ]);
+        let view = PassView {
+            seat: 0, hand, pass_dir: PassDirection::Across, match_scores: [55, 45, 70, 72],
+            target_score: 75, objective: MatchObjective::WinnerTakeAll,
+            allow_moon_minus_26: true, qs_breaks_hearts: true,
+        };
+        let ranked = bot.explain_pass_for(view);
+        assert_eq!(ranked[0].cards, bot.choose_pass_for(view));
+        let pairwise = PassView { objective: MatchObjective::PlayOkPairwise, ..view };
+        let other = bot.explain_pass_for(pairwise);
+        assert_eq!(other[0].cards, bot.choose_pass_for(pairwise));
+        assert!(ranked.iter().any(|p| other.iter().any(|q| p.cards == q.cards && (p.score - q.score).abs() > 1e-6)));
+
         let arch = bot.score_pass_archetypes(hand, PassDirection::Left, [0; 4], 0, 100);
         assert!(
             arch.len() >= 16 && arch.len() <= 24,

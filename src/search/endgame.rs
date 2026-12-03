@@ -23,8 +23,7 @@
 //! * **Zero-Point, Last-Trick O(1), Mid-Trick Final-Points, and In-Place
 //!   Forced-Move Unrolling** + **Moon-Shooter Move Ordering & Killer Table**.
 //!
-//! CardGames.io rule honoured throughout: **Q♠ does NOT break hearts** —
-//! only playing a heart sets `hearts_broken` (see [`EndgameState::apply`]).
+//! Playing a heart breaks hearts. PlayOK also allows Q♠ to break hearts.
 
 use std::cell::RefCell;
 
@@ -91,6 +90,7 @@ pub struct EndgameState {
     pub target_score: u16,
     pub objective: MatchObjective,
     pub allow_moon_minus_26: bool,
+    pub qs_breaks_hearts: bool,
 }
 
 impl EndgameState {
@@ -109,6 +109,7 @@ impl EndgameState {
             target_score: view.target_score,
             objective: view.objective,
             allow_moon_minus_26: view.allow_moon_minus_26,
+            qs_breaks_hearts: view.qs_breaks_hearts,
         }
     }
 
@@ -182,14 +183,14 @@ impl EndgameState {
 
     /// Apply `card` (assumed legal for the current player), returning the
     /// successor state. Under classic rules only a heart breaks hearts;
-    /// under PlayOK rules (`allow_moon_minus_26`) Q♠ also breaks hearts.
+    /// when `qs_breaks_hearts` is set Q♠ also breaks hearts.
     #[allow(dead_code)]
     #[inline(always)]
     fn apply(self, card: Card) -> EndgameState {
         let player = self.current_player();
         let mut next = self;
         next.hands[player] = next.hands[player].without(card);
-        if card.is_heart() || (self.allow_moon_minus_26 && card == Card::QUEEN_SPADES) {
+        if crate::core::rules::breaks_hearts(card, self.qs_breaks_hearts) {
             next.hearts_broken = true;
         }
         next.trick_cards[next.trick_len as usize] = card;
@@ -212,6 +213,7 @@ struct SearchCtx {
     target_score: u16,
     objective: MatchObjective,
     allow_moon_minus_26: bool,
+    qs_breaks_hearts: bool,
     scores_hash: u64,
     /// `moon_utils[m]` is the terminal utility vector if seat `m` shoots the moon.
     moon_utils: [[f32; 4]; 4],
@@ -221,7 +223,13 @@ impl SearchCtx {
     #[allow(dead_code)]
     #[inline]
     fn new(match_scores: [i16; 4], target_score: u16) -> Self {
-        Self::new_full(match_scores, target_score, MatchObjective::WinnerTakeAll, false)
+        Self::new_full(
+            match_scores,
+            target_score,
+            MatchObjective::WinnerTakeAll,
+            false,
+            false,
+        )
     }
 
     #[inline]
@@ -230,12 +238,15 @@ impl SearchCtx {
         target_score: u16,
         objective: MatchObjective,
         allow_moon_minus_26: bool,
+        qs_breaks_hearts: bool,
     ) -> Self {
         let scores_u64 = (match_scores[0] as u16 as u64)
             | ((match_scores[1] as u16 as u64) << 16)
             | ((match_scores[2] as u16 as u64) << 32)
             | ((match_scores[3] as u16 as u64) << 48);
-        let rule_bits = ((objective as u64) << 17) | ((allow_moon_minus_26 as u64) << 16);
+        let rule_bits = ((qs_breaks_hearts as u64) << 18)
+            | ((objective as u64) << 17)
+            | ((allow_moon_minus_26 as u64) << 16);
         let scores_hash = mix64(
             scores_u64 ^ (((target_score as u64) | rule_bits).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
         );
@@ -258,6 +269,7 @@ impl SearchCtx {
             target_score,
             objective,
             allow_moon_minus_26,
+            qs_breaks_hearts,
             scores_hash,
             moon_utils,
         }
@@ -361,7 +373,7 @@ impl NodeState {
         let player = self.current_player();
         self.hands[player] = self.hands[player].without(card);
         self.all_hands = self.all_hands.without(card);
-        if card.is_heart() || (qs_breaks_hearts && card == Card::QUEEN_SPADES) {
+        if crate::core::rules::breaks_hearts(card, qs_breaks_hearts) {
             self.hearts_broken = true;
         }
         let pts = card.points();
@@ -854,7 +866,7 @@ struct ProfStats {
 pub struct EndgameSolver {
     tt: Vec<TtBucket>,
     bounds_cache: Vec<BoundsCacheEntry>,
-    bounds_scores_hash: u64,
+    context: Option<([i16; 4], u16, MatchObjective, bool, bool)>,
     bounds_gen: u16,
     /// Per-seat 2-slot killer table indexed by `cards_rem * 4 + seat`.
     killers: [[u8; 2]; 53 * 4],
@@ -900,7 +912,7 @@ impl EndgameSolver {
         EndgameSolver {
             tt: vec![TtBucket::default(); TT_BUCKETS],
             bounds_cache: vec![BoundsCacheEntry::default(); BOUNDS_CACHE_SIZE],
-            bounds_scores_hash: 0,
+            context: None,
             bounds_gen: 1,
             killers: [[NO_CARD; 2]; 53 * 4],
             node_count: 0,
@@ -924,7 +936,7 @@ impl EndgameSolver {
         for bucket in self.tt.iter_mut() {
             *bucket = TtBucket::default();
         }
-        self.bounds_scores_hash = 0;
+        self.context = None;
         self.bounds_gen = self.bounds_gen.wrapping_add(1);
         if self.bounds_gen == 0 {
             for e in self.bounds_cache.iter_mut() {
@@ -936,13 +948,22 @@ impl EndgameSolver {
         self.node_count = 0;
     }
 
-    /// Prepare per-solve state: clear per-seat killers and invalidate bounds cache
-    /// in O(1) whenever `(match_scores, target_score)` changes.
+    /// Reuse transpositions and bounds only for identical match scores and rules.
     #[inline]
     fn prepare_solve(&mut self, ctx: &SearchCtx) {
         self.killers = [[NO_CARD; 2]; 53 * 4];
-        if self.bounds_scores_hash != ctx.scores_hash {
-            self.bounds_scores_hash = ctx.scores_hash;
+        let context = (
+            ctx.match_scores,
+            ctx.target_score,
+            ctx.objective,
+            ctx.allow_moon_minus_26,
+            ctx.qs_breaks_hearts,
+        );
+        if self.context != Some(context) {
+            if self.context.is_some() {
+                self.tt.fill(TtBucket::default());
+            }
+            self.context = Some(context);
             self.bounds_gen = self.bounds_gen.wrapping_add(1);
             if self.bounds_gen == 0 {
                 for e in self.bounds_cache.iter_mut() {
@@ -1123,6 +1144,7 @@ impl EndgameSolver {
             state.target_score,
             state.objective,
             state.allow_moon_minus_26,
+            state.qs_breaks_hearts,
         );
         self.prepare_solve(&ctx);
         let root_node = NodeState::from_endgame(state);
@@ -1143,7 +1165,7 @@ impl EndgameSolver {
         let mut all_exact = true;
         for &rep in ordered.iter().take(move_count) {
             let mut child = root_node;
-            child.apply_in_place(rep, ctx.allow_moon_minus_26);
+            child.apply_in_place(rep, ctx.qs_breaks_hearts);
             // At root we need exact values for EVERY move (for PIMC averaging), so no Korf bound.
             let (value, exact, _korf_cut) = self.search_node(child, &ctx, 4, 0.0);
             if !exact {
@@ -1204,6 +1226,7 @@ impl EndgameSolver {
             state.target_score,
             state.objective,
             state.allow_moon_minus_26,
+            state.qs_breaks_hearts,
         );
         self.prepare_solve(&ctx);
         let root_node = NodeState::from_endgame(state);
@@ -1226,7 +1249,7 @@ impl EndgameSolver {
                 return None;
             }
             let mut child = root_node;
-            child.apply_in_place(rep, ctx.allow_moon_minus_26);
+            child.apply_in_place(rep, ctx.qs_breaks_hearts);
             let (value, exact, _korf_cut) = self.search_node_until(child, &ctx, 4, 0.0, expired);
             if !exact {
                 return None;
@@ -1258,6 +1281,7 @@ impl EndgameSolver {
             state.target_score,
             state.objective,
             state.allow_moon_minus_26,
+            state.qs_breaks_hearts,
         );
         self.prepare_solve(&ctx);
         let node = NodeState::from_endgame(state);
@@ -1302,6 +1326,7 @@ impl EndgameSolver {
             state.target_score,
             state.objective,
             state.allow_moon_minus_26,
+            state.qs_breaks_hearts,
         );
         self.prepare_solve(&ctx);
         let node = NodeState::from_endgame(state);
@@ -1521,7 +1546,7 @@ impl EndgameSolver {
                 #[cfg(test)]
                 { self.prof.forced_single += 1; }
                 let card = pruned.first().unwrap();
-                node.apply_in_place(card, ctx.allow_moon_minus_26);
+                node.apply_in_place(card, ctx.qs_breaks_hearts);
                 continue;
             }
 
@@ -1630,7 +1655,7 @@ impl EndgameSolver {
                     tried += 1;
                 }
                 let mut child = node;
-                child.apply_in_place(card, ctx.allow_moon_minus_26);
+                child.apply_in_place(card, ctx.qs_breaks_hearts);
 
                 // Pass parent bound once we have a baseline (enables Parent-UB for all children
                 // and exact Pairwise LB-Korf whenever the child's acting seat != player).
@@ -2211,6 +2236,7 @@ mod tests {
             target_score: 100,
             objective: MatchObjective::WinnerTakeAll,
             allow_moon_minus_26: false,
+            qs_breaks_hearts: false,
         }
     }
 
@@ -2463,6 +2489,32 @@ mod tests {
         );
         let after_qs = st.apply(card("QS"));
         assert!(!after_qs.hearts_broken, "Q♠ must NOT break hearts");
+        let mut hashes = std::collections::HashSet::new();
+        let mut solver = EndgameSolver::new();
+        let first = SearchCtx::new_full(st.match_scores, 75, st.objective, false, false);
+        let mut second = SearchCtx::new_full(st.match_scores, 75, st.objective, true, false);
+        second.scores_hash = first.scores_hash;
+        solver.prepare_solve(&first);
+        solver.tt_store_exact(123, [0.; 4], 5, 0);
+        assert!(matches!(solver.tt_probe(123), TtProbe::Exact(..)));
+        solver.prepare_solve(&second);
+        assert!(matches!(solver.tt_probe(123), TtProbe::Miss));
+        for minus in [false, true] {
+            for queen_break in [false, true] {
+                let state = EndgameState {
+                    allow_moon_minus_26: minus,
+                    qs_breaks_hearts: queen_break,
+                    ..st
+                };
+                let ctx =
+                    SearchCtx::new_full(st.match_scores, 75, st.objective, minus, queen_break);
+                let mut node = NodeState::from_endgame(&state);
+                assert!(hashes.insert(canonical_tt_hash(&node, &ctx)));
+                node.apply_in_place(card("QS"), ctx.qs_breaks_hearts);
+                assert_eq!(node.hearts_broken, queen_break);
+                assert_eq!(state.apply(card("QS")).hearts_broken, queen_break);
+            }
+        }
         let after_heart = state(
             [
                 cs(&["2D"]),
@@ -2544,6 +2596,7 @@ mod tests {
             target_score: 100,
             objective: MatchObjective::WinnerTakeAll,
             allow_moon_minus_26: false,
+            qs_breaks_hearts: false,
             history: [CompletedTrick::default(); 13],
             history_len: 12,
         };
@@ -2757,7 +2810,7 @@ mod tests {
         let mut solver = EndgameSolver::new();
         let mut checked_unique = 0usize;
 
-        for trial in 0..350 {
+        for trial in 0..478 {
             let mut deck: Vec<Card> = CardSet::FULL.iter().collect();
             for i in (1..deck.len()).rev() {
                 let j = rng.gen_range(0..=i);
@@ -2803,7 +2856,13 @@ mod tests {
             };
             let leader = rng.gen_range(0..4u8);
             let hb = rng.gen_bool(0.75);
-            let st = state(hands, leader, 0, dummy_trick(), 10, hb, hand_points, match_scores);
+            let mut st = state(hands, leader, 0, dummy_trick(), 10, hb, hand_points, match_scores);
+            if trial >= 350 {
+                st.target_score = 75;
+                st.match_scores = match_scores.map(|s| s - 26);
+                st.qs_breaks_hearts = trial % 2 == 0;
+                st.allow_moon_minus_26 = trial % 4 < 2;
+            }
 
             let (oracle_v, is_unique) = oracle_search(&st);
             let (fast_v, exact) = solver.search(&st);
@@ -2995,7 +3054,7 @@ mod tests {
                 crate::core::rules::MatchObjective::WinnerTakeAll
             };
             let allow_minus = case % 4 == 0;
-            let ctx = SearchCtx::new_full(ms, target, obj, allow_minus);
+            let ctx = SearchCtx::new_full(ms, target, obj, allow_minus, allow_minus);
             let moon_mask = moon_mask_from_pts(hp, rem_pts);
             let (ub, lb, pair_ub) = compute_bounds(&ctx, hp, rem_pts, qs_lump, moon_mask);
 
@@ -3109,6 +3168,7 @@ mod tests {
             target_score: 100,
             objective: MatchObjective::PlayOkPairwise,
             allow_moon_minus_26: true,
+            qs_breaks_hearts: true,
         };
         let mut solver = EndgameSolver::new();
         let vals = solver
@@ -3150,6 +3210,7 @@ mod tests {
             target_score: 75,
             objective: MatchObjective::PlayOkPairwise,
             allow_moon_minus_26: true,
+            qs_breaks_hearts: true,
         };
         let vals2 = solver
             .solve_value_fast(&st2, 100_000)
@@ -3195,6 +3256,7 @@ mod tests {
             target_score: 75,
             objective: MatchObjective::PlayOkPairwise,
             allow_moon_minus_26: true,
+            qs_breaks_hearts: true,
         };
         let node = NodeState::from_endgame(&st);
         let blockers = node.move_blockers(1);
@@ -3211,11 +3273,12 @@ mod tests {
             st.target_score,
             st.objective,
             st.allow_moon_minus_26,
+            st.qs_breaks_hearts,
         );
         let mut after_club = node;
-        after_club.apply_in_place(card("2C"), st.allow_moon_minus_26);
+        after_club.apply_in_place(card("2C"), st.qs_breaks_hearts);
         let mut after_diamond = node;
-        after_diamond.apply_in_place(card("4D"), st.allow_moon_minus_26);
+        after_diamond.apply_in_place(card("4D"), st.qs_breaks_hearts);
         assert_ne!(
             canonical_tt_hash(&after_club, &ctx),
             canonical_tt_hash(&after_diamond, &ctx),

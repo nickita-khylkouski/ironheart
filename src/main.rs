@@ -10,7 +10,7 @@ use ironheart::core::MatchObjective;
 use ironheart::core::utility::calibrate_utility_table_with_objective;
 use ironheart::core::{Bot, DEFAULT_TARGET_SCORE, Deal, PassDirection, play_hand};
 use ironheart::dataset::NeuralModels;
-use ironheart::ml::obs::RulesId;
+use ironheart::ml::obs::ModelRules;
 use ironheart::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use ironheart::tuner::{
     TuneConfig, TuneNeuralModels, run_cma_es_gm_heuristic, run_cma_es_search_weights,
@@ -37,7 +37,7 @@ struct Cli {
 #[derive(clap::Args)]
 struct MatchArgs {
     /// Match objective. PlayOK defaults to a 75-point target, WTA to 100.
-    #[arg(long, default_value = "wta", value_parser = ["wta", "playok"])]
+    #[arg(long, default_value = "wta", value_parser = ["wta", "playok", "playok_pairwise"])]
     objective: String,
     /// Let a moon shooter choose between subtracting 26 and giving opponents 26.
     #[arg(long)]
@@ -53,10 +53,15 @@ impl MatchArgs {
     }
 
     fn target(&self) -> u16 {
-        self.target.unwrap_or(match self.objective() {
-            MatchObjective::WinnerTakeAll => DEFAULT_TARGET_SCORE,
-            MatchObjective::PlayOkPairwise => 75,
+        self.target.unwrap_or(if self.objective == "wta" {
+            DEFAULT_TARGET_SCORE
+        } else {
+            75
         })
+    }
+
+    fn minus(&self) -> bool {
+        self.allow_moon_minus_26 || self.objective != "wta"
     }
 }
 
@@ -415,7 +420,7 @@ fn build_bot_with_neural(
                 neural.play.clone(),
                 neural.pass.clone(),
             );
-            Box::new(gm.with_pass_rules(rules.objective(), rules.allow_moon_minus_26))
+            Box::new(gm.with_pass_rules(rules.objective(), rules.minus()))
         }
         other => build_bot_with_sw(other, weights, sw, seed),
     }
@@ -593,10 +598,7 @@ fn main() {
                 belief_model.as_deref(),
                 play_model.as_deref(),
                 pass_model.as_deref(),
-                match rules.objective() {
-                    MatchObjective::PlayOkPairwise => RulesId::PlayOk75Pairwise,
-                    MatchObjective::WinnerTakeAll => RulesId::CardGamesIo100,
-                },
+                ModelRules::from_match(rules.objective(), rules.minus()),
             )
             .unwrap_or_else(|e| panic!("arena model: {e}"));
             let leaf_trick = if no_neural_value_leaf {
@@ -627,7 +629,7 @@ fn main() {
             println!(
                 "Arena objective: {} (allow_moon_minus_26={}) target={}",
                 rules.objective().as_str(),
-                rules.allow_moon_minus_26,
+                rules.minus(),
                 rules.target()
             );
 
@@ -639,7 +641,7 @@ fn main() {
                 rules.target(),
                 seed,
                 rules.objective(),
-                rules.allow_moon_minus_26,
+                rules.minus(),
             );
             report.print_report();
             println!("Elapsed: {:.2}s", t0.elapsed().as_secs_f64());
@@ -650,7 +652,9 @@ fn main() {
                     d_bot.as_ref(),
                     sets * 4,
                     seed ^ 0xBEEF,
-                    rules.target(), rules.objective(), rules.allow_moon_minus_26,
+                    rules.target(),
+                    rules.objective(),
+                    rules.minus(),
                 );
                 sh.print_report();
             }
@@ -787,10 +791,7 @@ fn main() {
                 belief_model.as_deref(),
                 None,
                 pass_model.as_deref(),
-                match rules.objective() {
-                    MatchObjective::PlayOkPairwise => RulesId::PlayOk75Pairwise,
-                    MatchObjective::WinnerTakeAll => RulesId::CardGamesIo100,
-                },
+                ModelRules::from_match(rules.objective(), rules.minus()),
             )
             .unwrap_or_else(|e| panic!("tune model: {e}"));
             let cfg = TuneConfig {
@@ -802,7 +803,7 @@ fn main() {
                 seed,
                 target_score: rules.target(),
                 objective: rules.objective(),
-                allow_moon_minus_26: rules.allow_moon_minus_26,
+                allow_moon_minus_26: rules.minus(),
                 fine,
                 league: !no_league,
                 checkpoint_path: Some(out_weights.clone()),
@@ -921,7 +922,7 @@ fn main() {
             let kind = ironheart::dataset::GenKind::parse(&kind)
                 .unwrap_or_else(|| panic!("unknown --kind '{kind}' (belief|value|play|pass)"));
             let rules_cfg = ironheart::dataset::RulesConfig::parse(&rules)
-                .unwrap_or_else(|| panic!("unknown --rules '{rules}' (cardgames100|playok75)"));
+                .unwrap_or_else(|| panic!("unknown --rules '{rules}' (cardgames100|playok75|playok75_pairwise)"));
             let cfg = ironheart::dataset::GenConfig {
                 kind,
                 generation,

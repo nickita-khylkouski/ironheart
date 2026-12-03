@@ -22,9 +22,9 @@
 //!   baseline: `400 * log10(3p / (1 - p))`, where `p` is the challenger's
 //!   win rate. It is 0 at `p = 0.25`, positive above, negative below.
 
-use crate::core::{match_winner, play_hand, Bot, CardSet, Deal, PassDirection, DEFAULT_TARGET_SCORE};
 use crate::core::{
-    choose_moon_option, match_is_terminal, pairwise_payoff, HandState, MatchObjective,
+    Bot, CardSet, DEFAULT_TARGET_SCORE, Deal, HandState, MatchObjective, PassDirection,
+    match_is_terminal, match_winner, pairwise_payoff, play_hand,
 };
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
@@ -131,7 +131,7 @@ impl MatchRules {
         );
         if dir != PassDirection::Hold {
             state.apply_passes(std::array::from_fn(|p| {
-                bots[p].choose_pass(p, state.hands[p], dir, scores, self.target_score)
+                bots[p].choose_pass_for(state.pass_view(p))
             }));
         }
         let mut qs_taker = 0;
@@ -144,16 +144,7 @@ impl MatchRules {
                 }
             }
         }
-        let (points, shooter) = state.final_hand_scores();
-        let mut delta = points.map(i16::from);
-        if let Some(p) = shooter {
-            if self.allow_moon_minus_26
-                && choose_moon_option(scores, p, self.target_score, self.objective) < 0
-            {
-                delta = [0; 4];
-                delta[p] = -26;
-            }
-        }
+        let (delta, shooter) = state.final_hand_scores();
         (delta, shooter, qs_taker)
     }
 
@@ -164,14 +155,7 @@ impl MatchRules {
         rotation: usize,
         rng: &mut SmallRng,
     ) -> ArenaMatch {
-        assert!(
-            self.target_score <= i16::MAX as u16,
-            "target must fit signed match scores"
-        );
-        assert!(
-            self.target_score > 0 || self.objective == MatchObjective::WinnerTakeAll,
-            "PlayOK needs a positive match target"
-        );
+        crate::core::rules::assert_reachable_target(self.target_score, self.objective);
         let mut out = ArenaMatch::default();
         loop {
             let index = out.hands_played;
@@ -395,6 +379,7 @@ fn run_one_set(
         // Retain the historical rotation seeds for classic benchmarks.
         let mut rng_match = match rules.objective {
             MatchObjective::PlayOkPairwise => rng.clone(),
+            MatchObjective::WinnerTakeAll if rules.allow_moon_minus_26 => rng.clone(),
             MatchObjective::WinnerTakeAll => SmallRng::seed_from_u64(
                 seed ^ ((set_idx * MATCHES_PER_SET + rotation) as u64)
                     .wrapping_mul(SEED_MIX)
@@ -766,7 +751,7 @@ pub struct BlunderHand {
     /// Target's raw points in this hand.
     pub target_raw_points: u8,
     /// Target's scored points in this hand (after moon adjustment).
-    pub scored_points_target: u8,
+    pub scored_points_target: i16,
     /// Match scores before this hand.
     pub match_scores: [i16; 4],
     /// Compact trick-by-trick log, e.g. `T0: 0>2 2C 5C 9C KC (+0); ...`.
@@ -1113,7 +1098,9 @@ pub fn collect_empirical_outcomes(
             let deal = Deal::random(&mut rng);
             let pass_dir = PassDirection::from_hand_index(idx);
             let (_st, out) = play_hand(deal, pass_dir, [0, 0, 0, 0], DEFAULT_TARGET_SCORE, bots);
-            let mut s = out.scored_points;
+            let mut s = out
+                .scored_points
+                .map(|p| u8::try_from(p).expect("classic hand score"));
             s.sort_unstable();
             *acc.entry(s).or_insert(0) += 1;
             acc

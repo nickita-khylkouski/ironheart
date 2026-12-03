@@ -1,12 +1,12 @@
 //! Single-threaded, matched-clock duplicate matches. The statistical unit is
 //! one family of four focal seat rotations, with its own sequence of deals.
-use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet, UtilityExpectationCache, rules_id_from_view};
+use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet, UtilityExpectationCache};
 use crate::bots::{HeuristicBot, HeuristicWeights};
 use crate::core::*;
 use crate::dataset::NeuralModels;
 use crate::ml::{
     ihbn::IhbnModel,
-    obs::{CanonicalObs, RulesId},
+    obs::{CanonicalObs, ModelRules},
 };
 use crate::search::is_search::{self, *};
 use crate::search::neural_belief::PreparedBelief;
@@ -26,6 +26,8 @@ const PRIMARY_MS: u64 = 25;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 pub enum Rules {
     #[value(name = "playok75")]
+    PlayOk75Wta,
+    #[value(name = "playok75_pairwise")]
     PlayOk75Pairwise,
     #[value(name = "cardgames100")]
     CardGames100Wta,
@@ -33,18 +35,18 @@ pub enum Rules {
 impl Rules {
     fn target(self) -> u16 {
         match self {
-            Self::PlayOk75Pairwise => 75,
+            Self::PlayOk75Wta | Self::PlayOk75Pairwise => 75,
             Self::CardGames100Wta => 100,
         }
     }
     fn objective(self) -> MatchObjective {
         match self {
             Self::PlayOk75Pairwise => MatchObjective::PlayOkPairwise,
-            Self::CardGames100Wta => MatchObjective::WinnerTakeAll,
+            Self::PlayOk75Wta | Self::CardGames100Wta => MatchObjective::WinnerTakeAll,
         }
     }
     fn minus(self) -> bool {
-        self == Self::PlayOk75Pairwise
+        self != Self::CardGames100Wta
     }
 }
 
@@ -80,7 +82,16 @@ impl PassProvider for HeuristicBot {
         scores: [i16; 4],
         rules: Rules,
     ) -> [Card; 3] {
-        self.choose_pass(seat, hand, dir, scores, rules.target())
+        self.choose_pass_for(PassView {
+            seat,
+            hand,
+            pass_dir: dir,
+            match_scores: scores,
+            target_score: rules.target(),
+            objective: rules.objective(),
+            allow_moon_minus_26: rules.minus(),
+            qs_breaks_hearts: rules.minus(),
+        })
     }
 }
 
@@ -90,14 +101,14 @@ struct ArenaBelief {
 }
 
 impl BeliefProvider for ArenaBelief {
-    type Error = std::convert::Infallible;
+    type Error = &'static str;
 
     fn prepare<'a>(
         &'a self,
         view: &'a PlayerView,
     ) -> Result<impl Fn(u64) -> [CardSet; 4] + 'a, Self::Error> {
         let draw: Box<dyn Fn(u64) -> [CardSet; 4] + 'a> = match self.net.as_ref().and_then(|net| {
-            PreparedBelief::prepare_with_model(view, net, rules_id_from_view(view)).ok()
+            PreparedBelief::prepare_with_model(view, net, ModelRules::from_u32(net.rules_id)?).ok()
         }) {
             Some(prepared) => {
                 Box::new(move |seed| prepared.sample(&mut SmallRng::seed_from_u64(seed)).hands)
@@ -121,7 +132,7 @@ impl PolicyValueProvider for ArenaPlay {
         }
         match &self.net {
             Some(net) => {
-                let obs = rollout_observation(view);
+                let obs = rollout_observation(view, net.rules);
                 net.policy_logits_for_obs(&obs, &net.trunk(&obs))
             }
             None => self.heuristic.policy_scores(view),
@@ -131,13 +142,12 @@ impl PolicyValueProvider for ArenaPlay {
         let Some(net) = &self.net else {
             return self.heuristic.value_u01(view);
         };
-        let key = (view.match_scores, view.target_score, net.rules);
         let mut guard = self.cache.lock().unwrap();
-        if guard.as_ref().is_none_or(|c| c.key() != key) {
-            *guard = Some(UtilityExpectationCache::new(key.0, key.1, key.2));
+        if guard.as_ref().is_none_or(|c| !c.matches_view(view)) {
+            *guard = Some(UtilityExpectationCache::for_view(view));
         }
         net.policy_value(
-            &rollout_observation(view),
+            &rollout_observation(view, net.rules),
             guard.as_ref().unwrap(),
             view.seat,
         )
@@ -352,7 +362,7 @@ impl<'a, B: BeliefProvider, P: PolicyValueProvider, S: PassProvider> Lineup<'a, 
     }
     fn play(&self, v: &PlayerView, cfg: &SearchConfig<'_>) -> Result<Decision, String> {
         match cfg.mode {
-            A_Wave1Pimc => decide(v, &self.mh, &self.heuristic, cfg).map_err(|e| match e {}),
+            A_Wave1Pimc => decide(v, &self.mh, &self.heuristic, cfg).map_err(str::to_owned),
             B_NeuralBelief => {
                 decide(v, &self.models.belief, &self.heuristic, cfg).map_err(|e| e.to_string())
             }
@@ -530,7 +540,7 @@ pub fn run_arena<B: BeliefProvider, P: PolicyValueProvider, S: PassProvider>(
                 .flatten()
                 .any(|p| p.is_none_or(|us| us == 0))
             || !modes.contains(&F_FullGatedBucket)
-            || cfg.rules != Rules::PlayOk75Pairwise
+            || cfg.rules != Rules::PlayOk75Wta
         {
             return Err("final comparison requires frozen neural models, calibrated PlayOK C/F at 10/25/50 ms".into());
         }
@@ -541,7 +551,7 @@ pub fn run_arena<B: BeliefProvider, P: PolicyValueProvider, S: PassProvider>(
         let results = run_families(&lineup, cfg, &modes, Duration::from_millis(ms), [0; 4])?;
         let reference = results.iter().find(|r| r.mode == C_Wave2Pimc).unwrap();
         let full = results.iter().find(|r| r.mode == F_FullGatedBucket);
-        let primary = ms == PRIMARY_MS && cfg.rules == Rules::PlayOk75Pairwise;
+        let primary = ms == PRIMARY_MS && cfg.rules == Rules::PlayOk75Wta;
         let plan = full
             .and_then(|f| f.paired_family_variance)
             .filter(|_| primary && cfg.pool == Pool::Development && models.neural)
@@ -710,8 +720,9 @@ fn calibration_device() -> Result<String, String> {
 
 pub fn cli(args: ArenaArgs) -> Result<(), String> {
     let rules_id = match args.rules {
-        Rules::PlayOk75Pairwise => RulesId::PlayOk75Pairwise,
-        Rules::CardGames100Wta => RulesId::CardGamesIo100,
+        Rules::PlayOk75Pairwise => ModelRules::PlayOk75Pairwise,
+        Rules::PlayOk75Wta => ModelRules::PlayOk75Wta,
+        Rules::CardGames100Wta => ModelRules::CardGamesIo100,
     };
     let nets = NeuralModels::load(
         args.belief_model.as_deref(),
@@ -932,7 +943,7 @@ mod tests {
         file[6] = MODEL_KIND_PLAY;
         file[7] = 1;
         file[8..12].copy_from_slice(&OBS_SCHEMA.to_le_bytes());
-        file[12..16].copy_from_slice(&RulesId::PlayOk75Pairwise.as_u32().to_le_bytes());
+        file[12..16].copy_from_slice(&ModelRules::PlayOk75Pairwise.as_u32().to_le_bytes());
         file[16..20].copy_from_slice(&0x0001_0002u32.to_le_bytes());
         file[20..24].copy_from_slice(&(ndesc as u32).to_le_bytes());
         file[24..28].copy_from_slice(&(cursor as u32).to_le_bytes());

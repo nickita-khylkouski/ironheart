@@ -52,7 +52,11 @@ fn lse3(v: [f32; 3]) -> f32 {
 /// `c0+c1+c2 == logits.len()`. Returns `-inf` iff no feasible assignment exists.
 pub fn dp_log_z(logits: &[[f32; 3]], allowed: &[[bool; 3]], caps: [usize; 3]) -> f32 {
     let n = logits.len();
-    if caps.iter().sum::<usize>() != n {
+    if n > 52
+        || allowed.len() != n
+        || caps.iter().any(|&c| c > n)
+        || caps.iter().sum::<usize>() != n
+    {
         return f32::NEG_INFINITY;
     }
     let (c0, c1, c2) = (caps[0], caps[1], caps[2]);
@@ -123,37 +127,34 @@ impl PreparedBelief {
         view: &PlayerView,
         logits: &[[f32; 3]; 52],
     ) -> Result<Self, InconsistentObservation> {
-        Self::prepare_impl(view, logits, None)
+        Self::prepare_impl(view, || Ok(*logits), None)
     }
     /// Prepare directly from a belief `.ihbn` model: encode the view, run the
     /// belief forward pass, and prepare the DP from its log-potentials.
     pub fn prepare_with_model(
         view: &PlayerView,
         model: &IhbnModel,
-        rules: crate::ml::obs::RulesId,
+        rules: impl Into<crate::ml::obs::ModelRules>,
     ) -> Result<Self, InconsistentObservation> {
-        let hold = view.pass_dir == crate::core::PassDirection::Hold;
-        let obs = crate::ml::obs::CanonicalObs::from_player_view(
-            view,
-            rules,
-            hold || view.passed_out.len() == 3,
-            hold || view.received.len() == 3,
-        );
-        let mut indices = Vec::new();
-        sparse_indices_play(&obs, &mut indices);
-        let logits_vec = model
-            .belief_logits(&indices)
-            .map_err(|e| InconsistentObservation(e.0))?;
-        if logits_vec.len() != 156 {
-            return ierr("belief model did not return 156 logits");
-        }
-        let mut logits = [[0.0f32; 3]; 52];
-        for card in 0..52 {
-            for j in 0..3 {
-                logits[card][j] = logits_vec[card * 3 + j];
+        Self::prepare_impl(view, || {
+            let rules = rules.into();
+            let hold = view.pass_dir == crate::core::PassDirection::Hold;
+            let obs = crate::ml::obs::CanonicalObs::from_player_view(
+                view,
+                rules,
+                hold || view.passed_out.len() == 3,
+                hold || view.received.len() == 3,
+            );
+            let mut indices = Vec::new();
+            sparse_indices_play(&obs, &mut indices);
+            let logits_vec = model
+                .belief_logits(&indices)
+                .map_err(|e| InconsistentObservation(e.0))?;
+            if logits_vec.len() != 156 {
+                return ierr("belief model did not return 156 logits");
             }
-        }
-        Self::prepare(view, &logits)
+            Ok(std::array::from_fn(|card| std::array::from_fn(|j| logits_vec[card * 3 + j])))
+        }, None)
     }
     /// Like [`Self::prepare`] but reuses a caller-owned scratch buffer for the
     /// DP workspace (its allocation is retained by the caller afterwards only
@@ -164,16 +165,29 @@ impl PreparedBelief {
         logits: &[[f32; 3]; 52],
         scratch: &mut Vec<f32>,
     ) -> Result<Self, InconsistentObservation> {
-        Self::prepare_impl(view, logits, Some(scratch))
+        Self::prepare_impl(view, || Ok(*logits), Some(scratch))
     }
     fn prepare_impl(
         view: &PlayerView,
-        logits: &[[f32; 3]; 52],
+        infer: impl FnOnce() -> Result<[[f32; 3]; 52], InconsistentObservation>,
         mut scratch: Option<&mut Vec<f32>>,
     ) -> Result<Self, InconsistentObservation> {
         let my = view.seat;
-        if my > 3 {
+        if my > 3 || view.trick_leader > 3 || view.passed_to.is_some_and(|s| s >= 4 || s == my) {
             return ierr("seat out of range");
+        }
+        if [view.hand, view.played, view.received, view.passed_out]
+            .iter()
+            .any(|h| h.0 & !FULL_DECK_BITS != 0)
+        {
+            return ierr("card set contains an out-of-range card");
+        }
+        if !view
+            .received
+            .difference(view.hand.union(view.played_by[my]))
+            .is_empty()
+        {
+            return ierr("received card is absent from own hand and plays");
         }
         // Disjoint hand/played.
         if view.hand.0 & view.played.0 != 0 {
@@ -202,8 +216,8 @@ impl PreparedBelief {
                 view.trick_idx, view.history_len
             ));
         }
-        if view.trick_idx >= 13 && view.trick_len != 0 {
-            return ierr("trick_len nonzero on finished hand");
+        if view.trick_idx >= 13 {
+            return ierr("belief requires a remaining decision");
         }
         // Sequential public plays: history then current trick.
         struct Play {
@@ -223,6 +237,9 @@ impl PreparedBelief {
                     return ierr("history leader != previous winner (turn order)");
                 }
             }
+            if tr.cards.iter().any(|c| c.0 >= 52) {
+                return ierr("history card out of range");
+            }
             let (w, pts) = resolve_trick(leader, tr.cards);
             if w as u8 != tr.winner {
                 return ierr(format!("history trick {t} winner mismatch"));
@@ -239,7 +256,7 @@ impl PreparedBelief {
             prev_winner = Some(w);
         }
         // Current partial trick leader must match previous winner if any.
-        if view.history_len > 0 && view.trick_len > 0 {
+        if view.history_len > 0 {
             if Some(view.trick_leader) != prev_winner {
                 return ierr("current trick leader != previous winner");
             }
@@ -253,9 +270,18 @@ impl PreparedBelief {
                 actor: (view.trick_leader + pos) & 3,
             });
         }
+        if plays.first().is_some_and(|p| p.card != TWO_CLUBS_INDEX) {
+            return ierr("opening play must be 2C");
+        }
+        if plays.is_empty() && (view.hand.contains(Card::TWO_CLUBS) != (view.trick_leader == my)) {
+            return ierr("opening hand and leader disagree about 2C");
+        }
         // Public play set equals sequential plays, actors match played_by.
         let mut seq_bits = 0u64;
         for p in &plays {
+            if p.card >= 52 {
+                return ierr("public card out of range");
+            }
             if seq_bits & (1u64 << p.card) != 0 {
                 return ierr("duplicate public play");
             }
@@ -296,7 +322,7 @@ impl PreparedBelief {
                         | (1u8 << Suit::Diamonds as u8)
                         | (1u8 << Suit::Spades as u8);
                 }
-                if card.is_heart() {
+                if crate::core::rules::breaks_hearts(card, view.qs_breaks_hearts) {
                     hearts = true;
                 }
                 cur[pos] = card;
@@ -363,7 +389,6 @@ impl PreparedBelief {
         }
         // Card locking.
         let opps: [usize; 3] = [(my + 1) & 3, (my + 2) & 3, (my + 3) & 3];
-        let rel_of = |abs: usize| -> usize { (abs - my) & 3 };
         let mut base = [CardSet::EMPTY; 4];
         base[my] = view.hand;
         let mut locks: Vec<(u8, usize)> = Vec::new(); // (card, abs seat)
@@ -427,9 +452,6 @@ impl PreparedBelief {
         }
         let unseen = CardSet(FULL_DECK_BITS & !view.hand.0 & !view.played.0);
         let mut locked_bits = 0u64;
-        for b in base.iter().skip(0) {
-            let _ = b;
-        }
         for &opp in &opps {
             locked_bits |= base[opp].0;
         }
@@ -443,6 +465,8 @@ impl PreparedBelief {
             ));
         }
         // Allowed + logits.
+        // Encoding indexes by card, seat and trick. Run the model after validating those fields.
+        let logits = infer()?;
         let n = free_cards.len();
         let mut allowed = vec![[false; 3]; n];
         let mut lg = vec![[0.0f32; 3]; n];
@@ -469,7 +493,6 @@ impl PreparedBelief {
                 }
             }
         }
-        let _ = rel_of;
         let mut prepared = Self::from_parts_validated(
             my,
             base,
@@ -501,8 +524,24 @@ impl PreparedBelief {
         if free_cards.len() != allowed.len() || free_cards.len() != logits.len() {
             return ierr("parts length mismatch");
         }
-        if caps.iter().sum::<usize>() != free_cards.len() {
+        if caps.iter().any(|&c| c > 13) || caps.iter().sum::<usize>() != free_cards.len() {
             return ierr("capacities do not sum to free pool");
+        }
+        let mut occupied = 0u64;
+        for hand in base_hands {
+            if hand.0 & (!FULL_DECK_BITS | occupied) != 0 {
+                return ierr("invalid or overlapping locked hands");
+            }
+            occupied |= hand.0;
+        }
+        for (i, &card) in free_cards.iter().enumerate() {
+            if card >= 52 || occupied & (1u64 << card) != 0 {
+                return ierr("invalid or duplicate free card");
+            }
+            occupied |= 1u64 << card;
+            if (0..3).any(|j| allowed[i][j] && !logits[i][j].is_finite()) {
+                return ierr("non-finite logit");
+            }
         }
         let mut masks = vec![0u8; free_cards.len()];
         for t in 0..free_cards.len() {
@@ -889,6 +928,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn invalid_parts_are_rejected_before_sampling() {
+        for free in [vec![0, 0], vec![52, 1]] {
+            assert!(
+                PreparedBelief::from_parts(
+                    0,
+                    [CardSet::EMPTY; 4],
+                    free,
+                    [1, 1, 0],
+                    vec![[true; 3]; 2],
+                    vec![[0.; 3]; 2]
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            dp_log_z(&[[0.; 3]], &[], [usize::MAX, 2, 0]),
+            f32::NEG_INFINITY
+        );
+        let deal = Deal::random(&mut SmallRng::seed_from_u64(19));
+        let s = HandState::new(deal, PassDirection::Hold, [0; 4], 100);
+        let net =
+            IhbnModel::load(include_bytes!("../../tests/fixtures/v5_belief_golden.ihbn")).unwrap();
+        let mut v = s.view_for(s.current_player());
+        v.trick_len = 4;
+        assert!(
+            PreparedBelief::prepare_with_model(&v, &net, crate::ml::ModelRules::CardGamesIo100)
+                .is_err()
+        );
+        v.trick_len = 0;
+        v.received = v.unseen_cards();
+        assert!(PreparedBelief::prepare(&v, &[[0.; 3]; 52]).is_err());
     }
 
     #[test]

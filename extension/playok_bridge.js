@@ -65,6 +65,7 @@
             singleRules.push({ ruleType, data });
           }
         }
+        if (ruleLen < 0) return { reqCount: 0, singleRules: [] };
         c += 2 + ruleLen;
       }
     }
@@ -85,7 +86,7 @@
     if (ruleType === 4) {
       return !data.some((d) => Math.floor(d / 8) % 16 === rankIdx && d % 4 === suitIdx);
     }
-    return true;
+    return false;
   }
 
   function computeLegalCodesFromW(handRaw, W, mySeat) {
@@ -515,6 +516,7 @@
         tableDesc: lt ? lt.desc : "",
         scores: [0, 0, 0, 0],
         handSerial: 0,
+        historyLost: false,
         passDir: "hold",
         lastPassDir: null,
         lastPassHandSerial: 0,
@@ -535,6 +537,7 @@
         turnStartMs: now,
         trickSweepUntil: 0,
         busyUntil: 0,
+        epoch: now,
         joinedAt: now,
         lastActivityAt: now,
         wasInGame: false,
@@ -552,6 +555,12 @@
 
   function resetHandState(t) {
     t.handSerial += 1;
+    t.historyLost = false;
+    t.fb = -1;
+    t.W = [];
+    t.pc = 0;
+    t.busyUntil = 0;
+    t.trickSweepUntil = 0;
     t.passDir = "hold";
     t.prePassHand = null;
     t.passedOut = [];
@@ -655,6 +664,7 @@
       } else {
         // Mid-trick reconnect with >1 table cards and unknown leader: record cards as seen
         // rather than guessing leader from array order (which can fabricate false voids).
+        t.historyLost = true;
         for (const x of newlyPlayed) {
           t.seenPlayedCodes.add(x.code);
         }
@@ -673,6 +683,15 @@
       const idx = pending.findIndex((x) => x.seat === expectedSeat);
       const item = idx >= 0 ? pending.splice(idx, 1)[0] : pending.shift();
 
+      if (t.seenPlayedCodes.has(item.code)) continue;
+      if (t.currentTrickMap.has(item.seat)) {
+        // Two different cards from one player before four seats were seen.
+        // The missing trick cannot be reconstructed from this feed.
+        t.historyLost = true;
+        t.currentTrickMap.clear();
+        t.expectedLeader = null;
+        return;
+      }
       t.seenPlayedCodes.add(item.code);
       t.currentTrickMap.set(item.seat, item.code);
 
@@ -697,6 +716,21 @@
     }
   }
 
+  function clearRoomTables() {
+    tables.clear();
+    lobbyTables.clear();
+    roomPlayers.clear();
+    blockedTables.clear();
+    recentLeaveAttempts.clear();
+    currentOpenTableId = null;
+    activeTableId = null;
+    createdByUsTableId = null;
+    pendingCreateTableAt = 0;
+    sawLobbySnapshotInRoom = false;
+    roomEnteredAt = Date.now();
+    lobbyIdleSince = 0;
+  }
+
   function handlePacket(pkt) {
     if (!pkt || !Array.isArray(pkt.i) || pkt.i.length < 1) return;
     const b = pkt.i;
@@ -719,13 +753,7 @@
 
     // 30 (kc): entered/switched room — reset lobby tables & room players, apply room config
     if (op === 30) {
-      lobbyTables.clear();
-      roomPlayers.clear();
-      blockedTables.clear();
-      recentLeaveAttempts.clear();
-      sawLobbySnapshotInRoom = false;
-      roomEnteredAt = Date.now();
-      lobbyIdleSince = 0;
+      clearRoomTables();
       for (let i = 0; i + 1 < s.length; i += 2) {
         applyServerConfig(s[i], s[i + 1]);
       }
@@ -844,10 +872,7 @@
       if (b.length >= 3 && s.length >= 1) {
         upsertLobbyTable(b, s);
       }
-      const t = getOrCreateTable(tid);
-      t.joinedAt = now;
-      t.startClickedAt = 0;
-      t.busyUntil = 0;
+      getOrCreateTable(tid);
       publishState(false);
       return;
     }
@@ -887,7 +912,11 @@
             t.prevHandLen = 0;
             t.myHandRaw = [];
             t.myHandCodes = [];
+            t.scores = [0, 0, 0, 0];
+            t.gameOutcome = 8;
+            t.activeSeat = -1;
             t.joinedAt = Date.now();
+            t.epoch = t.joinedAt;
           }
           t.lastPassDir = null;
           t.lastPassHandSerial = 0;
@@ -909,6 +938,7 @@
       } else if (prevInGame && !nowInGame) {
         // Match just ended!
         t.matchEndedAt = Date.now();
+        t.joinedAt = t.matchEndedAt;
         t.startClickedAt = 0;
       }
 
@@ -922,6 +952,10 @@
       }
       if (prevSeat !== t.mySeat && t.mySeat >= 0) {
         resetHandState(t);
+        t.prevHandLen = 0;
+        t.myHandRaw = [];
+        t.myHandCodes = [];
+        t.activeSeat = -1;
         t.lastPassDir = null;
         t.lastPassHandSerial = 0;
         t.unknownPassLoggedSerial = -1;
@@ -985,32 +1019,6 @@
       t.lastActivityAt = Date.now();
       if (t.mySeat >= 0) activeTableId = tableId;
 
-      const numAttrs = b[3 + b[2]];
-      if (numAttrs > 0) {
-        const attrIdsStart = b[2] + 4;
-        let rowStart = attrIdsStart + numAttrs;
-        let seatIdx = 0;
-        while (b.length >= rowStart + numAttrs && seatIdx < 4) {
-          for (let d = 0; d < numAttrs; d++) {
-            const attrId = b[attrIdsStart + d];
-            const val = b[rowStart + d];
-            if (attrId === 1) {
-              t.scores[seatIdx] = val;
-            }
-          }
-          rowStart += numAttrs;
-          seatIdx++;
-        }
-      }
-
-      if (b[2] > 0) t.activeSeat = b[3];
-      if (b[2] > 1) {
-        t.gameOutcome = b[4];
-        if (t.gameOutcome !== 8 && t.matchEndedAt === 0 && t.wasInGame) {
-          t.matchEndedAt = Date.now();
-        }
-      }
-
       // Collect all TLV fields first so Trick 13 cards (`tag === 11`) belonging to
       // the previous hand are processed BEFORE `resetHandState(t)` runs for a new
       // 13-card deal (`tag === 13`), preventing Trick 13 from leaking into Trick 1.
@@ -1035,19 +1043,19 @@
         } else if (tag === 11) {
           if (idx + 2 > end) break;
           const cnt = b[idx + 1];
-          if (idx + 2 + cnt > end) break;
+          if (cnt < 0 || idx + 2 + cnt > end) return;
           obCards = b.slice(idx + 2, idx + 2 + cnt);
           idx += 2 + cnt;
         } else if (tag === 12 || tag === 15) {
           if (idx + 2 > end) break;
           const cnt = b[idx + 1];
-          if (idx + 2 + cnt > end) break;
+          if (cnt < 0 || idx + 2 + cnt > end) return;
           idx += 2 + cnt;
         } else if (tag === 13) {
           if (idx + 4 > end) break;
           const seat = b[idx + 1];
           const visCnt = b[idx + 3];
-          if (idx + 4 + visCnt > end) break;
+          if (visCnt < 0 || idx + 4 + visCnt > end) return;
           if (seat === t.mySeat && t.mySeat >= 0) {
             const rawCards = b.slice(idx + 4, idx + 4 + visCnt);
             const codes = [];
@@ -1064,7 +1072,7 @@
           if (subType === 0) {
             if (idx + 5 > end) break;
             const totalLen = b[idx + 4];
-            if (idx + 4 + totalLen > end) break;
+            if (totalLen < 2 || idx + 4 + totalLen > end) return;
             const pc = b[idx + 2];
             const wStart = idx + 6;
             let e = wStart;
@@ -1105,6 +1113,51 @@
       // PlayOK often re-broadcasts our identical 13-card hand with our Trick-1 turn prompt.
       // Never treat either a post-pass 13-card hand or a Trick-1 identical 13-card re-broadcast
       // as a new deal (doing so wipes pass_dir, passed_out, and received!).
+      // Ignore a replayed pre-play rack after our card has left it. The full
+      // old rack is identifiable from the cards we still hold and our plays.
+      if (myHandUpdate && t.myHandCodes.length > 0 && myHandUpdate.codes.length > t.myHandCodes.length &&
+          t.seenPlayedCodes.size && t.completedTricks.length < 13) {
+        const ourPlayed = t.completedTricks.map(tr => tr.cards[(4 - tr.leader) % 4]);
+        if (t.currentTrickMap.has(0)) ourPlayed.push(t.currentTrickMap.get(0));
+        const known = new Set([...t.myHandCodes, ...ourPlayed]);
+        if (myHandUpdate.codes.every(c => known.has(c)) && t.myHandCodes.every(c => myHandUpdate.codes.includes(c))) return;
+      }
+      // Once the intermediate ten or confirmed exchange has arrived, earlier
+      // pass-phase frames can no longer describe the current rack.
+      if (myHandUpdate && t.prePassHand && !t.completedTricks.length) {
+        const codes = myHandUpdate.codes;
+        const oldPrePass = codes.length === 13 && codes.every(c => t.prePassHand.includes(c));
+        if (oldPrePass && (t.prevHandLen === 10 || t.passedOut.length === 3)) return;
+        if (t.passedOut.length === 3 && codes.length === 10 &&
+            codes.every(c => t.prePassHand.includes(c) && !t.passedOut.includes(c))) return;
+      }
+
+      const numAttrs = b[3 + b[2]];
+      if (numAttrs > 0) {
+        const attrIdsStart = b[2] + 4;
+        let rowStart = attrIdsStart + numAttrs;
+        let seatIdx = 0;
+        while (b.length >= rowStart + numAttrs && seatIdx < 4) {
+          for (let d = 0; d < numAttrs; d++) {
+            const attrId = b[attrIdsStart + d];
+            const val = b[rowStart + d];
+            if (attrId === 1) {
+              t.scores[seatIdx] = val;
+            }
+          }
+          rowStart += numAttrs;
+          seatIdx++;
+        }
+      }
+
+      if (b[2] > 0) t.activeSeat = b[3];
+      if (b[2] > 1) {
+        t.gameOutcome = b[4];
+        if (t.gameOutcome !== 8 && t.matchEndedAt === 0 && t.wasInGame) {
+          t.matchEndedAt = Date.now();
+        }
+      }
+
       const isSameHand13 =
         myHandUpdate !== null &&
         myHandUpdate.codes.length === 13 &&
@@ -1441,6 +1494,9 @@
     emitBridgeEvent("watchdog_recovery", { reason, ...detail });
     publishState(true);
     setTimeout(() => {
+      if (!autoJoinConfig.enabled) return;
+      if (reason === "ws_disconnected" && activeWs?.readyState === WebSocket.OPEN) return;
+      if (reason !== "ws_disconnected" && (selectActiveTable()?.ja & 1)) return;
       try {
         const cleanUrl = `${window.location.origin}${window.location.pathname}`;
         if (window.location.hash) {
@@ -1504,6 +1560,8 @@
     }
 
     if (now - lastJoinActionAt < 1800) return;
+    if (pendingCreateTableAt && now - pendingCreateTableAt < 10000) return;
+    pendingCreateTableAt = 0;
 
     const t = selectActiveTable();
     const rating = readMyRatingFromDom();
@@ -1525,20 +1583,7 @@
         publishState(true);
         return;
       }
-      // Watchdog 1b: Completely silent/frozen table in-game for > 180s (beyond PlayOK turn timeout)
-      const silentMs = now - (t.lastActivityAt || t.joinedAt || now);
-      if (silentMs > 180000) {
-        autoJoinStatus = `Frozen table #${t.tableId} (${Math.round(silentMs / 1000)}s) → recovering`;
-        lastJoinActionAt = now;
-        emitBridgeEvent("watchdog_recovery", {
-          reason: "frozen_table_in_game",
-          tableId: t.tableId,
-          silentMs,
-        });
-        leaveTable(t.tableId, 45000);
-        publishState(true);
-        return;
-      }
+      // Silence alone cannot distinguish a frozen table from a player using their clock.
       autoJoinStatus = `${roomTag}Playing #${t.tableId} (Elo ${rating})`;
       return;
     }
@@ -1626,9 +1671,7 @@
           autoJoinStatus = `Hopping #${t.tableId} (${myFilled}/4) → #${better.tableId} (${better.filledCount}/4)`;
           lastJoinActionAt = now;
           leaveTable(t.tableId, 25000);
-          setTimeout(() => {
-            sendWsInts([72, better.tableId, 1]);
-          }, 500);
+          // Let the next lobby tick choose from current seats and room state.
           publishState(false);
           return;
         }
@@ -1653,9 +1696,7 @@
           autoJoinStatus = `Leaving empty #${t.tableId} → #${anyTable.tableId}`;
           lastJoinActionAt = now;
           leaveTable(t.tableId, 30000);
-          setTimeout(() => {
-            sendWsInts([72, anyTable.tableId, 1]);
-          }, 500);
+          // The next lobby tick rechecks eligibility and whether a game started.
           publishState(false);
           return;
         }
@@ -1664,6 +1705,7 @@
           if (altRoom) {
             leaveTable(t.tableId, 30000);
             setTimeout(() => {
+              if (!autoJoinConfig.enabled || selectActiveTable()) return;
               switchToRoom(altRoom, "empty_table_room_hop", 150000);
             }, 350);
             lastJoinActionAt = now;
@@ -1771,6 +1813,9 @@
   }
 
   function selectActiveTable() {
+    for (const table of tables.values()) {
+      if (table.mySeat >= 0 && (table.ja & 1)) return table;
+    }
     const hashMatch = (window.location.hash || "").match(/^#(\d+)/);
     if (hashMatch) {
       const hid = parseInt(hashMatch[1], 10);
@@ -1829,7 +1874,7 @@
     const inGame = (t.ja & 1) !== 0;
     const isSeated = (t.Ka & 4) !== 0;
     const isMyTurn =
-      inGame &&
+      wsConnected && inGame &&
       (t.ja & 4) === 0 &&
       (t.ja & 8) === 0 &&
       t.activeSeat === t.mySeat &&
@@ -1861,7 +1906,7 @@
           if (!t.prePassHand) {
             t.prePassHand = t.myHandCodes.slice();
           }
-        } else if (reqCount === 1 && t.myHandCodes.length > 0) {
+        } else if (reqCount === 1 && legalCodes.length > 0) {
           phase = "play";
           legalMoves = legalCodes;
           if (
@@ -1913,15 +1958,23 @@
         const c = t.currentTrickMap.get(s);
         if (c) cards.push(c);
       }
-      if (cards.length > 0 && cards.length < 4) {
+      if (cards.length === t.currentTrickMap.size && cards.length < 4) {
         currentTrick = { leader: t.expectedLeader, cards };
       }
     }
 
+    const firstCard = t.completedTricks[0]?.cards[0] ?? currentTrick?.cards[0];
+    const ourTurnInHistory = t.currentTrickMap.size > 0
+      ? currentTrick !== null && ((currentTrick.leader + currentTrick.cards.length) & 3) === 0
+      : t.expectedLeader === 0 || (t.expectedLeader === null && t.myHandCodes.includes("2C"));
+
     return {
       site: "playok",
       tableId: t.tableId,
-      tableEpoch: t.joinedAt,
+      tableEpoch: t.epoch,
+      actionKey: JSON.stringify([t.tableId, t.epoch, t.handSerial, phase, t.myHandCodes, t.completedTricks.length, currentTrick, legalMoves, matchScores]),
+      history_complete: !t.historyLost && t.myHandCodes.length + t.completedTricks.length === 13 &&
+        (!firstCard || firstCard === "2C") && ourTurnInHistory,
       mySeat: t.mySeat,
       phase,
       handSerial: t.handSerial,
@@ -2030,7 +2083,8 @@
     if (!t || t.mySeat < 0 || Date.now() < t.busyUntil) return;
     const snap = snapshotState();
     if (snap.phase !== "moon_choice") return;
-    const val = choice === -1 ? -1 : 1;
+    if (choice !== -1 && choice !== 1) return;
+    const val = choice;
     t.busyUntil = Date.now() + 300;
     sendWsInts([92, t.tableId, 8, 1, val, elapsedTenths(t)]);
   }
@@ -2049,6 +2103,8 @@
     const snap = snapshotState();
     const sig = JSON.stringify({
       tid: snap.tableId,
+      epoch: snap.tableEpoch,
+      history: snap.history_complete,
       p: snap.phase,
       hs: snap.handSerial,
       h: snap.hand,
@@ -2089,6 +2145,14 @@
     const urlStr = String(url || "");
     if (urlStr.includes("/ws/") || urlStr.includes("playok") || urlStr.includes("kurnik")) {
       ws.addEventListener("open", () => {
+        if (wsConnectedEver) {
+          clearRoomTables();
+          currentRoomName = "";
+          currentRoomCount = 0;
+          roomsList = [];
+          playerMeta.clear();
+          playerRatings.clear();
+        }
         activeWs = ws;
         const wasDisconnected = wsDisconnectedAt > 0;
         const downMs = wasDisconnected ? Date.now() - wsDisconnectedAt : 0;
@@ -2096,8 +2160,8 @@
         wsDisconnectedAt = 0;
         if (wasDisconnected) {
           emitBridgeEvent("ws_reconnected", { downMs, tableId: activeTableId });
-          publishState(true);
         }
+        publishState(true);
       });
       ws.addEventListener("close", (ev) => {
         if (activeWs === ws) {
@@ -2115,8 +2179,7 @@
         emitBridgeEvent("ws_error", { tableId: activeTableId });
       });
       ws.addEventListener("message", (ev) => {
-        if (typeof ev.data !== "string") return;
-        activeWs = ws;
+        if (ws !== activeWs || typeof ev.data !== "string") return;
         wsConnectedEver = true;
         wsDisconnectedAt = 0;
         const lines = ev.data.split("\n");
@@ -2145,6 +2208,7 @@
   window.addEventListener("message", (ev) => {
     if (ev.source !== window || !ev.data || ev.data.source !== "IRONHEART_HUD") return;
     const msg = ev.data;
+    if (msg.actionKey !== undefined && msg.actionKey !== snapshotState().actionKey) return;
     if (msg.type === "PLAY_CARD") {
       executePlay(msg.card);
     } else if (msg.type === "PASS_CARDS") {

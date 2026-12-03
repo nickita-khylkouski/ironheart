@@ -21,6 +21,7 @@ TWO_CLUBS_INDEX = 0
 class RulesId(IntEnum):
     CardGamesIo100 = 1
     PlayOk75Pairwise = 2
+    PlayOk75Wta = 3
 
     @property
     def target_score(self) -> int:
@@ -28,11 +29,11 @@ class RulesId(IntEnum):
 
     @property
     def objective(self) -> str:
-        return "winner_take_all" if self is RulesId.CardGamesIo100 else "playok_pairwise"
+        return "playok_pairwise" if self is RulesId.PlayOk75Pairwise else "winner_take_all"
 
     @property
     def allow_moon_minus_26(self) -> bool:
-        return self is RulesId.PlayOk75Pairwise
+        return self is not RulesId.CardGamesIo100
 
     @classmethod
     def from_u32(cls, v: int):
@@ -146,7 +147,7 @@ def _legal_mask(hand_bits: int, trick_idx: int, trick_cards, hearts_broken: bool
     return mask
 
 
-def _replay_played(played_cards, opening_rel):
+def _replay_played(played_cards, opening_rel, qs_breaks_hearts=False):
     """Replay public plays in relative seats, mirroring Rust from_record_128.
     Returns (voids, penalty, hand_points, hearts_broken, actors, current_leader,
     trick_idx, trick_len, play_counts, cur_trick_cards, cur_trick_len)."""
@@ -178,7 +179,7 @@ def _replay_played(played_cards, opening_rel):
                     penalty[actor] = True
         elif trick_idx >= 1 and not hearts and _suit(c) == 3:
             voids[actor] |= (1 << 0) | (1 << 1) | (1 << 2)
-        if _suit(c) == 3:
+        if _suit(c) == 3 or (qs_breaks_hearts and c == 36):
             hearts = True
         cur_trick[pos] = c
         if pos == 3:
@@ -247,7 +248,7 @@ def record_to_canonical(fields: dict, rules: RulesId) -> CanonicalObs:
         if bin(in_bits).count("1") != expect:
             raise ValueError("known incoming count")
     if phase == 1:
-        voids, penalty, hand_points, hearts, actors, current_leader, trick_idx, trick_len, play_counts, cur_cards = _replay_played(played_cards, opening_rel)
+        voids, penalty, hand_points, hearts, actors, current_leader, trick_idx, trick_len, play_counts, cur_cards = _replay_played(played_cards, opening_rel, rules == RulesId.PlayOk75Wta)
         if list(voids) != list(voids_stored):
             raise ValueError(f"void mismatch {voids_stored} vs {voids}")
         penalty_stored = [bool((penalty_packed >> r) & 1) for r in range(4)]
@@ -503,7 +504,7 @@ def sparse_indices_play(obs: CanonicalObs):
             joint.append(JOINT_OFFSET + (card * 52 + (ordv - 1)) * 4 + (obs.cards[card][4] - 1))
     out.extend(sorted(joint))
     for gi in range(54):
-        out.append(GLOBAL_BASE + GLOBAL_OFFSETS[gi] + obs.globals[gi])
+        out.append(GLOBAL_BASE + GLOBAL_OFFSETS[gi] + (0 if gi == 50 and obs.globals[gi] == 3 else obs.globals[gi]))
     return out
 
 
@@ -514,7 +515,7 @@ def sparse_indices_belief(obs: CanonicalObs):
 def sparse_indices_pass(obs: CanonicalObs):
     out = [c for c in range(52) if obs.cards[c][0]]
     for gi in range(54):
-        out.append(52 + GLOBAL_OFFSETS[gi] + obs.globals[gi])
+        out.append(52 + GLOBAL_OFFSETS[gi] + (0 if gi == 50 and obs.globals[gi] == 3 else obs.globals[gi]))
     return out
 
 
@@ -634,7 +635,7 @@ def decode_batch(records, rules_id):
                     sel = mrows[mactor == r]
                     voids[sel, r] |= 0b0111
         # hearts update (full batch, active only)
-        hearts = np.where(active & (played[:, idx] >= 39), True, hearts)
+        hearts = np.where(active & ((played[:, idx] >= 39) | ((int(rules_id) == 3) & (played[:, idx] == 36))), True, hearts)
         if pos == 3:
             lead_suit_all = cur_trick[:, 0] // 13
             lead_mask = (_SUIT[None, :] == lead_suit_all[:, None]) if False else ((cur_trick // 13) == lead_suit_all[:, None])
@@ -774,6 +775,8 @@ def sparse_csr(cards, globals_, kind='play'):
     np = _np
     cards = np.asarray(cards); globals_ = np.asarray(globals_)
     B = cards.shape[0]
+    embedded = globals_.astype(np.int64)
+    embedded[embedded[:, 50] == 3, 50] = 0
     sections = []  # (counts [B], values [n], ex [n])
     if kind == 'play':
         for pi, plane in enumerate((0, 1, 2, 5)):
@@ -789,14 +792,14 @@ def sparse_csr(cards, globals_, kind='play'):
         bb, cc = np.nonzero(m)
         vals = JOINT_OFFSET + ((cc * 52 + (cards[bb, cc, 3].astype(np.int64) - 1)) * 4 + (cards[bb, cc, 4].astype(np.int64) - 1))
         sections.append((m.sum(axis=1).astype(np.int64), vals.astype(np.int64), bb.astype(np.int64)))
-        grow = np.array(GLOBAL_OFFSETS, dtype=np.int64)[None, :] + globals_.astype(np.int64)
+        grow = np.array(GLOBAL_OFFSETS, dtype=np.int64)[None, :] + embedded
         sections.append((np.full(B, 54, dtype=np.int64),
                          (GLOBAL_BASE + grow).ravel(), np.repeat(np.arange(B, dtype=np.int64), 54)))
     else:
         m = cards[:, :, 0] > 0
         bb, cc = np.nonzero(m)
         sections.append((m.sum(axis=1).astype(np.int64), cc.astype(np.int64), bb.astype(np.int64)))
-        grow = np.array(GLOBAL_OFFSETS, dtype=np.int64)[None, :] + globals_.astype(np.int64)
+        grow = np.array(GLOBAL_OFFSETS, dtype=np.int64)[None, :] + embedded
         sections.append((np.full(B, 54, dtype=np.int64),
                          (52 + grow).ravel(), np.repeat(np.arange(B, dtype=np.int64), 54)))
     counts = np.stack([s[0] for s in sections], axis=1) if sections else np.zeros((B, 0), dtype=np.int64)

@@ -5,7 +5,7 @@ use crate::core::{
     Bot, Card, CardSet, CompletedTrick, DEFAULT_TARGET_SCORE, MatchObjective, PassDirection,
     PlayerView, Rank, Suit, resolve_trick,
 };
-use crate::ml::ihbn::{IhbnModel, MODEL_KIND_BELIEF};
+use crate::ml::ihbn::IhbnModel;
 use crate::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -94,7 +94,7 @@ pub struct EvalRequest {
     #[serde(default)]
     pub match_scores: [i16; 4],
     /// Target score (default 100).
-    #[serde(default = "default_target")]
+    #[serde(default)]
     pub target_score: u16,
     /// Pass direction for this hand: `"left"`, `"right"`, `"across"`, `"hold"`
     /// (unknown/unobserved values are handled as `"hold"` — no pass clues).
@@ -105,7 +105,7 @@ pub struct EvalRequest {
     pub objective: String,
     /// PlayOK moon rule: shooter chooses `-26` vs `+26` optimally.
     #[serde(default)]
-    pub allow_moon_minus_26: bool,
+    pub allow_moon_minus_26: Option<bool>,
     /// Optional explicit override for whether Q♠ breaks hearts (defaults to `allow_moon_minus_26`,
     /// matching PlayOK where Q♠ breaks hearts and CardGames.io where only Hearts break hearts).
     #[serde(default)]
@@ -133,8 +133,15 @@ pub struct EvalRequest {
 fn default_bot_tier() -> String {
     "gm".to_string()
 }
-fn default_target() -> u16 {
-    DEFAULT_TARGET_SCORE
+fn api_table_rules(name: &str, target: u16) -> (MatchObjective, u16, bool) {
+    let profile = name.trim().to_ascii_lowercase();
+    let playok = matches!(profile.as_str(), "playok" | "playok75" | "playok75_wta" | "playok75_pairwise");
+    let target = match (target, playok) {
+        (0, true) => 75,
+        (0, false) => DEFAULT_TARGET_SCORE,
+        (n, _) => n,
+    };
+    (parse_objective(&profile), target, playok)
 }
 fn default_pass_dir() -> String {
     "hold".to_string()
@@ -144,7 +151,7 @@ fn default_pass_dir() -> String {
 pub struct MoonChoiceRequest {
     #[serde(default)]
     pub match_scores: [i16; 4],
-    #[serde(default = "default_target")]
+    #[serde(default)]
     pub target_score: u16,
     #[serde(default)]
     pub objective: String,
@@ -153,6 +160,8 @@ pub struct MoonChoiceRequest {
     pub shooter: usize,
     #[serde(default)]
     pub seat: Option<usize>,
+    #[serde(default)]
+    pub allow_moon_minus_26: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -329,12 +338,7 @@ fn load_ok_json(kind: &str, bytes_len: usize) -> String {
 /// any previously loaded belief model.
 pub fn load_belief_model(bytes: &[u8]) -> Result<String, String> {
     let model = IhbnModel::from_ihbn_bytes(bytes).map_err(|e| e.0)?;
-    if model.model_kind != MODEL_KIND_BELIEF {
-        return Err(format!(
-            "ihbn: model_kind {} != belief ({MODEL_KIND_BELIEF})",
-            model.model_kind
-        ));
-    }
+    model.validate_belief().map_err(|e| e.0)?;
     *BELIEF_MODEL
         .lock()
         .map_err(|_| "belief model registry poisoned".to_string())? = Some(Arc::new(model));
@@ -444,17 +448,18 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
     let mode = req.mode.trim().to_ascii_lowercase();
     let bot_name = req.bot.trim().to_ascii_lowercase();
     let pass_dir = parse_pass_dir(&req.pass_dir);
-    let objective = parse_objective(&req.objective);
-    let target = if req.target_score == 0 {
-        DEFAULT_TARGET_SCORE
-    } else {
-        req.target_score
-    };
+    let (objective, target, playok) = api_table_rules(&req.objective, req.target_score);
 
-    if mode == "moon_choice" || mode == "moon" {
+    let moon_request = matches!(mode.as_str(), "moon_choice" | "moon");
+    let allow_moon_minus_26 = req.allow_moon_minus_26.unwrap_or(moon_request || playok);
+    if moon_request {
         let shooter = req.shooter & 3;
         let (minus_u, plus_u) = moon_choice_utilities(req.match_scores, shooter, target, objective);
-        let choice = choose_moon_option(req.match_scores, shooter, target, objective);
+        let choice = if allow_moon_minus_26 {
+            choose_moon_option(req.match_scores, shooter, target, objective)
+        } else {
+            1
+        };
         return EvalResponse {
             ok: true,
             error: None,
@@ -471,7 +476,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             is_endgame_dd: false,
             legal_moves: Vec::new(),
             objective: objective.as_str().to_string(),
-            allow_moon_minus_26: req.allow_moon_minus_26,
+            allow_moon_minus_26,
             moon_choice: Some(choice),
             minus_26_utility: Some(minus_u),
             plus_26_utility: Some(plus_u),
@@ -484,7 +489,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         Err(e) => return EvalResponse::err(mode, bot_name, e),
     };
 
-    let (bot, dd_cards_thresh) = build_bot(&bot_name, objective, req.allow_moon_minus_26);
+    let (bot, dd_cards_thresh) = build_bot(&bot_name, objective, allow_moon_minus_26);
 
     if mode == "pass" {
         if hand.len() != 13 {
@@ -503,7 +508,16 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         } else {
             pass_dir
         };
-        let ranked = bot.explain_pass(0, hand, eval_pass_dir, req.match_scores, target);
+        let ranked = bot.explain_pass_for(crate::core::PassView {
+            seat: 0,
+            hand,
+            pass_dir: eval_pass_dir,
+            match_scores: req.match_scores,
+            target_score: target,
+            objective,
+            allow_moon_minus_26,
+            qs_breaks_hearts: req.qs_breaks_hearts.unwrap_or(allow_moon_minus_26),
+        });
         if ranked.is_empty() {
             return EvalResponse::err(mode, bot_name, "No pass candidates returned");
         }
@@ -555,7 +569,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             is_endgame_dd: false,
             legal_moves: Vec::new(),
             objective: objective.as_str().to_string(),
-            allow_moon_minus_26: req.allow_moon_minus_26,
+            allow_moon_minus_26,
             moon_choice: None,
             minus_26_utility: None,
             plus_26_utility: None,
@@ -587,15 +601,14 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
     let mut only_penalty_trick0 = [false; 4];
     let mut hand_sizes = [13u8; 4];
     let mut hearts_broken = false;
-    let qs_breaks_hearts = req.qs_breaks_hearts.unwrap_or(req.allow_moon_minus_26);
+    let qs_breaks_hearts = req.qs_breaks_hearts.unwrap_or(allow_moon_minus_26);
     let mut hand_points = [0u8; 4];
     let mut history = [CompletedTrick::default(); 13];
     let mut history_len = 0u8;
 
-    // If the client refreshed/attached mid-hand, `completed_tricks` missed one or more
-    // earlier tricks, so `hand.len() + completed_tricks.len() < 13`. In that case we must
-    // not infer Trick-0 penalty-only or unbroken-heart voids from earlier unobserved tricks.
-    let is_mid_hand_reconnect = (hand.len() as usize + req.completed_tricks.len()) < 13;
+    // A forced heart lead establishes non-heart voids only with a complete prefix.
+    // Decide after removing stale, already-played DOM cards from the visible hand.
+    let mut forced_heart_voids = [0u8; 4];
 
     for (t_idx, tr) in req.completed_tricks.iter().enumerate() {
         if t_idx >= 13 || tr.cards.len() != 4 {
@@ -605,18 +618,24 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                 format!("Completed trick {} must have 4 cards", t_idx),
             );
         }
-        let leader = tr.leader & 3;
+        let leader = tr.leader;
+        if leader > 3 || (t_idx > 0 && usize::from(history[t_idx - 1].winner) != leader) {
+            return EvalResponse::err(mode, bot_name, "Invalid completed trick leader");
+        }
         let mut cards = [Card::from_index(0); 4];
         for (i, raw) in tr.cards.iter().enumerate() {
             let c = match parse_card_flexible(raw) {
                 Some(c) => c,
                 None => return EvalResponse::err(mode, bot_name, format!("Bad card '{}'", raw)),
             };
+            if played.contains(c) {
+                return EvalResponse::err(mode, bot_name, format!("Duplicate public play {c}"));
+            }
             let p = (leader + i) & 3;
             if i == 0 {
-                if !is_mid_hand_reconnect && t_idx >= 1 && !hearts_broken && c.suit() == Suit::Hearts
+                if t_idx >= 1 && !hearts_broken && c.suit() == Suit::Hearts
                 {
-                    void_mask[p] |= (1u8 << (Suit::Clubs as u8))
+                    forced_heart_voids[p] |= (1u8 << (Suit::Clubs as u8))
                         | (1u8 << (Suit::Diamonds as u8))
                         | (1u8 << (Suit::Spades as u8));
                 }
@@ -624,12 +643,12 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                 let lead_suit = cards[0].suit();
                 if c.suit() != lead_suit {
                     void_mask[p] |= 1u8 << (lead_suit as u8);
-                    if !is_mid_hand_reconnect && t_idx == 0 && c.is_penalty() {
+                    if t_idx == 0 && c.is_penalty() {
                         only_penalty_trick0[p] = true;
                     }
                 }
             }
-            if c.is_heart() || (qs_breaks_hearts && c == Card::QUEEN_SPADES) {
+            if crate::core::rules::breaks_hearts(c, qs_breaks_hearts) {
                 hearts_broken = true;
             }
             cards[i] = c;
@@ -658,6 +677,10 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
     let mut trick_len = 0u8;
 
     if let Some(cur) = &req.current_trick {
+        if cur.leader > 3 || (history_len > 0 && cur.leader != trick_leader) {
+            return EvalResponse::err(mode, bot_name, "Invalid current trick leader");
+        }
+        trick_leader = cur.leader;
         if !cur.cards.is_empty() {
             if cur.cards.len() >= 4 {
                 return EvalResponse::err(
@@ -666,7 +689,6 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                     "current_trick must have 0..=3 cards before seat 0 plays",
                 );
             }
-            trick_leader = cur.leader & 3;
             for (i, raw) in cur.cards.iter().enumerate() {
                 let c = match parse_card_flexible(raw) {
                     Some(c) => c,
@@ -674,14 +696,16 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                         return EvalResponse::err(mode, bot_name, format!("Bad card '{}'", raw));
                     }
                 };
+                if played.contains(c) {
+                    return EvalResponse::err(mode, bot_name, format!("Duplicate public play {c}"));
+                }
                 let p = (trick_leader + i) & 3;
                 if i == 0 {
-                    if !is_mid_hand_reconnect
-                        && trick_idx >= 1
+                    if trick_idx >= 1
                         && !hearts_broken
                         && c.suit() == Suit::Hearts
                     {
-                        void_mask[p] |= (1u8 << (Suit::Clubs as u8))
+                        forced_heart_voids[p] |= (1u8 << (Suit::Clubs as u8))
                             | (1u8 << (Suit::Diamonds as u8))
                             | (1u8 << (Suit::Spades as u8));
                     }
@@ -689,12 +713,12 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                     let lead_suit = trick_cards[0].suit();
                     if c.suit() != lead_suit {
                         void_mask[p] |= 1u8 << (lead_suit as u8);
-                        if !is_mid_hand_reconnect && trick_idx == 0 && c.is_penalty() {
+                        if trick_idx == 0 && c.is_penalty() {
                             only_penalty_trick0[p] = true;
                         }
                     }
                 }
-                if c.is_heart() || (qs_breaks_hearts && c == Card::QUEEN_SPADES) {
+                if crate::core::rules::breaks_hearts(c, qs_breaks_hearts) {
                     hearts_broken = true;
                 }
                 trick_cards[i] = c;
@@ -722,10 +746,40 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             hand_sizes[p] = hand_sizes[p].saturating_sub(missing_tricks);
         }
         only_penalty_trick0 = [false; 4];
-        trick_idx = history_len.saturating_add(missing_tricks).min(12);
+        trick_idx = history_len.saturating_add(missing_tricks);
+    } else {
+        for p in 0..4 {
+            void_mask[p] |= forced_heart_voids[p];
+        }
+        let first_card = if history_len > 0 {
+            Some(history[0].cards[0])
+        } else if trick_len > 0 {
+            Some(trick_cards[0])
+        } else {
+            None
+        };
+        if first_card.is_some_and(|c| c != Card::TWO_CLUBS) {
+            return EvalResponse::err(mode, bot_name, "Opening play must be 2C");
+        }
     }
 
-    let initial_hand = clean_hand.union(played_by[0]);
+    if clean_hand.len() + played_by[0].len() > 13 || trick_idx >= 13 {
+        return EvalResponse::err(
+            mode,
+            bot_name,
+            "Hand size is inconsistent with public plays",
+        );
+    }
+    if ((trick_leader + usize::from(trick_len)) & 3) != 0 {
+        return EvalResponse::err(mode, bot_name, "Seat zero is not next to play");
+    }
+    if trick_idx == 0 && trick_len == 0 && !clean_hand.contains(Card::TWO_CLUBS) {
+        return EvalResponse::err(mode, bot_name, "Opening leader must hold 2C");
+    }
+    let initial_hand = clean_hand
+        .union(played_by[0])
+        .difference(received)
+        .union(passed_out);
     let view = PlayerView {
         seat: 0,
         hand: clean_hand,
@@ -749,7 +803,8 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         match_scores: req.match_scores,
         target_score: target,
         objective,
-        allow_moon_minus_26: req.allow_moon_minus_26,
+        allow_moon_minus_26,
+        qs_breaks_hearts,
         history,
         history_len,
     };
@@ -798,7 +853,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         is_endgame_dd,
         legal_moves: legal_list,
         objective: objective.as_str().to_string(),
-        allow_moon_minus_26: req.allow_moon_minus_26,
+        allow_moon_minus_26,
         moon_choice: None,
         minus_26_utility: None,
         plus_26_utility: None,
@@ -808,15 +863,14 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
 
 /// Evaluate an optimal PlayOK moon choice (`-26` vs `+26`) from a JSON request.
 pub fn evaluate_moon_choice(req: &MoonChoiceRequest) -> MoonChoiceResponse {
-    let target = if req.target_score == 0 {
-        DEFAULT_TARGET_SCORE
-    } else {
-        req.target_score
-    };
+    let (objective, target, _) = api_table_rules(&req.objective, req.target_score);
     let shooter = req.seat.unwrap_or(req.shooter) & 3;
-    let objective = parse_objective(&req.objective);
     let (minus_u, plus_u) = moon_choice_utilities(req.match_scores, shooter, target, objective);
-    let choice = choose_moon_option(req.match_scores, shooter, target, objective);
+    let choice = if req.allow_moon_minus_26.unwrap_or(true) {
+        choose_moon_option(req.match_scores, shooter, target, objective)
+    } else {
+        1
+    };
     MoonChoiceResponse {
         ok: true,
         error: None,
@@ -959,6 +1013,10 @@ mod tests {
         );
         // The golden belief fixture loads and flips only the belief flag.
         let golden = include_bytes!("../tests/fixtures/v5_belief_golden.ihbn");
+        let mut unsupported = golden.to_vec();
+        unsupported[12..16].copy_from_slice(&99u32.to_le_bytes());
+        assert!(load_belief_model(&unsupported).is_err());
+        assert!(!loaded_models().belief);
         let ok = load_belief_model(golden).expect("golden belief model must load");
         assert!(ok.contains("\"ok\":true"), "{ok}");
         assert!(ok.contains("\"model\":\"belief\""), "{ok}");
@@ -975,6 +1033,55 @@ mod tests {
             loaded_models_json(),
             r#"{"belief":false,"play":false,"pass":false}"#
         );
+    }
+
+    #[test]
+    fn named_playok_table_defaults_to_75_wta_and_both_rules() {
+        assert_eq!(api_table_rules("playok", 0), (MatchObjective::WinnerTakeAll, 75, true));
+        assert_eq!(api_table_rules("playok75", 100), (MatchObjective::WinnerTakeAll, 100, true));
+        let req = serde_json::json!({"mode":"play", "bot":"gen7", "objective":"playok",
+            "hand":["QH","2H","5C","4C","9D","7D","JS","5S","3S","8H","3H","TC"],
+            "completed_tricks":[{"leader":1,"cards":["2C","KC","QS","AC"]}]});
+        let v: serde_json::Value = serde_json::from_str(&evaluate_json(&req.to_string())).unwrap();
+        assert_eq!(v["hearts_broken"], true);
+        assert_eq!(v["allow_moon_minus_26"], true);
+        assert_eq!(v["objective"], "winner_take_all");
+    }
+
+    #[test]
+    fn disabled_minus_is_respected_by_both_moon_endpoints() {
+        let mut req = serde_json::json!({"mode":"moon", "target_score":75, "match_scores":[60,0,30,59], "shooter":0});
+        for (minus, expected) in [(true, -1), (false, 1)] {
+            req["allow_moon_minus_26"] = minus.into();
+            let input = req.to_string();
+            let plain: serde_json::Value =
+                serde_json::from_str(&evaluate_moon_choice_json(&input)).unwrap();
+            let general: serde_json::Value = serde_json::from_str(&evaluate_json(&input)).unwrap();
+            assert_eq!(plain["choice"], expected);
+            assert_eq!(general["moon_choice"], expected);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_public_play_before_search() {
+        let base = serde_json::json!({"mode":"play", "bot":"gen7", "hand":["2C","3C","4C","5C","6C","7C","8C","9C","TC","JC","QC","KC","AC"]});
+        for trick in [
+            serde_json::json!({"leader":2,"cards":["2D","2D"]}),
+            serde_json::json!({"leader":1,"cards":[]}),
+            serde_json::json!({"leader":3,"cards":["2D"]}),
+        ] {
+            let mut request = base.clone();
+            request["current_trick"] = trick;
+            let response: serde_json::Value =
+                serde_json::from_str(&evaluate_json(&request.to_string())).unwrap();
+            assert_eq!(response["ok"], false);
+            assert!(!response["error"].as_str().unwrap().contains("panic"));
+        }
+        let mut request = base;
+        request["hand"][0] = "2D".into();
+        let response: serde_json::Value =
+            serde_json::from_str(&evaluate_json(&request.to_string())).unwrap();
+        assert_eq!(response["ok"], false);
     }
 
     #[test]

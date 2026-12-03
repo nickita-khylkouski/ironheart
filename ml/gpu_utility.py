@@ -150,7 +150,7 @@ class GPUUtilityTable(nn.Module):
         s1, s3, o1, o3 = _cas_asc(s1, s3, o1, o3)
         s1, s2, o1, o2 = _cas_asc(s1, s2, o1, o2)
 
-        r = (int(target_score) - s3).clamp(0, 100).long()
+        r = (target_score - s3).clamp(0, 100).long()
         g1 = (s1 - s0).clamp(0, 80).long()
         d2 = (s2 - s1).clamp(0, 70).long()
         d3 = (s3 - s2).clamp(0, 70).long()
@@ -210,14 +210,14 @@ class GPUUtilityTable(nn.Module):
         # Exact terminal overrides in sorted order (ZERO [B, 4, 4] pairwise_payoff!)
         if rules_id == 2:
             if target_score > 0:
-                term = s3 >= int(target_score)
+                term = s3 >= target_score
                 c = 50.0 / 3.0
                 v0 = torch.where(term, c * (3.0 - 0.5 * (e01 + e02 + e03)), v0)
                 v1 = torch.where(term, c * (2.0 + 0.5 * e01 - 0.5 * (e12 + e13)), v1)
                 v2 = torch.where(term, c * (1.0 + 0.5 * (e02 + e12) - 0.5 * e23), v2)
                 v3 = torch.where(term, c * (0.5 * (e03 + e13 + e23)), v3)
         else:
-            term = (s3 >= int(target_score)) & (s0 < s1)
+            term = (s3 >= target_score) & (s0 < s1)
             v0 = torch.where(term, 100.0, v0)
             v1 = torch.where(term, 0.0, v1)
             v2 = torch.where(term, 0.0, v2)
@@ -236,6 +236,13 @@ class GPUUtilityTable(nn.Module):
         rules_id: int = 2,
     ) -> torch.Tensor:
         """Exact end-of-hand utility [B, 4] matching `hand_outcome_utility_with_rules`."""
+        return self._score_hand(match_scores, raw_hand_points, target_score, rules_id, False)
+
+    def next_match_scores(self, match_scores, raw_hand_points, target_score, rules_id):
+        """Advance a duplicate match using the same moon decision as the critic."""
+        return self._score_hand(match_scores, raw_hand_points, target_score, rules_id, True)
+
+    def _score_hand(self, match_scores, raw_hand_points, target_score, rules_id, return_scores):
         ms = match_scores.to(torch.int32).clamp(-32768, 32767)
         rp = raw_hand_points.to(torch.int32)
 
@@ -247,12 +254,15 @@ class GPUUtilityTable(nn.Module):
         is_shooter = torch.where(is_scored_moon.unsqueeze(1), rp == 0, is_26)
 
         normal_next = (ms + torch.where(has_moon.unsqueeze(1), torch.where(is_shooter, 0, 26), rp)).clamp(-32768, 32767)
-        if rules_id != 2:
+        if rules_id == 1:
+            if return_scores:
+                return normal_next
             return self.match_scores_utility(normal_next, target_score, rules_id)
 
         # Single batched [2*B, 4] lookup for both +26 and -26 branches (halves kernel launches, zero sync)
         minus_next = (ms + torch.where(is_shooter, -26, 0)).clamp(-32768, 32767)
-        both_u = self.match_scores_utility(torch.cat([normal_next, minus_next], dim=0), target_score, rules_id)
+        targets = target_score.repeat(2) if isinstance(target_score, torch.Tensor) else target_score
+        both_u = self.match_scores_utility(torch.cat([normal_next, minus_next], dim=0), targets, rules_id)
         B = ms.shape[0]
         plus_u = both_u[:B]
         minus_u = both_u[B:]
@@ -261,6 +271,8 @@ class GPUUtilityTable(nn.Module):
         shooter_plus = plus_u.gather(1, shooter).squeeze(1)
         shooter_minus = minus_u.gather(1, shooter).squeeze(1)
         pick_minus = has_moon & (shooter_minus > shooter_plus)
+        if return_scores:
+            return torch.where(pick_minus.unsqueeze(1), minus_next, normal_next)
         return torch.where(pick_minus.unsqueeze(1), minus_u, plus_u)
 
     def u01_from_scores(

@@ -12,7 +12,7 @@
 //!   `plane * 52 + c` row for plane 5 (`5*52 = 260`) collided with domain
 //!   rows `208..572`; the canonical `BIN_PLANE_OFFSETS = [0,52,104,156]`
 //!   fixes this.
-//! * Rules identity is `RulesId` (`CardGamesIo100 = 1 -> /100.0`,
+//! * Rules identity is `ModelRules` (`CardGamesIo100 = 1 -> /100.0`,
 //!   `PlayOk75Pairwise = 2 -> /50.0`) via `u01_hand_outcome`. The old
 //!   private `RULES_WINNER_TAKE_ALL = 0 / RULES_PLAYOK75 = 1` with a flat
 //!   `/100.0` divisor mis-scaled PlayOK pairwise utilities by 2x.
@@ -32,7 +32,7 @@ use crate::ml::ihbn::{
     MODEL_KIND_PLAY, OP_AFFINE, OP_EMBED_BAG,
 };
 use crate::ml::obs::{
-    CanonicalObs, PASS_BAG_ROWS, PLAY_BAG_ROWS, RulesId, sparse_indices_pass, sparse_indices_play,
+    CanonicalObs, PASS_BAG_ROWS, PLAY_BAG_ROWS, ModelRules, sparse_indices_pass, sparse_indices_play,
     u01_hand_outcome,
 };
 
@@ -107,25 +107,22 @@ impl CanonicalObs {
 }
 
 /// Canonical rules identity for a view, from its Wave 1 objective.
-pub fn rules_id_from_view(view: &PlayerView) -> RulesId {
-    if view.objective == MatchObjective::PlayOkPairwise {
-        RulesId::PlayOk75Pairwise
-    } else {
-        RulesId::CardGamesIo100
-    }
+pub fn rules_id_from_view(view: &PlayerView) -> ModelRules {
+    ModelRules::from_match(view.objective, view.allow_moon_minus_26)
 }
 
 /// Rules identity inferred from a match target (pre-pass has no objective).
-pub fn rules_id_from_target(target_score: u16) -> RulesId {
-    if target_score == RulesId::PlayOk75Pairwise.target_score() {
-        RulesId::PlayOk75Pairwise
+pub fn rules_id_from_target(target_score: u16) -> ModelRules {
+    if target_score == ModelRules::PlayOk75Pairwise.target_score() {
+        ModelRules::PlayOk75Wta
     } else {
-        RulesId::CardGamesIo100
+        ModelRules::CardGamesIo100
     }
 }
 
 #[inline(always)]
-pub fn rules_objective(rules: RulesId) -> (MatchObjective, bool) {
+pub fn rules_objective(rules: impl Into<ModelRules>) -> (MatchObjective, bool) {
+    let rules = rules.into();
     (rules.objective(), rules.allow_moon_minus_26())
 }
 
@@ -143,7 +140,12 @@ pub fn encode_view(view: &PlayerView, phase: u8) -> CanonicalObs {
             rules,
         )
     } else {
-        CanonicalObs::from_player_view(view, rules, true, true)
+        CanonicalObs::from_player_view(
+            view,
+            rules,
+            view.pass_dir == PassDirection::Hold || view.passed_out.len() == 3,
+            view.pass_dir == PassDirection::Hold || view.received.len() == 3,
+        )
     }
 }
 
@@ -280,7 +282,7 @@ pub fn log_factorial_table() -> [f32; 14] {
 /// Multinomial log-PMF of residual `d` (sum must equal `r`), `-inf` if invalid.
 pub fn multinomial_log_pmf(d: [i32; 4], r: u8, p: [f32; 4]) -> f32 {
     let lf = log_factorial_table();
-    if d.iter().any(|&x| x < 0) || d.iter().sum::<i32>() != r as i32 {
+    if r > 13 || d.iter().any(|x| !(0..=13).contains(x)) || d.iter().sum::<i32>() != i32::from(r) {
         return f32::NEG_INFINITY;
     }
     let mut v = lf[r as usize];
@@ -531,34 +533,31 @@ pub fn outcome_context_from_obs(obs: &CanonicalObs) -> OutcomeContext {
     // h is completed HEARTS (globals 34..37 are total raw points, incl. queen).
     let mut h = [0u8; 4];
     // played cards by ordinal
-    let l = obs.played_count();
-    let completed = (l / 4) * 4;
-    let mut by_ord = [255u8; 52];
-    let mut actor_of = [0usize; 53];
-    for c in 0..52 {
-        let o = obs.cards[c][3] as usize;
-        if o > 0 {
-            by_ord[o] = c as u8;
-            actor_of[o] = (obs.cards[c][4] as usize).saturating_sub(1);
+    let completed = usize::from(obs.globals[45]).min(13) * 4;
+    let mut by_ord = [None; 53];
+    for (card, fields) in obs.cards.iter().enumerate() {
+        if fields[3] > 0 {
+            by_ord[usize::from(fields[3])] =
+                Some((Card(card as u8), fields[4].saturating_sub(1) as usize));
         }
     }
-    let mut queen_completed: Option<usize> = None;
-    let mut t = 1usize;
-    while t + 3 <= completed {
-        let cards: Vec<Card> = (t..t + 4).map(|o| Card(by_ord[o])).collect();
-        let leader = actor_of[t];
-        let w = trick_winner(leader, &cards);
-        h[w] += cards.iter().filter(|c| c.is_heart()).count() as u8;
-        if cards.iter().any(|c| c.is_queen_spades()) {
-            queen_completed = Some(w);
+    let mut queen_completed = None;
+    for trick in by_ord[1..=completed].chunks_exact(4) {
+        let [Some((a, leader)), Some((b, _)), Some((c, _)), Some((d, _))] = *trick else {
+            continue; // Earlier tricks can be absent after reconnect.
+        };
+        let cards = [a, b, c, d];
+        let winner = trick_winner(leader, &cards);
+        h[winner] += cards.iter().filter(|c| c.is_heart()).count() as u8;
+        if cards.contains(&Card::QUEEN_SPADES) {
+            queen_completed = Some(winner);
         }
-        t += 4;
     }
-    let table_cards: Vec<Card> = if l > completed {
-        (completed + 1..=l).map(|o| Card(by_ord[o])).collect()
-    } else {
-        Vec::new()
-    };
+    let table_cards: Vec<Card> = by_ord[completed + 1..]
+        .iter()
+        .flatten()
+        .map(|&(card, _)| card)
+        .collect();
     let table_hearts: u8 = table_cards.iter().filter(|c| c.is_heart()).count() as u8;
     let table_qs = table_cards.iter().any(|c| c.is_queen_spades());
     let is_final = obs.globals[45] == 12;
@@ -731,7 +730,12 @@ pub fn outcome_distribution(
 #[inline(always)]
 /// End-of-hand utility on `[0,1]`, delegated to the canonical
 /// `crate::ml::obs::u01_hand_outcome` (WTA /100, PlayOK pairwise /50).
-pub fn utility_u01(start_scores: [i16; 4], raw: [u8; 4], target: u16, rules: RulesId) -> [f32; 4] {
+pub fn utility_u01(
+    start_scores: [i16; 4],
+    raw: [u8; 4],
+    target: u16,
+    rules: impl Into<ModelRules>,
+) -> [f32; 4] {
     u01_hand_outcome(start_scores, raw, target, rules)
 }
 
@@ -766,7 +770,9 @@ pub fn rotate_component_index(k_rel: usize, my_seat: usize) -> usize {
 pub struct UtilityExpectationCache {
     pub start_scores: [i16; 4], // absolute seat order
     pub target_score: u16,
-    pub rules: RulesId,
+    pub rules: ModelRules,
+    objective: MatchObjective,
+    minus: bool,
     pub tuples: Vec<[u8; 4]>,
     index_of: Vec<i32>,          // 14^4 dense lookup, -1 = absent
     succ: Vec<[i32; 4]>,         // successor tuple index per seat (or -1)
@@ -776,11 +782,55 @@ pub struct UtilityExpectationCache {
 }
 
 impl UtilityExpectationCache {
-    pub fn key(&self) -> ([i16; 4], u16, RulesId) {
+    pub fn key(&self) -> ([i16; 4], u16, ModelRules) {
         (self.start_scores, self.target_score, self.rules)
     }
 
-    pub fn new(start_scores: [i16; 4], target_score: u16, rules_id: RulesId) -> Self {
+    pub fn new(start_scores: [i16; 4], target_score: u16, rules_id: impl Into<ModelRules>) -> Self {
+        let rules_id = rules_id.into();
+        Self::with_match_rules(
+            start_scores,
+            target_score,
+            rules_id,
+            rules_id.objective(),
+            rules_id.allow_moon_minus_26(),
+        )
+    }
+
+    pub(crate) fn matches_view(&self, view: &PlayerView) -> bool {
+        self.start_scores == view.match_scores
+            && self.target_score == view.target_score
+            && self.objective == view.objective
+            && self.minus == view.allow_moon_minus_26
+    }
+
+    pub(crate) fn for_view(view: &PlayerView) -> Self {
+        Self::with_match_rules(
+            view.match_scores,
+            view.target_score,
+            rules_id_from_view(view),
+            view.objective,
+            view.allow_moon_minus_26,
+        )
+    }
+
+    fn with_match_rules(
+        start_scores: [i16; 4],
+        target_score: u16,
+        rules_id: ModelRules,
+        objective: MatchObjective,
+        minus: bool,
+    ) -> Self {
+        let utility = |raw| {
+            crate::core::hand_outcome_utility_with_rules(
+                start_scores,
+                raw,
+                target_score,
+                objective,
+                minus,
+            )
+            .map(|u| crate::search::is_search::normalize(u, objective))
+        };
         let tuples = enumerate_heart_tuples(13);
         debug_assert_eq!(tuples.len(), 2380);
         let mut index_of = vec![-1i32; 14 * 14 * 14 * 14];
@@ -811,7 +861,7 @@ impl UtilityExpectationCache {
                 for q in 0..4 {
                     let mut raw = b;
                     raw[q] += 13;
-                    term_u[i * 4 + q] = utility_u01(start_scores, raw, target_score, rules_id);
+                    term_u[i * 4 + q] = utility(raw);
                 }
             }
         }
@@ -864,12 +914,14 @@ impl UtilityExpectationCache {
         for s in 0..4 {
             let mut raw = [0u8; 4];
             raw[s] = 26;
-            moon_u01[s] = utility_u01(start_scores, raw, target_score, rules_id);
+            moon_u01[s] = utility(raw);
         }
         Self {
             start_scores,
             target_score,
             rules: rules_id,
+            objective,
+            minus,
             tuples,
             index_of,
             succ,
@@ -886,11 +938,14 @@ impl UtilityExpectationCache {
     /// Static successor table: tuple index of `b + e_s` per seat, or -1.
     pub fn successor(&self, b: [u8; 4], s: usize) -> Option<usize> {
         let i = self.tuple_index(b)?;
-        let v = self.succ[i][s];
+        let v = *self.succ[i].get(s)?;
         if v < 0 { None } else { Some(v as usize) }
     }
 
     pub fn tuple_index(&self, b: [u8; 4]) -> Option<usize> {
+        if b.iter().any(|&x| x > 13) {
+            return None;
+        }
         let i = (((b[0] as usize) * 14 + b[1] as usize) * 14 + b[2] as usize) * 14 + b[3] as usize;
         let v = self.index_of[i];
         if v < 0 { None } else { Some(v as usize) }
@@ -1170,7 +1225,7 @@ pub fn play_card_tactical_features(obs: &CanonicalObs) -> [[f32; NUM_PLAY_TACTIC
 #[derive(Clone)]
 pub struct PlayNet {
     pub model: IhbnModel,
-    pub rules: RulesId,
+    pub rules: ModelRules,
     pub has_tactical: bool,
 }
 
@@ -1234,7 +1289,7 @@ impl PlayNet {
                 "policy_tactical",
             )?;
         }
-        let rules = RulesId::from_u32(model.rules_id)
+        let rules = ModelRules::from_u32(model.rules_id)
             .ok_or_else(|| format!("ihbn: unknown rules_id {}", model.rules_id))?;
         Ok(Self {
             model,
@@ -1526,7 +1581,7 @@ pub fn interaction_features(hand: &[u8; 13], triple: [usize; 3]) -> [f32; 16] {
 #[derive(Clone)]
 pub struct PassRankerNet {
     pub model: IhbnModel,
-    pub rules: RulesId,
+    pub rules: ModelRules,
 }
 
 #[derive(Clone, Debug)]
@@ -1561,7 +1616,7 @@ impl PassRankerNet {
         check_desc_op(&model, 2, OP_AFFINE, 52, 128, "single")?;
         check_desc_op(&model, 3, OP_AFFINE, 16, 128, "interaction")?;
         check_desc_op(&model, 4, OP_AFFINE, PAIR_MATRIX_ROWS, 128, "pair")?;
-        let rules = RulesId::from_u32(model.rules_id)
+        let rules = ModelRules::from_u32(model.rules_id)
             .ok_or_else(|| format!("ihbn: unknown rules_id {}", model.rules_id))?;
         Ok(Self { model, rules })
     }
@@ -1711,24 +1766,19 @@ impl NnueBot {
         };
         Ok(Self::new(play, pass))
     }
-    pub fn rules_id(&self) -> RulesId {
+    pub fn rules_id(&self) -> ModelRules {
         self.play
             .as_ref()
             .map(|p| p.rules)
             .or_else(|| self.pass.as_ref().map(|p| p.rules))
-            .unwrap_or(RulesId::CardGamesIo100)
+            .unwrap_or(ModelRules::CardGamesIo100)
     }
     /// Build (once per score/target/rules key) and retain the utility cache.
     /// Deliberately does not clone the 1.7 MB cache out of the mutex.
     fn ensure_cache(&self, view: &PlayerView) {
-        let key = (view.match_scores, view.target_score, self.rules_id());
         let mut guard = self.cache.lock().unwrap();
-        let need = match &*guard {
-            Some(c) => c.key() != key,
-            None => true,
-        };
-        if need {
-            *guard = Some(UtilityExpectationCache::new(key.0, key.1, key.2));
+        if guard.as_ref().is_none_or(|c| !c.matches_view(view)) {
+            *guard = Some(UtilityExpectationCache::for_view(view));
         }
     }
 }
@@ -1748,7 +1798,14 @@ impl Bot for NnueBot {
     ) -> [Card; 3] {
         if pass_dir != PassDirection::Hold {
             if let Some(net) = &self.pass {
-                let obs = encode_prepass(hand, seat, pass_dir, match_scores, target_score);
+                let obs = CanonicalObs::from_pass_hand(
+                    seat,
+                    hand,
+                    pass_dir,
+                    match_scores,
+                    target_score,
+                    net.rules,
+                );
                 let s = net.score_all(&obs);
                 return [
                     Card(s.best_cards[0]),
@@ -1766,7 +1823,7 @@ impl Bot for NnueBot {
             return legal.first().unwrap();
         }
         if let Some(net) = &self.play {
-            let obs = encode_view_play(view);
+            let obs = crate::search::pimc::rollout_observation(view, net.rules);
             // policy_only hot path; value head is not needed to pick the card.
             let out = net.policy_only(&obs);
             if let Some(c) = out.best_card {
@@ -1816,7 +1873,7 @@ mod tests {
     fn build_random_ihbn(
         rng: &mut Rng,
         kind: u8,
-        rules: RulesId,
+        rules: ModelRules,
         shapes: &[(usize, usize, bool)],
     ) -> Vec<u8> {
         use crate::ml::ihbn::crc32_ieee;
@@ -1893,7 +1950,7 @@ mod tests {
         let bytes = build_random_ihbn(
             &mut rng,
             crate::ml::ihbn::MODEL_KIND_PLAY,
-            RulesId::PlayOk75Pairwise,
+            ModelRules::PlayOk75Pairwise,
             &[
                 (PLAY_BAG_ROWS, 144, true),
                 (128, 144, false),
@@ -1909,7 +1966,7 @@ mod tests {
         let bytes = build_random_ihbn(
             &mut rng,
             crate::ml::ihbn::MODEL_KIND_PASS,
-            RulesId::PlayOk75Pairwise,
+            ModelRules::PlayOk75Pairwise,
             &[
                 (PASS_BAG_ROWS, 64, true),
                 (128, 64, false),
@@ -1924,7 +1981,7 @@ mod tests {
     fn test_cache() -> &'static UtilityExpectationCache {
         static CACHE: OnceLock<UtilityExpectationCache> = OnceLock::new();
         CACHE.get_or_init(|| {
-            UtilityExpectationCache::new([70, -10, 85, 74], 75, RulesId::PlayOk75Pairwise)
+            UtilityExpectationCache::new([70, -10, 85, 74], 75, ModelRules::PlayOk75Pairwise)
         })
     }
 
@@ -1977,6 +2034,7 @@ mod tests {
             target_score: 75,
             objective: MatchObjective::PlayOkPairwise,
             allow_moon_minus_26: true,
+            qs_breaks_hearts: true,
             history,
             history_len: 1,
         }
@@ -1998,14 +2056,17 @@ mod tests {
         assert_eq!(crate::ml::obs::DOMAIN_OFFSET, 208);
         assert_eq!(crate::ml::obs::JOINT_OFFSET, 572);
         assert_eq!(crate::ml::obs::GLOBAL_BASE, 11388);
-        // RulesId: CardGamesIo100=1 (/100), PlayOk75Pairwise=2 (/50).
-        assert_eq!(RulesId::CardGamesIo100.as_u32(), 1);
-        assert_eq!(RulesId::PlayOk75Pairwise.as_u32(), 2);
+        // ModelRules: CardGamesIo100=1 (/100), PlayOk75Pairwise=2 (/50).
+        assert_eq!(ModelRules::CardGamesIo100.as_u32(), 1);
+        assert_eq!(ModelRules::PlayOk75Pairwise.as_u32(), 2);
     }
 
     #[test]
     fn encode_view_fields() {
-        let v = test_view();
+        let mut v = test_view();
+        v.trick_idx = v.history_len;
+        v.passed_out.insert(Card::parse("TH").unwrap());
+        v.passed_out.insert(Card::parse("JH").unwrap());
         let obs = encode_view_play(&v);
         // scores relative: seat0 first, -10 -> 32758 = 0x7FF6 -> bytes F6 7F
         assert_eq!(obs.globals[0], 0xF6);
@@ -2032,6 +2093,26 @@ mod tests {
         sparse_indices_play(&obs, &mut rows);
         assert!(rows.len() > 54);
         assert!(rows.iter().all(|&r| r < PLAY_BAG_ROWS));
+    }
+
+    #[test]
+    fn reconnect_ordinals_and_outcome_context_keep_the_table_separate() {
+        let v = test_view();
+        assert!(v.history_len < v.trick_idx);
+        let obs = encode_view_play(&v);
+        let offset = 4 * (v.trick_idx - v.history_len);
+        assert_eq!(obs.cards[v.history[0].cards[0].index()][3], offset + 1);
+        assert_eq!(obs.globals[51], 4);
+        assert_eq!(
+            outcome_context_from_obs(&obs),
+            outcome_context_from_view(&v)
+        );
+        assert!(crate::ml::encode_record_128(&obs, 0, 0, 0, 0).is_err());
+
+        let mut end = CanonicalObs::default();
+        end.globals[45] = 13;
+        end.cards[51][3] = 52;
+        assert_eq!(outcome_context_from_obs(&end).table_hearts, 0);
     }
 
     #[test]
@@ -2371,7 +2452,7 @@ mod tests {
     #[test]
     fn cache_rotation_consistency() {
         let scores = [10i16, 20, 30, 40];
-        let cache = UtilityExpectationCache::new(scores, 75, RulesId::PlayOk75Pairwise);
+        let cache = UtilityExpectationCache::new(scores, 75, ModelRules::PlayOk75Pairwise);
         // rotate scores by my_seat and query in relative coordinates
         let my = 2usize;
         let mut rel_scores = [0i16; 4];
@@ -2379,7 +2460,7 @@ mod tests {
             rel_scores[r] = scores[(my + r) & 3];
         }
         // a cache built on rel_scores with my_seat=0 must agree after rotation
-        let cache_rel = UtilityExpectationCache::new(rel_scores, 75, RulesId::PlayOk75Pairwise);
+        let cache_rel = UtilityExpectationCache::new(rel_scores, 75, ModelRules::PlayOk75Pairwise);
         let b_rel = [2u8, 1, 0, 3];
         let (m1, g1) = cache.component_relative(b_rel, 1, 6, my);
         let (m2, g2) = cache_rel.component_relative(b_rel, 1, 6, 0);
@@ -2405,7 +2486,8 @@ mod tests {
 
     #[test]
     fn negative_scores_near_termination_cache() {
-        let cache = UtilityExpectationCache::new([-26, 58, 62, 70], 75, RulesId::PlayOk75Pairwise);
+        let cache =
+            UtilityExpectationCache::new([-26, 58, 62, 70], 75, ModelRules::PlayOk75Pairwise);
         for b in [[0u8, 0, 0, 0], [5, 4, 3, 1], [13, 0, 0, 0]] {
             for q in 0..4 {
                 let (m, g) = cache.component_abs(b, q, 0);
@@ -2487,6 +2569,18 @@ mod tests {
     }
 
     #[test]
+    fn invalid_heart_counts_cannot_alias_or_overrun_cache() {
+        let cache = test_cache();
+        for b in [[0, 0, 0, 14], [255, 0, 0, 0]] {
+            assert_eq!(cache.tuple_index(b), None);
+        }
+        assert_eq!(cache.successor([0; 4], 4), None);
+        for d in [[14, 0, 0, 0], [i32::MAX; 4]] {
+            assert_eq!(multinomial_log_pmf(d, 14, [0.25; 4]), f32::NEG_INFINITY);
+        }
+    }
+
+    #[test]
     fn pass_score_all_best_and_shapes() {
         let net = random_pass_net(7);
         let mut bits = 0u64;
@@ -2550,7 +2644,7 @@ mod tests {
             let mut bytes = build_random_ihbn(
                 &mut rng,
                 MODEL_KIND_PLAY,
-                RulesId::PlayOk75Pairwise,
+                ModelRules::PlayOk75Pairwise,
                 &[
                     (PLAY_BAG_ROWS, bag_d, true),
                     (h1_d, bag_d, false),
@@ -2636,7 +2730,7 @@ mod tests {
             cache.start_scores,
             [5, 17, 3, 1],
             cache.target_score,
-            RulesId::PlayOk75Pairwise,
+            ModelRules::PlayOk75Pairwise,
         );
         for j in 0..4 {
             assert!(
@@ -2743,7 +2837,7 @@ mod tests {
         );
         // cold cache build
         let t = Instant::now();
-        let c = UtilityExpectationCache::new([70, -10, 85, 74], 75, RulesId::PlayOk75Pairwise);
+        let c = UtilityExpectationCache::new([70, -10, 85, 74], 75, ModelRules::PlayOk75Pairwise);
         eprintln!(
             "cold utility cache build: {:.1} ms ({} states)",
             t.elapsed().as_secs_f64() * 1000.0,

@@ -42,6 +42,7 @@ pub struct PlayerView {
     pub objective: MatchObjective,
     /// PlayOK moon rule: shooter may choose `-26` from self vs `+26` to opponents.
     pub allow_moon_minus_26: bool,
+    pub qs_breaks_hearts: bool,
 
     pub history: [CompletedTrick; 13],
     pub history_len: u8,
@@ -68,7 +69,7 @@ impl PlayerView {
         CardSet::FULL.difference(self.played.union(self.hand))
     }
 
-    /// Cards I passed to `passed_to` that have NOT been played yet (100% known location!).
+    /// Passed cards absent from the observed plays. In a reconnect an omitted trick may contain one.
     #[inline(always)]
     pub fn known_passed_remaining(&self) -> CardSet {
         self.passed_out.difference(self.played)
@@ -134,7 +135,7 @@ impl PlayerView {
             return Some(self.seat);
         }
         if let Some(to) = self.passed_to {
-            if self.known_passed_remaining().has_qs() {
+            if self.history_len == self.trick_idx && self.known_passed_remaining().has_qs() {
                 return Some(to);
             }
         }

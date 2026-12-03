@@ -31,10 +31,16 @@ impl MatchObjective {
     #[inline(always)]
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "playok_pairwise" | "playok" | "pairwise" => MatchObjective::PlayOkPairwise,
+            "playok_pairwise" | "playok75_pairwise" | "pairwise" => MatchObjective::PlayOkPairwise,
             _ => MatchObjective::WinnerTakeAll,
         }
     }
+}
+
+/// Whether playing this card unlocks heart leads under the table's rules.
+#[inline(always)]
+pub fn breaks_hearts(card: Card, qs_breaks_hearts: bool) -> bool {
+    card.is_heart() || (qs_breaks_hearts && card == Card::QUEEN_SPADES)
 }
 
 /// Exact CardGames.io Hearts legal-move generator (zero allocations).
@@ -44,7 +50,7 @@ impl MatchObjective {
 /// - Following suit: MUST follow `lead_suit` if holding any card of `lead_suit`.
 /// - Trick 0 off-suit: CANNOT play Hearts or Q♠ unless the hand contains ONLY penalty cards.
 /// - Leading after trick 0: CANNOT lead Hearts unless `hearts_broken` is true OR hand is all Hearts.
-/// - Q♠ MAY be played on any trick > 0 (even led before hearts are broken) and does NOT break hearts.
+/// - Q♠ MAY be played on any trick > 0 (even led before hearts are broken) and breaks hearts when the table enables that rule.
 #[inline(always)]
 pub fn legal_moves(
     hand: CardSet,
@@ -113,20 +119,31 @@ pub fn resolve_trick(leader: usize, cards: [Card; 4]) -> (usize, u8) {
     ((leader + best_offset) & 3, pts)
 }
 
+/// Identify the moon shooter in `raw_hand_points`: the seat with 26, or, for an
+/// already-scored `[0,26,26,26]` vector, the sole zero seat.
+#[inline]
+pub fn moon_shooter_of(raw_hand_points: [u8; 4]) -> Option<usize> {
+    let n26 = raw_hand_points.iter().filter(|&&p| p == 26).count();
+    if n26 == 1 {
+        raw_hand_points.iter().position(|&p| p == 26)
+    } else if n26 == 3 {
+        raw_hand_points.iter().position(|&p| p == 0)
+    } else {
+        None
+    }
+}
+
 /// Apply Shooting the Moon rule to raw hand points (CardGames.io exact rule:
 /// shooter gets 0, all 3 opponents get +26).
 #[inline(always)]
 pub fn score_hand(raw_points: [u8; 4]) -> ([u8; 4], Option<usize>) {
-    let mut i = 0;
-    while i < 4 {
-        if raw_points[i] == 26 {
-            let mut out = [26u8; 4];
-            out[i] = 0;
-            return (out, Some(i));
-        }
-        i += 1;
+    if let Some(shooter) = moon_shooter_of(raw_points) {
+        let mut points = [26; 4];
+        points[shooter] = 0;
+        (points, Some(shooter))
+    } else {
+        (raw_points, None)
     }
-    (raw_points, None)
 }
 
 /// PlayOK pairwise terminal payoff for seat `i`:
@@ -170,6 +187,12 @@ pub fn match_is_terminal(
         }
         MatchObjective::WinnerTakeAll => match_winner(scores, target_score).is_some(),
     }
+}
+
+/// Simulated scores saturate at i16::MAX. A larger target could never end a match.
+pub(crate) fn assert_reachable_target(target: u16, objective: MatchObjective) {
+    assert!(target <= i16::MAX as u16, "target must fit signed match scores");
+    assert!(target > 0 || objective == MatchObjective::WinnerTakeAll, "pairwise matches need a positive target");
 }
 
 /// CardGames.io match termination:

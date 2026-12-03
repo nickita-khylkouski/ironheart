@@ -838,6 +838,12 @@ def load_columnar(paths, seed=0, chunk=8192):
 # Bag row construction (torch, mirrors Rust play_bag_rows / pass_bag_rows)
 # ---------------------------------------------------------------------------
 
+def _global_bag_rows(globals_):
+    rows = torch.as_tensor(GLOBAL_OFFSETS, device=globals_.device) + globals_
+    rows[:, 50] -= 3 * (globals_[:, 50] == 3)
+    return rows
+
+
 def bag_rows_torch(cards: torch.Tensor, globals_: torch.Tensor, kind: str) -> tuple[torch.Tensor, torch.Tensor]:
     """cards [B,52,7] long, globals_ [B,54] long -> (row_idx flat, batch flat)."""
     B = cards.shape[0]
@@ -861,7 +867,7 @@ def bag_rows_torch(cards: torch.Tensor, globals_: torch.Tensor, kind: str) -> tu
         bb, cc = torch.nonzero(m, as_tuple=True)
         rows.append(JOINT_OFFSET + ((cc * 52 + (cards[bb, cc, 3] - 1)) * 4 + (cards[bb, cc, 4] - 1)))
         batch.append(bb)
-        grows = torch.from_numpy(GLOBAL_OFFSETS).to(dev)[None, :] + globals_
+        grows = _global_bag_rows(globals_)
         rows.append((GLOBAL_BASE + grows).reshape(-1))
         batch.append(torch.arange(B, device=dev).repeat_interleave(54))
     else:
@@ -869,7 +875,7 @@ def bag_rows_torch(cards: torch.Tensor, globals_: torch.Tensor, kind: str) -> tu
         bb, cc = torch.nonzero(m, as_tuple=True)
         rows.append(cc)
         batch.append(bb)
-        grows = torch.from_numpy(GLOBAL_OFFSETS).to(dev)[None, :] + globals_
+        grows = _global_bag_rows(globals_)
         rows.append((52 + grows).reshape(-1))
         batch.append(torch.arange(B, device=dev).repeat_interleave(54))
     return torch.cat(rows), torch.cat(batch)
@@ -895,7 +901,7 @@ def bag_flat_offsets_torch(cards: torch.Tensor, globals_: torch.Tensor, kind: st
         m = cards[:, :, 3] > 0
         bb, cc = torch.nonzero(m, as_tuple=True)
         sections.append((JOINT_OFFSET + ((cc * 52 + (cards[bb, cc, 3] - 1)) * 4 + (cards[bb, cc, 4] - 1)), bb, m.sum(dim=1)))
-        grows = torch.from_numpy(GLOBAL_OFFSETS).to(dev)[None, :] + globals_
+        grows = _global_bag_rows(globals_)
         sections.append(((GLOBAL_BASE + grows).reshape(-1),
                          torch.arange(B, device=dev).repeat_interleave(54),
                          torch.full((B,), 54, dtype=torch.long, device=dev)))
@@ -903,7 +909,7 @@ def bag_flat_offsets_torch(cards: torch.Tensor, globals_: torch.Tensor, kind: st
         m = cards[:, :, 0] > 0
         bb, cc = torch.nonzero(m, as_tuple=True)
         sections.append((cc, bb, m.sum(dim=1)))
-        grows = torch.from_numpy(GLOBAL_OFFSETS).to(dev)[None, :] + globals_
+        grows = _global_bag_rows(globals_)
         sections.append(((52 + grows).reshape(-1),
                          torch.arange(B, device=dev).repeat_interleave(54),
                          torch.full((B,), 54, dtype=torch.long, device=dev)))

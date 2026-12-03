@@ -170,6 +170,12 @@ function createHarness() {
   }
 
   return {
+    socket: ws,
+    reconnect() {
+      const next = new windowObj.WebSocket(ws.url);
+      next.emit("open", {});
+      return pkt => next.emit("message", { data: JSON.stringify(pkt) });
+    },
     serverSend,
     hudSend,
     advance,
@@ -385,7 +391,8 @@ function encodeCardRaw(rankIdx, suitIdx) {
   h.serverSend({ i: [71, -1, 0], s: [] }); // 0 open tables -> bot creates table!
   h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
 
-  h.advance(3000);
+  h.advance(5000);
+  assert.equal(h.sentPackets.filter(p => p.i.length === 1 && p.i[0] === 71).length, 1);
   assert.ok(h.sentPackets.some((p) => p.i.length === 1 && p.i[0] === 71), "should send [71] create table");
 
   h.clearSent();
@@ -505,9 +512,14 @@ function encodeCardRaw(rankIdx, suitIdx) {
 
   // Step 3: All 4 players finish passing -> PlayOK sends post-pass 13 cards (+ AC, AD, QS) & play prompt
   const post13 = [...rem10, encodeCardRaw(14, 2), encodeCardRaw(14, 1), encodeCardRaw(12, 3)];
+  h.serverSend(frame(137, tlvPass));
+  h.advance(400);
+  assert.equal(h.latestState.hand.length, 10, "replayed pass prompt cannot undo the 10-card acknowledgement");
   const tlvPlay = [13, 0, 0, 13, ...post13, 14, 0, 0, 0, 6, 1, 0, 1, 1, 0];
   h.serverSend({ i: [90, 137, 2 + tlvPlay.length, 0, 8, ...tlvPlay, 0] });
 
+  h.serverSend(frame(137, tlv10));
+  h.advance(400);
   assert.equal(h.latestState.phase, "play");
   assert.equal(
     h.latestState.handSerial,
@@ -616,6 +628,273 @@ function encodeCardRaw(rankIdx, suitIdx) {
   console.log("PASS Test 9: Trick-1 opponent 2C lead + 13-card re-broadcast preserves pass_dir, passed_out, received, and current_trick");
 }
 
-console.log("\nALL 9 PLAYOK BRIDGE SIMULATION TESTS PASSED!");
 
+
+
+
+// Replay a single seat's tag 90 stream with an authoritative rule/prompt.
+const turn = [14, 0, 0, 0, 6, 1, 0, 1, 1, 0];
+const rack = cards => [13, 0, 0, cards.length, ...cards];
+function frame(tid, tlv, active = 0) {
+  return { i: [90, tid, tlv.length + 2, active, 8, ...tlv, 0] };
+}
+function seat(send, tid) {
+  send({ i: [73, tid] });
+  send({ i: [88, tid, 4, 1, 0] });
+}
+
+{
+  const h = createHarness();
+  seat(h.serverSend, 42);
+  const clubs = Array.from({ length: 13 }, (_, i) => encodeCardRaw(i + 2, 2));
+  const first = frame(42, [...rack(clubs), ...turn]);
+  h.serverSend(first);
+  const epoch = h.latestState.tableEpoch;
+  const serial = h.latestState.handSerial;
+  assert.equal(h.latestState.history_complete, true);
+  h.advance(1000);
+  h.serverSend({ i: [73, 42] });
+  h.serverSend(frame(42, [...rack(clubs.slice(1)), 11, 1, clubs[0]], 1));
+  h.serverSend(first);
+  h.advance(400);
+  assert.equal(h.latestState.hand.length, 12);
+  assert.equal(h.latestState.handSerial, serial);
+  assert.equal(h.latestState.tableEpoch, epoch);
+  assert.equal(h.latestState.phase, "waiting");
+  h.socket.emit("close", {});
+  const sendNew = h.reconnect();
+  h.serverSend(first);
+  assert.equal(h.latestState.phase, "lobby");
+  seat(sendNew, 43);
+  sendNew(frame(43, [...rack(clubs.slice(4)), ...turn]));
+  assert.equal(h.latestState.history_complete, false);
+  assert.deepEqual(Array.from(h.latestState.passed_out), []);
+  console.log("PASS Test 10: stale rack, duplicate table-open and superseded WS cannot resurrect an old decision");
+}
+
+{
+  const h = createHarness();
+  seat(h.serverSend, 21);
+  h.serverSend(frame(21, [14, 1, 0, 0]));
+  const key = h.latestState.actionKey;
+  h.hudSend({ type: "MOON_CHOICE", choice: 0, actionKey: key });
+  assert.equal(h.sentPackets.length, 0);
+  h.hudSend({ type: "MOON_CHOICE", choice: -1, actionKey: key });
+  assert.deepEqual(h.sentPackets.at(-1).i.slice(0, 5), [92, 21, 8, 1, -1]);
+  h.serverSend({ i: [74, 21] });
+  seat(h.serverSend, 23);
+  h.serverSend(frame(23, [14, 1, 0, 0]));
+  h.hudSend({ type: "MOON_CHOICE", choice: 1, actionKey: key });
+  assert.equal(h.sentPackets.length, 1);
+  h.hudSend({ type: "MOON_CHOICE", choice: 1, actionKey: h.latestState.actionKey });
+  assert.deepEqual(h.sentPackets.at(-1).i.slice(0, 5), [92, 23, 8, 1, 1]);
+  console.log("PASS Test 11: moon choices preserve sign and reject stale-table and invalid commands");
+}
+
+{
+  const h = createHarness();
+  seat(h.serverSend, 22);
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true });
+  h.advance(181000);
+  assert.equal(h.sentPackets.some(p => p.i[0] === 73), false);
+  assert.equal(h.reloadCount, 0);
+  console.log("PASS Test 12: a silent seated game stays open beyond three minutes");
+}
+
+{
+  const h = createHarness();
+  seat(h.serverSend, 25);
+  const heartsOnly = [14, 0, 0, 0, 7, 1, 0, 1, 129, 1, 0];
+  const q = encodeCardRaw(12, 3);
+  const publicCards = [q, 128 + encodeCardRaw(2, 3), 256 + encodeCardRaw(7, 3), 384 + encodeCardRaw(4, 3)];
+  h.serverSend(frame(25, [11, 1, q], 1));
+  h.serverSend(frame(25, [11, 4, ...publicCards, ...rack([encodeCardRaw(5, 0), encodeCardRaw(4, 2)]), ...heartsOnly]));
+  h.serverSend(frame(25, [11, 4, ...publicCards]));
+  assert.equal(h.latestState.completed_tricks.length, 1);
+  assert.deepEqual(Array.from(h.latestState.legal_moves), ["5H"]);
+  h.hudSend({ type: "PLAY_CARD", card: "5H", actionKey: h.latestState.actionKey });
+  assert.equal(h.sentPackets.at(-1).i[4], encodeCardRaw(5, 0));
+  const unknownRule = [14, 0, 0, 0, 6, 1, 0, 1, 897, 0];
+  h.serverSend(frame(25, unknownRule));
+  assert.equal(h.latestState.phase, "waiting");
+  console.log("PASS Test 13: repeated queen trick counted once, server heart lead honored, unknown rule withheld");
+}
+
+// Run the real content listener. Hold the initial settings callback so the
+// headless harness can exercise transitions without creating the HUD DOM.
+function contentHarness() {
+  const calls = [], posted = [], timers = new Map(), listeners = {};
+  let timerId = 0;
+  const window = {
+    location: { hostname: "www.playok.com" },
+    addEventListener(type, fn) { listeners[type] = fn; },
+    postMessage(msg) { posted.push(msg); },
+  };
+  const chrome = {
+    storage: { local: { get() {} } },
+    runtime: { id: "test", sendMessage(msg, respond) { calls.push({ msg, respond }); } },
+  };
+  vm.runInNewContext(fs.readFileSync("extension/content.js", "utf8"), {
+    window, chrome, console, document: { getElementById: () => null },
+    setTimeout(fn, ms) { timers.set(++timerId, { fn, ms }); return timerId; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  return {
+    calls, posted, timers,
+    state(st) { listeners.message({ source: window, data: { source: "IRONHEART_PAGE", type: "STATE", payload: st } }); },
+  };
+}
+const playState = {
+  site: "playok", tableId: 1, tableEpoch: 7, handSerial: 1, phase: "play",
+  hand: ["2C", "3C"], legal_moves: ["2C", "3C"], completed_tricks: [], current_trick: null,
+  match_scores: [0, 0, 0, 0], target_score: 75, pass_dir: "hold", received: [], passed_out: [],
+};
+{
+  const h = contentHarness();
+  h.state(playState);
+  const a = h.calls.at(-1);
+  h.state({ ...playState, legal_moves: ["3C"] });
+  const b = h.calls.at(-1);
+  assert.notEqual(a, b);
+  a.respond({ ok: false, error: "late" });
+  assert.equal([...h.timers.values()].filter(t => t.ms === 12000).length, 1);
+  h.state({ ...playState, phase: "waiting" });
+  b.respond({ ok: true, mode: "play", best_card: "3C", move_candidates: [] });
+  assert.equal(h.posted.some(m => m.type === "HIGHLIGHT"), false);
+  h.state({ ...playState, history_complete: false });
+  assert.equal(h.calls.filter(c => c.msg.type === "IRONHEART_EVAL").length, 2);
+  h.state({ ...playState, phase: "lobby", tableId: undefined, match_scores: [0, 0, 0, 0] });
+  const log = h.calls.find(c => c.msg.type === "IRONHEART_LOG_HAND").msg.payload;
+  assert.equal(log.end_match_scores, undefined);
+  assert.equal(log.decisions.at(-1).error_kind, "incomplete_history");
+  assert.equal(log.decisions.at(-1).best_card, "2C");
+  console.log("PASS Test 14: late replies preserve the next watchdog, reconnect uses legal cards, lobby scores stay out of logs");
+}
+
+{
+  // Exercise both engine routes in the service worker with real bundled WASM
+  // and an HTTP-200 native response that rejected the request.
+  let listener;
+  const sandbox = {
+    chrome: { runtime: { getURL: p => p, onMessage: { addListener(fn) { listener = fn; } } } },
+    WebAssembly, TextEncoder, TextDecoder, AbortController, clearTimeout, performance,
+    setTimeout(fn, ms) { return setTimeout(fn, ms === 6000 ? 5 : ms); },
+    console: { ...console, info() {}, log() {} },
+    async fetch(url, options) {
+      if (url === "http://mock-timeout/eval") return new Promise((_, reject) =>
+        options.signal.addEventListener("abort", () => reject(new Error("test native timeout")), { once: true })
+      );
+      if (url.endsWith("/eval")) return { ok: true, json: async () => ({ ok: false, error: "native rejected" }) };
+      const bytes = fs.readFileSync(path.join("extension", url));
+      return { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
+    },
+  };
+  vm.runInNewContext(fs.readFileSync("extension/background.js", "utf8"), sandbox);
+  const send = msg => new Promise(resolve => listener(msg, {}, resolve));
+  const result = await send({ type: "IRONHEART_EVAL", engine: "native", payload: {
+    ...playState, mode: "play", bot: "gm-fast", hand: ["2C","3C","4C","5C","6C","7C","8C","9C","TC","JC","QC","KC","AC"],
+    objective: "winner_take_all",
+  } });
+  assert.equal(result.ok, true);
+  assert.equal(result.backend, "wasm");
+  assert.equal(result.best_card, "2C");
+  assert.equal(result.native_fallback_reason, "native rejected");
+  for (const [scores, expected] of [[[10, 60, 55, 52], 1], [[65, 0, 60, 50], -1]]) {
+    const r = await send({ type: "IRONHEART_MOON_CHOICE", engine: "native", payload: {
+      match_scores: scores, target_score: 75, objective: "winner_take_all", shooter: 0,
+    } });
+    assert.equal(r.ok, true);
+    assert.equal(r.choice, expected);
+  }
+  const timedOut = await send({ type: "IRONHEART_MOON_CHOICE", engine: "native", nativeUrl: "http://mock-timeout",
+    payload: { match_scores: [10, 60, 55, 52], target_score: 75, objective: "winner_take_all" } });
+  assert.equal(timedOut.choice, 1);
+  assert.equal(timedOut.native_fallback_reason, "test native timeout");
+  console.log("PASS Test 15: native rejection and timeout fall back to bundled WASM for play and moon choices");
+}
+{
+  const h = contentHarness();
+  const tricks = Array.from({ length: 13 }, (_, i) => ({ leader: 0, cards: Array.from("CDHS", suit => "23456789TJQKA"[i] + suit) }));
+  const final = { ...playState, phase: "waiting", hand: [], completed_tricks: tricks };
+  h.state(playState);
+  h.state(final);
+  assert.equal(h.calls.some(c => c.msg.type === "IRONHEART_LOG_HAND"), false);
+  assert.equal([...h.timers.values()].some(t => t.ms === 6000), false);
+  h.state({ ...final, match_scores: [-26, 0, 0, 0] });
+  const logs = h.calls.filter(c => c.msg.type === "IRONHEART_LOG_HAND");
+  assert.equal(logs.length, 1);
+  assert.deepEqual(Array.from(logs[0].msg.payload.end_match_scores), [-26, 0, 0, 0]);
+  console.log("PASS Test 16: delayed moon settlement is recorded once with the actual score");
+}
+
+{
+  const h = createHarness();
+  seat(h.serverSend, 14);
+  h.serverSend(frame(14, [14, 1, 0, 0]));
+  const previous = h.latestState.actionKey;
+  h.serverSend({ i: [88, 14, 4, 8, 0] });
+  h.serverSend({ i: [88, 14, 4, 1, 0] });
+  const allClubs = Array.from({ length: 13 }, (_, i) => encodeCardRaw(i + 2, 2));
+  h.serverSend(frame(14, rack(allClubs)));
+  assert.equal(h.latestState.phase, "waiting");
+  h.hudSend({ type: "MOON_CHOICE", choice: -1, actionKey: previous });
+  assert.equal(h.sentPackets.length, 0);
+  h.serverSend(frame(14, turn));
+  assert.equal(h.latestState.phase, "play");
+  assert.equal(h.latestState.pass_dir, "hold");
+  assert.equal(h.latestState.history_complete, true);
+  console.log("PASS Test 17: same-table rematch with hold deal starts without stale moon prompt or pass clues");
+}
+{
+  const listeners = new Map();
+  const posted = [], clicks = [], timers = [];
+  const rect = () => ({ left: 0, top: 0, width: 10, height: 10 });
+  const cards = Array.from({ length: 13 }, (_, i) => ({
+    card: { suit: "c", rank: i + 2, playable: i === 0 },
+    classList: { contains: c => c === "up" || c === "bottom" },
+    getBoundingClientRect: rect,
+    dispatchEvent(e) { if (e.type === "click") clicks.push(i); },
+  }));
+  let showPass = false;
+  const passBtn = {
+    classList: { contains: c => c === "left" }, getBoundingClientRect: rect,
+    dispatchEvent(e) { if (e.type === "click") clicks.push("pass"); },
+  };
+  const window = {
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    postMessage: msg => posted.push(msg.payload),
+    getComputedStyle: () => ({ opacity: "1" }),
+  };
+  const document = {
+    getElementById: id => id === "passCards" && showPass ? passBtn : null,
+    querySelector: () => null,
+    querySelectorAll: selector => selector === "#play-page .card" ? cards : [],
+    contains: el => cards.includes(el),
+  };
+  const hud = msg => listeners.get("message")({ source: window, data: { source: "IRONHEART_HUD", ...msg } });
+  vm.runInNewContext(fs.readFileSync("extension/page_bridge.js", "utf8"), {
+    window, document, MutationObserver: class { observe() {} },
+    MouseEvent: class { constructor(type) { this.type = type; } },
+    setInterval() {}, setTimeout(fn) { timers.push(fn); },
+  });
+  hud({ type: "FORCE_SYNC" });
+  assert.deepEqual(Array.from(posted.at(-1).legal_moves), ["2C"]);
+  hud({ type: "PLAY_CARD", card: "AC" });
+  assert.deepEqual(clicks, []);
+  while (timers.length) timers.shift()();
+  hud({ type: "PLAY_CARD", card: "2C" });
+  assert.deepEqual(clicks, [0]);
+  while (timers.length) timers.shift()();
+  showPass = true;
+  // Ignore each requested selection and leave a different triple selected.
+  cards.slice(5, 8).forEach(el => { el.card.selected = true; });
+  hud({ type: "PASS_CARDS", cards: ["2C", "3C", "4C"] });
+  for (let i = 0; i < 20; i++) {
+    while (timers.length) timers.shift()();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(clicks.includes("pass"), false);
+  console.log("PASS Test 18: shared CardGames HUD uses UI legality and never submits a different selected triple");
+}
+console.log("\nALL 18 PLAYOK EXTENSION SIMULATION TESTS PASSED!");
 

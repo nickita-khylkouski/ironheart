@@ -35,13 +35,20 @@ pub struct Wave1MhBeliefProvider {
 }
 
 impl BeliefProvider for Wave1MhBeliefProvider {
-    type Error = std::convert::Infallible;
+    type Error = &'static str;
     fn prepare<'a>(
         &'a self,
         root: &'a PlayerView,
     ) -> Result<impl Fn(u64) -> [CardSet; 4] + 'a, Self::Error> {
         let prepared = prepare_sampler(root, &self.weights);
-        Ok(move |seed| prepared.draw_independent(&mut SmallRng::seed_from_u64(seed)))
+        let feasible = prepared
+            .draw_independent(&mut SmallRng::seed_from_u64(0))
+            .ok_or("no feasible deal for the public observation")?;
+        Ok(move |seed| {
+            prepared
+                .draw_independent(&mut SmallRng::seed_from_u64(seed))
+                .unwrap_or(feasible)
+        })
     }
 }
 
@@ -332,7 +339,8 @@ fn exact_root(v: &PlayerView, config: &PimcConfig) -> bool {
     } else {
         0
     };
-    52 - v.played.len() <= u32::from(config.endgame_exact_cards) + bonus
+    v.hand_sizes.iter().copied().map(u32::from).sum::<u32>()
+        <= u32::from(config.endgame_exact_cards) + bonus
 }
 
 fn rollout_checked(
@@ -638,7 +646,9 @@ pub struct Decision {
 fn initial_pimc(root: &PlayerView, legal: &[Card], cfg: &SearchConfig<'_>) -> Card {
     let seed = mix(cfg.seed ^ 0xaad6a7a947e41fcb);
     let prepared = prepare_sampler(root, &cfg.wave1.search_weights);
-    let hands = prepared.draw_independent(&mut SmallRng::seed_from_u64(seed));
+    let Some(hands) = prepared.draw_independent(&mut SmallRng::seed_from_u64(seed)) else {
+        return cfg.wave1.rollout_bot.choose_play(root);
+    };
     let st = GrandmasterBot::build_determinized_state(root, hands);
     let mut best = legal[0];
     let mut best_value = f64::NEG_INFINITY;

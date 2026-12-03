@@ -86,6 +86,9 @@ def qat_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> tor
     exact FP32 accumulator & FP32 output), then rescales `bias + dot * scale / 127.0` in FP32.
     """
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        if hasattr(weight, "ihbn_q"):
+            dot = F.linear((127 * x.float()).round().clamp(0, 127), weight.ihbn_q)
+            return bias + dot * weight.ihbn_scale / 127.0
         xf = x.float()
         wf = weight.float()
         bf = bias.float()
@@ -109,6 +112,10 @@ def qat_embed_bag_crelu(
 ) -> torch.Tensor:
     """Factorized Integer-TF32 EmbeddingBag + CReLU: bit-exact mirror of `src/ml/ihbn.rs::embedding_bag`."""
     with torch.amp.autocast(device_type=dense_bin.device.type, enabled=False):
+        if hasattr(weight, "ihbn_q"):
+            q = weight.ihbn_q
+            acc = dense_bin.float() @ q[:n_bin] + F.embedding_bag(sparse_idx, q, mode="sum", padding_idx=padding_idx)
+            return crelu(bias + acc * weight.ihbn_scale)
         wf = weight.float()
         bf = bias.float()
         max_abs = wf.abs().amax(dim=0, keepdim=True)
@@ -229,8 +236,11 @@ class PlayNetGPU(nn.Module):
         tactical_24: torch.Tensor,
         return_aux: bool = False,
         policy_only: bool = False,
+        freeze_trunk: bool = False,
     ):
         z = self.trunk_gpu(dense_208, sparse_106)
+        if freeze_trunk:
+            z = z.detach()
         pol = self._lin(z, self.policy)
         g_tac = self._lin(z, self.policy_tactical)
         pol = pol + (tactical_24.to(g_tac.dtype) * g_tac.unsqueeze(1)).sum(dim=2)
@@ -270,9 +280,9 @@ class PlayNetGPU(nn.Module):
         )
         return ihbn_mod.write_ihbn(ihbn_mod.MODEL_KIND_PLAY, rules_id, descs, arch_id=arch_id)
 
-    def can_load_ihbn(self, path: str | Path, allow_wider: bool = True) -> tuple[bool, str]:
+    def can_load_ihbn(self, path: str | Path | bytes, allow_wider: bool = True) -> tuple[bool, str]:
         """Return (compatible, reason) for warm-starting from a play `.ihbn`."""
-        parsed = ihbn_mod.read_ihbn(Path(path).read_bytes())
+        parsed = ihbn_mod.read_ihbn(path if isinstance(path, bytes) else Path(path).read_bytes())
         if parsed["model_kind"] != ihbn_mod.MODEL_KIND_PLAY:
             return False, f"model_kind={parsed['model_kind']} != PLAY"
         ds = parsed["descriptors"]
@@ -538,8 +548,8 @@ class PassNetGPU(nn.Module):
         ]
         return ihbn_mod.write_ihbn(ihbn_mod.MODEL_KIND_PASS, rules_id, descs)
 
-    def load_from_ihbn(self, path: str | Path) -> None:
-        parsed = ihbn_mod.read_ihbn(Path(path).read_bytes())
+    def load_from_ihbn(self, path: str | Path | bytes) -> None:
+        parsed = ihbn_mod.read_ihbn(path if isinstance(path, bytes) else Path(path).read_bytes())
         if parsed["model_kind"] != ihbn_mod.MODEL_KIND_PASS:
             raise ValueError("not a pass .ihbn model")
         ds = parsed["descriptors"]
@@ -652,8 +662,8 @@ class BeliefNetGPU(nn.Module):
         ]
         return ihbn_mod.write_ihbn(ihbn_mod.MODEL_KIND_BELIEF, rules_id, descs)
 
-    def load_from_ihbn(self, path: str | Path) -> None:
-        parsed = ihbn_mod.read_ihbn(Path(path).read_bytes())
+    def load_from_ihbn(self, path: str | Path | bytes) -> None:
+        parsed = ihbn_mod.read_ihbn(path if isinstance(path, bytes) else Path(path).read_bytes())
         if parsed["model_kind"] != ihbn_mod.MODEL_KIND_BELIEF:
             raise ValueError("not a belief .ihbn model")
         ds = parsed["descriptors"]
@@ -778,3 +788,29 @@ class ValueLossGPU(nn.Module):
             det = (R_int == 0) & (done | queen_bundled) & (allowed_wq.reshape(B, 16).sum(dim=1) == 1)
             logp = torch.where(det, torch.zeros_like(logp), logp)
             return -logp
+
+
+def frozen_ihbn(raw: bytes, device: torch.device):
+    """Build an immutable inference copy using the exact integer payload and exported scales."""
+    model = ihbn_mod.read_ihbn(raw)
+    kind = model["model_kind"]
+    if kind == ihbn_mod.MODEL_KIND_PLAY:
+        arch = "v3" if model["arch_id"] == ihbn_mod.ARCH_ID_PLAY_V3 else "v2"
+        net = PlayNetGPU(arch=arch, with_aux=False)
+        layers = [net.bag, net.l1, net.l2, net.policy, net.value, net.policy_tactical]
+    elif kind == ihbn_mod.MODEL_KIND_PASS:
+        net = PassNetGPU()
+        layers = [net.bag, net.context, net.single, net.interaction, net.pair]
+    else:
+        net = BeliefNetGPU()
+        layers = [net.emb, net.l1, net.l2, net.head]
+    net.load_from_ihbn(raw)
+    net.eval().requires_grad_(False).to(device)
+    net.qat = True
+    for layer, desc in zip(layers, model["descriptors"], strict=True):
+        q = torch.tensor(desc["q"], device=device, dtype=torch.float32)
+        if q.shape[0] + 1 == layer.weight.shape[0]:
+            q = F.pad(q, (0, 0, 0, 1))
+        layer.weight.ihbn_q = q
+        layer.weight.ihbn_scale = torch.tensor(desc["scales"], device=device)
+    return net

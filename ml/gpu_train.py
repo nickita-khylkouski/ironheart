@@ -1,35 +1,22 @@
 #!/usr/bin/env python3
-"""IronHeart v6: Unified 100% GPU-Native Self-Play + R-NaD + PerfectDou PID + ExIt + Sinkhorn Belief + Pass DMC.
-
-Combines eight research-backed game-AI breakthroughs on a single GPU (local MPS/CPU smoke test
-or single Modal H100):
-1. PerfectDou Perfect Information Distillation (PID): Asymmetric 528-dim Oracle Critic seeing all
-   4 hands, explicit lead card/suit, exact DP baselines, suit masters/losers, and pass tells,
-   trained on exact per-seat regularized returns with brief warmup when warm-starting PlayNet.
-2. DeepNash Regularized Nash Dynamics (R-NaD) + Stratified League + Snapshot Pool: Unified-temp
-   analytical KL reward regularization + historical snapshot ring + ShootMoon/StopMoon exploiter.
-3. Suphx Global Reward Prediction via 5-CAS Exact 4D Kuhn-Simplex PlayOK75 Utility LUT on GPU.
-4. Distributional 149-dim Factored Outcome Value NLL with 2 KB LUTs & exact safety guards.
-5. KataGo Training-Only Auxiliary Targets (16-aligned fused head) + Capacity-Constrained
-   Sinkhorn BeliefNet training (`gpu_belief_dp.py`) + exact DP validation diagnostics.
-6. Gumbel MuZero Root Search + KataGo Playout Cap Randomization (`gpu_search.py`) for ExIt
-   policy distillation on high-leverage positions.
-7. DouZero GPU-Batched Counterfactual Pass DMC with Common Random Numbers (CRN) & mean-utility
-   regression.
-8. Factorized Integer-TF32 QAT (`0.0` bit-exact value parity vs Rust/WASM `.ihbn`) + function-
-   preserving v2 -> v3 (`256->192->128`) warm-start + preemption-safe atomic checkpointing.
+"""IronHeart v7 GPU trainer for PlayOK WTA.
+The learner combines anchored PPO, a privileged four-seat critic, public-belief
+search distillation, constrained ownership training and counterfactual pass ranking.
+Model promotion uses paired full matches on exported integer checkpoints.
 """
 from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import os
+import subprocess
 import signal
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -45,6 +32,7 @@ from gpu_env import (  # noqa: E402
     ORACLE_DIM,
     QS_INDEX,
     _EnvTables,
+    _step_core,
     apply_passes_gpu,
     deal_hands_gpu,
     encode_pass_obs_gpu,
@@ -58,6 +46,7 @@ from gpu_env import (  # noqa: E402
     unpack_tactical_bits_gpu,
 )
 from gpu_models import (  # noqa: E402
+    frozen_ihbn,
     BeliefNetGPU,
     OracleCriticGPU,
     PassNetGPU,
@@ -69,31 +58,37 @@ from gpu_search import (  # noqa: E402
     playout_cap_subset_search_gpu,
     policy_distill_kl,
 )
+from gpu_match_arena import duplicate_winners, paired_result
 from gpu_utility import GPUUtilityTable  # noqa: E402
 
 
 @dataclass
 class TrainConfig:
     arch: str = "v3"                  # "v2" (144->128->96) or "v3" (256->192->128, 64-aligned)
-    rules_id: int = 2                 # 2 = PlayOk75Pairwise, 1 = CardGamesIo100
+    rules_id: int = 3                 # PlayOk75Wta, including Q-spades break and optional -26
+    mixed_targets: bool = True
+    v5_anchor_path: str = ""
+    v6_anchor_path: str = ""
+    gate_every: int = 100
+    gate_games: int = 512
     target_score: int = 75
     iters: int = 600
     batch_games: int = 8192           # concurrent 52-card hands per rollout
     minibatch_size: int = 32768       # transitions per PPO/value/aux minibatch
     ppo_epochs: int = 2
-    lr_play: float = 2.5e-4
+    lr_play: float = 5e-5
     lr_oracle: float = 1e-3
-    lr_belief: float = 5e-4
-    lr_pass: float = 5e-4
+    lr_belief: float = 1e-4
+    lr_pass: float = 1e-4
     weight_decay: float = 1e-4
     clip_eps: float = 0.2
     gae_lambda: float = 0.95
-    rnad_eta: float = 0.03            # R-NaD KL reward regularization coefficient
-    rnad_ema_tau: float = 0.01        # reference policy EMA speed
+    anchor_kl_target: float = 0.08  # nats per non-forced learner decision
+    rnad_eta: float = 0.03            # differentiable KL to frozen starting policy
     entropy_coef: float = 0.015
-    value_coef: float = 0.25
-    aux_coef: float = 0.15
-    explore_temp: float = 1.05        # unified across rollout, PPO logp_new, & R-NaD anchor!
+    value_coef: float = 0.08
+    aux_coef: float = 0.04
+    explore_temp: float = 1.05        # unified across rollout, PPO logp_new, & frozen anchor!
     oracle_warmup_iters: int = 5      # warmup Oracle/Value/Belief before PPO updates on warm-start
     league_self_frac: float = 0.65
     league_hist_frac: float = 0.20    # remaining (0.15) is ShootMoon/StopMoon heuristic exploiter
@@ -101,6 +96,7 @@ class TrainConfig:
     hist_snapshot_every: int = 15
     # --- Capacity-constrained Sinkhorn belief ---
     use_sinkhorn_belief: bool = True
+    exact_belief_every: int = 8
     belief_eval_rows: int = 256       # exact DP validation rows per eval_every (0 = off)
     # --- Gumbel MuZero + KataGo Playout Cap Randomization (ExIt) ---
     search_every: int = 4             # run PCR search every N-th rollout (0 = off)
@@ -109,15 +105,16 @@ class TrainConfig:
     search_worlds: int = 2            # rollouts per candidate
     search_horizon: int = 4           # cards from root before Oracle bootstrap (<=0: to end)
     search_value_samples: int = 4
-    search_determinize: str = "true"  # "true" | "belief"
+    search_determinize: str = "belief"  # "true" | "belief"
     search_coef: float = 0.35         # ExIt KL distillation weight
-    search_sharpen: float = 0.5       # target sharpness multiplier (prevents over-peaked early targets)
+    search_sharpen: float = 0.12       # target sharpness multiplier (prevents over-peaked early targets)
     # --- DouZero Pass DMC ---
     pass_every: int = 5
     pass_deals: int = 512
     pass_candidates: int = 16
-    pass_temp: float = 0.025
-    pass_kl_coef: float = 0.25        # gentle ranking KL on top of CRN mean-utility MSE
+    pass_worlds: int = 4
+    pass_temp: float = 0.075
+    pass_kl_coef: float = 0.25        # listwise KL weight alongside centered robust regression
     # --- Eval, QAT, Checkpointing & Runtime ---
     eval_every: int = 25
     eval_games: int = 2048
@@ -125,9 +122,9 @@ class TrainConfig:
     qat_frac: float = 0.10            # final 10% of iters OR wall budget enable exact QAT
     compile_models: bool = True
     bf16: bool = True
-    warm_start_dir: str = ""
+    warm_start_dir: str = str(Path(__file__).resolve().parent.parent / "models")
     widen_mode: str = "block_zero"    # "block_zero" | "net2wider" for v2 -> v3 warm-start
-    out_dir: str = "ml/checkpoints/v6_gpu"
+    out_dir: str = "ml/checkpoints/v7_gpu"
     ckpt_every: int = 25
     ckpt_minutes: float = 8.0
     resume: str = "auto"              # "auto" | "never" | "<path/to/checkpoint.pt>"
@@ -159,12 +156,6 @@ def _unwrap_mod(m: nn.Module) -> nn.Module:
 def _cuda_sync(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
-
-
-def _ema_update(target: nn.Module, source: nn.Module, tau: float) -> None:
-    with torch.no_grad():
-        for tp, sp in zip(_unwrap_mod(target).parameters(), _unwrap_mod(source).parameters()):
-            tp.lerp_(sp, tau)
 
 
 def _masked_log_softmax(logits: torch.Tensor, legal_mask: torch.Tensor, temp: float = 1.0) -> torch.Tensor:
@@ -271,12 +262,14 @@ def collect_selfplay_rollout(
     run_search: bool = False,
     play_eager: PlayNetGPU | None = None,
     oracle_eager: OracleCriticGPU | None = None,
+    belief_eager: BeliefNetGPU | None = None,
+    step_core=_step_core,
 ) -> dict[str, torch.Tensor]:
     """Run `cfg.batch_games` full 52-card Hearts hands on GPU with:
     - Stratified contiguous league cohorts (only runs hist/heuristic on their slices!)
     - Single-pass fused `encode_rollout_step_gpu` + 12x smaller `tac_bits` buffer
-    - Unified-temperature analytical R-NaD KL (zero MC variance, masked on non-learner/forced moves)
-    - Batched 528-dim PerfectDou Oracle Critic inference + exact 4-seat regularized return targets
+    - Frozen legal policy distributions for the differentiable KL in PPO
+    - Batched 528-dim PerfectDou Oracle Critic inference + exact four-seat WTA return targets
     - Optional KataGo Playout Cap Randomization + Gumbel MuZero ExIt search targets
     """
     B = cfg.batch_games
@@ -326,7 +319,9 @@ def collect_selfplay_rollout(
     buf_actor = torch.empty((52, B), device=device, dtype=torch.long)
     buf_is_learner = torch.empty((52, B), device=device, dtype=torch.bool)
     buf_logp_old = torch.empty((52, B), device=device, dtype=torch.float32)
-    buf_kl_cost = torch.empty((52, B), device=device, dtype=torch.float32)  # -eta * analytical_KL (0 on non-learner)
+    # Anchor distribution is fixed throughout PPO epochs. Store it once at collection.
+    anchor_logp = torch.empty((52, B, 52), device=device, dtype=torch.float16) if cfg.rnad_eta else None
+
 
     # Outcome context buffers for 149-dim value NLL
     buf_ctx_h = torch.empty((52, B, 4), device=device, dtype=torch.uint8)
@@ -380,18 +375,11 @@ def collect_selfplay_rollout(
             pol_cur, _ = play_exec(dense_208, sparse_106, tactical_24, policy_only=True)
             pol_reg = reg_exec(dense_208, sparse_106, tactical_24, policy_only=True)[0] if use_reg else None
 
-        act_cur, logp_cur, log_pi_cur = _sample_categorical_gumbel(pol_cur, legal, temp=t_explore)
+        act_cur, logp_cur, _ = _sample_categorical_gumbel(pol_cur, legal, temp=t_explore)
         is_learner = is_self_game | (actor == learner_seat)
 
-        # Analytical R-NaD KL at the unified temperature (0 variance, strictly 0 when weights match!)
         if use_reg:
-            log_pi_reg = _masked_log_softmax(pol_reg, legal, temp=t_explore)
-            pi_cur = log_pi_cur.exp().masked_fill(~legal, 0.0)
-            kl_exact = (pi_cur * (log_pi_cur - log_pi_reg)).masked_fill(~legal, 0.0).sum(dim=1).clamp_min(0.0)
-            multi_opt = legal.sum(dim=1) > 1
-            kl_cost = torch.where(is_learner & multi_opt, -cfg.rnad_eta * kl_exact, torch.zeros_like(kl_exact))
-        else:
-            kl_cost = torch.zeros(B, device=device, dtype=torch.float32)
+            anchor_logp[step] = _masked_log_softmax(pol_reg, legal, t_explore).masked_fill(~legal, 0).half()
 
         action = act_cur.clone()
 
@@ -419,6 +407,7 @@ def collect_selfplay_rollout(
                 search_cfg,
                 p_search=cfg.p_search,
                 eligible=is_learner,
+                belief_net=belief_eager,
                 prior=(legal, pol_cur, None),
                 oracle_net=oracle_eager if oracle_eager is not None else _unwrap_mod(oracle_exec),
                 amp_dtype=amp_dtype,
@@ -433,9 +422,8 @@ def collect_selfplay_rollout(
         buf_oracle_x[step] = oracle_x.to(torch.float16)
         buf_action[step] = action
         buf_actor[step] = actor
-        buf_is_learner[step] = is_learner
+        buf_is_learner[step] = is_learner & (legal.sum(1) > 1)
         buf_logp_old[step] = logp_cur
-        buf_kl_cost[step] = kl_cost
 
         buf_ctx_h[step] = octx["h"].to(torch.uint8)
         buf_ctx_th[step] = octx["table_hearts"].to(torch.uint8)
@@ -445,7 +433,7 @@ def collect_selfplay_rollout(
         buf_owner[step] = owner_lbl
         buf_dom_mask[step] = dom_val
 
-        step_gpu(state, action)
+        step_gpu(state, action, core=step_core)
 
     # Batched frozen Oracle Critic inference in 4 large chunks (13x fewer kernel launches than 52 calls!)
     buf_v_oracle = torch.empty((52, B), device=device, dtype=torch.float32)
@@ -460,12 +448,7 @@ def collect_selfplay_rollout(
         state.match_scores, state.hand_points, target_score=cfg.target_score, rules_id=cfg.rules_id
     )  # [B, 4] float32 in [0, 1]
 
-    # Exact per-seat future regularized returns for ALL 4 relative Oracle heads (Astra fix!):
-    # Scatter acting seat's KL cost at exact chronological ply, reverse-cumsum inclusive, add u_end.
-    seat_cost = torch.zeros((52, 4, B), device=device, dtype=torch.float32)
-    seat_cost.scatter_(1, buf_actor.unsqueeze(1), buf_kl_cost.unsqueeze(1))
-    fut_cost_abs = torch.flip(torch.cumsum(torch.flip(seat_cost, dims=[0]), dim=0), dims=[0])  # [52, 4, B]
-    fut_ret_abs = fut_cost_abs.permute(0, 2, 1) + u_end.unsqueeze(0)                            # [52, B, 4]
+    fut_ret_abs = u_end.unsqueeze(0).expand(52, -1, -1)
 
     # Vectorized step_of_seat [13, 4, B] (zero nested Python scatter loops!)
     actors_13x4 = buf_actor.view(13, 4, B)
@@ -473,7 +456,7 @@ def collect_selfplay_rollout(
     step_of_seat = torch.empty((13, 4, B), device=device, dtype=torch.long)
     step_of_seat.scatter_(1, actors_13x4, step_vals)
 
-    # Exact 13-trick backward GAE vectorized over (4, B) with R-NaD analytical KL costs
+    # Exact 13-trick backward GAE vectorized over (4, B) on the unregularized WTA return
     buf_adv = torch.zeros((52, B), device=device, dtype=torch.float32)
     b_grid = b_idx[None, :].expand(4, B)
     gae = torch.zeros((4, B), device=device, dtype=torch.float32)
@@ -481,13 +464,12 @@ def collect_selfplay_rollout(
     for k in range(12, -1, -1):
         st_k = step_of_seat[k]
         v_k = buf_v_oracle[st_k, b_grid]
-        r_k = buf_kl_cost[st_k, b_grid]
-        delta = (u_end.t() + r_k - v_k) if k == 12 else (r_k + next_v - v_k)
+        delta = next_v - v_k
         gae = delta + cfg.gae_lambda * gae
         buf_adv[st_k, b_grid] = gae
         next_v = v_k
 
-    # Vectorized relative-seat labels for OracleCritic (4-seat regularized return), ValueHead, & Aux
+    # Vectorized relative-seat labels for OracleCritic (four-seat terminal utility), ValueHead, & Aux
     abs_of_rel_all = (buf_actor.unsqueeze(2) + tb.arange4.view(1, 1, 4)) & 3   # [52, B, 4]
     buf_oracle_target = fut_ret_abs.gather(2, abs_of_rel_all)                  # [52, B, 4]
     final_hearts = state.hearts_taken.to(torch.uint8).unsqueeze(0).expand(52, B, 4)
@@ -523,6 +505,8 @@ def collect_selfplay_rollout(
         "moon_rate": moon_rate,
         "mean_u": learner_u,
     }
+    if anchor_logp is not None:
+        out["anchor_logp"] = anchor_logp.reshape(-1, 52)
     if run_search:
         out["pi_search"] = buf_pi_search.reshape(-1, 52)
         out["has_search"] = buf_has_search.reshape(-1)
@@ -563,7 +547,7 @@ def train_play_and_belief_step(
     amp_dtype=None,
     policy_active: bool = True,
 ) -> dict[str, float]:
-    """Run unified-temp PPO-RNaD + ExIt + Value NLL + KataGo Aux + Oracle Critic + Sinkhorn Belief."""
+    """Run anchored PPO + ExIt + Value NLL + KataGo Aux + Oracle Critic + Sinkhorn Belief."""
     N = rollout["action"].shape[0]
     mb = min(cfg.minibatch_size, N)
     tb = _EnvTables.get(device)
@@ -591,6 +575,7 @@ def train_play_and_belief_step(
     acc_orc = torch.zeros((), device=device, dtype=torch.float32)
     acc_bel = torch.zeros((), device=device, dtype=torch.float32)
     acc_exit = torch.zeros((), device=device, dtype=torch.float32)
+    acc_kl = torch.zeros((), device=device)
     n_steps = 0
     n_bel_steps = 0
 
@@ -620,10 +605,10 @@ def train_play_and_belief_step(
             owner = rollout["owner"][idx]
             dom_mask = rollout["dom_mask"][idx]
 
-            # ---- 1. PlayNet (Unified-Temp PPO-RNaD + ExIt + 149-dim Value NLL + KataGo Aux) ----
+            # ---- 1. PlayNet (Anchored PPO + ExIt + 149-dim Value NLL + KataGo Aux) ----
             opt_play.zero_grad(set_to_none=True)
             with ac_ctx_fn():
-                pol_logits, val_logits, aux = play_exec(dense, sparse, tactical, return_aux=True)
+                pol_logits, val_logits, aux = play_exec(dense, sparse, tactical, return_aux=True, freeze_trunk=not policy_active)
 
             log_probs = _masked_log_softmax(pol_logits, legal, temp=t_explore)
             probs = log_probs.exp().masked_fill(~legal, 0.0)
@@ -667,9 +652,13 @@ def train_play_and_belief_step(
             aux_moon_loss = F.cross_entropy(aux["moon"].float(), moon_cls)
             aux_loss = aux_own_loss + aux_pts_loss + 0.5 * aux_qs_loss + 0.5 * aux_moon_loss
 
+            kl = torch.zeros((), device=device)
+            if policy_active and cfg.rnad_eta > 0:
+                anchor = _masked_log_softmax(rollout["anchor_logp"][idx], legal)
+                kl = ((probs * (log_probs - anchor)).sum(1) * is_lrn).sum() / lrn_denom
             if policy_active:
                 total_play_loss = (
-                    pol_loss
+                    pol_loss + cfg.rnad_eta * kl + F.relu(kl - cfg.anchor_kl_target).square()
                     - cfg.entropy_coef * entropy
                     + cfg.value_coef * val_loss
                     + cfg.aux_coef * aux_loss
@@ -683,7 +672,7 @@ def train_play_and_belief_step(
             nn.utils.clip_grad_norm_(play_exec.parameters(), 1.0)
             opt_play.step()
 
-            # ---- 2. PerfectDou Oracle Critic (4-seat exact regularized return MSE) ----
+            # ---- 2. PerfectDou Oracle Critic (four-seat terminal utility MSE) ----
             opt_oracle.zero_grad(set_to_none=True)
             with ac_ctx_fn():
                 v_pred = oracle_exec(oracle_x)
@@ -699,7 +688,7 @@ def train_play_and_belief_step(
                     bel_logits = belief_exec(dense, sparse)
                 if cfg.use_sinkhorn_belief:
                     bel_loss, _ = sinkhorn_belief_loss_gpu(
-                        bel_logits, owner, dom_mask, num_iters=8, newton_steps=5
+                        bel_logits, owner, dom_mask, num_iters=8, newton_steps=5, qs_weight=1.5, brier_weight=0.15
                     )
                 else:
                     bel_loss = belief_constrained_loss_gpu(bel_logits, owner, dom_mask)
@@ -709,6 +698,7 @@ def train_play_and_belief_step(
                 acc_bel += bel_loss.detach()
                 n_bel_steps += 1
 
+            acc_kl += kl.detach()
             acc_pol += pol_loss.detach()
             acc_val += val_loss.detach()
             acc_aux += aux_loss.detach()
@@ -728,6 +718,7 @@ def train_play_and_belief_step(
             acc_orc / n_st,
             acc_bel / n_bel,
             acc_exit / n_st,
+            acc_kl / n_st,
         ]
     ).cpu().tolist()
     return {
@@ -738,6 +729,7 @@ def train_play_and_belief_step(
         "orc": vec[4],
         "bel": vec[5],
         "exit": vec[6],
+        "anchor_kl": vec[7],
     }
 
 
@@ -755,7 +747,7 @@ def train_pass_dmc_step(
     - Evaluates K candidate pass triples per deal for seat 0 (opponents evaluated on seats 1..3 only)
     - Shares exponential sampling noise across all K candidates per deal/ply for CRN variance reduction
     - Skips neural forward on globally forced plies (step 0: 2♣, steps 48..51: 1 card left)
-    - Regresses PassNet directly to conditional mean utility + centered within-deal residual MSE
+    - Fits relative pass ranks to utility differences averaged over independent hidden deals
     """
     P = cfg.pass_deals
     K = cfg.pass_candidates
@@ -786,20 +778,29 @@ def train_pass_dmc_step(
         rand_idx = torch.topk(rand_scores, k=K - k_top, dim=1).indices
         cand_tri = torch.cat([top_idx, rand_idx], dim=1)  # [P, K]
 
+        # Hold seat zero's observable hand and scores fixed. Redeal the 39 hidden
+        # cards independently per world. All K actions share each world and noise.
+        W = cfg.pass_worlds
+        keys = torch.rand((P, W, 52), device=device).masked_fill(pre_hands[:, None, 0], 2)
+        hidden = keys.argsort(dim=2)[:, :, :39].reshape(P * W, 3, 13)
+        pre_hands = pre_hands.repeat_interleave(W, dim=0)
+        pre_hands[:, 1:].zero_().scatter_(2, hidden, True)
+        world_dir = pass_dir.repeat_interleave(W)
+        world_scores = match_scores.repeat_interleave(W, dim=0)
         # Opponents (seats 1, 2, 3 ONLY — skips redundant seat-0 forward!)
         opp_passes = choose_passes_net(
-            pass_exec, pre_hands, pass_dir, match_scores, cfg.target_score, cfg.rules_id,
+            pass_exec, pre_hands, world_dir, world_scores, cfg.target_score, cfg.rules_id,
             explore_eps=0.05, amp_dtype=amp_dtype, seats=(1, 2, 3),
         )
 
-        PK = P * K
+        PK = P * W * K
         exp_hands = pre_hands.repeat_interleave(K, dim=0)
-        exp_dir = pass_dir.repeat_interleave(K, dim=0)
-        exp_scores = match_scores.repeat_interleave(K, dim=0)
+        exp_dir = world_dir.repeat_interleave(K, dim=0)
+        exp_scores = world_scores.repeat_interleave(K, dim=0)
         exp_passes = opp_passes.repeat_interleave(K, dim=0)
 
-        cand_flat = cand_tri.reshape(PK)
-        hc13_exp = hc13.repeat_interleave(K, dim=0)
+        cand_flat = cand_tri.repeat_interleave(W, dim=0).reshape(PK)
+        hc13_exp = hc13.repeat_interleave(W * K, dim=0)
         seat0_cards = hc13_exp.gather(1, tb.triples[cand_flat])
         exp_passes[:, 0, :] = seat0_cards
 
@@ -819,14 +820,14 @@ def train_pass_dmc_step(
                 with ac_ctx:
                     pol, _ = play_exec(d208, s106, tac24, policy_only=True)
                 # Shared CRN Exp(1) noise across all K candidates of each deal!
-                crn_exp = torch.empty((P, 52), device=device, dtype=torch.float32).exponential_().repeat_interleave(K, dim=0)
+                crn_exp = torch.empty((P * W, 52), device=device, dtype=torch.float32).exponential_().repeat_interleave(K, dim=0)
                 act, _, _ = _sample_categorical_gumbel(pol, legal, temp=0.35, exp_noise=crn_exp)
             step_gpu(state, act)
 
         u_end = util_table.u01_hand_outcome(
             state.match_scores, state.hand_points, target_score=cfg.target_score, rules_id=cfg.rules_id
         )
-        cand_u = u_end[:, 0].view(P, K)
+        cand_u = u_end[:, 0].view(P, W, K).mean(dim=1)
 
     opt_pass.zero_grad(set_to_none=True)
     ctx_train = (
@@ -838,18 +839,14 @@ def train_pass_dmc_step(
         all_scores = pass_exec(hand_52, glob_54, hc13, pass_dir)
     cand_logits = all_scores.float().gather(1, cand_tri)
 
-    # Conditional mean-utility MSE (identifies absolute u01 level) + centered residual MSE (ranking)
-    mse_abs = F.mse_loss(cand_logits, cand_u)
-    mse_ctr = F.mse_loss(
-        cand_logits - cand_logits.mean(dim=1, keepdim=True),
-        cand_u - cand_u.mean(dim=1, keepdim=True),
-    )
-    loss = mse_abs + 2.0 * mse_ctr
-    if cfg.pass_kl_coef > 0.0:
-        target_probs = F.softmax(cand_u / max(1e-4, cfg.pass_temp), dim=1)
-        log_pred = F.log_softmax(cand_logits / max(1e-4, cfg.pass_temp), dim=1)
-        kl_loss = -(target_probs * log_pred).sum(dim=1).mean()
-        loss = loss + cfg.pass_kl_coef * kl_loss
+    # V5 starts from ranking logits. A deal-wide utility offset cannot change
+    # the pass, and dividing the pretrained logits by the target temperature
+    # magnifies gradients by 1/T. Fit utility differences in native logit units.
+    temp = cfg.pass_temp
+    diff = (cand_u - cand_u.mean(1, keepdim=True)) / temp
+    pred = cand_logits - cand_logits.mean(1, keepdim=True)
+    loss = F.smooth_l1_loss(pred, diff)
+    loss += cfg.pass_kl_coef * F.kl_div(pred.log_softmax(1), diff.softmax(1), reduction="batchmean")
     loss.backward()
     nn.utils.clip_grad_norm_(pass_exec.parameters(), 1.0)
     opt_pass.step()
@@ -870,7 +867,7 @@ def evaluate_gpu_arena(
     amp_dtype=None,
     seed: int = 12345,
 ) -> dict[str, float]:
-    """Duplicate GPU Arena: seat-0 candidate vs seats 1..3 opponent (and swapped!).
+    """Single-hand training diagnostic: seat-0 candidate vs seats 1..3 opponent (and swapped!).
 
     Hoists pass computations across both halves, skips forced plies (0, 48..51), uses
     `policy_only=True`, and returns paired standard error `se_delta_u`.
@@ -936,7 +933,7 @@ def evaluate_gpu_arena(
     u_o0_vec, qs_o, mshot_o, msuf_o = run_half(False)
     diff_vec = u_c0_vec - u_o0_vec
     delta_u = float(diff_vec.mean().item())
-    se_delta_u = float(diff_vec.std(unbiased=True).item() / math.sqrt(max(1, n_games)))
+    se_delta_u = float(diff_vec.std(unbiased=n_games > 1).item() / math.sqrt(max(1, n_games)))
     p_win = min(0.99, max(0.01, 0.5 + delta_u))
     elo_hand = 400.0 * math.log10(p_win / (1.0 - p_win))
     return {
@@ -1008,6 +1005,7 @@ def save_training_checkpoint(
     it: int,
     best_delta_u: float,
     elapsed_sec: float,
+    anchor_hashes: dict[str, str],
     cfg: TrainConfig,
     play_net: PlayNetGPU,
     oracle_net: OracleCriticGPU,
@@ -1024,7 +1022,10 @@ def save_training_checkpoint(
     device: torch.device,
 ) -> None:
     payload = {
-        "format_version": 2,
+        "format_version": 3,
+        "anchor_hashes": anchor_hashes,
+        "champions": {head: file.read_bytes() for head in ("play", "pass", "belief")
+                      if (file := path.parent / f"{head}_best.ihbn").is_file()},
         "iter": it,
         "best_delta_u": float(best_delta_u),
         "elapsed_sec": float(elapsed_sec),
@@ -1064,6 +1065,10 @@ def _enable_qat_all(nets: tuple[nn.Module, ...]) -> None:
         _unwrap_mod(m).qat = True
 
 
+def historical_v5_bytes():
+    return subprocess.check_output(["git", "show", "713050afc4ad806d1177add36783202b5571a9b2:models/play.ihbn"], cwd=Path(__file__).resolve().parent.parent)
+
+
 def run_training(
     cfg: TrainConfig,
     device_str: str = "auto",
@@ -1084,7 +1089,6 @@ def run_training(
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / ("profile_metrics.jsonl" if cfg.profile_only else "metrics.jsonl")
     latest_ckpt_path = out_dir / "checkpoint_latest.pt"
-    best_ckpt_path = out_dir / "checkpoint_best.pt"
     baseline_path = out_dir / "baseline.pt"
 
     def _commit(reason: str = "") -> None:
@@ -1125,6 +1129,14 @@ def run_training(
     belief_net = BeliefNetGPU().to(device)
 
     warm_started_play = False
+    v6_raw = Path(cfg.v6_anchor_path).read_bytes() if cfg.v6_anchor_path else None
+    if cfg.gate_every and cfg.rules_id == 3:
+        wdir = Path(cfg.warm_start_dir)
+        for fname in ("play.ihbn", "pass.ihbn", "belief.ihbn"):
+            if not (wdir / fname).is_file():
+                raise ValueError(f"v7 promotion requires frozen anchor {wdir / fname}")
+        if v6_raw is None:
+            v6_raw = (Path(__file__).resolve().parent.parent / "models_v6/play_best.ihbn").read_bytes()
     if cfg.warm_start_dir:
         wdir = Path(cfg.warm_start_dir)
         if (wdir / "play.ihbn").exists():
@@ -1146,6 +1158,10 @@ def run_training(
             belief_net.load_from_ihbn(wdir / "belief.ihbn")
             print(f"[gpu_train] warm-started BeliefNet from {wdir / 'belief.ihbn'}", flush=True)
 
+    if v6_raw is not None:
+        print(f"[gpu_train] initializing PlayNet from frozen v6 {hashlib.sha256(v6_raw).hexdigest()[:12]}", flush=True)
+        play_net.load_from_ihbn(v6_raw)
+        warm_started_play = True
     base_play = copy.deepcopy(play_net).eval()
     base_pass = copy.deepcopy(pass_net).eval()
     reg_net = copy.deepcopy(play_net).eval()
@@ -1167,6 +1183,17 @@ def run_training(
         opt_play, T_max=max(1, cfg.iters), eta_min=cfg.lr_play * 0.1
     )
 
+    v5_raw = None
+    anchor_hashes = {}
+    if cfg.rules_id == 3 and cfg.gate_every:
+        v5_raw = Path(cfg.v5_anchor_path).read_bytes() if cfg.v5_anchor_path else historical_v5_bytes()
+        anchor_bytes = {"v6": v6_raw, "v5": v5_raw}
+        shipped = (wdir / "play.ihbn").read_bytes()
+        if shipped not in anchor_bytes.values():
+            anchor_bytes["shipped"] = shipped
+        fixed_parts = {head: (wdir / f"{head}.ihbn").read_bytes() for head in ("pass", "belief")}
+        anchor_hashes = {k: hashlib.sha256(v).hexdigest() for k, v in (anchor_bytes | fixed_parts).items()}
+
     # Automatic checkpoint resume BEFORE torch.compile()
     start_iter = 1
     best_delta_u = -1e9
@@ -1178,9 +1205,16 @@ def run_training(
         elif cfg.resume not in ("auto", "never", ""):
             resume_path = Path(cfg.resume)
 
-    if resume_path is not None and resume_path.exists():
+    if resume_path is not None:
         print(f"[gpu_train] resuming from {resume_path}...", flush=True)
         ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+        if ckpt.get("format_version") != 3 or ckpt["config"]["rules_id"] != cfg.rules_id:
+            raise ValueError("checkpoint training version or scoring rules mismatch")
+        if ckpt.get("anchor_hashes") != anchor_hashes:
+            raise ValueError("checkpoint frozen anchors differ from this run")
+        for key in ("seed", "target_score", "mixed_targets", "gate_every", "gate_games"):
+            if ckpt["config"][key] != getattr(cfg, key):
+                raise ValueError(f"checkpoint {key} differs from this run")
         if ckpt.get("arch") != cfg.arch:
             raise ValueError(f"checkpoint arch {ckpt.get('arch')} != requested {cfg.arch}")
         play_net.load_state_dict(ckpt["models"]["play"])
@@ -1190,7 +1224,7 @@ def run_training(
         reg_net.load_state_dict(ckpt["models"]["reg"])
         hist_net.load_state_dict(ckpt["models"]["hist"])
         if ckpt.get("hist_pool"):
-            hist_pool = ckpt["hist_pool"]
+            hist_pool = [{k: v.cpu() for k, v in snap.items()} for snap in ckpt["hist_pool"]]
         opt_play.load_state_dict(ckpt["optimizers"]["play"])
         opt_oracle.load_state_dict(ckpt["optimizers"]["oracle"])
         opt_belief.load_state_dict(ckpt["optimizers"]["belief"])
@@ -1203,24 +1237,46 @@ def run_training(
         if ckpt.get("qat_enabled"):
             _enable_qat_all((play_net, reg_net, hist_net, pass_net, belief_net))
         rng_state = ckpt.get("rng", {})
-        if rng_state.get("torch_cpu") is not None:
-            torch.set_rng_state(rng_state["torch_cpu"].cpu())
-        if device.type == "cuda" and rng_state.get("torch_cuda") is not None:
-            torch.cuda.set_rng_state_all([s.cpu() for s in rng_state["torch_cuda"]])
-        if rng_state.get("numpy") is not None:
-            np.random.set_state(rng_state["numpy"])
         start_iter = int(ckpt["iter"]) + 1
         best_delta_u = float(ckpt.get("best_delta_u", -1e9))
         prior_elapsed_sec = float(ckpt.get("elapsed_sec", 0.0))
+        # The atomic checkpoint owns both the champion set and completed log prefix.
+        # A crash may have persisted a newer log record or model file first.
+        for head in ("play", "pass", "belief"):
+            path = out_dir / f"{head}_best.ihbn"
+            raw = ckpt["champions"].get(head)
+            if raw is not None:
+                _atomic_write_bytes(path, raw)
+            elif path.exists():
+                path.unlink()
+        if metrics_path.exists():
+            lines = []
+            for line in metrics_path.read_bytes().splitlines():
+                try:
+                    if json.loads(line)["iter"] >= start_iter:
+                        break
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    break
+                lines.append(line + b"\n")
+            _atomic_write_bytes(metrics_path, b"".join(lines))
         print(
             f"[gpu_train] resumed at iter {start_iter}/{cfg.iters} "
             f"(best_delta_u={best_delta_u:+.4f}, qat={play_net.qat}, prior={prior_elapsed_sec:.1f}s)",
             flush=True,
         )
     elif not cfg.profile_only:
+        if metrics_path.exists() or any(out_dir.glob("*_best.ihbn")):
+            raise ValueError("existing run artifacts require a matching checkpoint or a fresh output directory")
         _atomic_torch_save(
             {"base_play": base_play.state_dict(), "base_pass": base_pass.state_dict(), "arch": cfg.arch},
             baseline_path,
+        )
+        save_training_checkpoint(
+            latest_ckpt_path, it=0, best_delta_u=best_delta_u, elapsed_sec=0.0,
+            anchor_hashes=anchor_hashes, cfg=cfg, play_net=play_net, oracle_net=oracle_net,
+            pass_net=pass_net, belief_net=belief_net, reg_net=reg_net, hist_net=hist_net,
+            hist_pool=hist_pool, opt_play=opt_play, opt_oracle=opt_oracle,
+            opt_belief=opt_belief, opt_pass=opt_pass, sched_play=sched_play, device=device,
         )
         _commit("baseline")
 
@@ -1231,18 +1287,34 @@ def run_training(
     oracle_exec: nn.Module = oracle_net
     belief_exec: nn.Module = belief_net
     pass_exec: nn.Module = pass_net
+    frozen_history = [{k: v.detach().cpu().clone() for k, v in base_play.state_dict().items()}]
+    if v5_raw is not None:
+        fixed_nets = {head: frozen_ihbn(raw, device) for head, raw in fixed_parts.items()}
+        anchors = {name: {**fixed_nets, "play": frozen_ihbn(raw, device)} for name, raw in anchor_bytes.items()}
+        reg_exec = anchors["v6"]["play"]
+        hist_net.load_from_ihbn(v5_raw)
+        frozen_history.append({k: v.detach().cpu().clone() for k, v in hist_net.state_dict().items()})
+    step_core = _step_core
     if cfg.compile_models and device.type == "cuda":
+        step_core = torch.compile(_step_core, fullgraph=True, dynamic=False)
         print("[gpu_train] compiling models with torch.compile (Inductor)...", flush=True)
         play_exec = torch.compile(play_net)
-        reg_exec = torch.compile(reg_net)
+        reg_exec = torch.compile(reg_exec)
         hist_exec = torch.compile(hist_net)
         oracle_exec = torch.compile(oracle_net)
         belief_exec = torch.compile(belief_net)
         pass_exec = torch.compile(pass_net)
 
     total_iters = 4 if cfg.profile_only else cfg.iters
-    qat_start = max(1, int(cfg.iters * (1.0 - cfg.qat_frac)))
+    qat_start = max(1, math.ceil(cfg.iters * (1.0 - cfg.qat_frac)))
     warmup_iters = cfg.oracle_warmup_iters if (warm_started_play and not cfg.profile_only) else 0
+    if resume_path is not None:
+        if rng_state.get("torch_cpu") is not None:
+            torch.set_rng_state(rng_state["torch_cpu"].cpu())
+        if device.type == "cuda" and rng_state.get("torch_cuda") is not None:
+            torch.cuda.set_rng_state_all([s.cpu() for s in rng_state["torch_cuda"]])
+        if rng_state.get("numpy") is not None:
+            np.random.set_state(rng_state["numpy"])
     t_start = time.time()
     last_ckpt_time = t_start
     history = []
@@ -1251,13 +1323,19 @@ def run_training(
     try:
         for it in range(start_iter, total_iters + 1):
             is_warmup = cfg.profile_only and it == 1
-            elapsed_min = (time.time() - t_start) / 60.0
+            elapsed_min = (prior_elapsed_sec + time.time() - t_start) / 60.0
+            if cfg.max_wall_minutes and elapsed_min >= cfg.max_wall_minutes:
+                break
+            if cfg.max_wall_minutes:
+                wall_lr = cfg.lr_play * (.1 + .45 * (1 + math.cos(math.pi * elapsed_min / cfg.max_wall_minutes)))
+                for group in opt_play.param_groups:
+                    group["lr"] = min(group["lr"], wall_lr)
             qat_wall_due = (
                 cfg.max_wall_minutes > 0
                 and cfg.qat_frac > 0
                 and elapsed_min >= cfg.max_wall_minutes * (1.0 - cfg.qat_frac)
             )
-            if not cfg.profile_only and (it >= qat_start or qat_wall_due) and not play_net.qat:
+            if not cfg.profile_only and cfg.qat_frac > 0 and (it >= qat_start or qat_wall_due) and not play_net.qat:
                 _enable_qat_all((play_net, reg_net, hist_net, pass_net, belief_net))
                 print(
                     f"[gpu_train] iter {it} ({elapsed_min:.1f}m): enabling Factorized Integer-TF32 QAT across all nets!",
@@ -1265,8 +1343,9 @@ def run_training(
                 )
 
             # Rotate historical opponent from multi-generation snapshot pool
-            if len(hist_pool) > 1:
-                snap = hist_pool[(it - 1) % len(hist_pool)]
+            opponents = frozen_history if it % 3 else hist_pool
+            if opponents:
+                snap = opponents[(it - 1) % len(opponents)]
                 hist_net.load_state_dict({k: v.to(device) for k, v in snap.items()})
                 hist_net.qat = play_net.qat
 
@@ -1281,10 +1360,14 @@ def run_training(
             _cuda_sync(device)
             t_it = time.time()
 
+            target = cfg.target_score
+            if cfg.rules_id == 3 and cfg.mixed_targets:
+                target = int(np.random.default_rng([cfg.seed, it]).choice([75, 100, 150], p=[.64, .29, .07]))
+            batch_cfg = replace(cfg, target_score=target)
             rollout = collect_selfplay_rollout(
                 play_exec, reg_exec, hist_exec, oracle_exec, pass_exec,
-                util_table, cfg, device, amp_dtype=amp_dtype,
-                run_search=do_search, play_eager=play_net, oracle_eager=oracle_net,
+                util_table, batch_cfg, device, amp_dtype=amp_dtype,
+                step_core=step_core, belief_eager=belief_net, run_search=do_search, play_eager=play_net, oracle_eager=oracle_net,
             )
             _cuda_sync(device)
             t_rollout = time.time() - t_it
@@ -1306,6 +1389,23 @@ def run_training(
                 opt_play, opt_oracle, opt_belief, rollout, cfg, device,
                 amp_dtype=amp_dtype, policy_active=policy_active,
             )
+            if cfg.exact_belief_every > 0 and it % cfg.exact_belief_every == 0:
+                # The exact Gibbs NLL has gradient marginal(owner) - one_hot(truth).
+                # Reuse the DP evaluator without retaining its backward lattice graph.
+                rows = torch.randint(rollout["owner"].shape[0], (32,), device=device)
+                logits = belief_net(rollout["dense"][rows].float(), rollout["sparse"][rows].long()).view(-1, 52, 3)
+                owner = rollout["owner"][rows].long()
+                with torch.no_grad():
+                    _, info = exact_dp_belief_loss_gpu(logits.detach(), owner, rollout["dom_mask"][rows])
+                    marg = info["marginals"]
+                    free = marg.sum(2) > 0
+                    truth = F.one_hot(owner.clamp_min(0), 3)
+                    grad = (marg - truth) * free[:, :, None] / free.sum().clamp_min(1)
+                opt_belief.zero_grad(set_to_none=True)
+                logits.backward(grad)
+                nn.utils.clip_grad_norm_(belief_net.parameters(), 1.)
+                opt_belief.step()
+                losses["bel_exact_train_nll"] = info["per_card_nll"]
             if policy_active:
                 sched_play.step()
             moon_rate = rollout["moon_rate"]
@@ -1314,7 +1414,6 @@ def run_training(
             t_train = time.time() - t_tr0
 
             if policy_active:
-                _ema_update(reg_net, play_net, cfg.rnad_ema_tau)
                 if cfg.hist_snapshot_every > 0 and it % cfg.hist_snapshot_every == 0:
                     snap_cpu = {k: v.detach().cpu().clone() for k, v in play_net.state_dict().items()}
                     hist_pool.append(snap_cpu)
@@ -1327,7 +1426,7 @@ def run_training(
             if run_pass:
                 t_p0 = time.time()
                 pass_loss = train_pass_dmc_step(
-                    pass_exec, play_exec, util_table, opt_pass, cfg, device, amp_dtype=amp_dtype
+                    pass_exec, play_exec, util_table, opt_pass, batch_cfg, device, amp_dtype=amp_dtype
                 )
                 _cuda_sync(device)
                 t_pass = time.time() - t_p0
@@ -1361,6 +1460,7 @@ def run_training(
                 "iter": it,
                 "warmup": is_warmup,
                 "policy_active": policy_active,
+                "target_score": target,
                 "searched": do_search,
                 "wall_sec": round(total_elapsed, 2),
                 "dt": round(dt, 3),
@@ -1383,8 +1483,37 @@ def run_training(
                 rec["vs_base"] = ev_base
                 rec["vs_heur"] = ev_heur
 
+            promoted = False
+            if v5_raw is not None and not cfg.profile_only and it % cfg.gate_every == 0:
+                head = ("play", "pass", "belief")[(it // cfg.gate_every - 1) % 3]
+                net = {"play": play_net, "pass": pass_net, "belief": belief_net}[head]
+                candidate_raw = net.export_ihbn(cfg.rules_id)
+                candidate = frozen_ihbn(candidate_raw, device)
+                best_path = out_dir / f"{head}_best.ihbn"
+                incumbent = frozen_ihbn(best_path.read_bytes(), device) if best_path.exists() else None
+                evidence = {}
+                for name, anchor in anchors.items():
+                    wins = duplicate_winners(head, candidate, anchor, incumbent, util_table,
+                        choose_passes_net, games=cfg.gate_games, seed=cfg.seed + 100000 + it,
+                        device=device, primary=cfg.target_score, mixed=cfg.mixed_targets)
+                    controls = {"anchor": paired_result(wins[1], wins[0])}
+                    if incumbent is not None:
+                        controls["incumbent"] = paired_result(wins[1], wins[2])
+                    evidence[name] = controls
+                    if not all(result["passed"] for result in controls.values()):
+                        break
+                else:
+                    _atomic_write_bytes(best_path, candidate_raw)
+                    promoted = True
+                rec["match_gate"] = {"head": head, "promoted": promoted, "evidence": evidence,
+                                     "seed": cfg.seed + 100000 + it}
+                print(f"[gate] {rec['match_gate']}", flush=True)
+                total_elapsed = prior_elapsed_sec + time.time() - t_start
+                rec["wall_sec"] = round(total_elapsed, 2)
+                rec["t_gate"] = round(time.time() - t_it - dt, 3)
+                rec["dt"] = round(time.time() - t_it, 3)
             with open(metrics_path, "a", encoding="utf-8") as mf:
-                mf.write(json.dumps(rec) + "\n")
+                mf.write(json.dumps(rec, allow_nan=False) + "\n")
                 mf.flush()
 
             last_completed_iter = it
@@ -1420,26 +1549,16 @@ def run_training(
 
             if not cfg.profile_only:
                 did_save = False
-                if ev_base is not None and policy_active and ev_base["delta_u"] > best_delta_u:
-                    best_delta_u = ev_base["delta_u"]
-                    export_all_ihbn(play_net, pass_net, belief_net, out_dir, cfg.rules_id, tag="best")
-                    save_training_checkpoint(
-                        best_ckpt_path,
-                        it=it, best_delta_u=best_delta_u, elapsed_sec=total_elapsed, cfg=cfg,
-                        play_net=play_net, oracle_net=oracle_net, pass_net=pass_net,
-                        belief_net=belief_net, reg_net=reg_net, hist_net=hist_net, hist_pool=hist_pool,
-                        opt_play=opt_play, opt_oracle=opt_oracle, opt_belief=opt_belief,
-                        opt_pass=opt_pass, sched_play=sched_play, device=device,
-                    )
-                    did_save = True
+                if ev_base is not None:
+                    best_delta_u = max(best_delta_u, ev_base["delta_u"])
 
                 wall_due = cfg.ckpt_minutes > 0 and (time.time() - last_ckpt_time) >= cfg.ckpt_minutes * 60.0
                 iter_due = (cfg.ckpt_every > 0 and it % cfg.ckpt_every == 0) or (ev_base is not None) or (it == total_iters)
-                if iter_due or wall_due or stop_state["requested"]:
+                if promoted or iter_due or wall_due or stop_state["requested"]:
                     export_all_ihbn(play_net, pass_net, belief_net, out_dir, cfg.rules_id, tag="latest")
                     save_training_checkpoint(
                         latest_ckpt_path,
-                        it=it, best_delta_u=best_delta_u, elapsed_sec=total_elapsed, cfg=cfg,
+                        it=it, best_delta_u=best_delta_u, elapsed_sec=total_elapsed, anchor_hashes=anchor_hashes, cfg=cfg,
                         play_net=play_net, oracle_net=oracle_net, pass_net=pass_net,
                         belief_net=belief_net, reg_net=reg_net, hist_net=hist_net, hist_pool=hist_pool,
                         opt_play=opt_play, opt_oracle=opt_oracle, opt_belief=opt_belief,
@@ -1454,7 +1573,7 @@ def run_training(
             if stop_state["requested"]:
                 print(f"[gpu_train] clean stop after SIGTERM at iter {it}.", flush=True)
                 break
-            if not cfg.profile_only and cfg.max_wall_minutes > 0 and (time.time() - t_start) >= cfg.max_wall_minutes * 60.0:
+            if not cfg.profile_only and cfg.max_wall_minutes > 0 and total_elapsed >= cfg.max_wall_minutes * 60.0:
                 print(f"[gpu_train] wall-clock budget ({cfg.max_wall_minutes:.1f}m) reached at iter {it}; stopping cleanly.", flush=True)
                 break
 
@@ -1493,7 +1612,7 @@ def run_training(
         total_elapsed = prior_elapsed_sec + (time.time() - t_start)
         save_training_checkpoint(
             latest_ckpt_path,
-            it=last_completed_iter, best_delta_u=best_delta_u, elapsed_sec=total_elapsed, cfg=cfg,
+            it=last_completed_iter, best_delta_u=best_delta_u, elapsed_sec=total_elapsed, anchor_hashes=anchor_hashes, cfg=cfg,
             play_net=play_net, oracle_net=oracle_net, pass_net=pass_net,
             belief_net=belief_net, reg_net=reg_net, hist_net=hist_net, hist_pool=hist_pool,
             opt_play=opt_play, opt_oracle=opt_oracle, opt_belief=opt_belief,
@@ -1501,6 +1620,7 @@ def run_training(
         )
         summary = {
             "config": asdict(cfg),
+            "anchor_sha256": anchor_hashes,
             "device": str(device),
             "play_dims": [play_net.bag_d, play_net.h1_dim, play_net.h2_dim],
             "qat_ran": bool(play_net.qat),
@@ -1508,6 +1628,7 @@ def run_training(
             "elapsed_sec": round(total_elapsed, 2),
             "best_delta_u_vs_base": round(best_delta_u, 5),
             "exported": final_paths,
+            "promoted": {p.stem.removesuffix("_best"): str(p) for p in sorted(out_dir.glob("*_best.ihbn"))},
             "history_len": len(history),
         }
         _atomic_write_bytes(out_dir / "train_summary.json", json.dumps(summary, indent=2).encode())
@@ -1522,19 +1643,24 @@ def run_training(
 
 
 def main():
-    p = argparse.ArgumentParser(description="IronHeart v6 GPU-native RL/Self-Play Trainer")
+    p = argparse.ArgumentParser(description="IronHeart v7 GPU-native RL/Self-Play Trainer")
     p.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     p.add_argument("--arch", default="v3", choices=["v2", "v3"])
-    p.add_argument("--rules-id", type=int, default=2)
+    p.add_argument("--rules-id", type=int, choices=[1, 2, 3], default=3)
+    p.add_argument("--fixed-target", action="store_true")
+    p.add_argument("--v5-anchor-path", default="")
+    p.add_argument("--v6-anchor-path", default="")
+    p.add_argument("--gate-every", type=int, default=100)
+    p.add_argument("--gate-games", type=int, default=512)
     p.add_argument("--target-score", type=int, default=75)
     p.add_argument("--iters", type=int, default=600)
     p.add_argument("--batch-games", type=int, default=8192)
     p.add_argument("--minibatch-size", type=int, default=32768)
     p.add_argument("--ppo-epochs", type=int, default=2)
-    p.add_argument("--lr-play", type=float, default=2.5e-4)
+    p.add_argument("--lr-play", type=float, default=5e-5)
     p.add_argument("--lr-oracle", type=float, default=1e-3)
-    p.add_argument("--lr-belief", type=float, default=5e-4)
-    p.add_argument("--lr-pass", type=float, default=5e-4)
+    p.add_argument("--lr-belief", type=float, default=1e-4)
+    p.add_argument("--lr-pass", type=float, default=1e-4)
     p.add_argument("--rnad-eta", type=float, default=0.03)
     p.add_argument("--oracle-warmup-iters", type=int, default=5)
     p.add_argument("--search-every", type=int, default=4)
@@ -1543,6 +1669,7 @@ def main():
     p.add_argument("--search-horizon", type=int, default=4)
     p.add_argument("--search-coef", type=float, default=0.35)
     p.add_argument("--no-sinkhorn-belief", action="store_true")
+    p.add_argument("--exact-belief-every", type=int, default=8)
     p.add_argument("--belief-eval-rows", type=int, default=256)
     p.add_argument("--pass-every", type=int, default=5)
     p.add_argument("--pass-deals", type=int, default=512)
@@ -1550,9 +1677,9 @@ def main():
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--eval-games", type=int, default=2048)
     p.add_argument("--ckpt-every", type=int, default=25)
-    p.add_argument("--warm-start-dir", default="")
+    p.add_argument("--warm-start-dir", default=TrainConfig.warm_start_dir)
     p.add_argument("--widen-mode", default="block_zero", choices=["block_zero", "net2wider"])
-    p.add_argument("--out-dir", default="ml/checkpoints/v6_gpu")
+    p.add_argument("--out-dir", default="ml/checkpoints/v7_gpu")
     p.add_argument("--resume", default="auto")
     p.add_argument("--profile-only", action="store_true")
     p.add_argument("--no-compile", action="store_true")
@@ -1562,7 +1689,9 @@ def main():
     args = p.parse_args()
 
     cfg = TrainConfig(
-        arch=args.arch,
+        arch=args.arch, mixed_targets=not args.fixed_target,
+        gate_every=args.gate_every, gate_games=args.gate_games,
+        v5_anchor_path=args.v5_anchor_path, v6_anchor_path=args.v6_anchor_path,
         rules_id=args.rules_id,
         target_score=args.target_score,
         iters=args.iters,
@@ -1582,6 +1711,7 @@ def main():
         search_coef=args.search_coef,
         use_sinkhorn_belief=not args.no_sinkhorn_belief,
         belief_eval_rows=args.belief_eval_rows,
+        exact_belief_every=args.exact_belief_every,
         pass_every=args.pass_every,
         pass_deals=args.pass_deals,
         pass_candidates=args.pass_candidates,

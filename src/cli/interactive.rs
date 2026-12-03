@@ -590,6 +590,7 @@ fn build_live_view(
         target_score,
         objective: crate::core::MatchObjective::WinnerTakeAll,
         allow_moon_minus_26: false,
+        qs_breaks_hearts: false,
         history,
         history_len,
     }

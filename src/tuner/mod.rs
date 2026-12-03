@@ -126,10 +126,14 @@ impl TuneConfig {
     }
 
     fn fitness(&self, objective_share: f64, score_margin: f64) -> f64 {
-        match self.objective {
-            MatchObjective::PlayOkPairwise => objective_share * 100.0,
-            MatchObjective::WinnerTakeAll => objective_share * 100.0 + score_margin * 0.12,
-        }
+        let classic_margin =
+            self.objective == MatchObjective::WinnerTakeAll && !self.allow_moon_minus_26;
+        objective_share * 100.0
+            + if classic_margin {
+                score_margin * 0.12
+            } else {
+                0.0
+            }
     }
 
     fn build_gm_fast(
@@ -164,7 +168,8 @@ fn evaluate(
             for rot in 0..4 {
                 let out = match rules.objective {
                     MatchObjective::PlayOkPairwise => rules.play_match(bots, deals, rot, &mut rng.clone()),
-                    MatchObjective::WinnerTakeAll => rules.play_match(bots, deals, rot, &mut rng),
+                    MatchObjective::WinnerTakeAll if !rules.allow_moon_minus_26 => rules.play_match(bots, deals, rot, &mut rng),
+                    MatchObjective::WinnerTakeAll => rules.play_match(bots, deals, rot, &mut rng.clone()),
                 };
                 local_share += out.objective_share(rules.objective);
                 let opp_avg = out.defender_mean();
@@ -1190,7 +1195,12 @@ pub fn run_spsa_self_play(
                     (wr_m, m_m, -1.0f64, theta_m)
                 };
 
-            if cand_wr > 0.2540 || (cfg.objective == MatchObjective::WinnerTakeAll && cand_wr > 0.2520 && cand_m > 0.04) {
+            if cand_wr > 0.2540
+                || (cfg.objective == MatchObjective::WinnerTakeAll
+                    && !cfg.allow_moon_minus_26
+                    && cand_wr > 0.2520
+                    && cand_m > 0.04)
+            {
                 let cand_bot = HeuristicBot::new("cand", HeuristicWeights::from_vec(&cand_theta));
                 let confirm_sets = generate_match_sets(
                     cfg.confirm_sets,
@@ -1309,15 +1319,27 @@ mod tests {
         let (share, _, _) = cfg.evaluate(&GreedyBot, [&GreedyBot; 3], &[deals]);
         assert!((cfg.fitness(share, 99.0) - expected).abs() < 1e-9);
         assert_eq!(cfg.fitness(share, 99.0), cfg.fitness(share, -99.0));
+        let live = TuneConfig {
+            objective: MatchObjective::WinnerTakeAll,
+            ..cfg
+        };
+        assert!(live.fitness(0.26, -99.) > live.fitness(0.25, 99.));
+        // No predealt prefix: duplicate rotations must share even the fallback deals.
+        let (share, _, _) = live.evaluate(&GreedyBot, [&GreedyBot; 3], &[vec![]]);
+        assert_eq!(share, 0.25);
     }
 
     #[test]
     fn tuner_build_gm_fast_attaches_neural_belief_and_pass_models() {
         use crate::bots::nnue::{PAIR_MATRIX_ROWS, PASS_BAG_D};
         use crate::ml::ihbn::{MODEL_KIND_BELIEF, MODEL_KIND_PASS, crc32_ieee};
-        use crate::ml::obs::{BELIEF_BAG_ROWS, OBS_SCHEMA, PASS_BAG_ROWS, RulesId};
+        use crate::ml::obs::{BELIEF_BAG_ROWS, ModelRules, OBS_SCHEMA, PASS_BAG_ROWS};
 
-        fn build_zero_ihbn(kind: u8, rules: RulesId, shapes: &[(usize, usize, bool)]) -> Vec<u8> {
+        fn build_zero_ihbn(
+            kind: u8,
+            rules: ModelRules,
+            shapes: &[(usize, usize, bool)],
+        ) -> Vec<u8> {
             let ndesc = shapes.len();
             let mut cursor = 32 + ndesc * 32;
             let mut descs = Vec::new();
@@ -1374,7 +1396,7 @@ mod tests {
 
         let belief_bytes = build_zero_ihbn(
             MODEL_KIND_BELIEF,
-            RulesId::PlayOk75Pairwise,
+            ModelRules::PlayOk75Pairwise,
             &[
                 (BELIEF_BAG_ROWS, 128, true),
                 (128, 128, false),
@@ -1384,7 +1406,7 @@ mod tests {
         );
         let pass_bytes = build_zero_ihbn(
             MODEL_KIND_PASS,
-            RulesId::PlayOk75Pairwise,
+            ModelRules::PlayOk75Pairwise,
             &[
                 (PASS_BAG_ROWS, PASS_BAG_D, true),
                 (128, PASS_BAG_D, false),
@@ -1394,7 +1416,7 @@ mod tests {
             ],
         );
         let belief = Arc::new(
-            IhbnModel::load_for(&belief_bytes, RulesId::PlayOk75Pairwise).expect("belief model"),
+            IhbnModel::load_for(&belief_bytes, ModelRules::PlayOk75Pairwise).expect("belief model"),
         );
         let pass = Arc::new(PassRankerNet::from_ihbn_bytes(&pass_bytes).expect("pass model"));
 

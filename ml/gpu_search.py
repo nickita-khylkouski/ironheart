@@ -13,17 +13,8 @@ training share one simulator with bit-identical rules:
 
        pi_improved = softmax(log pi + sigma(q_completed)),  sigma(q) = (c_visit + max_a n_a) c_scale q
 
-   Two exact facts make this the improvement operator we distil into `PlayNet`:
-
-   * by the Gumbel-max identity, `a* = argmax_a (g_a + log pi_a + sigma(q_completed)_a)`
-     computed with the *same* `g` is an exact categorical draw from `pi_improved`
-     (so the acting action and the KL target can never disagree in distribution), and
-   * exponential tilting is monotone in its sharpness (`d/dc E_{pi_c}[q] = Var_{pi_c}(q) >= 0`),
-     hence `E[q_completed(a*)] = E_{pi_improved}[q_completed] >= E_pi[q_completed]`:
-     the searched policy's expected completed value is never below the prior's.
-
-   Both are asserted in the self-test (legal support, tilt inequality, and the empirical
-   Gumbel-max consistency `E[pi_improved(a*)] == sum_a pi_improved_a^2`).
+   Exponential tilting improves expected *estimated* completed Q at a fixed root.
+   With noisy evaluations and candidate selection, match strength requires an arena test.
 
 2. **KataGo playout cap randomization** (Wu 2019). Search only a high-leverage subset
    (`p_search` random + entropy / trick-start / penalty tilt) of positions, so Expert Iteration
@@ -32,9 +23,8 @@ training share one simulator with bit-identical rules:
 
 3. **PIMC determinisation under exact public-information feasibility**. Opponent hands are
    re-sampled per world from a belief prior subject to exact voids / penalty-only / hand-size /
-   known-passed-card constraints. The sampler enforces **Hall's condition on all 7 seat
-   subsets** after every single card assignment, so every emitted world is a feasible full deal
-   (a contradiction counter is surfaced instead of silently corrupting a world).
+   known-passed-card constraints. Forward-filter/backward-sampling uses the joint
+   Gibbs partition function, shared across the sampled worlds of each root.
 
 Everything below is written for zero Python loops over the batch, zero `torch.nonzero` and zero
 CPU<->GPU syncs *inside the rollout*; the handful of `int(...)` conversions happen once per
@@ -76,6 +66,7 @@ import torch.nn.functional as F
 from gpu_env import (
     GPUHeartsState,
     _EnvTables,
+    _compute_domain_suit_level,
     apply_passes_gpu,
     deal_hands_gpu,
     encode_oracle_state_gpu,
@@ -86,6 +77,7 @@ from gpu_env import (
     step_gpu,
 )
 from gpu_models import HEART_P_NP
+from gpu_belief_dp import sample_gibbs_owners
 from gpu_utility import GPUUtilityTable
 
 __all__ = [
@@ -110,16 +102,6 @@ __all__ = [
 N_CARDS = 52
 N_VALUE_LOGITS = 149
 N_OPP = 3                       # relative opponents 1..3
-_N_SUBSET = 7                   # non-empty subsets of {opp 0,1,2}
-_SUBSET_MASKS = (
-    (1, 0, 0),
-    (0, 1, 0),
-    (0, 0, 1),
-    (1, 1, 0),
-    (1, 0, 1),
-    (0, 1, 1),
-    (1, 1, 1),
-)
 _LOG_ZERO = -1e9
 _N_HEART_MIX = 9                # `HEART_P_NP.shape[0]`
 
@@ -206,7 +188,8 @@ def index_state(state: GPUHeartsState, idx: torch.Tensor) -> GPUHeartsState:
         batch_size=int(idx.numel()),
         device=state.device,
         rules_id=state.rules_id,
-        target_score=state.target_score,
+        qs_breaks_hearts=state.qs_breaks_hearts,
+        target_score=state.target_score[idx] if isinstance(state.target_score, torch.Tensor) else state.target_score,
         step_idx=state.step_idx,
         **fields,
     )
@@ -411,7 +394,7 @@ class PlayoutCapResult:
 
 
 # ---------------------------------------------------------------------------
-# (3) Belief-weighted PIMC determinisation with exact Hall feasibility
+# (3) Belief-weighted PIMC determinisation with exact capacity-constrained Gibbs sampling
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
@@ -424,117 +407,33 @@ def sample_determinization_gpu(
     temp: float = 1.0,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, dict]:
-    """Sample `n_worlds` feasible hidden-hand determinisations per root row.
-
-    Each world is dealt seat-by-seat with a Gumbel-perturbed prior over cards while enforcing
-    **Hall's condition on all 7 seat subsets** after every single card assignment. With an exact
-    card count (`sum(hand_sizes[1:]) == #unseen`) that condition is necessary *and* sufficient
-    for the remaining cards to be completable, so no world is ever left infeasible.
-
-    Constraints honoured (all public information):
-      * every opponent's exact remaining hand size,
-      * suit voids (`state.voids`),
-      * `penalty_only` (after trick 0 a seat that sloughed a penalty holds only penalties),
-      * `out_known`: an unseen card the actor passed is held by that pass's recipient,
-      * `belief_logits` `[B, 52, 3]`: belief-head logits for relative opponents 1..3.
-
-    Args:
-        state: `B` roots, all at the same `step_idx` (Hearts invariant).
-        belief_logits: optional `[B, 52, 3]` logits (relative seats 1..3) weighting the deal.
-        n_worlds: worlds per root; rows are returned root-major (`index = b * W + w`).
-        out_known: honour the known recipients of the actor's passes.
-        temp: softmax temperature on `belief_logits` (lower = sharper).
-        generator: optional deterministic RNG.
-
-    Returns:
-        `(hands [B*W, 4, 52] bool, info dict)` where `info["violations"]` counts assignments
-        that fell back to "any allowed card" because the constraints were inconsistent
-        (always 0 for a state produced by `gpu_env`).
-    """
-    if n_worlds < 1:
-        raise ValueError("n_worlds must be >= 1")
-    B = state.batch_size
-    dev = state.device
+    """Draw exact capacity-constrained Gibbs deals from publicly known card domains."""
+    if n_worlds < 1 or temp <= 0:
+        raise ValueError("world count and belief temperature must be positive")
+    B, dev = state.batch_size, state.device
     tb = _EnvTables.get(dev)
-    W = int(n_worlds)
-
-    root_of = torch.arange(B, device=dev, dtype=torch.long).repeat_interleave(W)     # [N]
-    st = index_state(state, root_of)
-    N = st.batch_size
-    rows = torch.arange(N, device=dev, dtype=torch.long)
-
-    my = st.current_actor                                        # [N]
-    my_hand = st.hands[rows, my]                                 # [N,52]
-    unseen = (~my_hand) & (st.played_ord == 0)                   # [N,52]
-
-    abs_opp = (my[:, None] + tb.arange4[None, 1:]) & 3           # [N,3]
-    voids_opp = st.voids.gather(1, abs_opp[:, :, None].expand(N, N_OPP, 4))          # [N,3,4]
-    pen_opp = st.penalty_only.gather(1, abs_opp)                                     # [N,3]
-    sizes = st.hand_sizes.gather(1, abs_opp).float()                                 # [N,3]
-
-    # allow[n, card, opp] -- the exact public-information feasibility matrix.
-    suit_void = voids_opp.transpose(1, 2)[:, tb.suit_of_card, :]                     # [N,52,3]
-    allow = (
-        unseen[:, :, None]
-        & (~suit_void)
-        & (~(pen_opp[:, None, :] & tb.is_penalty[None, :, None]))
-    )
-
-    if out_known:
-        rec = tb.recip_rel_of_dir[st.pass_dir]                       # [N] in {1,3,2,-1}
-        has_rec = rec >= 0
-        col = (rec - 1).clamp(0, N_OPP - 1)
-        onehot_col = torch.arange(N_OPP, device=dev)[None, None, :] == col[:, None, None]
-        is_out_unseen = (
-            st.out_cards.gather(1, my[:, None, None].expand(N, 1, N_CARDS)).squeeze(1)
-            & unseen
-            & has_rec[:, None]
-        )
-        allow = torch.where(is_out_unseen[:, :, None], onehot_col.expand(N, N_CARDS, N_OPP), allow)
-
-    base = (
-        torch.zeros((N, N_CARDS, N_OPP), device=dev, dtype=torch.float32)
-        if belief_logits is None
-        else belief_logits.float().index_select(0, root_of) / max(1e-6, float(temp))
-    )
-    subset = torch.tensor(_SUBSET_MASKS, device=dev, dtype=torch.bool)               # [7,3]
-    subset_f = subset.to(torch.float32)
-    subset_4d = subset.t().reshape(1, 1, N_OPP, _N_SUBSET)                            # [1,1,3,7]
-
-    rem = unseen.clone()                                     # [N,52] cards still to place
-    rsz = sizes.clone()                                      # [N,3] remaining quota
-    assigned = torch.zeros((N, N_CARDS, N_OPP), device=dev, dtype=torch.bool)
-    violations = torch.zeros((N,), device=dev, dtype=torch.float32)
-
-    for seat in range(N_OPP):
-        for _ in range(int(sizes[:, seat].max().item())):
-            active = rsz[:, seat] > 0                                    # [N]
-            allow_rem = allow & rem[:, :, None] & active[:, None, None]
-            union = (allow_rem.unsqueeze(-1) & subset_4d).any(dim=2)      # [N,52,7]
-            cnt = union.sum(dim=1).float()                               # [N,7]
-            need = rsz @ subset_f.t() - subset_f[:, seat][None, :] * active[:, None].float()
-            hall_ok = ((cnt[:, None, :] - union.float()) >= need[:, None, :]).all(dim=-1)
-            take = allow_rem[:, :, seat] & hall_ok
-            feasible = take.any(dim=1)
-            violations += (active & (~feasible)).float()
-            # A gpu_env state always satisfies Hall (the true deal is a witness); if a caller
-            # supplies contradictory constraints we keep the world legal-by-construction and
-            # surface the count instead of silently corrupting it.
-            take = torch.where(feasible[:, None], take, allow_rem[:, :, seat])
-            prio = base[:, :, seat] + _gumbel_like(allow_rem[:, :, seat], generator)
-            pick = prio.masked_fill(~take, _LOG_ZERO).argmax(dim=1)
-            pick = torch.where(take.any(dim=1), pick, torch.zeros_like(pick))
-            card_on = F.one_hot(pick, N_CARDS).bool() & active[:, None]   # [N,52]
-            assigned[:, :, seat] |= card_on
-            rem = rem & (~card_on)
-            rsz[:, seat] -= active.float()
-
-    hands_f = torch.zeros((N, 4, N_CARDS), device=dev, dtype=torch.float32)
-    hands_f[rows, my] = my_hand.float()
-    hands_f[rows[:, None].expand(N, N_OPP), abs_opp] = assigned.transpose(1, 2).float()
-
-    info = {"violations": int(violations.sum().item()), "n_worlds": W}
-    return hands_f > 0.5, info
+    rows, actor = state.b_idx, state.current_actor
+    rel = (actor[:, None] + tb.arange4[None]) & 3
+    my = state.hands[rows, actor]
+    unseen = ~my & ~state.played_bool
+    sizes = state.hand_sizes.gather(1, rel)
+    voids = state.voids.gather(1, rel[:, :, None].expand(B, 4, 4))
+    pen = state.penalty_only.gather(1, rel)
+    dom = _compute_domain_suit_level(sizes, voids, pen, unseen, state.out_cards[rows, actor],
+                                     state.pass_dir, out_known, tb)
+    max_hand = 13 - state.trick_idx
+    n_unseen = 52 - state.step_idx - max_hand
+    cards = unseen.long().topk(n_unseen, dim=1).indices
+    allowed = (dom.gather(1, cards)[:, :, None] & (1 << tb.arange4[:3])) != 0
+    logits = torch.zeros_like(allowed, dtype=torch.float32) if belief_logits is None else (
+        belief_logits.reshape(B, 52, 3).gather(1, cards[:, :, None].expand_as(allowed)).float() / temp)
+    owner = sample_gibbs_owners(logits, allowed, sizes[:, 1:], max_hand, n_worlds, generator)
+    roots = rows.repeat_interleave(n_worlds)
+    world = torch.arange(roots.numel(), device=dev)
+    hands = torch.zeros((world.numel(), 4, 52), device=dev, dtype=torch.bool)
+    hands[world, actor[roots]] = my[roots]
+    hands[world[:, None], (actor[roots, None] + owner + 1) & 3, cards[roots]] = True
+    return hands, {"violations": 0, "n_worlds": n_worlds}
 
 
 # ---------------------------------------------------------------------------
@@ -620,9 +519,12 @@ def value_head_expected_u01_gpu(
     q_ok = torch.where(q_bundled[:, None, None], eye4[None].expand(N, 4, 4), q_ok)
     cell_ok = cand_w[:, :, None] & q_ok                       # [N, w, q]
 
-    others_clean = (h.sum(dim=1, keepdim=True) - h) <= 0.5     # [N,4]: all other seats at 0
-    moon_ok = others_clean & ((th <= 0.5)[:, None] | cand_w)  # [N,4] shooter 0..3
-    normal_ok = cell_ok.any(dim=2).any(dim=1)                  # [N]
+    # Same support as ValueLossGPU: a shooter must be able to own the queen
+    # and all bundled hearts. Normal components exclude all-hearts-to-Q outcomes.
+    concentrated = (b.sum(2, keepdim=True) == b)
+    moon_ok = (cell_ok & concentrated).any(dim=1)
+    normal_cells = cell_ok & (~concentrated | (resid[:, :, None] > 0))
+    normal_ok = normal_cells.any(dim=2).any(dim=1)
     class_ok = torch.cat([normal_ok[:, None], moon_ok], dim=1)  # [N,5]
     class_ok = torch.where(class_ok.any(dim=1, keepdim=True), class_ok, torch.ones_like(class_ok))
 
@@ -636,7 +538,7 @@ def value_head_expected_u01_gpu(
     ) / float(S)
     cls_idx = (p_cls.cumsum(dim=1)[:, None, :] < strata[:, :, None]).sum(dim=2).clamp_(0, 4)
 
-    cell_logits = comp.masked_fill(~cell_ok[:, :, :, None], _LOG_ZERO).reshape(N, 4 * 4 * _N_HEART_MIX)
+    cell_logits = comp.masked_fill(~normal_cells[:, :, :, None], _LOG_ZERO).reshape(N, 4 * 4 * _N_HEART_MIX)
     cell = torch.multinomial(
         torch.softmax(cell_logits, dim=1), S, replacement=True, generator=generator
     )                                                                    # [N,S]
@@ -647,10 +549,22 @@ def value_head_expected_u01_gpu(
     # d ~ Multinomial(resid[w], p_k) as `resid` iid seat draws (exact, NaN-free, seedable).
     p_k = _heart_p(dev)[k_idx]                                # [N,S,4]
     n_draw = resid.gather(1, w_idx)                           # [N,S]
-    seat_pick = (
-        p_k.clamp_min(1e-12).log()[:, :, None, :] + _gumbel((N, S, 13, 4), dev, generator)
-    ).argmax(dim=-1)                                          # [N,S,13]
-    draw_mask = (torch.arange(13, device=dev)[None, None, :] < n_draw[:, :, None]).float()
+    draws = p_k.clamp_min(1e-12).log()[:, :, None, :] + _gumbel((N, S, 13, 4), dev, generator)
+    seat_pick = draws.argmax(-1)
+    draw_index = torch.arange(13, device=dev)[None, None, :]
+    # Condition on at least one residual heart going to a non-Q seat when
+    # all hearts so far went to Q. Draw the first such heart from a truncated
+    # geometric distribution, then the remaining hearts are ordinary IID draws.
+    batch = torch.arange(N, device=dev)[:, None]
+    conditional = concentrated[batch, w_idx, q_idx] & (n_draw > 0)
+    pq = p_k.gather(2, q_idx[:, :, None]).squeeze(2)
+    uniform = torch.rand((N, S), device=dev, generator=generator)
+    first = (torch.log1p(-uniform * (1 - pq.pow(n_draw))) / pq.log()).floor().clamp_min(0)
+    first = torch.minimum(first, (n_draw - 1).clamp_min(0))
+    non_q = draws.masked_fill(ar4 == q_idx[:, :, None, None], -torch.inf).argmax(-1)
+    seat_pick = torch.where(conditional[:, :, None] & (draw_index < first[:, :, None]), q_idx[:, :, None], seat_pick)
+    seat_pick = torch.where(conditional[:, :, None] & (draw_index == first[:, :, None]), non_q, seat_pick)
+    draw_mask = (draw_index < n_draw[:, :, None]).float()
     d = torch.zeros((N, S, 4), device=dev, dtype=torch.float32)
     d.scatter_add_(2, seat_pick, draw_mask)
 
@@ -667,7 +581,7 @@ def value_head_expected_u01_gpu(
     u = util_table.u01_hand_outcome(
         scores[:, None, :].expand(N, S, 4).reshape(N * S, 4),
         points.reshape(N * S, 4),
-        target_score=target_score,
+        target_score=target_score.repeat_interleave(S) if isinstance(target_score, torch.Tensor) else target_score,
         rules_id=rules_id,
     )[:, 0].reshape(N, S)
 
@@ -732,15 +646,16 @@ def _rollout_utility_gpu(
         u = util_table.u01_hand_outcome(
             state.match_scores,
             state.hand_points,
-            target_score=cfg.target_score,
-            rules_id=cfg.rules_id,
+            target_score=state.target_score,
+            rules_id=state.rules_id,
         )
         return u.gather(1, target_seat[:, None]).squeeze(1)
 
     if mode == "oracle":
         with _autocast(dev, amp_dtype):
-            v = oracle_net(encode_oracle_state_gpu(state, seat=target_seat, util_table=util_table).float())
-        return v.float()[:, 0].clamp_(0.0, 1.0)
+            v = oracle_net(encode_oracle_state_gpu(state, util_table=util_table).float())
+        relative = (target_seat - state.current_actor) & 3
+        return v.float().gather(1, relative[:, None]).squeeze(1).clamp_(0.0, 1.0)
     if mode == "value":
         legal_t = legal_mask_as_acting(state, target_seat)
         dense, sparse, tac, _ = encode_play_obs_gpu(state, seat=target_seat, legal_mask=legal_t)
@@ -753,8 +668,8 @@ def _rollout_utility_gpu(
             util_table,
             viewer=target_seat,
             n_samples=cfg.value_samples,
-            target_score=cfg.target_score,
-            rules_id=cfg.rules_id,
+            target_score=state.target_score,
+            rules_id=state.rules_id,
             generator=generator,
         )
     return torch.full((state.batch_size,), 0.5, device=dev, dtype=torch.float32)
@@ -807,7 +722,7 @@ def gumbel_root_search_gpu(
     generator: torch.Generator | None = None,
     **cfg_overrides: Any,
 ) -> GumbelSearchResult:
-    """Gumbel-Top-K root search -> guaranteed policy-improvement (ExIt) target.
+    """Gumbel-Top-K root search with an ExIt target tilted toward higher estimated utility.
 
     For `B` simultaneous Hearts states this:
 
@@ -875,8 +790,8 @@ def gumbel_root_search_gpu(
             util_table,
             viewer=state.current_actor,
             n_samples=cfg.value_samples,
-            target_score=cfg.target_score,
-            rules_id=cfg.rules_id,
+            target_score=state.target_score,
+            rules_id=state.rules_id,
             generator=generator,
         )
 
@@ -886,8 +801,8 @@ def gumbel_root_search_gpu(
         u_term = util_table.u01_hand_outcome(
             state.match_scores,
             state.hand_points,
-            target_score=cfg.target_score,
-            rules_id=cfg.rules_id,
+            target_score=state.target_score,
+            rules_id=state.rules_id,
         ).gather(1, state.current_actor[:, None]).squeeze(1)
         v_prior = torch.where(dead, u_term, v_prior)
 
@@ -939,6 +854,26 @@ def gumbel_root_search_gpu(
         base = index_state(state, torch.arange(B, device=dev).repeat_interleave(W))  # [B*W]
         base.hands = hands.to(device=dev, dtype=torch.bool)
         base.hand_sizes = base.hands.sum(dim=2)
+
+        if cfg.determinize == "belief":
+            # Complete the sampled *post-pass* deal with the played cards. Only the
+            # root player's sent/received triples are known. Sample the other two
+            # transfers from their recipients' 13 cards instead of using private tells.
+            tb = _EnvTables.get(dev)
+            root = base.current_actor
+            rows = base.b_idx
+            seats = tb.arange4[None, :]
+            post = base.hands | (base.played_bool[:, None] & (base.played_actor[:, None] == seats[:, :, None]))
+            noise = torch.rand(post.shape, device=dev, generator=generator)
+            picks = noise.masked_fill(~post, -1).topk(3, dim=2).indices
+            incoming = torch.zeros_like(post).scatter_(2, picks, True)
+            recipient = (root + tb.shift_of_dir[base.pass_dir]) & 3
+            incoming[rows, recipient] = base.out_cards[rows, root]
+            incoming[rows, root] = base.in_cards[rows, root]
+            base.in_cards = incoming & (base.pass_dir != 3)[:, None, None]
+            recipients = (seats + tb.shift_of_dir[base.pass_dir][:, None]) & 3
+            base.out_cards = base.in_cards.gather(1, recipients[:, :, None].expand_as(post))
+            base.card_owner_abs = (post.to(torch.int8) * seats[:, :, None].to(torch.int8)).sum(1).to(torch.int8)
 
         # 3b. Expand to (pair, world) rows and apply the candidate move.
         root_of_pair = torch.div(pair_sel, K, rounding_mode="floor")              # [P]
@@ -1119,7 +1054,9 @@ def select_search_subset_gpu(
         val_logits = None if val_logits is None else val_logits.float()
 
     leverage = leverage_score_gpu(state, pol, legal)
-    live = legal.any(dim=1) if eligible is None else (eligible.bool() & legal.any(dim=1))
+    live = legal.sum(dim=1) > 1
+    if eligible is not None:
+        live &= eligible.bool()
     # Mean-preserving leverage tilt: E[p_i] == p_search over the eligible rows, so `p_search`
     # really is the expected searched fraction (KataGo's playout-cap contract) while
     # high-leverage rows are oversampled.
@@ -1251,8 +1188,9 @@ def policy_distill_kl(
     """
     if legal is not None:
         pol_logits = pol_logits.masked_fill(~legal, _LOG_ZERO)
-    logp = F.softmax(pol_logits.float(), dim=1).clamp_min(1e-12).log()
-    kl = -(pi_target.float() * logp).sum(dim=1)
+    logp = F.log_softmax(pol_logits.float(), dim=1)
+    target = pi_target.float()
+    kl = (target * (target.clamp_min(1e-12).log() - logp)).sum(dim=1)
     if weight is not None:
         kl = kl * weight.float()
     return kl
@@ -1294,7 +1232,7 @@ def _play_net(dev: torch.device):
     """Warm-started (if `models/play.ihbn` exists) frozen `PlayNetGPU`."""
     from gpu_models import PlayNetGPU
 
-    net = PlayNetGPU(arch="v2", with_aux=False).to(dev)
+    net = PlayNetGPU(arch="v3", with_aux=False).to(dev)
     wpath = _repo_root() / "models" / "play.ihbn"
     if wpath.exists():
         net.load_from_ihbn(wpath)
@@ -1503,7 +1441,7 @@ def _selftest() -> None:
     comps = comps_l.float()
     lf = torch.lgamma(torch.arange(14, device=dev, dtype=torch.float32) + 1.0)
     logw = lf[R] - lf[comps_l].sum(dim=1) + (comps * torch.log(torch.full((1, 4), 0.25, device=dev))).sum(dim=1)
-    wts = logw.exp()
+    wts = logw.exp().masked_fill(comps[:, 0] == R, 0)
     wts = wts / wts.sum()
     pts_c = h_mc + comps
     pts_c[:, 0] = pts_c[:, 0] + 13.0
@@ -1552,28 +1490,17 @@ def _selftest() -> None:
     ok(float(_dev.abs().max()) < 2e-3,
        "every visited candidate must receive its sigma*(q-v_mix) shift "
        f"(max deviation {float(_dev.abs().max()):.2e})")
-    q_vec = torch.zeros_like(res.log_pi).scatter_(1, res.cand_cards, res.q_completed)
+    q_vec = res.v_mix[:, None].expand_as(res.log_pi).clone()
+    rr, cc = res.visited.nonzero(as_tuple=True)
+    q_vec[rr, res.cand_cards[rr, cc]] = res.q_hat[rr, cc]
     pi_prior = torch.softmax(res.log_pi, dim=1)
     e_prior = (pi_prior * q_vec).sum(dim=1)
     e_imp = (res.pi_improved * q_vec).sum(dim=1)
     ok(bool((e_imp[live] >= e_prior[live] - 1e-5).all()),
        "exponential tilting must not lower E_pi[q_completed]")
     ok(res.stats["rollouts"] == res.stats["pairs"] * cfg.worlds, "rollout bookkeeping")
-    # Gumbel-max identity: a* must be distributed like a categorical draw from pi_improved,
-    # i.e. E[pi_improved(a*)] == sum_a pi_improved(a)^2.
-    st_g = _build_state(768, dev, step=18, seed=808)
-    res_g = gumbel_root_search_gpu(
-        st_g, net, util, GumbelSearchConfig(m=4, worlds=1, horizon=4, seed=31, root_value=False)
-    )
-    pi_at = res_g.pi_improved.gather(1, res_g.action[:, None]).squeeze(1)
-    sq = (res_g.pi_improved ** 2).sum(dim=1)
-    ok(abs(float(pi_at.mean()) - float(sq.mean())) < 0.05,
-       f"a* must be a pi_improved sample (E[pi(a*)]={float(pi_at.mean()):.4f} vs sum pi^2="
-       f"{float(sq.mean()):.4f})")
-    # A* is a draw from pi_improved, so its own mass must be far above the prior's average mass.
-    ok(float(pi_at.mean()) > float((1.0 / res_g.legal.sum(dim=1)).mean()),
-       "a* must carry more mass than a uniform legal move")
-
+    expected_action = (res.gumbel + res.log_pi + _cs[:, None] * (q_vec - res.v_mix[:, None])).masked_fill(~res.legal, -torch.inf).argmax(1)
+    ok(torch.equal(res.action, expected_action), "acting operator uses the original candidate Gumbels")
     res_b = gumbel_root_search_gpu(st_s, net, util, cfg)
     ok(torch.equal(res.action, res_b.action) and torch.equal(res.pi_improved, res_b.pi_improved),
        "a fixed seed must be reproducible")
@@ -1663,8 +1590,9 @@ def _selftest() -> None:
     n_sel = int(pcr.selected.sum())
     ok(0 < n_sel < 512, f"PCR must search a strict subset ({n_sel}/512)")
     # Mean-preserving tilt => the searched count stays inside a 4-sigma binomial band.
-    ok(abs(n_sel - 0.15 * 512) <= 4.0 * (0.15 * 0.85 * 512) ** 0.5,
-       f"PCR expected fraction must stay ~p_search (searched {n_sel}/512)")
+    eligible_count = pcr.stats["eligible"]
+    ok(abs(n_sel - 0.15 * eligible_count) <= 4.0 * (0.15 * 0.85 * eligible_count) ** 0.5,
+       f"PCR expected fraction must stay ~p_search (searched {n_sel}/{eligible_count})")
     ok(int(pcr.idx.numel()) == n_sel, "PCR idx matches the selection")
     ok(pcr.stats["leverage_mean_selected"] >= pcr.stats["leverage_mean_all"] - 1e-6,
        "PCR must favour high-leverage positions")

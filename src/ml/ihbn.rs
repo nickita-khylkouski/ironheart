@@ -7,7 +7,7 @@
 //! activation quantization `round_ties_even(127*x)`. Output heads stay f32.
 //! Integer kernels dispatch to NEON or WASM SIMD128 when available at compile time.
 
-use crate::ml::obs::{OBS_SCHEMA, RulesId};
+use crate::ml::obs::{ModelRules, OBS_SCHEMA};
 
 pub const IHBN_VERSION: u16 = 1;
 pub const IHBN_QUANT: u8 = 1;
@@ -380,7 +380,8 @@ impl IhbnModel {
         Self::load_impl(bytes, None)
     }
     /// Like [`Self::load`] but additionally rejects a rules-ID mismatch.
-    pub fn load_for(bytes: &[u8], expected_rules: RulesId) -> IhbnResult<Self> {
+    pub fn load_for(bytes: &[u8], expected_rules: impl Into<ModelRules>) -> IhbnResult<Self> {
+        let expected_rules = expected_rules.into();
         Self::load_impl(bytes, Some(expected_rules.as_u32()))
     }
     fn load_impl(bytes: &[u8], expected_rules: Option<u32>) -> IhbnResult<Self> {
@@ -752,8 +753,30 @@ impl IhbnModel {
         Ok(out)
     }
 
-    /// Belief forward: `bag[64]→CReLU→(64,192)→CReLU→(192,128)→CReLU→(128,156)→[52,3]`.
-    /// Returns the 156 finite f32 log-potentials (output head stays f32).
+    /// Check the canonical bag and the shape of all three affine layers.
+    pub fn validate_belief(&self) -> IhbnResult<()> {
+        if self.model_kind != MODEL_KIND_BELIEF || ModelRules::from_u32(self.rules_id).is_none() {
+            return err("expected a belief model with a supported rules ID");
+        }
+        let expected = [
+            (OP_EMBED_BAG, crate::ml::obs::BELIEF_BAG_ROWS, 64),
+            (OP_AFFINE, 192, 64),
+            (OP_AFFINE, 128, 192),
+            (OP_AFFINE, 156, 128),
+        ];
+        if self.descriptors.len() != expected.len()
+            || self
+                .descriptors
+                .iter()
+                .zip(expected)
+                .any(|(d, shape)| (d.op, d.rows, d.cols) != shape)
+        {
+            return err("invalid canonical belief descriptor shapes");
+        }
+        Ok(())
+    }
+
+    /// Compute 156 finite log-potentials in card-major, relative-opponent order.
     pub fn belief_logits(&self, indices: &[usize]) -> IhbnResult<Vec<f32>> {
         Ok(self.belief_forward(indices)?.logits)
     }
@@ -1098,6 +1121,10 @@ mod tests {
         let file = build_tiny();
         let m = IhbnModel::load(&file).unwrap();
         assert_eq!(m.model_kind, MODEL_KIND_BELIEF);
+        assert!(
+            m.validate_belief().is_err(),
+            "tiny kernel fixture is not a deployable belief network"
+        );
         let acc = m.embedding_bag_accum(0, &[0, 1]).unwrap();
         assert_eq!(acc, vec![3, -3]);
         let act = m.embedding_bag(0, &[0, 1]).unwrap();
@@ -1120,8 +1147,8 @@ mod tests {
         bad[70] ^= 0xFF;
         assert!(IhbnModel::load(&bad).is_err());
         // Rules mismatch.
-        assert!(IhbnModel::load_for(&file, RulesId::PlayOk75Pairwise).is_err());
-        assert!(IhbnModel::load_for(&file, RulesId::CardGamesIo100).is_ok());
+        assert!(IhbnModel::load_for(&file, ModelRules::PlayOk75Pairwise).is_err());
+        assert!(IhbnModel::load_for(&file, ModelRules::CardGamesIo100).is_ok());
         // Schema mismatch (header field is outside CRC range, so CRC still passes).
         let mut bad_schema = file.clone();
         bad_schema[8] = 0xFF;

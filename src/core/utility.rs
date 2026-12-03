@@ -215,7 +215,7 @@ fn lookup_utility_with_table(
     // Unscaled, translation-invariant distances. `r` is clamped by the LUT at
     // the table's max axis (100) when `target_score > 100` (or scores are far
     // below target); gaps are non-negative after sorting.
-    let r = (target_score as i32 - s[3] as i32).max(0) as u16;
+    let r = (i32::from(target_score) - i32::from(s[3])).clamp(0, i32::from(u16::MAX)) as u16;
     let g1 = (s[1] as i32 - s[0] as i32).max(0) as u16;
     let d2 = (s[2] as i32 - s[1] as i32).max(0) as u16;
     let d3 = (s[3] as i32 - s[2] as i32).max(0) as u16;
@@ -299,7 +299,7 @@ fn lookup_utility_with_table(
     let mut out = [0.0f32; 4];
     let mut k = 0;
     while k < 4 {
-        let diff = (s[k] - min_s) as f32;
+        let diff = f32::from(s[k]) - f32::from(min_s);
         let tb = 0.05 / (1.0 + 0.05 * diff);
         out[ord[k]] = 99.80 * p[k] + tb;
         k += 1;
@@ -374,19 +374,7 @@ pub fn hand_outcome_utility_for(
     match_scores_utility_for(next_scores, target_score, objective)
 }
 
-/// Identify the moon shooter in `raw_hand_points`: the seat with 26, or, for an
-/// already-scored `[0,26,26,26]` vector, the sole zero seat.
-#[inline]
-pub fn moon_shooter_of(raw_hand_points: [u8; 4]) -> Option<usize> {
-    let n26 = raw_hand_points.iter().filter(|&&p| p == 26).count();
-    if n26 == 1 {
-        raw_hand_points.iter().position(|&p| p == 26)
-    } else if n26 == 3 {
-        raw_hand_points.iter().position(|&p| p == 0)
-    } else {
-        None
-    }
-}
+pub use crate::core::rules::moon_shooter_of;
 
 /// Next scores for the two PlayOK moon branches of `shooter`: the shooter
 /// takes `-26` from self, or every opponent takes `+26`.
@@ -1438,6 +1426,14 @@ mod tests {
     }
 
     #[test]
+    fn full_score_range_keeps_live_utilities_finite() {
+        let scores = [i16::MIN, -32767, 0, i16::MAX];
+        let u = match_scores_utility_for(scores, u16::MAX, MatchObjective::WinnerTakeAll);
+        assert!(u.iter().all(|x| x.is_finite() && *x >= 0. && *x <= 100.));
+        assert!(u[0] > u[3]);
+    }
+
+    #[test]
     fn optimal_moon_minus26_vs_plus26() {
         let ms = [90i16, 80, 85, 88];
         let (minus_u, plus_u) = moon_choice_utilities(ms, 0, 100, MatchObjective::PlayOkPairwise);
@@ -1507,6 +1503,15 @@ mod tests {
 
     #[test]
     fn scored_points_with_rules_matches_choose_moon_option() {
+        for minus in [false, true] {
+            for objective in [
+                MatchObjective::WinnerTakeAll,
+                MatchObjective::PlayOkPairwise,
+            ] {
+                let settle = |p| scored_points_with_rules([60, 0, 30, 59], p, 75, objective, minus);
+                assert_eq!(settle([26, 0, 0, 0]), settle([0, 26, 26, 26]));
+            }
+        }
         // At [90, 80, 85, 88] target 100, +26 to opponents wins immediately (50.0).
         let (delta_plus, shooter) = scored_points_with_rules(
             [90, 80, 85, 88], [26, 0, 0, 0], 100, MatchObjective::PlayOkPairwise, true,

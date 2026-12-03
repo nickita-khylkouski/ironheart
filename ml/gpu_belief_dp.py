@@ -158,7 +158,6 @@ def sinkhorn_marginals(
     # rows where the env already excluded it; defensive, keeps lambda finite).
     allowed_eff = allowed & (caps[:, None, :] > 0)
     free_rows = free_rows & allowed_eff.any(dim=2)
-    masked = torch.where(allowed_eff, logits, torch.full((), _NEG, device=dev))
     active = free_rows.any(dim=1)  # [B]: rows with at least one free card
     c = caps.float()
     # Warm-start lambda from the capacity proportions: with ~zero-mean logits,
@@ -219,7 +218,6 @@ def sinkhorn_marginals(
     # Re-zero forbidden cells exactly (exp(-1e9) is already 0; belt & braces
     # for the report's "0 on forbidden cells" guarantee).
     p = torch.where(allowed_eff, p, torch.zeros((), device=dev))
-    _ = masked  # (kept for readability of the masked-logit construction above)
     return p, lam
 
 
@@ -264,13 +262,10 @@ def sinkhorn_belief_loss_gpu(
     nll = (nll_cell * w_free).sum() / w_free.sum().clamp_min(1.0)
     # Differentiable Q-spades Brier over rows where QS is a free card.
     qs_free = free[:, QS_INDEX]
-    if bool(qs_free.any()):
-        p_qs = p[qs_free][:, QS_INDEX, :]  # [M,3]
-        y = torch.zeros_like(p_qs)
-        y[torch.arange(p_qs.shape[0], device=logits.device), own_safe[qs_free, QS_INDEX]] = 1.0
-        qs_brier = ((p_qs - y) ** 2).sum(dim=1).mean()
-    else:
-        qs_brier = torch.zeros((), device=logits.device)
+    p_qs = p[:, QS_INDEX]
+    truth_prob = p_qs.gather(1, own_safe[:, QS_INDEX, None]).squeeze(1)
+    brier = 1.0 + p_qs.square().sum(dim=1) - 2.0 * truth_prob
+    qs_brier = (brier * qs_free).sum() / qs_free.sum().clamp_min(1)
     loss = nll + float(brier_weight) * qs_brier
     with torch.no_grad():
         col_sums = (p * free[:, :, None].float()).sum(dim=1)
@@ -329,6 +324,36 @@ def _dp_forward(
         f = torch.where(live, torch.logsumexp(safe, -1), f.new_full((), float("-inf")))
         fwd.append(f)
     return torch.stack(fwd, dim=1)  # [Bb,N+1,A+1,C+1]
+
+
+@torch.no_grad()
+def sample_gibbs_owners(logits, allowed, caps, max_hand, worlds, generator=None):
+    """Forward-filter/backward-sample using the exact capacity-constrained Gibbs law.
+
+    Rows may have different quotas. Each has the same number of unseen cards at
+    this ply. The shared DP grid bounds all quotas, and each backward path starts
+    at its own final capacities. The prefix partitions are shared across worlds.
+    """
+    roots, cards, _ = logits.shape
+    forward = _dp_forward(logits.float(), allowed, max_hand, max_hand, max_hand)
+    r = torch.arange(roots, device=logits.device).repeat_interleave(worlds)
+    a, b = caps[r, 0], caps[r, 1]
+    if not torch.isfinite(forward[r, cards, a, b]).all():
+        raise ValueError("infeasible public card domains or non-finite belief logits")
+    owners = torch.empty((r.numel(), cards), device=r.device, dtype=torch.long)
+    noise = torch.rand((cards, r.numel(), 3), device=r.device, generator=generator)
+    noise = -torch.log(-torch.log(noise.clamp_min(1e-12)))
+    for t in reversed(range(cards)):
+        prefix = forward[:, t]
+        left = prefix[r, (a-1).clamp_min(0), b].masked_fill(a == 0, -torch.inf)
+        across = prefix[r, a, (b-1).clamp_min(0)].masked_fill(b == 0, -torch.inf)
+        prev = torch.stack([left, across, prefix[r, a, b]], dim=1)
+        weights = (prev + logits[r, t]).masked_fill(~allowed[r, t], -torch.inf)
+        seat = (weights + noise[t]).argmax(1)
+        owners[:, t] = seat
+        a = a - (seat == 0).long()
+        b = b - (seat == 1).long()
+    return owners
 
 
 def exact_dp_bucket_loss(
@@ -430,13 +455,10 @@ def exact_dp_belief_loss_gpu(
     joint = torch.zeros((B,), device=dev)  # per-row joint NLL (logZ - truth)
     # Static bucket loop over unique (caps, N) keys (CPU-side grouping only;
     # each bucket's DP itself is fully vectorized on GPU).
-    keys = [
-        (int(caps_d[b, 0]), int(caps_d[b, 1]), int(caps_d[b, 2]), int(n_free[b]))
-        for b in range(B)
-    ]
+    keys = torch.cat([caps_d, n_free[:, None]], dim=1).cpu().tolist()
     buckets: dict[tuple[int, int, int, int], list[int]] = {}
     for b, k in enumerate(keys):
-        buckets.setdefault(k, []).append(b)
+        buckets.setdefault(tuple(k), []).append(b)
     bucket_keys = []
     for (c0, c1, c2, n), rows in buckets.items():
         bucket_keys.append({"caps": (c0, c1, c2), "n_free": n, "rows": rows})

@@ -389,6 +389,7 @@
       target_score: 100,
       hand: myHand,
       playable: isUiReadyToPlay ? playableCodes : [],
+      legal_moves: isUiReadyToPlay ? playableCodes : [],
       selected: selectedCodes,
       passed_out: tracker.passedOut,
       received: tracker.received,
@@ -466,7 +467,7 @@
       const snap = snapshotState();
       if (snap.phase !== "play") return;
       const el = snap._elements.get(cardCode);
-      if (el) {
+      if (el && snap.legal_moves.includes(cardCode)) {
         clickElement(el);
       }
     } finally {
@@ -483,7 +484,8 @@
     try {
       const targetSet = new Set(cards);
       let snap = snapshotState();
-      if (snap.phase !== "pass") return;
+      if (snap.phase !== "pass" || targetSet.size !== 3 || cards.some(c => !snap._elements.has(c))) return;
+      const handSerial = snap.handSerial;
 
       // Unselect any card currently selected that is NOT in our target 3
       for (const sel of snap.selected) {
@@ -498,7 +500,7 @@
 
       // Select our target 3 cards
       snap = snapshotState();
-      if (snap.phase !== "pass") return;
+      if (snap.phase !== "pass" || snap.handSerial !== handSerial) return;
       const already = new Set(snap.selected);
       for (const code of cards) {
         if (!already.has(code)) {
@@ -512,7 +514,7 @@
 
       await sleep(150);
       snap = snapshotState();
-      if (snap.phase === "pass" && snap.selected.length === 3) {
+      if (snap.phase === "pass" && snap.handSerial === handSerial && snap.selected.length === 3 && snap.selected.every(c => targetSet.has(c))) {
         const passBtn = document.getElementById("passCards");
         if (passBtn && isVisible(passBtn)) {
           clickElement(passBtn);
@@ -574,6 +576,7 @@
       hs: publicSnap.handSerial,
       h: publicSnap.hand,
       ct: publicSnap.completed_tricks.length,
+      legal: publicSnap.legal_moves,
       cur: publicSnap.current_trick,
       pd: publicSnap.pass_dir,
       sc: publicSnap.match_scores,

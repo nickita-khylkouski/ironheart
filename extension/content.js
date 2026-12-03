@@ -124,7 +124,9 @@
   }
 
   function sendToPage(type, extra = {}) {
-    window.postMessage({ source: "IRONHEART_HUD", type, ...extra }, "*");
+    const actionKey = ["PLAY_CARD", "PASS_CARDS", "MOON_CHOICE", "CONFIRM_OK", "DEAL_OR_NEXT"].includes(type)
+      ? latestState?.actionKey : undefined;
+    window.postMessage({ source: "IRONHEART_HUD", type, actionKey, ...extra }, "*");
   }
 
   function syncAutoJoinToPage() {
@@ -140,6 +142,7 @@
     const pool =
       state && Array.isArray(state.legal_moves) && state.legal_moves.length > 0
         ? state.legal_moves.slice()
+        : state?.site === "playok" ? []
         : state && Array.isArray(state.hand) && state.hand.length > 0
         ? state.hand.slice()
         : [];
@@ -199,12 +202,14 @@
     const opps = [scores[1] || 0, scores[2] || 0, scores[3] || 0];
     const minusScores = [me - 26, ...opps];
     const plusScores = [me, ...opps.map((s) => s + 26)];
-    const minusTerm = Math.max(...minusScores) >= target;
-    const plusTerm = Math.max(...plusScores) >= target;
     const isPairwise = objective === "playok_pairwise";
+    const terminal = (s) => Math.max(...s) >= target &&
+      (isPairwise || s.filter(v => v === Math.min(...s)).length === 1);
+    const minusTerm = terminal(minusScores);
+    const plusTerm = terminal(plusScores);
     const payFn = isPairwise ? pairwisePayoff : wtaPayoff;
     const maxPay = isPairwise ? 50 : 100;
-    const neutralPay = isPairwise ? 25 : 25;
+    const neutralPay = 25;
     if (minusTerm || plusTerm) {
       const minusPay = minusTerm ? payFn(minusScores)[0] : null;
       const plusPay = plusTerm ? payFn(plusScores)[0] : null;
@@ -270,7 +275,7 @@
               elapsed_ms: typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : null,
             });
             // Refresh the moon UI / autoplay with the exact choice if still relevant.
-            if (latestState && latestState.phase === "moon_choice") {
+            if (latestState?.phase === "moon_choice" && latestState.match_scores.join(",") === scores.join(",") && latestState.target_score === target) {
               handleState(latestState);
             }
           }
@@ -693,7 +698,7 @@
     }
 
     try {
-      chrome.runtime.sendMessage({ type: "IRONHEART_GET_LOGS" }, (res) => {
+      chrome.runtime.sendMessage({ type: "IRONHEART_GET_LOGS", countOnly: true }, (res) => {
         try {
           if (!chrome.runtime || !chrome.runtime.id) return;
           if (chrome.runtime.lastError) {
@@ -878,7 +883,9 @@
         if (!settings.autoPlay || !latestState || latestState.phase !== phase) return;
         executeRecommended();
         scheduleAutoRetry(phase, null);
-      }, Math.max(220, settings.delayMs) + jitter);
+      }, Math.max(phase === "moon_choice" && getOptimalMoonDecision(
+        latestState.match_scores, latestState.target_score, latestState.objective
+      ).source === "js_fallback" ? 1200 : 220, settings.delayMs) + jitter);
       return;
     }
 
@@ -898,6 +905,15 @@
         scheduleAutoRetry(phase, keySnap);
       }, settings.delayMs + jitter);
     }
+  }
+
+  function heartsStatus(state, ev) {
+    const tricks = (state?.completed_tricks || []).concat(state?.current_trick || []);
+    const broken = ev.hearts_broken || tricks.some(trick =>
+      trick.cards.some(card => card.endsWith("H") || (state.site === "playok" && card === "QS"))
+    );
+    if (broken) return "♥ Broken";
+    return state?.history_complete === false ? "♥ Unknown" : "♥ Safe";
   }
 
   function renderEval(ev) {
@@ -940,7 +956,7 @@
       playBtn.textContent = `Pass ${ev.best_pass.join(" ")}`;
       playBtn.disabled = false;
     } else if (ev.mode === "play" && ev.move_candidates) {
-      phaseEl.textContent = `Trick ${ev.tricks_played + 1}/13 · ${ev.hearts_broken ? "♥ Broken" : "♥ Safe"}`;
+      phaseEl.textContent = `Trick ${ev.tricks_played + 1}/13 · ${heartsStatus(latestState, ev)}`;
       candsEl.innerHTML = "";
       const legalSet =
         latestState && Array.isArray(latestState.legal_moves) && latestState.legal_moves.length > 0
@@ -1052,7 +1068,9 @@
     lastLoggedHandId = activeHandLog.id;
     activeHandLog.ts_end = Date.now();
     activeHandLog.flush_reason = reason;
-    if (Array.isArray(endScores) && endScores.length === 4) {
+    const pendingSettlement = activeHandLog.site === "playok" && activeHandLog.completed_tricks.length === 13 &&
+      !scoresChanged(activeHandLog.start_match_scores, endScores);
+    if (Array.isArray(endScores) && endScores.length === 4 && !pendingSettlement) {
       activeHandLog.end_match_scores = endScores.slice();
     }
     if (endRating) activeHandLog.end_rating = endRating;
@@ -1110,13 +1128,16 @@
 
     if (isTerminalPhase) {
       if (activeHandLog && !activeHandLog.flushed) {
-        if (
+        const sameTable = state.site !== "playok" || (state.tableId === activeHandLog.tableId &&
+          state.tableEpoch === activeHandLog.table_epoch);
+        if (sameTable &&
           Array.isArray(state.completed_tricks) &&
           state.completed_tricks.length > activeHandLog.completed_tricks.length
         ) {
           activeHandLog.completed_tricks = state.completed_tricks.slice();
         }
-        flushActiveHandLog(state.phase, state.match_scores, state.my_rating, state.game_outcome);
+        flushActiveHandLog(state.phase, sameTable ? state.match_scores : null, state.my_rating,
+          sameTable ? state.game_outcome : undefined);
       }
       if (state.phase === "lobby" || state.phase === "waiting_table") {
         clearTrick13FlushTimer();
@@ -1127,14 +1148,21 @@
 
     const hid = makeHandId(state);
     if (!activeHandLog || activeHandLog.id !== hid) {
+      // op=88 can seat us before the deal and the score attributes arrive.
+      if (!state.hand?.length && !state.completed_tricks?.length && !state.current_trick) return;
       if (activeHandLog && !activeHandLog.flushed) {
-        flushActiveHandLog("next_hand", state.match_scores, state.my_rating, state.game_outcome);
+        const sameTable = state.site !== "playok" || (state.tableId === activeHandLog.tableId &&
+          state.tableEpoch === activeHandLog.table_epoch);
+        flushActiveHandLog("next_hand", sameTable ? state.match_scores : null, state.my_rating,
+          sameTable ? state.game_outcome : undefined);
       }
       clearTrick13FlushTimer();
       activeHandLog = {
         id: hid,
         site: state.site || (isPlayOk ? "playok" : "cardgames"),
         tableId: state.tableId || null,
+        my_seat: state.mySeat ?? null,
+        table_epoch: state.tableEpoch ?? null,
         handSerial: state.handSerial || 0,
         ts_start: Date.now(),
         my_username: state.my_username || null,
@@ -1166,6 +1194,8 @@
       };
     }
 
+    if (!activeHandLog.initial_hand.length && state.hand?.length === 13 &&
+        !state.completed_tricks?.length) activeHandLog.initial_hand = state.hand.slice();
     if (state.pass_dir && state.pass_dir !== "hold") activeHandLog.pass_dir = state.pass_dir;
     if (Array.isArray(state.opponents) && state.opponents.length > 0) {
       activeHandLog.opponents = state.opponents.slice();
@@ -1197,14 +1227,15 @@
 
     // Do NOT flush prematurely the instant Trick 13 lands — wait for PlayOK's
     // updated match_scores (including moon -26/+26 branch) or next_hand/hand_over,
-    // backed by a 6s safety timer so we never lose the last hand of a match.
+    // On PlayOK an unchanged board can precede a delayed moon settlement.
+    // The next deal, table close or pagehide also persists the current record.
     if (activeHandLog.completed_tricks.length >= 13 && !activeHandLog.flushed) {
       if (state.phase === "moon_choice") {
         // Moon choice dialog is open; defer flush until choice resolves and scores update.
         clearTrick13FlushTimer();
       } else if (scoresChanged(activeHandLog.start_match_scores, state.match_scores)) {
         flushActiveHandLog("scores_updated", state.match_scores, state.my_rating, state.game_outcome);
-      } else if (!trick13FlushTimer) {
+      } else if (state.site !== "playok" && !trick13FlushTimer) {
         const expectedHid = activeHandLog.id;
         trick13FlushTimer = setTimeout(() => {
           trick13FlushTimer = null;
@@ -1258,6 +1289,7 @@
               : [],
           }
         : null,
+      site_legal_moves: Array.isArray(state?.legal_moves) ? state.legal_moves.slice() : null,
       legal_moves:
         Array.isArray(resp.legal_moves) && resp.legal_moves.length > 0
           ? resp.legal_moves.slice()
@@ -1419,6 +1451,7 @@
   }
 
   function handleState(state) {
+    if (state.phase !== "pass" && state.phase !== "play") ++evalSeq;
     latestState = state;
     updateHandRecorder(state);
     updateBackendFooter();
@@ -1573,11 +1606,14 @@
 
     const evalKey = JSON.stringify({
       m: state.phase,
-      hs: state.handSerial,
+      hid: makeHandId(state),
+      legal: state.legal_moves,
+      history: state.history_complete,
+      received: state.received,
       b: settings.bot,
       e: settings.engine,
       h: state.hand,
-      ct: state.completed_tricks.length,
+      ct: state.completed_tricks,
       cur: state.current_trick,
       pd: state.pass_dir,
       po: state.passed_out,
@@ -1590,6 +1626,9 @@
     clearAutoTimers();
     clearEvalTimers();
     lastEvalKey = evalKey;
+    latestEval = null;
+    if (playBtn) playBtn.disabled = true;
+    if (candsEl) candsEl.textContent = "";
 
     const mySeq = ++evalSeq;
     const evalStartedAt = Date.now();
@@ -1615,6 +1654,21 @@
       current_trick: state.current_trick || null,
     };
 
+    if (state.phase === "play" && state.history_complete === false) {
+      const card = pickSafeFallbackPlay(state);
+      if (!card) return;
+      latestEval = {
+        ok: true, mode: "play", backend: "bridge", bot: "fallback", fallback: true,
+        best_card: card, move_candidates: [{ card, score: 0, reason: "Incomplete public trick history" }],
+        legal_moves: state.legal_moves, tricks_played: 13 - state.hand.length,
+        error_kind: "incomplete_history",
+      };
+      recordEvalDecision(payload, latestEval, state);
+      renderEval(latestEval);
+      maybeAutoAct();
+      return;
+    }
+
     let evalSettled = false;
     evalWatchdogTimer = setTimeout(() => {
       if (evalSettled || mySeq !== evalSeq) return;
@@ -1639,7 +1693,7 @@
           payload,
         },
         (resp) => {
-          if (evalSettled) return;
+          if (evalSettled || mySeq !== evalSeq) return;
           evalSettled = true;
           clearEvalTimers();
           if (chrome.runtime.lastError) {
@@ -1654,7 +1708,6 @@
             );
             return;
           }
-          if (mySeq !== evalSeq) return;
           if (!resp || !resp.ok) {
             handleEvalFailure(
               mySeq,

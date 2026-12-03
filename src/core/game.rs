@@ -2,7 +2,6 @@ use crate::core::belief::{CompletedTrick, PlayerView};
 use crate::core::card::{Card, CardSet, PassDirection, Suit, TWO_CLUBS_BIT};
 use crate::core::rules::{
     MatchObjective, legal_moves, match_is_terminal, match_winner, pairwise_payoff, resolve_trick,
-    score_hand,
 };
 use rand::Rng;
 
@@ -77,6 +76,7 @@ pub struct HandState {
     pub target_score: u16,
     pub objective: MatchObjective,
     pub allow_moon_minus_26: bool,
+    pub qs_breaks_hearts: bool,
 
     pub history: [CompletedTrick; 13],
     pub history_len: u8,
@@ -110,6 +110,7 @@ impl HandState {
             target_score,
             objective: MatchObjective::WinnerTakeAll,
             allow_moon_minus_26: false,
+            qs_breaks_hearts: false,
             history: [CompletedTrick::default(); 13],
             history_len: 0,
         }
@@ -127,6 +128,7 @@ impl HandState {
         let mut s = Self::new(deal, pass_dir, match_scores, target_score);
         s.objective = objective;
         s.allow_moon_minus_26 = allow_moon_minus_26;
+        s.qs_breaks_hearts = allow_moon_minus_26;
         s
     }
 
@@ -225,9 +227,7 @@ impl HandState {
                 | (1u8 << (Suit::Spades as u8));
         }
 
-        // Classic CardGames.io (`allow_moon_minus_26 = false`): ONLY Hearts break hearts.
-        // PlayOK (`allow_moon_minus_26 = true`): Q♠ ALSO breaks hearts (verified 17/17 in live logs).
-        if card.is_heart() || (self.allow_moon_minus_26 && card == Card::QUEEN_SPADES) {
+        if crate::core::rules::breaks_hearts(card, self.qs_breaks_hearts) {
             self.hearts_broken = true;
         }
 
@@ -288,6 +288,7 @@ impl HandState {
             target_score: self.target_score,
             objective: self.objective,
             allow_moon_minus_26: self.allow_moon_minus_26,
+            qs_breaks_hearts: self.qs_breaks_hearts,
             history: self.history,
             history_len: self.history_len,
         }
@@ -295,9 +296,15 @@ impl HandState {
 
     /// Final scored points for this hand (applying Shoot the Moon) + optional moon shooter seat.
     #[inline(always)]
-    pub fn final_hand_scores(&self) -> ([u8; 4], Option<usize>) {
+    pub fn final_hand_scores(&self) -> ([i16; 4], Option<usize>) {
         debug_assert!(self.is_finished());
-        score_hand(self.hand_points)
+        crate::core::scored_points_with_rules(
+            self.match_scores,
+            self.hand_points,
+            self.target_score,
+            self.objective,
+            self.allow_moon_minus_26,
+        )
     }
 }
 
@@ -305,7 +312,7 @@ impl HandState {
 #[derive(Copy, Clone, Debug)]
 pub struct HandOutcome {
     pub raw_points: [u8; 4],
-    pub scored_points: [u8; 4],
+    pub scored_points: [i16; 4],
     pub moon_shooter: Option<usize>,
     pub qs_taker: usize,
 }
@@ -318,7 +325,7 @@ pub struct MatchOutcome {
     pub hands_played: usize,
     pub moons_shot: [u32; 4],
     pub qs_taken: [u32; 4],
-    pub total_hand_points: [u32; 4],
+    pub total_hand_points: [i32; 4],
 }
 
 /// Candidate play evaluation for advisor/explain mode.
@@ -347,6 +354,7 @@ pub struct PassView {
     pub target_score: u16,
     pub objective: MatchObjective,
     pub allow_moon_minus_26: bool,
+    pub qs_breaks_hearts: bool,
 }
 
 impl HandState {
@@ -359,6 +367,7 @@ impl HandState {
             target_score: self.target_score,
             objective: self.objective,
             allow_moon_minus_26: self.allow_moon_minus_26,
+            qs_breaks_hearts: self.qs_breaks_hearts,
         }
     }
 }
@@ -406,6 +415,16 @@ pub trait Bot: Send + Sync {
             score: 0.0,
             reason: format!("{} recommendation", self.name()),
         }]
+    }
+
+    fn explain_pass_for(&self, view: PassView) -> Vec<PassEval> {
+        self.explain_pass(
+            view.seat,
+            view.hand,
+            view.pass_dir,
+            view.match_scores,
+            view.target_score,
+        )
     }
 
     /// Ranked legal plays with scores and human-readable reasoning.
@@ -522,11 +541,12 @@ pub fn play_match_with_objective<R: Rng + ?Sized>(
     objective: MatchObjective,
     allow_moon_minus_26: bool,
 ) -> MatchOutcome {
+    crate::core::rules::assert_reachable_target(target_score, objective);
     let mut scores = [0i16; 4];
     let mut hand_idx = 0usize;
     let mut moons_shot = [0u32; 4];
     let mut qs_taken = [0u32; 4];
-    let mut total_hand_points = [0u32; 4];
+    let mut total_hand_points = [0i32; 4];
 
     loop {
         let base_deal = if hand_idx < predealt.len() {
@@ -546,22 +566,9 @@ pub fn play_match_with_objective<R: Rng + ?Sized>(
             allow_moon_minus_26,
         );
 
-        // Signed match-score delta for this hand using the shooter's optimal PlayOK
-        // `-26` vs `+26` moon branch when `allow_moon_minus_26` is enabled.
-        let (delta, _) = crate::core::utility::scored_points_with_rules(
-            scores,
-            outcome.raw_points,
-            target_score,
-            objective,
-            allow_moon_minus_26,
-        );
         for p in 0..4 {
-            scores[p] = scores[p].saturating_add(delta[p]);
-            if delta[p] >= 0 {
-                total_hand_points[p] += delta[p] as u32;
-            } else {
-                total_hand_points[p] = total_hand_points[p].saturating_sub((-delta[p]) as u32);
-            }
+            scores[p] = scores[p].saturating_add(outcome.scored_points[p]);
+            total_hand_points[p] += i32::from(outcome.scored_points[p]);
         }
         if let Some(m) = outcome.moon_shooter {
             moons_shot[m] += 1;
@@ -704,6 +711,12 @@ mod tests {
         // At target_score = 26 and scores = [0, 0, 0, 0], seat 0 shooting the moon MUST choose
         // `+26` to opponents -> [0, 26, 26, 26] (immediate terminal 50.0 win in 1 hand),
         // NOT unconditional `-26` ([-26, 0, 0, 0], non-terminal)!
+        for (target, objective) in [(u16::MAX, MatchObjective::WinnerTakeAll), (0, MatchObjective::PlayOkPairwise)] {
+            let stopped = std::panic::catch_unwind(|| {
+                play_match_with_objective([&FixedBot; 4], target, &[], 0, &mut SmallRng::seed_from_u64(1), objective, false)
+            });
+            assert!(stopped.is_err());
+        }
         let out = play_match_with_objective(
             bots,
             26,
@@ -718,5 +731,16 @@ mod tests {
         assert_eq!(out.final_scores, [0, 26, 26, 26]);
         assert_eq!(out.total_hand_points, [0, 26, 26, 26]);
         assert_eq!(out.winner, 0);
+        let (st, hand) = play_hand_with_objective(
+            deal,
+            PassDirection::Left,
+            [60, 0, 65, 70],
+            75,
+            bots,
+            MatchObjective::WinnerTakeAll,
+            true,
+        );
+        assert_eq!(hand.scored_points, [-26, 0, 0, 0]);
+        assert_eq!(st.final_hand_scores(), (hand.scored_points, Some(0)));
     }
 }

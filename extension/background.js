@@ -148,7 +148,7 @@ async function evalViaWasm(payload) {
 async function evalMoonViaWasm(payload) {
   const t0 = performance.now();
   const exports = await getWasm();
-  const jsonStr = JSON.stringify(payload);
+  const jsonStr = JSON.stringify({ ...payload, mode: "moon_choice", hand: [] });
   const encoded = textEncoder.encode(jsonStr);
   const inPtr = exports.ironheart_alloc(encoded.length);
   try {
@@ -416,7 +416,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       const list = Array.isArray(res && res.ironheart_hand_log) ? res.ironheart_hand_log : [];
-      sendResponse({ ok: true, count: list.length, hands: list });
+      sendResponse(msg.countOnly ? { ok: true, count: list.length } : { ok: true, count: list.length, hands: list });
     });
     return true;
   }
@@ -427,6 +427,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (prefersNativeEngine(msg.engine)) {
           try {
             const res = await evalViaNative(msg.nativeUrl, msg.payload);
+            if (!res?.ok) throw new Error(res?.error || "Native eval returned ok:false");
             sendResponse(res);
             return;
           } catch (nativeErr) {

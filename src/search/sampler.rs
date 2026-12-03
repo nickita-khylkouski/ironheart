@@ -259,37 +259,46 @@ pub(crate) fn prepare_sampler<'a>(
     let mut base_hands = [CardSet::EMPTY; 4];
     base_hands[my] = view.hand;
 
+    let missing_history = view.history_len < view.trick_idx
+        && view.played.len() < (u32::from(view.trick_idx) * 4 + u32::from(view.trick_len));
+    let mut inconsistent = false;
     let mut locked_mask = view.hand.union(view.played);
+    let remaining_pass = view.known_passed_remaining();
     if let Some(to) = view.passed_to {
-        let rem_passed = view.known_passed_remaining();
-        // Guard against impossible hand size if called in custom advisor state
-        if rem_passed.len() as u8 <= view.hand_sizes[to] {
-            base_hands[to] = rem_passed;
-            locked_mask = locked_mask.union(rem_passed);
+        if to >= 4 || to == my || !(remaining_pass.intersection(view.hand)).is_empty() {
+            inconsistent = true;
+        } else if view
+            .played_by
+            .iter()
+            .enumerate()
+            .any(|(s, cards)| s != to && !cards.intersection(view.passed_out).is_empty())
+        {
+            inconsistent = true;
+        } else if !missing_history {
+            inconsistent |= remaining_pass.len() > u32::from(view.hand_sizes[to])
+                || remaining_pass.iter().any(|c| {
+                    view.is_void(to, c.suit()) || (view.only_penalty_trick0[to] && !c.is_penalty())
+                });
+            base_hands[to] = remaining_pass;
+            locked_mask = locked_mask.union(remaining_pass);
         }
     }
 
-    // Publicly known 2♣ opening leader lock (matches neural_belief.rs)
-    let opening_leader: Option<usize> = if view.history_len > 0 {
-        Some(view.history[0].leader as usize)
-    } else if view.trick_idx == 0 {
-        Some(view.trick_leader)
-    } else {
-        None
-    };
-    if let Some(leader) = opening_leader {
-        if leader != my
-            && !locked_mask.contains(Card::TWO_CLUBS)
-            && (base_hands[leader].len() as u8) < view.hand_sizes[leader]
-        {
+    // Once the opening trick has been missed, its compulsory lead is dead.
+    if missing_history {
+        locked_mask.insert(Card::TWO_CLUBS);
+    } else if view.trick_idx == 0 && !view.played.contains(Card::TWO_CLUBS) {
+        let leader = view.trick_leader;
+        if leader < 4 && leader != my && !locked_mask.contains(Card::TWO_CLUBS) {
             base_hands[leader].insert(Card::TWO_CLUBS);
             locked_mask.insert(Card::TWO_CLUBS);
         }
+        inconsistent |= leader >= 4 || !base_hands[leader].contains(Card::TWO_CLUBS);
     }
-
     let mut rem_pool = CardSet::FULL.difference(locked_mask);
     let mut need = [0u8; 3];
     for (idx, &opp) in opps.iter().enumerate() {
+        inconsistent |= base_hands[opp].len() > u32::from(view.hand_sizes[opp]);
         need[idx] = view.hand_sizes[opp].saturating_sub(base_hands[opp].len() as u8);
     }
 
@@ -308,6 +317,9 @@ pub(crate) fn prepare_sampler<'a>(
         if view.only_penalty_trick0[opp] {
             mask &= POINTS_BITS;
         }
+        if missing_history && view.passed_to.is_some_and(|to| to != opp) {
+            mask &= !remaining_pass.0;
+        }
         allowed[idx] = mask;
     }
 
@@ -320,7 +332,6 @@ pub(crate) fn prepare_sampler<'a>(
 
     let any_allowed = allowed[0] | allowed[1] | allowed[2];
     let uncovered = rem_pool.0 & !any_allowed;
-    let mut inconsistent = false;
     if uncovered != 0 {
         if has_unobserved_dead {
             // Guaranteed dead cards (all remaining opponents are void in this suit/category)
@@ -456,13 +467,12 @@ pub(crate) fn prepare_sampler<'a>(
 }
 
 impl PreparedSampler<'_> {
-    pub(crate) fn draw_independent(&self, rng: &mut impl Rng) -> [CardSet; 4] {
+    pub(crate) fn draw_independent(&self, rng: &mut impl Rng) -> Option<[CardSet; 4]> {
         // Fresh chain per independent draw, including its own burn-in.
         sample_prepared(self, 1, 1, rng)
             .into_iter()
             .next()
             .map(|w| w.hands)
-            .unwrap_or(self.base_hands)
     }
 }
 
@@ -555,21 +565,6 @@ fn sample_prepared<R: Rng + ?Sized>(
                 );
                 worlds.push(world);
             }
-        }
-        if worlds.is_empty() {
-            shuffle_slice(&mut free_cards[..n_free], rng);
-            let mut hands = base_hands;
-            let mut rem_need = need;
-            for &(card, _) in &free_cards[..n_free] {
-                for idx in 0..3 {
-                    if rem_need[idx] > 0 {
-                        hands[opps[idx]].insert(card);
-                        rem_need[idx] -= 1;
-                        break;
-                    }
-                }
-            }
-            worlds.push(SampledWorld { hands, weight: 1.0 });
         }
         return worlds;
     }
@@ -1136,13 +1131,13 @@ fn sample_worlds_multichain<R: Rng + ?Sized>(
     Some(worlds)
 }
 
-/// Sort sampled worlds by `(hands[0], hands[1], hands[2])` and merge identical worlds by summing weights.
+/// Sort sampled worlds by `all four hands` and merge identical worlds by summing weights.
 /// Dramatic speedup in late endgames where void constraints collapse the state space.
 pub fn deduplicate_worlds(mut worlds: Vec<SampledWorld>) -> Vec<SampledWorld> {
     if worlds.len() <= 1 {
         return worlds;
     }
-    worlds.sort_unstable_by_key(|w| (w.hands[0].0, w.hands[1].0, w.hands[2].0));
+    worlds.sort_unstable_by_key(|w| w.hands.map(|hand| hand.0));
     let mut out: Vec<SampledWorld> = Vec::with_capacity(worlds.len());
     for w in worlds {
         if let Some(last) = out.last_mut() {
@@ -1453,8 +1448,8 @@ impl PlayClues {
                 // Bust-guard: if seat is NOT in 1st place and dumping Q♠ on `best_seat` would end the match,
                 // seat may rationally hold Q♠ back.
                 let bust_guard = view.match_scores[seat] > min_match_score
-                    && view.match_scores[best_seat].saturating_add(run_pts[best_seat] as i16) + 13
-                        >= view.target_score as i16;
+                    && i32::from(view.match_scores[best_seat]) + i32::from(run_pts[best_seat]) + 13
+                        >= i32::from(view.target_score);
 
                 if !card.is_penalty() {
                     // Non-point slough: players shed higher ranks before lower ranks in the same suit
@@ -1937,9 +1932,45 @@ mod tests {
             match_scores: [0; 4],
             target_score: 100,
             allow_moon_minus_26: false,
+            qs_breaks_hearts: false,
             objective: crate::core::rules::MatchObjective::WinnerTakeAll,
             history,
             history_len: 2,
+        }
+    }
+
+    #[test]
+    fn conflicting_pass_and_reconnect_voids_cannot_produce_a_world() {
+        let mut v = exact_view();
+        v.passed_to = Some(1);
+        v.passed_out = CardSet::from_card(pool_cards()[4]); // Diamond, seat 1 is void.
+        let weights = SearchWeights::default();
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(1);
+        assert!(
+            prepare_sampler(&v, &weights)
+                .draw_independent(&mut rng)
+                .is_none()
+        );
+        v.trick_idx = 11;
+        v.history_len = 0;
+        v.played = CardSet::EMPTY;
+        v.passed_out.insert(Card::QUEEN_SPADES);
+        assert_eq!(v.known_qs_holder(), None);
+        v.void_mask[1] = 15;
+        assert!(sample_worlds(&v, 2, &mut rng).is_empty());
+        v.void_mask[1] = 0;
+        let worlds = sample_worlds(&v, 32, &mut rng);
+        assert!(!worlds.is_empty());
+        let mut a = worlds[0];
+        a.weight = 1.0;
+        let mut b = a;
+        b.hands[3] = CardSet::EMPTY;
+        let unique = deduplicate_worlds(vec![a, b, a]);
+        assert_eq!(unique.len(), 2, "identical fourth hands must be grouped on reconnect");
+        assert_eq!(unique.iter().find(|w| w.hands == a.hands).unwrap().weight, 2.0);
+        for w in worlds {
+            assert!(w.hands.iter().all(|h| !h.contains(Card::TWO_CLUBS)));
+            assert!(!w.hands[2].contains(pool_cards()[4]) && !w.hands[3].contains(pool_cards()[4]));
         }
     }
 
@@ -2220,6 +2251,7 @@ mod tests {
             match_scores: [0; 4],
             target_score: 100,
             allow_moon_minus_26: false,
+            qs_breaks_hearts: false,
             objective: crate::core::rules::MatchObjective::WinnerTakeAll,
             history: [CompletedTrick {
                 leader: 0,

@@ -21,15 +21,15 @@
 
 use crate::bots::HeuristicWeights;
 use crate::bots::heuristic::HeuristicBot;
-use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet, rules_id_from_view};
+use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet};
 use crate::core::PlayerView;
 use crate::core::card::{Card, CardSet, PassDirection};
 use crate::core::game::PassView;
 use crate::core::game::{Bot, Deal, HandState};
 use crate::core::rules::{MatchObjective, legal_moves};
 use crate::core::utility::hand_outcome_utility_with_rules;
-use crate::ml::ihbn::{IhbnModel, MODEL_KIND_BELIEF};
-use crate::ml::obs::{BELIEF_BAG_ROWS, CanonicalObs, RulesId};
+use crate::ml::ihbn::IhbnModel;
+use crate::ml::obs::{CanonicalObs, ModelRules};
 use crate::search::neural_belief::PreparedBelief;
 use crate::search::pimc::{GrandmasterBot, PimcConfig, rollout_observation};
 use crate::search::sampler::{SampledWorld, SearchWeights, sample_worlds_with_weights};
@@ -59,8 +59,9 @@ pub const STRIDE_VALUE: u32 = 136;
 pub const STRIDE_PLAY: u32 = 352;
 pub const STRIDE_PASS: u32 = 1280;
 
-pub const RULES_CARDGAMES100: u32 = 1;
-pub const RULES_PLAYOK75: u32 = 2;
+pub const RULES_CARDGAMES100: u32 = ModelRules::CardGamesIo100.as_u32();
+pub const RULES_PLAYOK75: u32 = ModelRules::PlayOk75Wta.as_u32();
+pub const RULES_PLAYOK75_PAIRWISE: u32 = ModelRules::PlayOk75Pairwise.as_u32();
 
 /// Default labeling budgets (§4.2).
 pub const DEFAULT_PLAY_WORLDS: usize = 32;
@@ -142,8 +143,15 @@ impl RulesConfig {
                 allow_moon_minus_26: false,
                 utility_range: 100.0,
             }),
-            "playok75" => Some(RulesConfig {
+            "playok75" | "playok75_wta" => Some(RulesConfig {
                 id: RULES_PLAYOK75,
+                target: 75,
+                objective: MatchObjective::WinnerTakeAll,
+                allow_moon_minus_26: true,
+                utility_range: 100.0,
+            }),
+            "playok75_pairwise" => Some(RulesConfig {
+                id: RULES_PLAYOK75_PAIRWISE,
                 target: 75,
                 objective: MatchObjective::PlayOkPairwise,
                 allow_moon_minus_26: true,
@@ -491,8 +499,9 @@ impl NeuralModels {
         belief: Option<&Path>,
         play: Option<&Path>,
         pass: Option<&Path>,
-        rules: RulesId,
+        rules: impl Into<ModelRules>,
     ) -> Result<Self, String> {
+        let rules = rules.into();
         fn read<T>(
             path: Option<&Path>,
             name: &str,
@@ -513,10 +522,7 @@ impl NeuralModels {
         let mut checkpoint_id = String::new();
         let belief = read(belief, "belief", &mut checkpoint_id, |bytes| {
             let net = IhbnModel::load_for(bytes, rules).map_err(|e| e.to_string())?;
-            if net.model_kind != MODEL_KIND_BELIEF || net.descriptors()[0].rows != BELIEF_BAG_ROWS {
-                return Err("expected a canonical belief model".into());
-            }
-            net.belief_logits(&[]).map_err(|e| e.to_string())?;
+            net.validate_belief().map_err(|e| e.to_string())?;
             Ok(net)
         })?;
         let play = read(play, "play", &mut checkpoint_id, |bytes| {
@@ -546,7 +552,7 @@ impl NeuralModels {
             cfg.belief_model.as_deref(),
             cfg.play_model.as_deref(),
             cfg.pass_model.as_deref(),
-            RulesId::from_u32(cfg.rules.id).ok_or("unknown dataset rules")?,
+            ModelRules::from_u32(cfg.rules.id).ok_or("unknown dataset rules")?,
         )
     }
 
@@ -592,7 +598,7 @@ impl Continuation {
                 if legal.len() == 1 {
                     return legal.first().unwrap();
                 }
-                let obs = rollout_observation(&view);
+                let obs = rollout_observation(&view, net.rules);
                 let policy = net.policy_only(&obs);
                 if seat == focal {
                     return Card(policy.best_card.unwrap() as u8);
@@ -716,8 +722,8 @@ fn sample_posterior_worlds(
 ) -> Vec<SampledWorld> {
     if let Some(net) = belief {
         // A failed preparation consumes no draws from the labeling stream.
-        if let Ok(prepared) =
-            PreparedBelief::prepare_with_model(view, net, rules_id_from_view(view))
+        if let Some(prepared) = ModelRules::from_u32(net.rules_id)
+            .and_then(|rules| PreparedBelief::prepare_with_model(view, net, rules).ok())
         {
             return prepared.sample_worlds(n, rng);
         }
@@ -729,7 +735,7 @@ fn sample_posterior_worlds(
 /// the phase-zero encoding and the same exact capacity DP without play locks.
 fn prepass_worlds(
     view: PassView,
-    rules: RulesId,
+    rules: ModelRules,
     belief: Option<&IhbnModel>,
     n: usize,
     rng: &mut SmallRng,
@@ -994,6 +1000,9 @@ fn gen_play(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8>
     let mut world_rng = rng_for(cfg.run_seed, game_id, STREAM_PLAY_WORLD);
     let view = snapshot.view_for(focal);
     let worlds = sample_posterior_worlds(&view, models.belief.as_deref(), n_worlds, &mut world_rng);
+    if worlds.is_empty() {
+        return Vec::new();
+    }
     let cont = Continuation::from_teacher(&cfg.teacher, models);
     let mut sums = [0f64; 52];
     let seed = seed_for(cfg.run_seed, game_id, STREAM_PLAY_WORLD);
@@ -1074,7 +1083,7 @@ fn gen_pass(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8>
     let pass_net = models.pass.as_deref().filter(|_| cfg.teacher.eq_ignore_ascii_case("neural"));
     let mut sums = [0f64; 286];
     let view = pre_pass.pass_view(focal);
-    let rules = RulesId::from_u32(cfg.rules.id).unwrap();
+    let rules = ModelRules::from_u32(cfg.rules.id).unwrap();
     let worlds = prepass_worlds(view, rules, models.belief.as_deref(), n_worlds, &mut rng);
     let seed = seed_for(cfg.run_seed, game_id, STREAM_PASS_WORLD);
     for (i, world) in worlds.iter().enumerate() {
@@ -1094,13 +1103,11 @@ fn gen_pass(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8>
                     ))
                     .best_cards
                     .map(Card),
-                None => opp_bot.choose_pass(
+                None => opp_bot.choose_pass_for(PassView {
                     seat,
-                    world_hands[seat],
-                    view.pass_dir,
-                    view.match_scores,
-                    view.target_score,
-                ),
+                    hand: world_hands[seat],
+                    ..view
+                }),
             };
         }
         let base = HandState::new_with_objective(
@@ -1435,8 +1442,17 @@ mod tests {
     }
 
     #[test]
+    fn dataset_profile_ids_separate_wta_from_archived_pairwise() {
+        let live = RulesConfig::parse("playok75").unwrap();
+        let previous = RulesConfig::parse("playok75_pairwise").unwrap();
+        assert_eq!((live.id, live.objective, live.allow_moon_minus_26), (3, MatchObjective::WinnerTakeAll, true));
+        assert_eq!((previous.id, previous.objective), (2, MatchObjective::PlayOkPairwise));
+        assert_ne!(teacher_digest("gm", 1, live.id), teacher_digest("gm", 1, previous.id));
+    }
+
+    #[test]
     fn neural_label_worlds_exclude_private_deal_and_pass_history() {
-        let rules = RulesId::PlayOk75Pairwise;
+        let rules = ModelRules::PlayOk75Pairwise;
         let net = IhbnModel::load_for(
             include_bytes!("../tests/fixtures/v5_belief_golden.ihbn"),
             rules,
@@ -1544,7 +1560,7 @@ mod tests {
     fn neural_teacher_play_rows_are_worker_invariant() {
         let mut c = cfg(GenKind::Play);
         c.teacher = "neural".into();
-        c.rules = RulesConfig::parse("playok75").unwrap();
+        c.rules = RulesConfig::parse("playok75_pairwise").unwrap();
         c.belief_model = Some(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v5_belief_golden.ihbn"),
         );

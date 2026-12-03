@@ -25,14 +25,63 @@ pub const OBS_SCHEMA: u32 = 0x0005_0001;
 /// Wave 1 rules/objective identity carried by shards, checkpoints and weights.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u32)]
+pub enum ModelRules {
+    CardGamesIo100 = 1,
+    PlayOk75Pairwise = 2,
+    PlayOk75Wta = 3,
+}
+
+impl ModelRules {
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::CardGamesIo100),
+            2 => Some(Self::PlayOk75Pairwise),
+            3 => Some(Self::PlayOk75Wta),
+            _ => None,
+        }
+    }
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+    /// Match the live objective to its checkpoint profile.
+    pub const fn from_match(objective: MatchObjective, minus: bool) -> Self {
+        match objective {
+            MatchObjective::WinnerTakeAll if minus => Self::PlayOk75Wta,
+            MatchObjective::WinnerTakeAll => Self::CardGamesIo100,
+            MatchObjective::PlayOkPairwise => Self::PlayOk75Pairwise,
+        }
+    }
+    pub const fn target_score(self) -> u16 {
+        match self {
+            Self::CardGamesIo100 => 100,
+            Self::PlayOk75Pairwise | Self::PlayOk75Wta => 75,
+        }
+    }
+    pub const fn objective(self) -> MatchObjective {
+        match self {
+            Self::CardGamesIo100 | Self::PlayOk75Wta => MatchObjective::WinnerTakeAll,
+            Self::PlayOk75Pairwise => MatchObjective::PlayOkPairwise,
+        }
+    }
+    pub const fn allow_moon_minus_26(self) -> bool {
+        match self {
+            Self::CardGamesIo100 => false,
+            Self::PlayOk75Pairwise | Self::PlayOk75Wta => true,
+        }
+    }
+}
+
+/// Closed V5 profile set for existing consumers. New checkpoints use [`ModelRules`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u32)]
 pub enum RulesId {
     CardGamesIo100 = 1,
     PlayOk75Pairwise = 2,
 }
 
 impl RulesId {
-    pub const fn from_u32(v: u32) -> Option<Self> {
-        match v {
+    pub const fn from_u32(id: u32) -> Option<Self> {
+        match id {
             1 => Some(Self::CardGamesIo100),
             2 => Some(Self::PlayOk75Pairwise),
             _ => None,
@@ -41,32 +90,61 @@ impl RulesId {
     pub const fn as_u32(self) -> u32 {
         self as u32
     }
-    pub const fn target_score(self) -> u16 {
+    const fn profile(self) -> ModelRules {
         match self {
-            Self::CardGamesIo100 => 100,
-            Self::PlayOk75Pairwise => 75,
+            Self::CardGamesIo100 => ModelRules::CardGamesIo100,
+            Self::PlayOk75Pairwise => ModelRules::PlayOk75Pairwise,
         }
+    }
+    pub const fn target_score(self) -> u16 {
+        self.profile().target_score()
     }
     pub const fn objective(self) -> MatchObjective {
-        match self {
-            Self::CardGamesIo100 => MatchObjective::WinnerTakeAll,
-            Self::PlayOk75Pairwise => MatchObjective::PlayOkPairwise,
-        }
+        self.profile().objective()
     }
     pub const fn allow_moon_minus_26(self) -> bool {
-        match self {
-            Self::CardGamesIo100 => false,
-            Self::PlayOk75Pairwise => true,
+        self.profile().allow_moon_minus_26()
+    }
+}
+
+impl From<RulesId> for ModelRules {
+    fn from(id: RulesId) -> Self {
+        id.profile()
+    }
+}
+
+/// Historical V5 files and current PlayOK records share their byte layout. V5 did
+/// not break hearts on the queen. Live variants can specify that rule independently.
+pub struct RecordRules {
+    pub profile: ModelRules,
+    pub qs_breaks_hearts: bool,
+}
+
+impl From<RulesId> for RecordRules {
+    fn from(id: RulesId) -> Self {
+        Self {
+            profile: id.profile(),
+            qs_breaks_hearts: false,
+        }
+    }
+}
+
+impl From<ModelRules> for RecordRules {
+    fn from(profile: ModelRules) -> Self {
+        Self {
+            profile,
+            qs_breaks_hearts: profile != ModelRules::CardGamesIo100,
         }
     }
 }
 
 /// Match utility on `[0,1]`: Wave 1 WTA `[0,100]` / 100, PlayOK pairwise `[0,50]` / 50.
-pub fn u01_from_scores(scores: [i16; 4], target: u16, rules: RulesId) -> [f32; 4] {
+pub fn u01_from_scores(scores: [i16; 4], target: u16, rules: impl Into<ModelRules>) -> [f32; 4] {
+    let rules = rules.into();
     let u = match_scores_utility_for(scores, target, rules.objective());
     let scale = match rules {
-        RulesId::CardGamesIo100 => 100.0f32,
-        RulesId::PlayOk75Pairwise => 50.0f32,
+        ModelRules::CardGamesIo100 | ModelRules::PlayOk75Wta => 100.0f32,
+        ModelRules::PlayOk75Pairwise => 50.0f32,
     };
     let mut out = [0.0f32; 4];
     for i in 0..4 {
@@ -80,8 +158,9 @@ pub fn u01_hand_outcome(
     scores: [i16; 4],
     raw_pts: [u8; 4],
     target: u16,
-    rules: RulesId,
+    rules: impl Into<ModelRules>,
 ) -> [f32; 4] {
+    let rules = rules.into();
     let u = hand_outcome_utility_with_rules(
         scores,
         raw_pts,
@@ -90,8 +169,8 @@ pub fn u01_hand_outcome(
         rules.allow_moon_minus_26(),
     );
     let scale = match rules {
-        RulesId::CardGamesIo100 => 100.0f32,
-        RulesId::PlayOk75Pairwise => 50.0f32,
+        ModelRules::CardGamesIo100 | ModelRules::PlayOk75Wta => 100.0f32,
+        ModelRules::PlayOk75Pairwise => 50.0f32,
     };
     let mut out = [0.0f32; 4];
     for i in 0..4 {
@@ -139,16 +218,17 @@ impl CanonicalObs {
     /// globals are 0. Phase is 1. `initial_hand` is never read.
     pub fn from_player_view(
         view: &PlayerView,
-        rules: RulesId,
+        rules: impl Into<ModelRules>,
         out_known: bool,
         in_known: bool,
     ) -> Self {
+        let rules = rules.into();
         let my = view.seat;
         let mut obs = Self::empty();
         // Ordered public plays: completed tricks then current partial trick.
         let mut ordinal_of = [0u8; 52];
         let mut actor_of = [0u8; 52]; // absolute actor
-        let mut order_idx = 0usize;
+        let mut order_idx = usize::from(view.trick_idx.saturating_sub(view.history_len)) * 4;
         for t in 0..view.history_len as usize {
             let tr = &view.history[t];
             for pos in 0..4 {
@@ -273,7 +353,11 @@ impl CanonicalObs {
         } else {
             view.trick_leader
         };
-        g[51] = rel_seat(my, first_leader_abs) as u8;
+        g[51] = if view.history_len < view.trick_idx {
+            4
+        } else {
+            rel_seat(my, first_leader_abs) as u8
+        };
         if view.trick_len == 0 {
             g[52] = 4;
             g[53] = 0;
@@ -297,8 +381,9 @@ impl CanonicalObs {
         pass_dir: PassDirection,
         match_scores: [i16; 4],
         target_score: u16,
-        rules: RulesId,
+        rules: impl Into<ModelRules>,
     ) -> Self {
+        let rules = rules.into();
         let my = seat & 3;
         let mut obs = Self::empty();
         for card_idx in 0..52usize {
@@ -339,8 +424,8 @@ impl CanonicalObs {
 
     /// Decode a §4.1 128-byte observation record. Validates hard flags against
     /// replayed public evidence (voids, penalty-only, hand points, hand sizes).
-    pub fn from_record_128(rec: &[u8; 128], rules: RulesId) -> Result<Self, String> {
-        from_record_128_impl(rec, rules)
+    pub fn from_record_128(rec: &[u8; 128], rules: impl Into<RecordRules>) -> Result<Self, String> {
+        from_record_128_impl(rec, rules.into())
     }
 
     /// Method form of [`sparse_indices_play`].
@@ -373,6 +458,9 @@ fn legal_mask(
     if !phase_play || hand.is_empty() {
         return CardSet::EMPTY;
     }
+    if trick_idx == 0 && trick_len == 0 {
+        return hand.intersection(CardSet::from_card(Card::TWO_CLUBS));
+    }
     let lead = if trick_len == 0 {
         None
     } else {
@@ -395,11 +483,18 @@ fn read_i16(b: &[u8]) -> i16 {
 }
 
 /// Free-function alias for [`CanonicalObs::from_record_128`].
-pub fn from_record_128(rec: &[u8; 128], rules: RulesId) -> Result<CanonicalObs, String> {
+pub fn from_record_128(
+    rec: &[u8; 128],
+    rules: impl Into<RecordRules>,
+) -> Result<CanonicalObs, String> {
     CanonicalObs::from_record_128(rec, rules)
 }
 
-fn from_record_128_impl(rec: &[u8; 128], rules: RulesId) -> Result<CanonicalObs, String> {
+fn from_record_128_impl(
+    rec: &[u8; 128],
+    record_rules: RecordRules,
+) -> Result<CanonicalObs, String> {
+    let rules = record_rules.profile;
     // Zero padding blocks.
     if rec[33..39].iter().any(|&b| b != 0) {
         return Err("record reserved bytes 33..39 must be zero".into());
@@ -451,8 +546,8 @@ fn from_record_128_impl(rec: &[u8; 128], rules: RulesId) -> Result<CanonicalObs,
     } else if opening_rel > 3 {
         return Err(format!("invalid opening leader {opening_rel}"));
     }
-    if l_count > 52 {
-        return Err("play count L > 52".into());
+    if l_count >= 52 {
+        return Err("play observation requires a remaining decision".into());
     }
     let mut voids_stored = [0u8; 4];
     for r in 0..4 {
@@ -481,6 +576,9 @@ fn from_record_128_impl(rec: &[u8; 128], rules: RulesId) -> Result<CanonicalObs,
             return Err(format!("duplicate played card {c}"));
         }
         seen[c as usize] = true;
+        if i == 0 && c != Card::TWO_CLUBS.0 {
+            return Err("opening play must be 2C".into());
+        }
         played_cards[i] = c;
     }
     for i in l..52 {
@@ -566,7 +664,7 @@ fn from_record_128_impl(rec: &[u8; 128], rules: RulesId) -> Result<CanonicalObs,
                 | (1u8 << Suit::Diamonds as u8)
                 | (1u8 << Suit::Spades as u8);
         }
-        if card.is_heart() {
+        if crate::core::rules::breaks_hearts(card, record_rules.qs_breaks_hearts) {
             hearts_broken = true;
         }
         cur_trick[pos] = c;
@@ -632,6 +730,9 @@ fn from_record_128_impl(rec: &[u8; 128], rules: RulesId) -> Result<CanonicalObs,
         }
     }
     if phase == 1 && in_known && !in_set.is_empty() {
+        if in_bits & !(hand_bits | played_bits) != 0 {
+            return Err("incoming card absent from own hand and plays".into());
+        }
         for idx in 0..l {
             if in_set.contains(Card(played_cards[idx])) && actor_of_play[idx] != 0 {
                 return Err("known incoming card played by non-me".into());
@@ -652,6 +753,13 @@ fn from_record_128_impl(rec: &[u8; 128], rules: RulesId) -> Result<CanonicalObs,
     let start = l - (l % 4);
     for i in 0..(l % 4) {
         trick_cards_arr[i] = Card(played_cards[start + i]);
+    }
+    if phase == 1
+        && trick_idx == 0
+        && trick_len == 0
+        && ((opening_rel == 0) != hand.contains(Card::TWO_CLUBS))
+    {
+        return Err("opening hand and leader disagree about 2C".into());
     }
     let legal = legal_mask(
         hand,
@@ -804,6 +912,9 @@ pub fn encode_record_128(
     let pass_dir_byte = g[43];
     let out_known = g[48] != 0;
     let in_known = g[49] != 0;
+    if phase == 1 && (g[45] >= 13 || g[51] > 3) {
+        return Err("record needs a live decision and a complete trick prefix".into());
+    }
     // Played cards ordered by ordinal.
     let mut played = [(0u8, 0u8); 52]; // (ordinal, card)
     let mut l = 0usize;
@@ -919,7 +1030,12 @@ pub const PASS_BAG_ROWS: usize = 2936;
 
 fn push_globals(obs: &CanonicalObs, base: usize, out: &mut Vec<usize>) {
     for g in 0..54usize {
-        let v = obs.globals[g] as usize;
+        // ID 3 uses the reserved row zero, preserving V5/V6 embedding offsets.
+        let v = if g == 50 && obs.globals[g] == ModelRules::PlayOk75Wta as u8 {
+            0
+        } else {
+            obs.globals[g] as usize
+        };
         assert!(
             v < GLOBAL_TABLE_SIZES[g],
             "global {g} value {v} out of table range"
@@ -993,33 +1109,33 @@ mod tests {
     #[test]
     fn rules_and_u01_ranges() {
         assert_eq!(OBS_SCHEMA, 0x0005_0001);
-        assert_eq!(RulesId::CardGamesIo100.as_u32(), 1);
-        assert_eq!(RulesId::PlayOk75Pairwise.as_u32(), 2);
-        assert_eq!(RulesId::from_u32(1), Some(RulesId::CardGamesIo100));
-        assert_eq!(RulesId::from_u32(2), Some(RulesId::PlayOk75Pairwise));
-        assert_eq!(RulesId::from_u32(0), None);
-        assert_eq!(RulesId::CardGamesIo100.target_score(), 100);
-        assert_eq!(RulesId::PlayOk75Pairwise.target_score(), 75);
+        assert_eq!(ModelRules::CardGamesIo100.as_u32(), 1);
+        assert_eq!(ModelRules::PlayOk75Pairwise.as_u32(), 2);
+        assert_eq!(ModelRules::from_u32(1), Some(ModelRules::CardGamesIo100));
+        assert_eq!(ModelRules::from_u32(2), Some(ModelRules::PlayOk75Pairwise));
+        assert_eq!(ModelRules::from_u32(0), None);
+        assert_eq!(ModelRules::CardGamesIo100.target_score(), 100);
+        assert_eq!(ModelRules::PlayOk75Pairwise.target_score(), 75);
         assert_eq!(
-            RulesId::CardGamesIo100.objective(),
+            ModelRules::CardGamesIo100.objective(),
             MatchObjective::WinnerTakeAll
         );
         assert_eq!(
-            RulesId::PlayOk75Pairwise.objective(),
+            ModelRules::PlayOk75Pairwise.objective(),
             MatchObjective::PlayOkPairwise
         );
-        assert!(!RulesId::CardGamesIo100.allow_moon_minus_26());
-        assert!(RulesId::PlayOk75Pairwise.allow_moon_minus_26());
+        assert!(!ModelRules::CardGamesIo100.allow_moon_minus_26());
+        assert!(ModelRules::PlayOk75Pairwise.allow_moon_minus_26());
         // Terminal WTA: unique lowest score wins outright.
-        let u = u01_from_scores([0, 10, 20, 100], 100, RulesId::CardGamesIo100);
+        let u = u01_from_scores([0, 10, 20, 100], 100, ModelRules::CardGamesIo100);
         assert!(approx(u[0], 1.0) && approx(u[3], 0.0), "{u:?}");
         // Terminal pairwise: [50,33.3,16.7,0]/50 = [1, 2/3, 1/3, 0]
-        let p = u01_from_scores([0, 10, 20, 100], 100, RulesId::PlayOk75Pairwise);
+        let p = u01_from_scores([0, 10, 20, 100], 100, ModelRules::PlayOk75Pairwise);
         assert!(
             approx(p[0], 1.0) && approx(p[1], 2.0 / 3.0) && approx(p[3], 0.0),
             "{p:?}"
         );
-        for rules in [RulesId::CardGamesIo100, RulesId::PlayOk75Pairwise] {
+        for rules in [ModelRules::CardGamesIo100, ModelRules::PlayOk75Pairwise] {
             for scores in [[-26i16, 40, 52, 60], [0, 0, 0, 0], [90, 80, 85, 88]] {
                 let v = u01_from_scores(scores, rules.target_score(), rules);
                 assert!(
@@ -1059,7 +1175,7 @@ mod tests {
             PassDirection::Right,
             [-5, 10, 20, 30],
             75,
-            RulesId::PlayOk75Pairwise,
+            ModelRules::PlayOk75Pairwise,
         );
         assert_eq!(obs.globals[42], 0);
         assert_eq!(obs.globals[44], 4);
@@ -1087,6 +1203,76 @@ mod tests {
         sparse_indices_pass(&obs, &mut pidx);
         assert_eq!(pidx.len(), 13 + 54);
         assert!(pidx.iter().all(|&i| i < PASS_BAG_ROWS));
+    }
+
+    #[test]
+    fn queen_first_then_heart_lead_agrees_across_replays() {
+        use crate::search::{GrandmasterBot, PreparedBelief};
+        let mut hands = [CardSet::EMPTY; 4];
+        let mut assigned = CardSet::EMPTY;
+        for (seat, names) in [
+            (0, vec!["2C", "2S"]),
+            (1, vec!["3C", "QS"]),
+            (2, vec!["4C", "KS"]),
+            (3, vec!["AC", "AS", "AH", "AD"]),
+        ] {
+            for name in names {
+                let c = Card::parse(name).unwrap();
+                assigned.insert(c);
+                hands[seat].insert(c);
+            }
+        }
+        let mut rest = CardSet::FULL.difference(assigned).iter();
+        for h in &mut hands {
+            while h.len() < 13 {
+                h.insert(rest.next().unwrap());
+            }
+        }
+        for queen_break in [false, true] {
+            let mut state = HandState::new_with_objective(
+                Deal { hands },
+                PassDirection::Hold,
+                [40, 0, 55, 60],
+                75,
+                MatchObjective::WinnerTakeAll,
+                !queen_break,
+            );
+            state.qs_breaks_hearts = queen_break;
+            for name in ["2C", "3C", "4C", "AC", "AS", "2S", "QS", "KS"] {
+                state.play_card(Card::parse(name).unwrap());
+            }
+            let view = state.view_for(3);
+            assert_eq!(
+                view.legal_moves().contains(Card::parse("AH").unwrap()),
+                queen_break
+            );
+            assert_eq!(
+                GrandmasterBot::build_determinized_state(&view, state.hands).qs_breaks_hearts,
+                queen_break
+            );
+            if queen_break {
+                state.play_card(Card::parse("AH").unwrap());
+                assert_eq!(state.void_mask[3], 0);
+            }
+            let view = state.view_for(state.current_player());
+            PreparedBelief::prepare(&view, &[[0.; 3]; 52]).unwrap();
+            let rules = if queen_break {
+                ModelRules::PlayOk75Wta
+            } else {
+                ModelRules::CardGamesIo100
+            };
+            let obs = CanonicalObs::from_player_view(&view, rules, true, true);
+            let rec = encode_record_128(&obs, 0, 0, view.seat as u8, 0).unwrap();
+            assert_eq!(CanonicalObs::from_record_128(&rec, rules).unwrap(), obs);
+            if queen_break {
+                assert_eq!(obs.globals[50], 3);
+                let mut indices = Vec::new();
+                sparse_indices_play(&obs, &mut indices);
+                assert_eq!(indices[indices.len() - 4], GLOBAL_BASE + GLOBAL_OFFSETS[50]);
+                sparse_indices_pass(&obs, &mut indices);
+                assert_eq!(indices[indices.len() - 4], 52 + GLOBAL_OFFSETS[50]);
+            }
+        }
     }
 
     #[test]
@@ -1119,7 +1305,7 @@ mod tests {
             st.play_card(c);
         }
         let view = st.view_for(1);
-        let obs = CanonicalObs::from_player_view(&view, RulesId::PlayOk75Pairwise, true, true);
+        let obs = CanonicalObs::from_player_view(&view, ModelRules::PlayOk75Pairwise, true, true);
         assert_eq!(obs.globals[42], 1);
         assert_eq!(obs.globals[45], 1); // trick_idx 1
         assert_eq!(obs.globals[46], 2); // trick_len 2
@@ -1139,11 +1325,24 @@ mod tests {
         }
         // Record roundtrip.
         let rec = encode_record_128(&obs, 42, 3, 1, 2).unwrap();
-        let obs2 = CanonicalObs::from_record_128(&rec, RulesId::PlayOk75Pairwise).unwrap();
+        let obs2 = CanonicalObs::from_record_128(&rec, ModelRules::PlayOk75Pairwise).unwrap();
         assert_eq!(obs, obs2);
+        let mut invalid_in = rec;
+        let missing = CardSet::FULL
+            .difference(view.hand.union(view.played))
+            .first()
+            .unwrap();
+        invalid_in[56..64].copy_from_slice(
+            &((view.received.without(view.received.first().unwrap())).bits() | (1u64 << missing.0))
+                .to_le_bytes(),
+        );
+        assert!(CanonicalObs::from_record_128(&invalid_in, ModelRules::PlayOk75Pairwise).is_err());
+        let mut finished = rec;
+        finished[27] = 52;
+        assert!(CanonicalObs::from_record_128(&finished, ModelRules::PlayOk75Pairwise).is_err());
         // Flipping a played card corrupts replay validation.
         let mut bad = rec;
         bad[64] = bad[64].wrapping_add(1) % 52;
-        assert!(CanonicalObs::from_record_128(&bad, RulesId::PlayOk75Pairwise).is_err());
+        assert!(CanonicalObs::from_record_128(&bad, ModelRules::PlayOk75Pairwise).is_err());
     }
 }

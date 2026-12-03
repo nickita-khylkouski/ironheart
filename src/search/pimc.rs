@@ -1,6 +1,6 @@
 use crate::bots::heuristic::{HeuristicBot, HeuristicWeights, PlayMode};
 use crate::bots::nnue::{
-    PassRankerNet, PlayPolicyValueNet, UtilityExpectationCache, rules_id_from_view,
+    PassRankerNet, PlayPolicyValueNet, UtilityExpectationCache,
 };
 use crate::core::game::PassView;
 use crate::core::{
@@ -33,15 +33,14 @@ thread_local! {
 /// scaled back to match utility units (`[0, 50]` for PlayOK pairwise, `[0, 100]` for WTA).
 #[inline]
 fn eval_neural_value_utility(net: &PlayPolicyValueNet, view: &PlayerView, my: usize) -> f64 {
-    let obs = rollout_observation(view);
-    let rules = rules_id_from_view(view);
-    let key = (view.match_scores, view.target_score, rules);
+    let obs = rollout_observation(view, net.rules);
     let v_u01 = TL_UTILITY_CACHE.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_none_or(|c| c.key() != key) {
-            *slot = Some(UtilityExpectationCache::new(key.0, key.1, key.2));
+        if slot.as_ref().is_none_or(|c| !c.matches_view(view)) {
+            *slot = Some(UtilityExpectationCache::for_view(view));
         }
-        net.policy_value(&obs, slot.as_ref().unwrap(), my).value_rel[0]
+        net.policy_value(&obs, slot.as_ref().unwrap(), view.seat)
+            .value_rel[crate::ml::obs::rel_seat(view.seat, my)]
     });
     let scale = match view.objective {
         MatchObjective::PlayOkPairwise => 50.0,
@@ -190,11 +189,14 @@ fn splitmix64(mut z: u64) -> u64 {
 }
 
 /// A sampled opponent may know only one side of the focal player's pass.
-pub(crate) fn rollout_observation(view: &PlayerView) -> CanonicalObs {
+pub(crate) fn rollout_observation(
+    view: &PlayerView,
+    rules: crate::ml::obs::ModelRules,
+) -> CanonicalObs {
     let hold = view.pass_dir == PassDirection::Hold;
     CanonicalObs::from_player_view(
         view,
-        rules_id_from_view(view),
+        rules,
         hold || view.passed_out.len() == 3,
         hold || view.received.len() == 3,
     )
@@ -326,7 +328,7 @@ impl GrandmasterBot {
     /// PIMC racing rounds avoids running the neural forward pass + DP 3x per move.
     pub fn prepare_belief_for_view(&self, view: &PlayerView) -> Option<PreparedBelief> {
         let net = self.belief_net.as_ref()?;
-        let rules = rules_id_from_view(view);
+        let rules = crate::ml::obs::ModelRules::from_u32(net.rules_id)?;
         PreparedBelief::prepare_with_model(view, net, rules).ok()
     }
 
@@ -376,7 +378,7 @@ impl GrandmasterBot {
             return legal.first();
         }
         let net = self.play_net.as_ref()?;
-        let obs = rollout_observation(view);
+        let obs = rollout_observation(view, net.rules);
         let out = net.policy_only(&obs);
         let c = Card(out.best_card? as u8);
         if legal.contains(c) {
@@ -551,6 +553,7 @@ impl GrandmasterBot {
             target_score: view.target_score,
             objective: view.objective,
             allow_moon_minus_26: view.allow_moon_minus_26,
+            qs_breaks_hearts: view.qs_breaks_hearts,
             history: view.history,
             history_len: view.history_len,
         }
@@ -603,13 +606,13 @@ impl GrandmasterBot {
                     break;
                 }
                 // Optional neural factored-value leaf cutoff / blend (trick_idx in [t, 11)).
-                // Skip on active >=12pt moon runs so exact determinized stopper placement decides.
+                // Finish active moon runs with the determinized stoppers.
                 if leaf_val.is_none() && leaf_blend > 0.0 && !Self::has_active_moon_run(&st) {
                     if let (Some(t), Some(net)) =
                         (self.cfg.neural_value_leaf_trick, self.play_net.as_ref())
                     {
                         if st.trick_idx >= t && st.trick_idx < 11 {
-                            let pv = st.view_for(my);
+                            let pv = st.view_for(st.current_player());
                             let v = eval_neural_value_utility(net, &pv, my);
                             if leaf_blend >= 1.0 {
                                 return Some(v);
@@ -731,7 +734,7 @@ impl GrandmasterBot {
         }
         let max_s = *view.match_scores.iter().max().unwrap();
         let high_stakes = mode != PlayMode::Normal
-            || max_s >= view.target_score.saturating_sub(24) as i16
+            || i32::from(max_s) >= i32::from(view.target_score.saturating_sub(24))
             || (view.qs_still_out()
                 && (view.lead_suit() == Some(Suit::Spades)
                     || view.hand.has_qs()
@@ -746,7 +749,7 @@ impl GrandmasterBot {
                     .current_trick_status()
                     .map(|(_, _, pts)| pts == 0)
                     .unwrap_or(false)
-                && max_s < view.target_score.saturating_sub(32) as i16)
+                && i32::from(max_s) < i32::from(view.target_score.saturating_sub(32)))
         {
             ((base * 2) / 3).max(8)
         } else {
@@ -773,7 +776,6 @@ impl GrandmasterBot {
         }
 
         let my = view.seat;
-        let mode = self.rollout_bot.detect_mode(view);
 
         // Exact minimal equivalence blockers at root
         let blockers = Self::root_equivalence_blockers(view);
@@ -786,19 +788,11 @@ impl GrandmasterBot {
         let num_moves = moves.len();
 
         // Precompute heuristic scores for calibrated prior shrinkage & equivalent-card tiebreaks
-        let mut h_scores = [0.0f64; 52];
-        let mut h_tags = [""; 52];
-        let mut h_max = f64::NEG_INFINITY;
-        for c in legal.iter() {
-            let (hs, tag) = self.rollout_bot.score_play(view, c, mode);
-            h_scores[c.index()] = hs;
-            h_tags[c.index()] = tag;
-            if hs > h_max {
-                h_max = hs;
-            }
-        }
+        let (mode, priors) = self.rollout_bot.root_priors(view);
+        let h_scores = priors.map(|(score, _)| score);
+        let h_max = h_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
-        let cards_left = 52u8.saturating_sub(view.played.len() as u8);
+        let cards_left = view.hand_sizes.iter().sum::<u8>();
         let bonus_cards = if view.qs_played() && view.remaining_points_in_deck() <= 5 {
             4u8
         } else {
@@ -984,19 +978,19 @@ impl GrandmasterBot {
                 }
             }
 
-            is_pure_exact_dd = exact_worlds_count * 2 >= uniq_count && uniq_count > 0;
-            eff_worlds_used = (raw_count as f64).max(1.0);
-            method_tag = if blend_rollout {
-                format!(
-                    "DD-Blend ({}/{}u, {}w)",
-                    exact_worlds_count, uniq_count, raw_count
-                )
+            let uses_rollout = blend_rollout && dd_alpha < 0.999;
+            is_pure_exact_dd = exact_worlds_count == uniq_count
+                && !uses_rollout
+                && active_indices.len() == num_moves;
+            eff_worlds_used = raw_count as f64;
+            let method = if is_pure_exact_dd {
+                "DD-Exact"
+            } else if uses_rollout {
+                "DD-Blend"
             } else {
-                format!(
-                    "DD-Exact ({}/{}u, {}w)",
-                    exact_worlds_count, uniq_count, raw_count
-                )
+                "DD-Mixed"
             };
+            method_tag = format!("{method} ({exact_worlds_count}/{uniq_count}u, {raw_count}w)");
         } else {
             // 3-Stage CRN Paired Racing (Successive Halving) PIMC
             let prepared_belief = self.prepare_belief_for_view(view);
@@ -1046,7 +1040,7 @@ impl GrandmasterBot {
             } else {
                 1.0
             };
-            let mut done = n1 <= 1 || active.len() <= 1;
+            let mut done = n1 <= 1 || n1 >= adaptive_worlds || active.len() <= 1;
             if !done && total_worlds_used >= 8 {
                 let l = active[0];
                 let r = active[1];
@@ -1134,7 +1128,7 @@ impl GrandmasterBot {
             // --- Round 3 (Finals): Focus remaining rollout budget on the 2-3 finalists ---
             if !done {
                 let rem_budget = total_rollout_budget.saturating_sub(spent_rollouts);
-                let w3 = (rem_budget / active.len().max(1)).clamp(8, adaptive_worlds * 2);
+                let w3 = (rem_budget / active.len().max(1)).max(8).min(adaptive_worlds.saturating_mul(2));
                 let worlds3 = self.sample_worlds_with_prepared(prepared_belief.as_ref(), view, w3, &mut rng);
                 let n3 = worlds3.len();
                 let r3_scores = self.rollout_moves_on_worlds(
@@ -1201,7 +1195,7 @@ impl GrandmasterBot {
         };
         let neural_prior: Option<([f32; 52], f64)> = if neural_prior_scale > 0.0 {
             self.play_net.as_ref().map(|net| {
-                let obs = rollout_observation(view);
+                let obs = rollout_observation(view, net.rules);
                 let out = net.policy_only(&obs);
                 let mut n_max = f64::NEG_INFINITY;
                 for c in legal.iter() {
@@ -1231,14 +1225,21 @@ impl GrandmasterBot {
             } else {
                 0.0
             };
-            let score = ev + prior_scale * h_norm + neural_prior_scale * n_norm + hs * 1e-5;
+            let score = ev + prior_scale * h_norm + neural_prior_scale * n_norm;
             evals.push(MoveEval {
                 card: c,
                 score,
-                reason: format!("{} | EV={:.2} ({})", method_tag, ev, h_tags[c.index()]),
+                reason: format!("{} | EV={:.2} ({})", method_tag, ev, priors[c.index()].1),
             });
         }
-        evals.sort_by(|a, b| b.score.total_cmp(&a.score));
+        evals.sort_by(|a, b| {
+            descending_score_then_prior(
+                a.score,
+                h_scores[a.card.index()],
+                b.score,
+                h_scores[b.card.index()],
+            )
+        });
         evals
     }
 
@@ -1247,15 +1248,12 @@ impl GrandmasterBot {
     #[allow(clippy::too_many_arguments)]
     fn sample_pass_worlds(
         &self,
-        seat: usize,
-        hand: CardSet,
-        pass_dir: PassDirection,
-        match_scores: [i16; 4],
-        target_score: u16,
+        view: PassView,
         count: usize,
         base_world_idx: usize,
         rng: &mut SmallRng,
     ) -> Vec<(Deal, [[Card; 3]; 4])> {
+        let PassView { seat, hand, .. } = view;
         let opps = [(seat + 1) & 3, (seat + 2) & 3, (seat + 3) & 3];
         let we_have_qs = hand.has_qs();
 
@@ -1328,13 +1326,11 @@ impl GrandmasterBot {
             let w_idx = base_world_idx + k;
             let mut opp_passes = [[Card::TWO_CLUBS; 3]; 4];
             for &opp in &opps {
-                opp_passes[opp] = self.opp_bots[(w_idx + opp) & 3].choose_pass(
-                    opp,
-                    deal.hands[opp],
-                    pass_dir,
-                    match_scores,
-                    target_score,
-                );
+                opp_passes[opp] = self.opp_bots[(w_idx + opp) & 3].choose_pass_for(PassView {
+                    seat: opp,
+                    hand: deal.hands[opp],
+                    ..view
+                });
             }
             (deal, opp_passes)
         };
@@ -1364,7 +1360,7 @@ impl GrandmasterBot {
         triple: [Card; 3],
         world_deals: &[(Deal, [[Card; 3]; 4])],
         base_world_idx: usize,
-    ) -> Vec<(f64, f64)> {
+    ) -> Vec<(f64, Option<f64>)> {
         let PassView {
             seat,
             pass_dir,
@@ -1375,7 +1371,7 @@ impl GrandmasterBot {
             ..
         } = view;
         let eval_one =
-            |(local_idx, (deal, opp_passes)): (usize, &(Deal, [[Card; 3]; 4]))| -> (f64, f64) {
+            |(local_idx, (deal, opp_passes)): (usize, &(Deal, [[Card; 3]; 4]))| -> (f64, Option<f64>) {
                 let w_idx = base_world_idx + local_idx;
                 let mut passes = *opp_passes;
                 passes[seat] = triple;
@@ -1387,6 +1383,7 @@ impl GrandmasterBot {
                     objective,
                     allow_moon_minus_26,
                 );
+                st.qs_breaks_hearts = view.qs_breaks_hearts;
                 st.apply_passes(passes);
                 let mut leaf_val: Option<f64> = None;
                 let leaf_blend = self.cfg.neural_value_leaf_blend.clamp(0.0, 1.0);
@@ -1404,17 +1401,10 @@ impl GrandmasterBot {
                                 (self.cfg.neural_value_leaf_trick, self.play_net.as_ref())
                             {
                                 if st.trick_idx >= t && st.trick_idx < 11 {
-                                    let pv = st.view_for(seat);
+                                    let pv = st.view_for(st.current_player());
                                     let v = eval_neural_value_utility(net, &pv, seat);
                                     if leaf_blend >= 1.0 {
-                                        let (scored, _) = scored_points_with_rules(
-                                            match_scores,
-                                            st.hand_points,
-                                            target_score,
-                                            st.objective,
-                                            st.allow_moon_minus_26,
-                                        );
-                                        return (v, scored[seat] as f64);
+                                        return (v, None);
                                     }
                                     leaf_val = Some(v);
                                 }
@@ -1427,19 +1417,12 @@ impl GrandmasterBot {
                             if let Some(vals) = with_thread_local_solver(3_000, |solver| {
                                 solver.solve_value_fast(&eg, 3_000)
                             }) {
-                                let (scored, _) = scored_points_with_rules(
-                                    match_scores,
-                                    st.hand_points,
-                                    target_score,
-                                    st.objective,
-                                    st.allow_moon_minus_26,
-                                );
                                 let rollout_u = vals[seat] as f64;
                                 let u_final = match leaf_val {
                                     Some(v) => leaf_blend * v + (1.0 - leaf_blend) * rollout_u,
                                     None => rollout_u,
                                 };
-                                return (u_final, scored[seat] as f64);
+                                return (u_final, None);
                             }
                         }
                     }
@@ -1483,7 +1466,7 @@ impl GrandmasterBot {
                     Some(v) => leaf_blend * v + (1.0 - leaf_blend) * rollout_u,
                     None => rollout_u,
                 };
-                (u_final, scored[seat] as f64)
+                (u_final, Some(scored[seat] as f64))
             };
 
         #[cfg(feature = "native")]
@@ -1513,6 +1496,7 @@ impl GrandmasterBot {
                 target_score,
                 objective: self.pass_rules.0,
                 allow_moon_minus_26: self.pass_rules.1,
+                qs_breaks_hearts: self.pass_rules.1,
             },
             extra_cand,
         )
@@ -1551,7 +1535,7 @@ impl GrandmasterBot {
             }
             return self
                 .rollout_bot
-                .explain_pass(seat, hand, pass_dir, match_scores, target_score);
+                .explain_pass_for(view);
         }
 
         // Build diverse archetype shortlist via HeuristicBot::score_pass_archetypes_for
@@ -1656,7 +1640,7 @@ impl GrandmasterBot {
         if shortlist.is_empty() {
             return self
                 .rollout_bot
-                .explain_pass(seat, hand, pass_dir, match_scores, target_score);
+                .explain_pass_for(view);
         }
 
         let num_cands = shortlist.len();
@@ -1676,16 +1660,12 @@ impl GrandmasterBot {
 
         let mut active: Vec<usize> = (0..num_cands).collect();
         let mut u_vals: Vec<Vec<f64>> = vec![Vec::new(); num_cands];
-        let mut pts_sum = vec![0.0f64; num_cands];
+        let mut pts_sum = vec![Some(0.0f64); num_cands];
         let mut total_w = 0usize;
 
         // --- Round 1: Screen all candidates on w1 stratified CRN worlds ---
         let s1_deals = self.sample_pass_worlds(
-            seat,
-            hand,
-            pass_dir,
-            match_scores,
-            target_score,
+            view,
             w1,
             0,
             &mut rng,
@@ -1694,7 +1674,7 @@ impl GrandmasterBot {
             let res = self.eval_pass_on_worlds(view, shortlist[c_idx].0, &s1_deals, 0);
             for (u, p) in res {
                 u_vals[c_idx].push(u);
-                pts_sum[c_idx] += p;
+                pts_sum[c_idx] = pts_sum[c_idx].zip(p).map(|(sum, pts)| sum + pts);
             }
         }
         total_w += w1;
@@ -1744,11 +1724,7 @@ impl GrandmasterBot {
         // --- Round 2: +w2 stratified CRN worlds on surviving contenders ---
         if !done {
             let s2_deals = self.sample_pass_worlds(
-                seat,
-                hand,
-                pass_dir,
-                match_scores,
-                target_score,
+                view,
                 w2,
                 total_w,
                 &mut rng,
@@ -1757,7 +1733,7 @@ impl GrandmasterBot {
                 let res = self.eval_pass_on_worlds(view, shortlist[c_idx].0, &s2_deals, total_w);
                 for (u, p) in res {
                     u_vals[c_idx].push(u);
-                    pts_sum[c_idx] += p;
+                    pts_sum[c_idx] = pts_sum[c_idx].zip(p).map(|(sum, pts)| sum + pts);
                 }
             }
             total_w += w2;
@@ -1795,11 +1771,7 @@ impl GrandmasterBot {
         // --- Round 3 (Finals): Remaining worlds on top 2-3 finalists ---
         if !done && w3 > 0 && active.len() >= 2 {
             let s3_deals = self.sample_pass_worlds(
-                seat,
-                hand,
-                pass_dir,
-                match_scores,
-                target_score,
+                view,
                 w3,
                 total_w,
                 &mut rng,
@@ -1808,7 +1780,7 @@ impl GrandmasterBot {
                 let res = self.eval_pass_on_worlds(view, shortlist[c_idx].0, &s3_deals, total_w);
                 for (u, p) in res {
                     u_vals[c_idx].push(u);
-                    pts_sum[c_idx] += p;
+                    pts_sum[c_idx] = pts_sum[c_idx].zip(p).map(|(sum, pts)| sum + pts);
                 }
             }
             total_w += w3;
@@ -1824,17 +1796,15 @@ impl GrandmasterBot {
         // CRN drift-calibrated PassEval list (finalists exact, eliminated keep exact paired gap)
         let leader = active[0];
         let leader_final_ev = mean_unweighted(&u_vals[leader]);
-        let mut evals: Vec<PassEval> = Vec::with_capacity(num_cands);
+        let mut evals = Vec::with_capacity(num_cands);
 
         for c_idx in 0..num_cands {
-            let (triple, _mask, h_score, kind) = shortlist[c_idx];
+            let (triple, _mask, prior, kind) = shortlist[c_idx];
             let nc = u_vals[c_idx].len();
             let raw_u = mean_unweighted(&u_vals[c_idx]);
-            let avg_pts = if nc > 0 {
-                pts_sum[c_idx] / nc as f64
-            } else {
-                0.0
-            };
+            let pts_note = pts_sum[c_idx]
+                .map(|sum| format!(", avg {:.2} pts/hand", sum / nc as f64))
+                .unwrap_or_default();
             let cal_u = if nc == total_w {
                 raw_u
             } else {
@@ -1842,19 +1812,23 @@ impl GrandmasterBot {
                 let paired_diff = (raw_u - l_ev_nc).min(-1e-3);
                 leader_final_ev + paired_diff
             };
-            evals.push(PassEval {
+            evals.push((PassEval {
                 cards: triple,
-                score: cal_u + h_score * 1e-4,
+                score: cal_u,
                 reason: format!(
-                    "MC-Pass [{}] ({}w): EV={:.2}, avg {:.2} pts/hand",
-                    kind, nc, cal_u, avg_pts
+                    "MC-Pass [{}] ({}w): EV={:.2}{}",
+                    kind, nc, cal_u, pts_note
                 ),
-            });
+            }, prior));
         }
-
-        evals.sort_by(|a, b| b.score.total_cmp(&a.score));
-        evals
+        evals.sort_by(|(a, ap), (b, bp)| descending_score_then_prior(a.score, *ap, b.score, *bp));
+        evals.into_iter().map(|(pass, _)| pass).collect()
     }
+}
+
+#[inline]
+fn descending_score_then_prior(a: f64, a_prior: f64, b: f64, b_prior: f64) -> std::cmp::Ordering {
+    b.total_cmp(&a).then_with(|| b_prior.total_cmp(&a_prior))
 }
 
 #[inline]
@@ -1960,6 +1934,12 @@ impl Bot for GrandmasterBot {
             .cards
     }
 
+    fn explain_pass_for(&self, view: PassView) -> Vec<PassEval> {
+        let mut ranked = self.evaluate_pass_view(view, None);
+        ranked.truncate(5);
+        ranked
+    }
+
     fn choose_pass_for(&self, view: PassView) -> [Card; 3] {
         self.evaluate_pass_view(view, None)[0].cards
     }
@@ -1990,6 +1970,47 @@ impl Bot for GrandmasterBot {
 #[cfg(test)]
 mod pass_tests {
     use super::*;
+    #[test]
+    fn small_world_budgets_and_unsolved_dd_fall_back_cleanly() {
+        let mut rng = SmallRng::seed_from_u64(34);
+        let mut s = HandState::new(Deal::random(&mut rng), PassDirection::Hold, [0; 4], 75);
+        for _ in 0..8 {
+            s.play_card(s.legal_moves_for_current().first().unwrap());
+        }
+        let v = s.view_for(s.current_player());
+        assert!(v.legal_moves().len() > 1);
+        for budget in [0, 1, 2, 3] {
+            let mut cfg = PimcConfig::fast();
+            cfg.play_worlds = budget;
+            let bot = GrandmasterBot::new("small", HeuristicWeights::default(), cfg);
+            let ranking = bot.explain_play(&v);
+            assert!(
+                ranking
+                    .iter()
+                    .all(|m| v.legal_moves().contains(m.card) && m.score.is_finite())
+            );
+            if budget > 0 {
+                assert!(ranking[0].reason.contains(&format!("({budget}w)")));
+            }
+        }
+        let mut cfg = PimcConfig::fast();
+        cfg.endgame_worlds = 2;
+        cfg.endgame_exact_cards = 52;
+        cfg.endgame_node_limit = 1;
+        let bot = GrandmasterBot::new("capped", HeuristicWeights::default(), cfg);
+        assert!(!bot.explain_play(&v)[0].reason.contains("DD-Exact"));
+    }
+
+    #[test]
+    fn strict_utility_beats_an_opposing_heuristic_tiebreak() {
+        use std::cmp::Ordering::Less;
+        assert_eq!(
+            descending_score_then_prior(10.00001, -100., 10., 100.),
+            Less
+        );
+        assert_eq!(descending_score_then_prior(10., 100., 10., -100.), Less);
+    }
+
     #[test]
     fn pass_rollout_settles_playok_moon_under_active_rules() {
         // Reverse a left pass so each seat finishes with a whole suit.
@@ -2031,18 +2052,24 @@ mod pass_tests {
             (pair, true),
             (pair, false),
             (MatchObjective::WinnerTakeAll, false),
+            (MatchObjective::WinnerTakeAll, true),
         ] {
             let view = PassView {
+                qs_breaks_hearts: allow_moon_minus_26,
                 objective,
                 allow_moon_minus_26,
                 ..state.pass_view(0)
             };
             let result = bot.eval_pass_on_worlds(view, passes[0], &[(deal, passes)], 0);
             assert_eq!(result[0].0, expected(objective, allow_moon_minus_26));
+            assert!(
+                result[0].1.is_none(),
+                "the DD leaf has no observed final hand points"
+            );
         }
     }
 
-    fn build_test_play_net(rules: crate::ml::obs::RulesId) -> Arc<PlayPolicyValueNet> {
+    fn build_test_play_net(rules: crate::ml::obs::ModelRules) -> Arc<PlayPolicyValueNet> {
         use crate::bots::nnue::{NUM_VALUE_LOGITS, PLAY_BAG_D};
         use crate::ml::ihbn::{MODEL_KIND_PLAY, crc32_ieee};
         use crate::ml::obs::{OBS_SCHEMA, PLAY_BAG_ROWS};
@@ -2115,6 +2142,57 @@ mod pass_tests {
     }
 
     #[test]
+    fn value_leaf_rotates_actor_output_and_settles_with_live_rules() {
+        let net = build_test_play_net(crate::ml::ModelRules::PlayOk75Pairwise);
+        let mut rng = SmallRng::seed_from_u64(193);
+        let mut st = HandState::new_with_objective(
+            Deal::random(&mut rng),
+            PassDirection::Hold,
+            [60, 0, 30, 59],
+            75,
+            MatchObjective::WinnerTakeAll,
+            true,
+        );
+        let mut cfg = PimcConfig::fast();
+        cfg.neural_value_leaf_trick = Some(1);
+        cfg.neural_value_leaf_blend = 1.0;
+        let bot = GrandmasterBot::new("leaf", HeuristicWeights::default(), cfg)
+            .with_play_net(net.clone());
+        loop {
+            let focal = st.current_player();
+            let card = st.legal_moves_for_current().first().unwrap();
+            let before = st;
+            st.play_card(card);
+            assert!(st.trick_idx < 11, "fixture needs a non-focal eligible leaf");
+            let actor = st.current_player();
+            if st.trick_len != 0 || actor == focal || GrandmasterBot::has_active_moon_run(&st) {
+                continue;
+            }
+            let v = st.view_for(actor);
+            let cache = UtilityExpectationCache::for_view(&v);
+            let mut classic = v.clone();
+            classic.allow_moon_minus_26 = false;
+            assert!(!cache.matches_view(&classic));
+            assert_eq!(
+                cache.moon_u01[0],
+                hand_outcome_utility_with_rules(
+                    v.match_scores,
+                    [26, 0, 0, 0],
+                    75,
+                    MatchObjective::WinnerTakeAll,
+                    true
+                )
+                .map(|u| u / 100.0)
+            );
+            let reference = net.policy_value(&rollout_observation(&v, net.rules), &cache, actor);
+            let expected = f64::from(reference.value_rel[(focal + 4 - actor) & 3]) * 100.;
+            assert_ne!(expected, f64::from(reference.value_rel[0]) * 100.);
+            assert_eq!(bot.rollout_move(&before, focal, card, 0), expected);
+            break;
+        }
+    }
+
+    #[test]
     fn pimc_config_neural_defaults_are_calibrated() {
         for cfg in [
             PimcConfig::fast(),
@@ -2138,7 +2216,7 @@ mod pass_tests {
 
         // PlayOK75 Pairwise: value leaf returns u01 * 50.0 when blend == 1.0,
         // and linearly blends with rollout when blend == 0.5.
-        let play_net_pk = build_test_play_net(crate::ml::obs::RulesId::PlayOk75Pairwise);
+        let play_net_pk = build_test_play_net(crate::ml::obs::ModelRules::PlayOk75Pairwise);
         let mut st = HandState::new_with_objective(
             deal,
             PassDirection::Hold,
@@ -2200,7 +2278,7 @@ mod pass_tests {
         assert!(!evals.is_empty());
 
         // WTA scaling check: value leaf returns u01 * 100.0
-        let play_net_wta = build_test_play_net(crate::ml::obs::RulesId::CardGamesIo100);
+        let play_net_wta = build_test_play_net(crate::ml::obs::ModelRules::CardGamesIo100);
         let mut st_wta = HandState::new_with_objective(
             deal,
             PassDirection::Hold,
