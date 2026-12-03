@@ -1,6 +1,7 @@
-// IronHeart v4.2 — MAIN-world PlayOK Hearts WebSocket bridge (runs at document_start).
+// IronHeart v5.0 — MAIN-world PlayOK Hearts WebSocket bridge (runs at document_start).
 // Strictly observes ONLY server-sent public / human-visible packets (PlayOK never sends opponents' hidden cards).
-// Includes full Max-Elo Auto-Join, Auto-Create Standard Rated Table, Auto-Start, and Rematch/Stall Escape.
+// Includes Multi-Room/Multi-Server Auto-Hopper (op=32 / /join), Live Opponent Rating & Guest Detection (op=24/25/27/30/31/33),
+// Max-Elo Auto-Join, Auto-Create Standard Rated 75pt Table, Auto-Start, and Anti-Freeze Watchdogs.
 (() => {
   if (window.__IRONHEART_PLAYOK_BRIDGE_LOADED__) return;
   window.__IRONHEART_PLAYOK_BRIDGE_LOADED__ = true;
@@ -16,7 +17,7 @@
     "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8,
     "9": 9, "T": 10, "J": 11, "Q": 12, "K": 13, "A": 14,
   };
-  // PlayOK rating-gate table thresholds (ttype 3..9)
+  // PlayOK fallback rating-gate table thresholds (ttype 3..9); dynamically overridden by server set_rank
   const TTYPE_MIN_RATING = [0, 99999, 99999, 1200, 1350, 1500, 1650, 1800, 1950, 2100];
 
   function decodePlayOkCard(rawOrFull) {
@@ -102,11 +103,16 @@
     return { reqCount, legalCodes };
   }
 
-  // Lobby + player + table state
+  // Lobby + player + table + multi-room state
   const tables = new Map();
   const lobbyTables = new Map(); // tableId -> LobbyTable
-  const playerRatings = new Map(); // username -> rating
+  const playerRatings = new Map(); // username -> numeric rating (registered rated players only)
+  const playerMeta = new Map(); // username -> { flags, isGuest, tableNum, rating }
+  const roomPlayers = new Set(); // usernames currently in this room
   const blockedTables = new Map(); // tableId -> unblockTimestampMs
+  const roomHistory = new Map(); // roomName -> { lastVisitedAt, cooldownUntil, observedOpenTables, observedRatedPlayers, observedAvgElo, emptyStrikes }
+
+  const ROOM_HISTORY_STORAGE_KEY = "ironheart_playok_room_history_v1";
 
   let activeTableId = null;
   let currentOpenTableId = null;
@@ -121,8 +127,79 @@
   let autoJoinStatus = "";
   let lastJoinActionAt = 0;
   let createdByUsTableId = null;
+  let pendingCreateTableAt = 0;
+
+  // PlayOK dynamic server config (from op=30/31)
+  let playerColsMask = 0; // hr.js this.Wc (Re=1 tableNum, Ed=2 stat2, U=4 rating)
+  let rankThresholds = null; // hr.js this.ta (from set_rank)
+  let inTournamentMode = false; // hr.js this.Jb
+
+  // Multi-room / multi-server state (from op=32 mc + /join <room>)
+  let roomsList = []; // [{ name, count, raw, isTournament, isCurrent }]
+  let currentRoomName = "";
+  let currentRoomCount = 0;
+  let roomEnteredAt = Date.now();
+  let lastRoomSwitchAt = 0;
+  let sawLobbySnapshotInRoom = false;
+  let lobbyIdleSince = 0;
 
   const PASS_CYCLE = ["left", "right", "across", "hold"];
+
+  function loadRoomHistory() {
+    try {
+      const raw = window.sessionStorage && window.sessionStorage.getItem(ROOM_HISTORY_STORAGE_KEY);
+      if (!raw) return;
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object") return;
+      const now = Date.now();
+      for (const [k, v] of Object.entries(obj)) {
+        if (!v || typeof v !== "object") continue;
+        if (now - (v.lastVisitedAt || 0) > 3600000) continue;
+        roomHistory.set(k, {
+          lastVisitedAt: Number(v.lastVisitedAt) || 0,
+          cooldownUntil: Number(v.cooldownUntil) || 0,
+          observedOpenTables: Number(v.observedOpenTables) || 0,
+          observedRatedPlayers: Number(v.observedRatedPlayers) || 0,
+          observedAvgElo: Number(v.observedAvgElo) || 1200,
+          emptyStrikes: Number(v.emptyStrikes) || 0,
+        });
+      }
+    } catch (_) {
+      // ignore storage errors
+    }
+  }
+
+  function saveRoomHistory() {
+    try {
+      if (!window.sessionStorage) return;
+      const obj = {};
+      for (const [k, v] of roomHistory.entries()) {
+        obj[k] = v;
+      }
+      window.sessionStorage.setItem(ROOM_HISTORY_STORAGE_KEY, JSON.stringify(obj));
+    } catch (_) {
+      // ignore storage errors
+    }
+  }
+
+  loadRoomHistory();
+
+  function getRoomHist(roomName) {
+    if (!roomName) return null;
+    let h = roomHistory.get(roomName);
+    if (!h) {
+      h = {
+        lastVisitedAt: 0,
+        cooldownUntil: 0,
+        observedOpenTables: 0,
+        observedRatedPlayers: 0,
+        observedAvgElo: 1200,
+        emptyStrikes: 0,
+      };
+      roomHistory.set(roomName, h);
+    }
+    return h;
+  }
 
   function emitBridgeEvent(event, detail = {}) {
     try {
@@ -158,6 +235,184 @@
     return myRating;
   }
 
+  function minRatingForTtype(ttype) {
+    if (ttype === 0) return 0;
+    if (ttype === 1 || ttype === 2) return 99999;
+    if (Array.isArray(rankThresholds) && rankThresholds.length >= 2 && ttype >= 3) {
+      const b = 1 + Math.floor((ttype - 3) / 2);
+      const ta = (idx) => (idx >= 0 && idx < rankThresholds.length ? 1 + rankThresholds[idx] : 99999);
+      if ((ttype - 3) % 2 === 0) return ta(b);
+      const lo = ta(b);
+      const hi = ta(b + 1);
+      if (lo < 99999 && hi < 99999) return (lo + hi) >> 1;
+      return lo;
+    }
+    return TTYPE_MIN_RATING[ttype] || 99999;
+  }
+
+  function applyServerConfig(key, val) {
+    if (!key) return;
+    if (key === "set_cols") {
+      const m = parseInt(val, 10);
+      if (!Number.isNaN(m) && m >= 0) playerColsMask = m;
+    } else if (key === "set_rank") {
+      const parts = String(val || "")
+        .trim()
+        .split(/\s+/)
+        .filter((_, idx) => idx % 2 === 0)
+        .map((x) => parseInt(x, 10))
+        .filter((n) => !Number.isNaN(n));
+      if (parts.length >= 2) rankThresholds = parts;
+    } else if (key === "set_tournaments") {
+      inTournamentMode = parseInt(val, 10) !== 0;
+    }
+  }
+
+  // Mirrors hr.js Zb/Yb: d[0]=flags (bit 2=uc=guest "X"), then cols in bit order Re(1), Ed(2), U(4)=rating
+  function parsePlayerStats(arr, startIdx, len) {
+    if (len < 1 || startIdx + len > arr.length) return null;
+    let idx = startIdx;
+    const flags = arr[idx++];
+    const isGuest = (flags & 2) !== 0;
+    let tableNum = 0;
+    let stat2 = 0;
+    let rating = 0;
+    const mask = playerColsMask;
+    if (mask > 0) {
+      if ((mask & 1) !== 0 && idx < startIdx + len) tableNum = arr[idx++];
+      if ((mask & 2) !== 0 && idx < startIdx + len) stat2 = arr[idx++];
+      if ((mask & 4) !== 0 && idx < startIdx + len) rating = arr[idx++];
+    } else if (len >= 2) {
+      // Fallback before set_cols arrives: U(4) rating is always the last field in PlayOK's column order
+      const lastVal = arr[startIdx + len - 1];
+      if (lastVal >= 500 && lastVal <= 3500) {
+        rating = lastVal;
+      } else if (len >= 3 && arr[startIdx + 1] >= 500 && arr[startIdx + 1] <= 3500) {
+        rating = arr[startIdx + 1];
+      }
+    }
+    return { flags, isGuest, tableNum, stat2, rating };
+  }
+
+  function recordPlayerInfo(uname, info) {
+    if (!uname || !info) return;
+    roomPlayers.add(uname);
+    playerMeta.set(uname, info);
+    if (!info.isGuest && info.rating >= 500 && info.rating <= 3500) {
+      playerRatings.set(uname, info.rating);
+      if (uname === myUsername) myRating = info.rating;
+    } else if (info.isGuest) {
+      playerRatings.delete(uname);
+    }
+  }
+
+  function getCurrentRoomQuality() {
+    let ratedCount = 0;
+    let guestCount = 0;
+    let ratingSum = 0;
+    let strongCount = 0;
+    const myR = readMyRatingFromDom();
+    for (const uname of roomPlayers) {
+      if (uname === myUsername) continue;
+      const meta = playerMeta.get(uname);
+      if (meta && meta.isGuest) {
+        guestCount++;
+      } else if (playerRatings.has(uname)) {
+        const r = playerRatings.get(uname);
+        ratedCount++;
+        ratingSum += r;
+        if (r >= Math.max(1200, myR - 50)) strongCount++;
+      }
+    }
+    const avgRatedElo = ratedCount > 0 ? Math.round(ratingSum / ratedCount) : 1200;
+    const openStd = countOpenStandardRatedTables();
+    if (currentRoomName) {
+      const h = getRoomHist(currentRoomName);
+      if (h) {
+        h.lastVisitedAt = Date.now();
+        h.observedOpenTables = openStd;
+        h.observedRatedPlayers = ratedCount;
+        if (ratedCount > 0) h.observedAvgElo = avgRatedElo;
+      }
+    }
+    return { ratedCount, guestCount, avgRatedElo, strongCount, openStd };
+  }
+
+  function parseRoomsListFromLines(lines, activeIdx) {
+    const parsed = [];
+    for (let i = 0; i < lines.length; i++) {
+      const raw = String(lines[i] || "").trim();
+      if (!raw || raw === "-") continue;
+      const m = raw.match(/^([^\s(]+)(?:\s*\((\d+)\))?/);
+      if (!m) continue;
+      const name = m[1];
+      const count = m[2] ? parseInt(m[2], 10) : 0;
+      const isTournament =
+        name.startsWith("#") || name === "-" || /\btourn/i.test(raw) || /^\d+$/.test(name);
+      const isCurrent = i === activeIdx;
+      parsed.push({ name, count, raw, isTournament, isCurrent });
+      if (isCurrent) {
+        if (currentRoomName !== name) {
+          currentRoomName = name;
+          roomEnteredAt = Date.now();
+          lobbyIdleSince = 0;
+        }
+        currentRoomCount = count;
+        const h = getRoomHist(name);
+        if (h) h.lastVisitedAt = Date.now();
+      }
+    }
+    if (parsed.length > 0) {
+      roomsList = parsed;
+      saveRoomHistory();
+    }
+  }
+
+  function syncRoomsFromDomFallback() {
+    if (roomsList.length > 0) return;
+    try {
+      const sel = document.querySelector("select.selcsl");
+      if (!sel || !sel.options || sel.options.length === 0) return;
+      const lines = Array.from(sel.options).map((o) => o.textContent || "");
+      parseRoomsListFromLines(lines, sel.selectedIndex);
+    } catch (_) {
+      // ignore in non-DOM env
+    }
+  }
+
+  function computeTableLiveStats(lt) {
+    let ratedCount = 0;
+    let guestCount = 0;
+    let ratingSum = 0;
+    let maxRating = 0;
+    let minRating = 9999;
+    for (let i = 0; i < 4; i++) {
+      if (lt.seats[i] !== 1 && lt.seats[i] !== 2) continue;
+      const pName = lt.players[i];
+      if (!pName || pName === myUsername) continue;
+      const meta = playerMeta.get(pName);
+      if (meta && meta.isGuest) {
+        guestCount++;
+      } else if (playerRatings.has(pName)) {
+        const r = playerRatings.get(pName);
+        ratedCount++;
+        ratingSum += r;
+        if (r > maxRating) maxRating = r;
+        if (r < minRating) minRating = r;
+      } else if (/[0-9]{3,}g$/i.test(pName)) {
+        // PlayOK guest naming fallback if op=27 hasn't arrived yet
+        guestCount++;
+      }
+    }
+    return {
+      ratedCount,
+      guestCount,
+      avgRating: ratedCount > 0 ? Math.round(ratingSum / ratedCount) : 1200,
+      maxRating: ratedCount > 0 ? maxRating : 1200,
+      minRating: ratedCount > 0 ? minRating : 1200,
+    };
+  }
+
   function parseLobbyTableEntry(zArr, sArr) {
     if (!Array.isArray(zArr) || zArr.length < 3 || !Array.isArray(sArr) || sArr.length < 1) {
       return null;
@@ -165,7 +420,6 @@
     const tableId = zArr[1];
     const rawFlags = zArr[2];
     const ttype = ((rawFlags % 16) + 16) % 16;
-    const gtypeMode = Math.floor(rawFlags / 16) % 3;
     const desc = String(sArr[0] || "");
     const seats = [];
     const players = [];
@@ -181,21 +435,15 @@
     }
     const openSeats = [];
     let filledCount = 0;
-    let ratingSum = 0;
-    let ratingCnt = 0;
     for (let i = 0; i < 4; i++) {
       if (seats[i] === 0) {
         openSeats.push(i);
       } else if (seats[i] === 1 || seats[i] === 2) {
         filledCount++;
-        const pName = players[i];
-        if (pName && playerRatings.has(pName)) {
-          ratingSum += playerRatings.get(pName);
-          ratingCnt++;
-        }
       }
     }
-    const isUnrated = gtypeMode === 1 || desc.includes("(x)");
+    // In PlayOK hr.js, unrated tables always include "(x)" in desc (and gtype=0 in op=89)
+    const isUnrated = desc.includes("(x)");
     const isJackMinus10 = /(?:^|,\s*)J(?:\b|$)/.test(desc);
     let targetScore = 100;
     const tm = desc.match(/(?:^|,\s*)(75|100|150)(?:\b|$)/);
@@ -204,7 +452,7 @@
     const mm = desc.match(/(\d+)\s*m\b/i);
     if (mm) timeMin = parseInt(mm[1], 10);
 
-    return {
+    const entry = {
       tableId,
       rawFlags,
       ttype,
@@ -217,8 +465,11 @@
       isJackMinus10,
       targetScore,
       timeMin,
-      avgRating: ratingCnt > 0 ? Math.round(ratingSum / ratingCnt) : 1200,
+      avgRating: 1200,
     };
+    const stats = computeTableLiveStats(entry);
+    entry.avgRating = stats.avgRating;
+    return entry;
   }
 
   function upsertLobbyTable(zArr, sArr) {
@@ -228,7 +479,7 @@
     // Also mirror unrated/J/target/players/time metadata onto TableState if open
     const t = tables.get(entry.tableId);
     if (t) {
-      t.isUnrated = entry.isUnrated;
+      t.isUnrated = entry.isUnrated || t.isUnrated;
       t.lobbyFilled = entry.filledCount;
       t.lobbyOpenSeats = entry.openSeats.slice();
       t.players = entry.players.slice();
@@ -287,6 +538,8 @@
         startClickedAt: 0,
         leaveAttemptedAt: 0,
         optionsConfigured: false,
+        hostTtype: 0,
+        hostGateRelaxed: false,
       };
       tables.set(tableId, t);
     }
@@ -445,42 +698,86 @@
       return;
     }
 
-    // 25 (Xb): single player rating update [25, flags, ...stats], s = [username]
-    if (op === 25 && b.length >= 3 && s.length >= 1) {
-      const uname = String(s[0] || "");
-      const maybeRating = b[2];
-      if (uname && maybeRating >= 500 && maybeRating <= 3500) {
-        playerRatings.set(uname, maybeRating);
-        if (uname === myUsername) myRating = maybeRating;
+    // 31 (Ha): server global configuration (set_cols, set_rank, set_tournaments, ...)
+    if (op === 31 && s.length >= 2) {
+      for (let i = 0; i + 1 < s.length; i += 2) {
+        applyServerConfig(s[i], s[i + 1]);
       }
+      return;
+    }
+
+    // 30 (kc): entered/switched room — reset lobby tables & room players, apply room config
+    if (op === 30) {
+      lobbyTables.clear();
+      roomPlayers.clear();
+      blockedTables.clear();
+      recentLeaveAttempts.clear();
+      sawLobbySnapshotInRoom = false;
+      roomEnteredAt = Date.now();
+      lobbyIdleSince = 0;
+      for (let i = 0; i + 1 < s.length; i += 2) {
+        applyServerConfig(s[i], s[i + 1]);
+      }
+      publishState(false);
+      return;
+    }
+
+    // 32 (mc): rooms list [32, currentRoomIdx], s = ["amsterdam (42)\nberlin (18)\n..."]
+    if (op === 32 && b.length >= 2 && s.length >= 1) {
+      const lines = String(s[0] || "").split("\n");
+      if (inTournamentMode) lines.unshift("-");
+      parseRoomsListFromLines(lines, b[1]);
+      publishState(false);
+      return;
+    }
+
+    // 33 (qc): our live rating (urank) [33, rating]
+    if (op === 33 && b.length >= 2) {
+      if (b[1] >= 500 && b[1] <= 3500) {
+        myRating = b[1];
+        if (myUsername) playerRatings.set(myUsername, myRating);
+      }
+      publishState(false);
+      return;
+    }
+
+    // 24 (Wb): player left current room
+    if (op === 24 && s.length >= 1) {
+      const uname = String(s[0] || "");
+      if (uname) roomPlayers.delete(uname);
+      return;
+    }
+
+    // 25 (Xb): single player update [25, flags, ...cols], s = [username]
+    if (op === 25 && b.length >= 2 && s.length >= 1) {
+      const uname = String(s[0] || "");
+      const info = parsePlayerStats(b, 1, b.length - 1);
+      recordPlayerInfo(uname, info);
       return;
     }
 
     // 27 (ac): bulk player list [27, intStride, strExtra, ...ints], s = [name, ...]
     if (op === 27 && b.length >= 3) {
+      roomPlayers.clear();
       const d = b[1];
       const e = b[2];
       let g = 3;
       let h = 0;
       while (d > 0 && g + d <= b.length && h + 1 + e <= s.length) {
         const uname = String(s[h] || "");
-        if (uname && d >= 2) {
-          // rating is typically second int when rating col is enabled
-          const rVal = b[g + 1];
-          if (rVal >= 500 && rVal <= 3500) {
-            playerRatings.set(uname, rVal);
-            if (uname === myUsername) myRating = rVal;
-          }
-        }
+        const info = parsePlayerStats(b, g, d);
+        recordPlayerInfo(uname, info);
         g += d;
         h += 1 + e;
       }
+      getCurrentRoomQuality();
       return;
     }
 
     // 71 (Mb): initial bulk lobby table list
     if (op === 71 && b.length >= 3) {
       lobbyTables.clear();
+      sawLobbySnapshotInRoom = true;
       const d = b[1];
       let e = 3;
       let g = 0;
@@ -499,12 +796,14 @@
         g += k;
         e += h;
       }
+      getCurrentRoomQuality();
       publishState(false);
       return;
     }
 
     // 70 (Nb): single lobby table add/update
     if (op === 70 && b.length >= 3 && s.length >= 1) {
+      sawLobbySnapshotInRoom = true;
       upsertLobbyTable(b, s);
       publishState(false);
       return;
@@ -520,14 +819,24 @@
     // 73 (Kb): table opened by server for us
     if (op === 73 && b.length >= 2) {
       const tid = b[1];
+      const now = Date.now();
+      // BUG 1 FIX: Clear any stale leave-attempt timestamp for reused PlayOK table IDs!
+      recentLeaveAttempts.delete(tid);
+      // BUG 2 FIX: Bind createdByUsTableId immediately without 600ms race condition!
+      if (pendingCreateTableAt > 0 && now - pendingCreateTableAt < 10000) {
+        createdByUsTableId = tid;
+        pendingCreateTableAt = 0;
+      }
       currentOpenTableId = tid;
       activeTableId = tid;
+      lobbyIdleSince = 0;
       if (b.length >= 3 && s.length >= 1) {
         upsertLobbyTable(b, s);
       }
       const t = getOrCreateTable(tid);
-      t.joinedAt = Date.now();
+      t.joinedAt = now;
       t.startClickedAt = 0;
+      t.busyUntil = 0;
       publishState(false);
       return;
     }
@@ -535,6 +844,9 @@
     // 74 (Lb): table closed by server
     if (op === 74 && b.length >= 2) {
       const tid = b[1];
+      // BUG 1 FIX: Table closed cleanly — clear leave attempt so rejoining #tid later never triggers reload!
+      recentLeaveAttempts.delete(tid);
+      if (createdByUsTableId === tid) createdByUsTableId = null;
       if (currentOpenTableId === tid) currentOpenTableId = null;
       if (activeTableId === tid) activeTableId = null;
       tables.delete(tid);
@@ -556,10 +868,21 @@
       const nowInGame = (t.ja & 1) !== 0;
 
       if (nowInGame) {
+        // BUG 1 FIX: Never let a stale leave attempt reload us during or right after a real game!
+        recentLeaveAttempts.delete(tableId);
         if (!prevInGame) {
           t.lastPassDir = null;
           t.lastPassHandSerial = 0;
           t.unknownPassLoggedSerial = -1;
+          // Reset empty-room strikes for this room since a real game started here!
+          if (currentRoomName) {
+            const h = getRoomHist(currentRoomName);
+            if (h) {
+              h.emptyStrikes = 0;
+              h.cooldownUntil = 0;
+              saveRoomHistory();
+            }
+          }
         }
         t.wasInGame = true;
         t.matchEndedAt = 0;
@@ -618,6 +941,8 @@
           t.jackMinus10 = val !== 0;
         } else if (key === "gtype") {
           t.isUnrated = val === 0;
+        } else if (key === "ttype") {
+          t.hostTtype = val;
         }
       }
       // If we are host and autoJoin is ON, make sure jr=0 and rated (gtype=1)
@@ -807,6 +1132,7 @@
           t.pc = ev14.pc;
           t.W = ev14.W;
           t.turnStartMs = Date.now();
+          t.busyUntil = 0; // Fresh action prompt from server — never drop command!
           if (t.mySeat >= 0 && t.completedTricks.length === 0) {
             const { reqCount } = parseWRules(t.W, t.mySeat);
             if (reqCount === 3) {
@@ -822,11 +1148,13 @@
           t.fb = 1;
           t.W = [];
           t.turnStartMs = Date.now();
+          t.busyUntil = 0;
         } else if (ev14.subType === 2) {
           t.fb = 2;
           t.pc = ev14.pc;
           t.W = [];
           t.turnStartMs = Date.now();
+          t.busyUntil = 0;
         } else if (ev14.subType === 1978) {
           t.fb = -1;
           t.W = [];
@@ -897,8 +1225,14 @@
     sendWsOption(t.tableId, "gtype", 1);
     sendWsOption(t.tableId, "nop", 75);
     const rating = readMyRatingFromDom();
-    // Keep public below 1400 for fast fills; 1200+ once >=1400 to avoid weak Elo drag
-    const targetTtype = rating >= 1550 ? 4 : rating >= 1380 ? 3 : 0;
+    const roomQ = getCurrentRoomQuality();
+    // Gate table only when our rating qualifies AND enough rated players exist in the room to fill fast!
+    let targetTtype = 0;
+    if (rating >= minRatingForTtype(5) && roomQ.ratedCount >= 8) targetTtype = 5;
+    else if (rating >= minRatingForTtype(4) && roomQ.ratedCount >= 6) targetTtype = 4;
+    else if (rating >= minRatingForTtype(3) && roomQ.ratedCount >= 6) targetTtype = 3;
+    t.hostTtype = targetTtype;
+    t.hostGateRelaxed = false;
     sendWsOption(t.tableId, "ttype", targetTtype);
   }
 
@@ -913,25 +1247,35 @@
     // ttype: 0=public, 3..9=rating-gated, 1/2=private
     if (lt.ttype === 1 || lt.ttype === 2) return false;
     if (lt.ttype >= 3 && lt.ttype <= 9) {
-      const minR = TTYPE_MIN_RATING[lt.ttype] || 99999;
+      const minR = minRatingForTtype(lt.ttype);
       if (rating < minR) return false;
     }
     return true;
   }
 
   function scoreLobbyTableForMaxElo(lt, rating) {
+    const live = computeTableLiveStats(lt);
+    lt.avgRating = live.avgRating;
     let score = 0;
     // Strongly prefer 3/4 tables (instant start!) > 2/4 > 1/4
     score += lt.filledCount * 1000;
-    // Prefer higher-rated opponents (higher Elo gain per win!)
-    score += Math.min(600, Math.max(-200, (lt.avgRating - rating) * 0.8 + 200));
-    if (lt.ttype >= 3) score += 220 + (lt.ttype - 3) * 60;
+    // Strongly prefer REAL rated players over unrated guests ("X") so we play good opponents & gain real Elo!
+    score += live.ratedCount * 140 - live.guestCount * 110;
+    // Prefer higher-rated opponents (higher Elo gain per win, lower downside!)
+    if (live.ratedCount > 0) {
+      score += Math.min(700, Math.max(-250, (live.avgRating - rating) * 1.1 + 220));
+      if (live.maxRating >= rating + 100) score += 100;
+    }
+    // Rating-gated tables guarantee zero guests & stronger competition
+    if (lt.ttype >= 3) score += 260 + (lt.ttype - 3) * 70;
     // Prefer 75pt / 100pt over slow 150pt
-    if (lt.targetScore === 75) score += 160;
-    else if (lt.targetScore === 100) score += 120;
-    // Prefer 7m / 10m over 15m / 30m
-    if (lt.timeMin <= 7) score += 60;
-    else if (lt.timeMin <= 10) score += 40;
+    if (lt.targetScore === 75) score += 180;
+    else if (lt.targetScore === 100) score += 130;
+    else if (lt.targetScore >= 150) score -= 80;
+    // Prefer 7m / 10m over slow 15m / 30m
+    if (lt.timeMin <= 7) score += 70;
+    else if (lt.timeMin <= 10) score += 45;
+    else if (lt.timeMin >= 15) score -= 40;
     // Slight preference for pure standard Hearts even if allowJack is enabled
     if (!lt.isJackMinus10) score += 300;
     return score;
@@ -965,6 +1309,79 @@
     return cnt;
   }
 
+  function scoreRoomCandidate(room, myR, now) {
+    if (!room || room.isTournament || !room.name || room.name === currentRoomName) return -Infinity;
+    const hist = roomHistory.get(room.name);
+    if (hist && hist.cooldownUntil > now) return -Infinity;
+    let score = room.count * 12;
+    if (room.count >= 25) score += 120;
+    else if (room.count >= 12) score += 80;
+    else if (room.count < 4) score -= 260;
+    if (hist && now - hist.lastVisitedAt < 1800000) {
+      if (hist.observedRatedPlayers > 0) {
+        score += Math.min(180, (hist.observedAvgElo - myR) * 0.4 + hist.observedRatedPlayers * 6);
+      }
+      score += Math.min(120, hist.observedOpenTables * 40);
+      score -= hist.emptyStrikes * 90;
+    }
+    return score;
+  }
+
+  function findBestAlternateRoom(minPlayers = 4) {
+    syncRoomsFromDomFallback();
+    if (roomsList.length < 2) return null;
+    const now = Date.now();
+    const myR = readMyRatingFromDom();
+    let best = null;
+    let bestScore = -Infinity;
+    for (const r of roomsList) {
+      if (r.isTournament || r.name === currentRoomName) continue;
+      if (r.count < minPlayers) continue;
+      const sc = scoreRoomCandidate(r, myR, now);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = r;
+      }
+    }
+    return best;
+  }
+
+  function switchToRoom(targetRoom, reason, putCurrentOnCooldownMs = 150000) {
+    if (!targetRoom || !targetRoom.name || targetRoom.name === currentRoomName) return false;
+    const now = Date.now();
+    if (now - lastRoomSwitchAt < 18000) return false;
+    if (currentRoomName && putCurrentOnCooldownMs > 0) {
+      const h = getRoomHist(currentRoomName);
+      if (h) {
+        h.cooldownUntil = now + putCurrentOnCooldownMs;
+        h.emptyStrikes = (h.emptyStrikes || 0) + 1;
+        saveRoomHistory();
+      }
+    }
+    const prevRoom = currentRoomName;
+    lastRoomSwitchAt = now;
+    lastJoinActionAt = now;
+    lobbyIdleSince = 0;
+    autoJoinStatus = `Switching room ${prevRoom || "?"} → ${targetRoom.name} (${targetRoom.count})`;
+    emitBridgeEvent("room_switch", {
+      from: prevRoom,
+      to: targetRoom.name,
+      toCount: targetRoom.count,
+      fromCount: currentRoomCount,
+      reason,
+    });
+    // PlayOK native room-switch command (mirrors hr.js e.na("/join " + roomName) -> op=20)
+    const sent = sendWsPacket([20], ["/join " + targetRoom.name]);
+    if (sent) {
+      currentRoomName = targetRoom.name;
+      currentRoomCount = targetRoom.count;
+      roomEnteredAt = now;
+      sawLobbySnapshotInRoom = false;
+    }
+    publishState(true);
+    return sent;
+  }
+
   const recentLeaveAttempts = new Map(); // tableId -> firstLeaveAttemptTs
 
   function recoverToLobby(reason, detail = {}) {
@@ -996,6 +1413,7 @@
     }
     blockedTables.set(tableId, now + cooldownMs);
     sendWsInts([73, tableId]);
+    if (createdByUsTableId === tableId) createdByUsTableId = null;
     if (currentOpenTableId === tableId) currentOpenTableId = null;
     if (activeTableId === tableId) activeTableId = null;
     tables.delete(tableId);
@@ -1040,6 +1458,7 @@
 
     const t = selectActiveTable();
     const rating = readMyRatingFromDom();
+    const roomTag = currentRoomName ? `${currentRoomName} · ` : "";
 
     // Case 1: Active game in progress — NEVER disturb unless table is truly dead/post-abandonment stuck!
     if (t && t.mySeat >= 0 && (t.ja & 1) !== 0) {
@@ -1071,7 +1490,7 @@
         publishState(true);
         return;
       }
-      autoJoinStatus = `Playing #${t.tableId} (Elo ${rating})`;
+      autoJoinStatus = `${roomTag}Playing #${t.tableId} (Elo ${rating})`;
       return;
     }
 
@@ -1120,21 +1539,21 @@
         return;
       }
 
-      // 2b. All 4 seats ready -> click Start!
+      // 2b. Post-match rematch timeout: if match ended and others didn't restart within 12s -> leave & find fresh game!
+      if (t.matchEndedAt > 0 && now - t.matchEndedAt > 12000) {
+        autoJoinStatus = `Rematch stalled #${t.tableId} → next table`;
+        lastJoinActionAt = now;
+        leaveTable(t.tableId, 30000);
+        publishState(false);
+        return;
+      }
+
+      // 2c. All 4 seats ready -> click Start!
       if (canClickStart) {
         t.startClickedAt = now;
         lastJoinActionAt = now;
         autoJoinStatus = `Starting #${t.tableId}…`;
         sendWsInts([85, t.tableId]);
-        publishState(false);
-        return;
-      }
-
-      // 2c. Post-match rematch timeout: if match ended and others didn't restart within 12s -> leave & find fresh game!
-      if (t.matchEndedAt > 0 && now - t.matchEndedAt > 12000) {
-        autoJoinStatus = `Rematch stalled #${t.tableId} → next table`;
-        lastJoinActionAt = now;
-        leaveTable(t.tableId, 30000);
         publishState(false);
         return;
       }
@@ -1166,8 +1585,20 @@
         }
       }
 
-      // 2f. Alone at table > 45s -> refresh / check lobby (or leave ghost table after 120s)
-      if (myFilled <= 1 && waitedMs > 45000) {
+      // 2e-bis. If we created a rating-gated table and nobody joined after 30s, relax gate to public (0)
+      if (isHost && myFilled <= 1 && waitedMs > 30000 && t.hostTtype >= 3 && !t.hostGateRelaxed) {
+        t.hostGateRelaxed = true;
+        t.hostTtype = 0;
+        lastJoinActionAt = now;
+        sendWsOption(t.tableId, "ttype", 0);
+        autoJoinStatus = `Relaxed #${t.tableId} gate → public`;
+        publishState(false);
+        return;
+      }
+
+      // 2f. Alone at table > 40s -> check lobby OR switch to a better/busier server room!
+      const roomHopThresholdMs = currentRoomCount < 10 ? 38000 : 55000;
+      if (myFilled <= 1 && waitedMs > 38000) {
         const anyTable = findBestJoinableTable(autoJoinConfig.allowJack, 1, t.tableId);
         if (anyTable) {
           autoJoinStatus = `Leaving empty #${t.tableId} → #${anyTable.tableId}`;
@@ -1178,6 +1609,17 @@
           }, 500);
           publishState(false);
           return;
+        }
+        if (waitedMs > roomHopThresholdMs && now - lastRoomSwitchAt >= 18000) {
+          const altRoom = findBestAlternateRoom(4);
+          if (altRoom) {
+            leaveTable(t.tableId, 30000);
+            setTimeout(() => {
+              switchToRoom(altRoom, "empty_table_room_hop", 150000);
+            }, 350);
+            lastJoinActionAt = now;
+            return;
+          }
         }
         if (waitedMs > 120000) {
           autoJoinStatus = `Ghost table #${t.tableId} → returning to lobby`;
@@ -1193,7 +1635,7 @@
         }
       }
 
-      autoJoinStatus = `Seated #${t.tableId} (${myFilled}/4) · Elo ${rating}`;
+      autoJoinStatus = `${roomTag}Seated #${t.tableId} (${myFilled}/4) · Elo ${rating}`;
       return;
     }
 
@@ -1215,27 +1657,67 @@
       return;
     }
 
-    // Case 4: In lobby (no open table) -> join best standard rated table, or create one!
+    // Case 4: In lobby (no open table)
+    if (!lobbyIdleSince) lobbyIdleSince = now;
+    const timeInRoomMs = now - roomEnteredAt;
+
+    // 4a. Check if there is a great joinable table right here!
     const best = findBestJoinableTable(autoJoinConfig.allowJack, 1, null);
     if (best) {
+      const bestStats = computeTableLiveStats(best);
+      // If we just landed in a tiny all-guest room while a major rated server (like Amsterdam) has 15+ players,
+      // consider hopping ONCE before sitting at a 1/4 all-guest table!
+      const onlyWeakSingleGuest =
+        best.filledCount === 1 &&
+        bestStats.ratedCount === 0 &&
+        bestStats.guestCount > 0 &&
+        (sawLobbySnapshotInRoom || timeInRoomMs >= 3500) &&
+        now - lastRoomSwitchAt >= 18000;
+      if (onlyWeakSingleGuest) {
+        const majorRoom = findBestAlternateRoom(Math.max(12, currentRoomCount + 6));
+        if (majorRoom && majorRoom.count >= currentRoomCount * 1.5) {
+          switchToRoom(majorRoom, "seek_rated_opponents", 120000);
+          return;
+        }
+      }
+
       lastJoinActionAt = now;
       createdByUsTableId = null;
-      autoJoinStatus = `Joining #${best.tableId} (${best.filledCount}/4 · ${best.desc})`;
+      pendingCreateTableAt = 0;
+      lobbyIdleSince = 0;
+      const oppTag =
+        bestStats.ratedCount > 0 ? `avg ${bestStats.avgRating}` : `${bestStats.guestCount}g`;
+      autoJoinStatus = `${roomTag}Joining #${best.tableId} (${best.filledCount}/4 · ${oppTag})`;
       sendWsInts([72, best.tableId, 1]);
       publishState(false);
       return;
     }
 
-    // No open standard rated table with players -> create our own public standard rated table!
-    if (lobbyTables.size > 0) {
+    // 4b. No open standard rated table here -> check if a busier/better PlayOK Hearts room exists BEFORE creating a table!
+    if ((sawLobbySnapshotInRoom || timeInRoomMs >= 4000) && now - lastRoomSwitchAt >= 18000) {
+      const altRoom = findBestAlternateRoom(4);
+      const roomIsTinyOrEmpty = currentRoomCount < 6 || lobbyTables.size === 0;
+      const altIsMuchBusier =
+        altRoom && altRoom.count >= Math.max(10, Math.round(currentRoomCount * 1.6));
+      const idleTooLong = now - lobbyIdleSince >= 18000;
+      if (altRoom && (roomIsTinyOrEmpty || altIsMuchBusier || idleTooLong)) {
+        if (switchToRoom(altRoom, roomIsTinyOrEmpty ? "empty_or_tiny_room" : "busier_room", 150000)) {
+          return;
+        }
+      }
+    }
+
+    // 4c. Already in the best available room (or only 1 room exists) -> create our own public standard rated table!
+    if (sawLobbySnapshotInRoom || timeInRoomMs >= 6000) {
       lastJoinActionAt = now;
-      autoJoinStatus = `Creating standard rated table…`;
+      pendingCreateTableAt = now;
+      createdByUsTableId = null;
+      lobbyIdleSince = 0;
+      autoJoinStatus = `${roomTag}Creating standard rated 75pt table…`;
       sendWsInts([71]);
-      // Mark next opened table as ours so host config runs
-      setTimeout(() => {
-        if (currentOpenTableId !== null) createdByUsTableId = currentOpenTableId;
-      }, 600);
       publishState(false);
+    } else {
+      autoJoinStatus = `${roomTag}Scanning lobby…`;
     }
   }
 
@@ -1276,6 +1758,9 @@
         jack_minus_10: false,
         my_username: myUsername || "",
         my_rating: rating,
+        room_name: currentRoomName || "",
+        room_count: currentRoomCount || 0,
+        rooms_available: roomsList.filter((r) => !r.isTournament).length,
         opponents: [],
         time_control_min: null,
         table_desc: "",
@@ -1362,10 +1847,12 @@
     for (let rel = 1; rel <= 3; rel++) {
       const abs = (t.mySeat + rel) & 3;
       const uname = seatNames[abs] || "";
+      const meta = uname ? playerMeta.get(uname) : null;
       opponents.push({
         seat: rel,
         username: uname,
         rating: uname && playerRatings.has(uname) ? playerRatings.get(uname) : null,
+        is_guest: meta ? Boolean(meta.isGuest) : false,
       });
     }
 
@@ -1396,6 +1883,9 @@
       jack_minus_10: Boolean(t.jackMinus10),
       my_username: myUsername || "",
       my_rating: rating,
+      room_name: currentRoomName || "",
+      room_count: currentRoomCount || 0,
+      rooms_available: roomsList.filter((r) => !r.isTournament).length,
       opponents,
       time_control_min: (ltMeta && ltMeta.timeMin) || t.timeMin || null,
       table_desc: (ltMeta && ltMeta.desc) || t.tableDesc || "",
@@ -1515,6 +2005,8 @@
       ts: snap.target_score,
       jr: snap.jack_minus_10,
       mr: snap.my_rating,
+      rm: snap.room_name,
+      rc: snap.room_count,
       go: snap.game_outcome,
       ws: snap.ws_connected,
       lo: snap.lobby_std_open,

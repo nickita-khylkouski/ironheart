@@ -565,11 +565,13 @@
     const telEl = document.getElementById("ih-telemetry-status");
     let extraTag = "";
     if (latestState && latestState.site === "playok") {
+      const rm = latestState.room_name ? `${latestState.room_name}` : "";
       const elo = latestState.my_rating ? `Elo ${latestState.my_rating}` : "";
       const pts = latestState.tableId ? ` · ${latestState.target_score || 100}pt` : "";
       const jw = latestState.jack_minus_10 ? " ⚠J♦" : "";
       const wsTag = latestState.ws_connected === false ? " · WS OFF" : "";
-      extraTag = ` · ${elo}${pts}${jw}${wsTag}`;
+      const rmPrefix = rm ? ` · ${rm}` : "";
+      extraTag = `${rmPrefix}${elo ? ` · ${elo}` : ""}${pts}${jw}${wsTag}`;
     }
     const usingNative = settings.engine !== "wasm" && nativeOnline;
     if (el) {
@@ -790,7 +792,8 @@
       clearTimeout(retryTimer);
       retryTimer = null;
     }
-    if (retryCount >= 10) return;
+    if (retryCount >= 25) return;
+    const delay = retryCount < 8 ? 750 : 1200;
     retryTimer = setTimeout(() => {
       retryTimer = null;
       if (!latestState) return;
@@ -808,9 +811,12 @@
 
       if (!wantDeal && !wantPlay) return;
       retryCount += 1;
+      if (retryCount === 6 || retryCount === 14) {
+        sendToPage("FORCE_SYNC");
+      }
       executeRecommended();
       scheduleAutoRetry(expectedPhase, expectedKey);
-    }, 750);
+    }, delay);
   }
 
   function maybeAutoAct() {
@@ -1098,6 +1104,8 @@
         ts_start: Date.now(),
         my_username: state.my_username || null,
         my_rating: state.my_rating || null,
+        room_name: state.room_name || null,
+        room_count: typeof state.room_count === "number" ? state.room_count : null,
         opponents: Array.isArray(state.opponents) ? state.opponents.slice() : [],
         time_control_min: state.time_control_min || null,
         table_desc: state.table_desc || "",
@@ -1394,9 +1402,12 @@
       evalFailureCount = 0;
       sendToPage("CLEAR_HIGHLIGHTS");
       if (phaseEl) {
+        const roomLabel = state.room_name
+          ? `${state.room_name}${state.room_count ? ` (${state.room_count})` : ""}`
+          : "PlayOK Lobby";
         phaseEl.textContent =
           state.phase === "lobby"
-            ? `PlayOK Lobby (${state.lobby_std_open || 0} open)`
+            ? `${roomLabel} · ${state.lobby_std_open || 0} open`
             : `Table #${state.tableId || ""} · Waiting`;
       }
       if (timeEl && state.my_rating) {
