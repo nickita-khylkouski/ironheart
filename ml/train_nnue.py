@@ -1287,7 +1287,7 @@ def make_batch(examples: list[Example], device) -> dict:
     return batch
 
 
-def policy_ce(policy_logits: torch.Tensor, batch: dict) -> torch.Tensor:
+def policy_ce(policy_logits: torch.Tensor, batch: dict, temperature: float = TEMPERATURE) -> torch.Tensor:
     legal = batch["legal"]  # [B] u64 mask
     B = legal.shape[0]
     device = legal.device
@@ -1300,7 +1300,7 @@ def policy_ce(policy_logits: torch.Tensor, batch: dict) -> torch.Tensor:
     logits = policy_logits.masked_fill(~safe_allowed, float("-inf"))
     logp = torch.log_softmax(logits, dim=1)
     logp_safe = torch.where(safe_allowed, logp, torch.zeros_like(logp))
-    t = torch.softmax((target / TEMPERATURE).masked_fill(~safe_allowed, float("-inf")), dim=1)
+    t = torch.softmax((target / temperature).masked_fill(~safe_allowed, float("-inf")), dim=1)
     ce = -(t * logp_safe).sum(dim=1)
     forced = allowed.sum(dim=1) <= 1
     if forced.all():
@@ -1308,10 +1308,10 @@ def policy_ce(policy_logits: torch.Tensor, batch: dict) -> torch.Tensor:
     return ce[~forced].mean()
 
 
-def pass_ce(scores: torch.Tensor, batch: dict) -> torch.Tensor:
+def pass_ce(scores: torch.Tensor, batch: dict, temperature: float = TEMPERATURE) -> torch.Tensor:
     target = batch["pass_target"]
     logp = torch.log_softmax(scores, dim=1)
-    t = torch.softmax(target / TEMPERATURE, dim=1)
+    t = torch.softmax(target / temperature, dim=1)
     return -(t * logp).sum(dim=1).mean()
 
 
@@ -1490,8 +1490,9 @@ def train_one(kind: str, train_ex, val_ex, args) -> tuple[nn.Module, bytes]:
     device = get_device()
     arch = getattr(args, "arch", "v2")
     policy_weight = float(getattr(args, "policy_weight", 5.0))
+    temperature = float(getattr(args, "temperature", TEMPERATURE))
     print(f"[train_nnue] kind={kind} arch={arch if kind == 'play' else 'pass'} "
-          f"policy_weight={policy_weight} device={device} train={len(train_ex)} val={len(val_ex)}")
+          f"policy_weight={policy_weight} temp={temperature} device={device} train={len(train_ex)} val={len(val_ex)}")
     model = PlayNet(arch=arch).to(device) if kind == "play" else PassNet().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
     # steps: play uses equally sized policy+value minibatches -> one step per
@@ -1528,7 +1529,7 @@ def train_one(kind: str, train_ex, val_ex, args) -> tuple[nn.Module, bytes]:
                 pbatch, vbatch = make_batch(pb, device), make_batch(vb, device)
                 plog, _ = model(pbatch["cards"], pbatch["globals"])
                 _, vlog = model(vbatch["cards"], vbatch["globals"])
-                loss = policy_weight * policy_ce(plog, pbatch) + value_nll(vlog, vbatch).mean()
+                loss = policy_weight * policy_ce(plog, pbatch, temperature=temperature) + value_nll(vlog, vbatch).mean()
                 opt.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1544,7 +1545,7 @@ def train_one(kind: str, train_ex, val_ex, args) -> tuple[nn.Module, bytes]:
             for batch_ex in chunks(train_ex, args.batch):
                 batch = make_batch(batch_ex, device)
                 scores = model(batch["cards"], batch["globals"])
-                loss = pass_ce(scores, batch)
+                loss = pass_ce(scores, batch, temperature=temperature)
                 opt.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1608,13 +1609,13 @@ def evaluate(kind: str, model: nn.Module, val_ex, device) -> dict:
 
 
 @torch.no_grad()
-def evaluate_fast(kind, model, datasets, device, eval_records=None, batch=256):
+def evaluate_fast(kind, model, datasets, device, eval_records=None, batch=256, temperature: float = TEMPERATURE):
     """Validation over ColumnarDataset splits (capped at eval_records each)."""
     model.eval()
     def cap(idx):
         return idx[:int(eval_records)] if eval_records else idx
     if kind == 'play':
-        reg_sum = reg_n = ce_sum = ce_n = acc_sum = acc_n = nll_sum = nll_n = 0.0
+        reg_sum = reg_n = ce_sum = ce_n = acc_sum = acc_n = nll_sum = nll_n = top1_reg_sum = 0.0
         pds, vds = datasets.get('play'), datasets.get('value')
         if pds is not None and pds.val_idx.size:
             idx = cap(pds.val_idx)
@@ -1628,14 +1629,18 @@ def evaluate_fast(kind, model, datasets, device, eval_records=None, batch=256):
                 t = b['play_target']
                 expected = (probs * t).sum(dim=1)
                 best = t.masked_fill(~allowed, float('-inf')).amax(dim=1)
-                reg_sum += float((best - expected).sum()); reg_n += len(idx[s:s+batch])
+                top1_choice = masked.argmax(dim=1)
+                top1_val = t.gather(1, top1_choice[:, None]).squeeze(1)
+                reg_sum += float((best - expected).sum())
+                top1_reg_sum += float((best - top1_val).sum())
+                reg_n += len(idx[s:s+batch])
                 nontriv = allowed.sum(dim=1) > 1
                 if nontriv.any():
                     pred_top1 = masked[nontriv].argmax(dim=1)
                     targ_top1 = t[nontriv].masked_fill(~allowed[nontriv], float('-inf')).argmax(dim=1)
                     acc_sum += float((pred_top1 == targ_top1).float().sum())
                     acc_n += int(nontriv.sum())
-                    ce_sum += float(policy_ce(plog, b)) * int(nontriv.sum())
+                    ce_sum += float(policy_ce(plog, b, temperature=temperature)) * int(nontriv.sum())
                     ce_n += int(nontriv.sum())
         if vds is not None and vds.val_idx.size:
             idx = cap(vds.val_idx)
@@ -1646,6 +1651,7 @@ def evaluate_fast(kind, model, datasets, device, eval_records=None, batch=256):
                 nll_sum += float(vals.sum()); nll_n += len(vals)
         return dict(outcome_nll=(nll_sum / nll_n if nll_n else None),
                     policy_teacher_regret=(reg_sum / reg_n if reg_n else None),
+                    policy_top1_regret=(top1_reg_sum / reg_n if reg_n else None),
                     policy_ce=(ce_sum / ce_n if ce_n else None),
                     policy_nontriv_acc=(acc_sum / acc_n if acc_n else None))
     reg_sum = reg_n = top8_sum = 0.0
@@ -1672,16 +1678,18 @@ def train_one_fast(kind, datasets, args, device=None):
     eval_records = int(getattr(args, 'eval_records', 20000) or 0)
     arch = getattr(args, 'arch', 'v2')
     policy_weight = float(getattr(args, 'policy_weight', 5.0))
+    temperature = float(getattr(args, 'temperature', TEMPERATURE))
     model = PlayNet(arch=arch).to(device) if kind == 'play' else PassNet().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
     rng = np.random.default_rng(args.seed)
     if kind == 'play':
         pds, vds = datasets['play'], datasets['value']
         steps_per_epoch = max(1, math.ceil(len(pds.train_idx) / args.batch))
-        print(f"[train_nnue] PlayNet arch={arch} policy_weight={policy_weight}", flush=True)
+        print(f"[train_nnue] PlayNet arch={arch} policy_weight={policy_weight} temp={temperature}", flush=True)
     else:
         pds = datasets['pass']
         steps_per_epoch = max(1, math.ceil(len(pds.train_idx) / args.batch))
+        print(f"[train_nnue] PassNet temp={temperature}", flush=True)
     total_steps = max(1, steps_per_epoch * args.epochs)
     warmup = max(1, int(0.02 * total_steps))
     def lr_at(step):
@@ -1701,7 +1709,7 @@ def train_one_fast(kind, datasets, args, device=None):
                 pb, vb = pds.get_batch(pb_idx, device), vds.get_batch(vb_idx, device)
                 plog = model.forward_policy_bag(pb['flat'], pb['offsets'], pb.get('tactical'))
                 vlog = model.forward_value_bag(vb['flat'], vb['offsets'])
-                p_loss = policy_ce(plog, pb)
+                p_loss = policy_ce(plog, pb, temperature=temperature)
                 v_loss = value_nll(vlog, vb).mean()
                 loss = policy_weight * p_loss + v_loss
                 opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1719,7 +1727,7 @@ def train_one_fast(kind, datasets, args, device=None):
             for s in range(0, len(idx), args.batch):
                 b = pds.get_batch(idx[s:s+args.batch], device)
                 scores = model.forward_bag(b['flat'], b['offsets'], b['hand_cards'], b['pass_dir'])
-                loss = pass_ce(scores, b)
+                loss = pass_ce(scores, b, temperature=temperature)
                 opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 for g_ in opt.param_groups: g_['lr'] = lr_at(step)
                 opt.step(); step += 1; epoch_steps += 1; epoch_loss += float(loss.detach()); epoch_recs += len(idx[s:s+args.batch])
@@ -1731,7 +1739,7 @@ def train_one_fast(kind, datasets, args, device=None):
                   f"pce={epoch_pce/max(1,epoch_steps):.4f} vnll={epoch_vnll/max(1,epoch_steps):.4f} step={step}", flush=True)
         else:
             print(f"[train_nnue] epoch {epoch+1}/{args.epochs} loss={epoch_loss/max(1,epoch_steps):.4f} step={step}", flush=True)
-    metrics = evaluate_fast(kind, model, datasets, device, eval_records=eval_records or None)
+    metrics = evaluate_fast(kind, model, datasets, device, eval_records=eval_records or None, temperature=temperature)
     print(f"[train_nnue] validation metrics ({kind}): {metrics}", flush=True)
     model.eval()
     blob = export_play(model, args.rules_id) if kind == 'play' else export_pass(model, args.rules_id)
@@ -1955,6 +1963,8 @@ def main() -> int:
                     help="PlayNet architecture: v1 (5 layers) or v2 (6 layers + 24 tactical features)")
     ap.add_argument("--policy-weight", type=float, default=5.0,
                     help="Loss weight on play policy_ce relative to value_nll (default 5.0)")
+    ap.add_argument("--temperature", type=float, default=TEMPERATURE,
+                    help="Softmax temperature on teacher U01 targets for policy_ce/pass_ce (default 0.025)")
     ap.add_argument("--data", nargs="*", default=[],
                     help="IHDS .bin directories, files, or glob patterns")
     ap.add_argument("--play-data", nargs="*", default=[],
