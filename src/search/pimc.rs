@@ -74,6 +74,19 @@ impl PimcConfig {
             parallel_worlds: true,
         }
     }
+
+    /// Max-Elo Grandmaster mode (240 posterior MH-PIMC worlds + 80-world 7-trick exact DD + 280-world 16-archetype MC-Passer).
+    pub fn ultra() -> Self {
+        Self {
+            play_worlds: 240,
+            endgame_worlds: 80,
+            endgame_exact_cards: 28, // 7 tricks exact DD
+            endgame_node_limit: 400_000,
+            pass_top_k: 16,
+            pass_worlds: 280,
+            parallel_worlds: true,
+        }
+    }
 }
 
 /// Non-NN Grandmaster Hearts Engine (v4) combining:

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "IronHeart v4 — Grandmaster Hearts Engine",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "description": "Zero-NN Rust Grandmaster Hearts AI (Gen 7 + Posterior MH-PIMC + 7-trick Exact DD) running locally via WebAssembly on CardGames.io & PlayOK Hearts.",
   "permissions": [
     "storage"

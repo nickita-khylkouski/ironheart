@@ -1,17 +1,18 @@
-// IronHeart v4.1 — ISOLATED content script (HUD overlay, evaluation scheduler, auto-play + retry watchdog)
+// IronHeart v4.2 — ISOLATED content script (HUD overlay, evaluation scheduler, auto-play + auto-join Elo grind)
 // Supports both CardGames.io Hearts and PlayOK Hearts seamlessly.
 (() => {
   if (window.__IRONHEART_HUD_LOADED__) return;
   window.__IRONHEART_HUD_LOADED__ = true;
 
   const DEFAULT_SETTINGS = {
-    bot: "gm",            // gen7 | gm-fast | gm | gm-deep
+    bot: "gm-ultra",      // gen7 | gm-fast | gm | gm-deep | gm-ultra
     engine: "wasm",       // wasm | native
     nativeUrl: "http://127.0.0.1:7878",
     autoPlay: false,
-    autoDeal: false,
+    autoDeal: false,      // On PlayOK: Auto-Join & Auto-Start new rated standard games!
+    allowJack: false,     // On PlayOK: false = strictly standard Hearts (Max Elo)
     highlights: true,
-    delayMs: 320,
+    delayMs: 280,
     collapsed: false,
   };
 
@@ -36,6 +37,12 @@
       chrome.storage.local.get(["ironheart_settings"], (res) => {
         if (res && res.ironheart_settings) {
           settings = { ...DEFAULT_SETTINGS, ...res.ironheart_settings };
+          // Automatically upgrade older default "gm" to "gm-ultra" unless user deliberately chose another tier
+          if (!res.ironheart_settings.upgradedToUltraV42) {
+            settings.bot = "gm-ultra";
+            settings.upgradedToUltraV42 = true;
+            saveSettings();
+          }
         }
         resolve();
       });
@@ -73,6 +80,15 @@
     window.postMessage({ source: "IRONHEART_HUD", type, ...extra }, "*");
   }
 
+  function syncAutoJoinToPage() {
+    if (isPlayOk) {
+      sendToPage("SET_AUTO_JOIN", {
+        enabled: Boolean(settings.autoDeal),
+        allowJack: Boolean(settings.allowJack),
+      });
+    }
+  }
+
   // Optimal Shoot-the-Moon choice for PlayOK (-1 = -26 to self, +1 = +26 to opponents)
   function chooseOptimalMoonOption(scores, targetScore) {
     const target = targetScore || 100;
@@ -81,14 +97,10 @@
     const oppPlus = opps.map((s) => s + 26);
     const someoneBusts = oppPlus.some((s) => s >= target);
     const minOppPlus = Math.min(...oppPlus);
-    // If +26 ends the match AND we strictly beat every opponent, take +26 immediately to win!
     if (someoneBusts) {
-      if (me < minOppPlus) return 1; // guaranteed win!
-      // Otherwise +26 would end the match while we're tied/behind -> take -26 to stay alive!
+      if (me < minOppPlus) return 1;
       return -1;
     }
-    // If no one busts, +26 vs -26 has identical point spread EXCEPT +26 shortens the match
-    // (good when we're ahead, bad when we're behind).
     const minOpp = Math.min(...opps);
     return me <= minOpp ? 1 : -1;
   }
@@ -115,14 +127,14 @@
     if (settings.collapsed) hud.classList.add("ih-collapsed");
 
     const siteHint = isPlayOk
-      ? "Join & sit at a PlayOK Hearts table to begin."
-      : "Click Deal on CardGames.io to begin.";
+      ? "Toggle Auto-Play ON to auto-join standard rated tables & grind Elo."
+      : "Toggle Auto-Play ON or click Deal on CardGames.io to begin.";
 
     hud.innerHTML = `
       <div class="ih-header" id="ih-drag-handle">
         <div class="ih-brand">
           <span class="ih-brand-icon">♠️</span>
-          <span>IronHeart v4</span>
+          <span>IronHeart v4.2</span>
           <span class="ih-pill" id="ih-mode-pill">ADVISOR</span>
         </div>
         <button class="ih-min-btn" id="ih-min-btn" title="Minimize">−</button>
@@ -130,16 +142,17 @@
       <div class="ih-body">
         <div class="ih-toggle-grid">
           <button class="ih-btn" id="ih-btn-auto">Auto-Play: OFF</button>
-          <button class="ih-btn" id="ih-btn-deal">${isPlayOk ? "Auto-Start: OFF" : "Auto-Deal: OFF"}</button>
+          <button class="ih-btn" id="ih-btn-deal">${isPlayOk ? "Auto-Join: OFF" : "Auto-Deal: OFF"}</button>
         </div>
 
         <div class="ih-row">
           <span class="ih-label">Strength</span>
           <select class="ih-select" id="ih-bot-select">
-            <option value="gen7">Gen 7 (Instant · 0-search)</option>
-            <option value="gm-fast">gm-fast (20w · 5t Exact DD)</option>
-            <option value="gm">gm (48w · 6t Exact DD)</option>
+            <option value="gm-ultra">gm-ultra (240w · 7t DD · Max Elo)</option>
             <option value="gm-deep">gm-deep (112w · 7t Exact DD)</option>
+            <option value="gm">gm (48w · 6t Exact DD)</option>
+            <option value="gm-fast">gm-fast (20w · 5t Exact DD)</option>
+            <option value="gen7">Gen 7 (Instant · 0-search)</option>
           </select>
         </div>
 
@@ -153,13 +166,13 @@
 
         <div class="ih-slider-row">
           <span class="ih-label">Delay</span>
-          <input type="range" id="ih-delay-slider" min="80" max="1500" step="40" value="320" />
-          <span class="ih-mono" id="ih-delay-val">320ms</span>
+          <input type="range" id="ih-delay-slider" min="80" max="1500" step="40" value="280" />
+          <span class="ih-mono" id="ih-delay-val">280ms</span>
         </div>
 
         <div class="ih-status-box">
           <div class="ih-status-top">
-            <span id="ih-phase-label">Waiting for deal…</span>
+            <span id="ih-phase-label">Waiting…</span>
             <span class="ih-mono" id="ih-timing-label"></span>
           </div>
           <div class="ih-cands" id="ih-cands">
@@ -168,13 +181,17 @@
         </div>
 
         <button class="ih-btn ih-btn-primary" id="ih-btn-play-now" disabled>
-          Execute Best Move
+          ${isPlayOk ? "Join Best Rated Table" : "Execute Best Move"}
         </button>
 
         <div class="ih-foot">
           <span id="ih-backend-status"><span class="ih-dot"></span>WASM Ready</span>
-          <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
-            <input type="checkbox" id="ih-chk-hl" checked /> Glow
+          <label style="display:flex;align-items:center;gap:4px;cursor:pointer;" title="${isPlayOk ? "Only join standard Hearts tables (skip J♦ -10 for max Elo)" : "Highlight recommended cards"}">
+            ${
+              isPlayOk
+                ? `<input type="checkbox" id="ih-chk-jack" /> +J♦`
+                : `<input type="checkbox" id="ih-chk-hl" checked /> Glow`
+            }
           </label>
         </div>
       </div>
@@ -216,6 +233,7 @@
     const delayVal = hud.querySelector("#ih-delay-val");
     const playNowBtn = hud.querySelector("#ih-btn-play-now");
     const chkHl = hud.querySelector("#ih-chk-hl");
+    const chkJack = hud.querySelector("#ih-chk-jack");
 
     function syncControlsUI() {
       minBtn.textContent = settings.collapsed ? "+" : "−";
@@ -224,7 +242,7 @@
       autoBtn.textContent = settings.autoPlay ? "Auto-Play: ON" : "Auto-Play: OFF";
       autoBtn.classList.toggle("ih-active-auto", settings.autoPlay);
 
-      const dealPrefix = isPlayOk ? "Auto-Start" : "Auto-Deal";
+      const dealPrefix = isPlayOk ? "Auto-Join" : "Auto-Deal";
       dealBtn.textContent = settings.autoDeal ? `${dealPrefix}: ON` : `${dealPrefix}: OFF`;
       dealBtn.classList.toggle("ih-active-on", settings.autoDeal);
 
@@ -232,10 +250,14 @@
       engSel.value = settings.engine;
       delaySlider.value = String(settings.delayMs);
       delayVal.textContent = `${settings.delayMs}ms`;
-      chkHl.checked = settings.highlights;
+      if (chkHl) chkHl.checked = settings.highlights;
+      if (chkJack) chkJack.checked = Boolean(settings.allowJack);
 
       const pill = hud.querySelector("#ih-mode-pill");
-      if (settings.autoPlay) {
+      if (settings.autoPlay && settings.autoDeal) {
+        pill.textContent = isPlayOk ? "ELO GRIND" : "FULL AUTO";
+        pill.className = "ih-pill ih-pill-auto";
+      } else if (settings.autoPlay) {
         pill.textContent = "AUTO";
         pill.className = "ih-pill ih-pill-auto";
       } else if (latestEval && latestEval.is_endgame_dd) {
@@ -261,6 +283,7 @@
       }
       saveSettings();
       syncControlsUI();
+      syncAutoJoinToPage();
       if (settings.autoPlay) {
         maybeAutoAct();
       } else {
@@ -272,6 +295,7 @@
       settings.autoDeal = !settings.autoDeal;
       saveSettings();
       syncControlsUI();
+      syncAutoJoinToPage();
       if (settings.autoDeal && latestState && (latestState.phase === "deal" || latestState.phase === "hand_over")) {
         maybeAutoAct();
       }
@@ -293,20 +317,30 @@
     });
 
     delaySlider.addEventListener("input", () => {
-      settings.delayMs = parseInt(delaySlider.value, 10) || 320;
+      settings.delayMs = parseInt(delaySlider.value, 10) || 280;
       delayVal.textContent = `${settings.delayMs}ms`;
       saveSettings();
     });
 
-    chkHl.addEventListener("change", () => {
-      settings.highlights = chkHl.checked;
-      saveSettings();
-      if (!settings.highlights) {
-        sendToPage("CLEAR_HIGHLIGHTS");
-      } else if (latestEval && latestEval.ok) {
-        pushHighlights(latestEval);
-      }
-    });
+    if (chkHl) {
+      chkHl.addEventListener("change", () => {
+        settings.highlights = chkHl.checked;
+        saveSettings();
+        if (!settings.highlights) {
+          sendToPage("CLEAR_HIGHLIGHTS");
+        } else if (latestEval && latestEval.ok) {
+          pushHighlights(latestEval);
+        }
+      });
+    }
+
+    if (chkJack) {
+      chkJack.addEventListener("change", () => {
+        settings.allowJack = chkJack.checked;
+        saveSettings();
+        syncAutoJoinToPage();
+      });
+    }
 
     playNowBtn.addEventListener("click", () => {
       executeRecommended();
@@ -320,18 +354,21 @@
   function updateBackendFooter() {
     const el = document.getElementById("ih-backend-status");
     if (!el) return;
-    const ruleTag =
-      latestState && latestState.site === "playok"
-        ? ` · ${latestState.target_score || 100}pt${latestState.jack_minus_10 ? " ⚠J♦" : ""}`
-        : "";
+    let extraTag = "";
+    if (latestState && latestState.site === "playok") {
+      const elo = latestState.my_rating ? `Elo ${latestState.my_rating}` : "";
+      const pts = latestState.tableId ? ` · ${latestState.target_score || 100}pt` : "";
+      const jw = latestState.jack_minus_10 ? " ⚠J♦" : "";
+      extraTag = ` · ${elo}${pts}${jw}`;
+    }
     if (settings.engine === "native") {
       if (nativeOnline) {
-        el.innerHTML = `<span class="ih-dot"></span>Native :7878${ruleTag}`;
+        el.innerHTML = `<span class="ih-dot"></span>Native${extraTag}`;
       } else {
-        el.innerHTML = `<span class="ih-dot ih-dot-off"></span>Native off → WASM${ruleTag}`;
+        el.innerHTML = `<span class="ih-dot ih-dot-off"></span>WASM${extraTag}`;
       }
     } else {
-      el.innerHTML = `<span class="ih-dot"></span>WASM${ruleTag}`;
+      el.innerHTML = `<span class="ih-dot"></span>WASM${extraTag}`;
     }
   }
 
@@ -365,6 +402,10 @@
 
   function executeRecommended() {
     if (!latestState) return;
+    if (latestState.phase === "lobby") {
+      sendToPage("JOIN_NOW");
+      return;
+    }
     if (latestState.phase === "deal" || latestState.phase === "hand_over") {
       sendToPage("DEAL_OR_NEXT");
       return;
@@ -427,7 +468,7 @@
         if (!settings.autoDeal || !latestState || latestState.phase !== phase) return;
         sendToPage("DEAL_OR_NEXT");
         scheduleAutoRetry(phase, null);
-      }, Math.max(420, settings.delayMs));
+      }, Math.max(400, settings.delayMs));
       return;
     }
 
@@ -440,7 +481,7 @@
         if (!settings.autoPlay || !latestState || latestState.phase !== phase) return;
         executeRecommended();
         scheduleAutoRetry(phase, null);
-      }, Math.max(250, settings.delayMs) + jitter);
+      }, Math.max(220, settings.delayMs) + jitter);
       return;
     }
 
@@ -450,7 +491,7 @@
       (phase === "play" && latestEval.mode === "play")
     ) {
       const keySnap = lastEvalKey;
-      const jitter = Math.floor(Math.random() * 120);
+      const jitter = Math.floor(Math.random() * 110);
       autoTimer = setTimeout(() => {
         autoTimer = null;
         if (!settings.autoPlay || !latestState || latestState.phase !== phase || lastEvalKey !== keySnap) {
@@ -533,6 +574,7 @@
     const phaseEl = document.getElementById("ih-phase-label");
     const candsEl = document.getElementById("ih-cands");
     const playBtn = document.getElementById("ih-btn-play-now");
+    const timeEl = document.getElementById("ih-timing-label");
 
     if (state.phase === "lobby" || state.phase === "waiting_table") {
       clearAutoTimers();
@@ -541,18 +583,29 @@
       sendToPage("CLEAR_HIGHLIGHTS");
       if (phaseEl) {
         phaseEl.textContent =
-          state.phase === "lobby" ? "PlayOK Lobby" : `Table #${state.tableId || ""} · Waiting for players`;
+          state.phase === "lobby"
+            ? `PlayOK Lobby (${state.lobby_std_open || 0} open)`
+            : `Table #${state.tableId || ""} · Waiting`;
+      }
+      if (timeEl && state.my_rating) {
+        timeEl.textContent = `Elo ${state.my_rating}`;
       }
       if (candsEl) {
-        candsEl.innerHTML = `<div class="ih-label" style="font-size:11px;">${
-          state.phase === "lobby"
-            ? "Open or join a table and take a seat (#1–#4)."
-            : "Seated! Waiting for table to fill or start."
-        }</div>`;
+        const msg = state.auto_join_status
+          ? state.auto_join_status
+          : state.phase === "lobby"
+          ? "Turn Auto-Join ON to auto-enter standard rated games."
+          : "Seated! Waiting for players to fill table.";
+        candsEl.innerHTML = `<div class="ih-label" style="font-size:11px;">${msg}</div>`;
       }
       if (playBtn) {
-        playBtn.textContent = "Waiting for Table";
-        playBtn.disabled = true;
+        if (state.phase === "lobby") {
+          playBtn.textContent = "Join Best Rated Table";
+          playBtn.disabled = false;
+        } else {
+          playBtn.textContent = "Waiting for Table";
+          playBtn.disabled = true;
+        }
       }
       return;
     }
@@ -689,7 +742,7 @@
       },
       (resp) => {
         if (chrome.runtime.lastError) return;
-        if (mySeq !== evalSeq) return; // stale response
+        if (mySeq !== evalSeq) return;
         if (!resp) return;
         latestEval = resp;
         if (resp.backend === "native") nativeOnline = true;
@@ -714,6 +767,7 @@
     buildHud();
     pingNativeServer();
     setInterval(pingNativeServer, 8000);
+    syncAutoJoinToPage();
     sendToPage("FORCE_SYNC");
   });
 })();

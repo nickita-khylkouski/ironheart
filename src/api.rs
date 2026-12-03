@@ -185,6 +185,11 @@ fn build_bot(tier: &str) -> (Box<dyn Bot>, u8) {
             let dd = cfg.endgame_exact_cards;
             (Box::new(GrandmasterBot::with_search_weights("gm-deep", w, sw, cfg)), dd)
         }
+        "gm-ultra" | "ultra" | "max" => {
+            let cfg = PimcConfig::ultra();
+            let dd = cfg.endgame_exact_cards;
+            (Box::new(GrandmasterBot::with_search_weights("gm-ultra", w, sw, cfg)), dd)
+        }
         _ => {
             let cfg = PimcConfig::standard();
             let dd = cfg.endgame_exact_cards;
