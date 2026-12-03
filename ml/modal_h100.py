@@ -154,6 +154,7 @@ def train_h100(
     gate_every: int = 50,
     gate_games: int = 512,
     seed: int = 42,
+    background_commits: bool = True,
 ) -> dict:
     import sys
     import torch
@@ -257,7 +258,7 @@ def train_h100(
         max_wall_minutes=safe_wall,
         seed=seed,
     )
-    return gpu_train.run_training(cfg, device_str="cuda", commit_fn=vol.commit)
+    return gpu_train.run_training(cfg, device_str="cuda", commit_fn=vol.commit, background_commits=background_commits)
 
 
 @app.local_entrypoint()
@@ -303,6 +304,7 @@ def main(
     gate_every: int = 50,
     gate_games: int = 512,
     seed: int = 42,
+    background_commits: bool = True,
 ):
     run_name = run_name or ("v8_shared_first_v6" if v8 else "v7_playok_wta")
     if qat_frac == -1:
@@ -365,5 +367,6 @@ def main(
         profile_only=profile_only,
         max_wall_minutes=max_wall_minutes,
         seed=seed,
+        background_commits=background_commits,
     )
     print("H100 run complete:", res)

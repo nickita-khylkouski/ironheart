@@ -25,6 +25,12 @@ pub struct WtaArgs {
     pool: Pool,
     #[arg(long, default_value = "models")]
     models: PathBuf,
+    /// Freeze GM clocks and defenders for a production comparison.
+    #[arg(long, value_parser = ["production"])]
+    research_profile: Option<String>,
+    /// Comparator continuation for a research run. Defaults to production.
+    #[arg(long, value_parser = ["production"])]
+    control_profile: Option<String>,
     /// Candidate DD weight at uncertain roots. Omit for the production value.
     #[arg(long)]
     dd_blend: Option<f64>,
@@ -58,6 +64,8 @@ struct Stats {
     conceded: usize,
     queens: usize,
     moons: usize,
+    ordinary_qs_takes: usize,
+    ordinary_hands: usize,
     play: Vec<u64>,
     pass: Vec<u64>,
     deep_dd: Vec<u64>,
@@ -71,6 +79,8 @@ impl Stats {
         self.conceded += other.conceded;
         self.queens += other.queens;
         self.moons += other.moons;
+        self.ordinary_hands += other.ordinary_hands;
+        self.ordinary_qs_takes += other.ordinary_qs_takes;
         self.play.extend(other.play);
         self.pass.extend(other.pass);
         self.deep_dd.extend(other.deep_dd);
@@ -92,6 +102,8 @@ impl Stats {
             "matches": matches,
             "p_first": self.wins / matches as f64,
             "hands": self.hands,
+            "ordinary_qs_takes": self.ordinary_qs_takes,
+            "ordinary_hands": self.ordinary_hands,
             "conceded_moons_per_100": self.conceded as f64 * scale,
             "qs_takes_per_100": self.queens as f64 * scale,
             "own_moons_per_100": self.moons as f64 * scale,
@@ -133,6 +145,7 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
             });
             st.apply_passes(passes);
         }
+        let mut hero_took_queen = false;
         while !st.is_finished() {
             let seat = st.current_player();
             let view = st.view_for(seat);
@@ -148,10 +161,11 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
                 }
             }
             if let Some(t) = st.play_card(card) {
-                stats.queens += usize::from(t.winner == 0 && t.cards.contains(&Card::QUEEN_SPADES));
+                hero_took_queen |= t.winner == 0 && t.cards.contains(&Card::QUEEN_SPADES);
             }
         }
         stats.hands += 1;
+        stats.queens += usize::from(hero_took_queen);
         let (delta, shooter) = score_hand(st.hand_points);
         if let Some(s) = shooter {
             stats.moons += usize::from(s == 0);
@@ -163,6 +177,8 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
                 plus
             };
         } else {
+            stats.ordinary_hands += 1;
+            stats.ordinary_qs_takes += usize::from(hero_took_queen);
             scores = std::array::from_fn(|s| scores[s].saturating_add(delta[s] as i16));
         }
         if match_is_terminal(scores, target, WTA) {
@@ -257,7 +273,9 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         || args.candidate_pass.is_some()
         || args.candidate_belief.is_some();
     let mut control = baseline();
-    if !has_candidate_models {
+    let research = args.research_profile.is_some() || args.control_profile.is_some();
+    let defender = baseline();
+    if !has_candidate_models && !research {
         control.engine.dd_lut = false;
         control.engine.dd_budget_ms = None;
     }
@@ -283,7 +301,13 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         || args.dd_budget_ms.is_some()
         || args.dd_blend.is_some()
         || args.pass_k.is_some();
-    if args.aa || custom {
+    if research && custom {
+        return Err(
+            "research profiles require production search settings"
+                .into(),
+        );
+    }
+    if !research && (args.aa || custom) {
         candidate.engine.dd_budget_ms = args.dd_budget_ms;
         candidate.engine.dd_lut = args.dd_lut;
     }
@@ -295,6 +319,16 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     if let Some(v) = args.pass_k {
         candidate.engine.cfg.pass_top_k = v;
     }
+    let defenders = if research { &defender } else { &control };
+    let config = |arm: &Arm, crc: &Value| {
+        json!({
+            "profile": "production", "dd_lut": arm.engine.dd_lut,
+            "dd_budget_ms": arm.engine.dd_budget_ms, "pass_k": arm.engine.cfg.pass_top_k,
+            "dd_blend": arm.engine.search_weights.dd_uncertain_blend, "checkpoint_crc32": crc
+        })
+    };
+    let configs = json!({"candidate": config(&candidate, &candidate_checkpoints),
+        "control": config(&control, &checkpoints), "defenders": config(defenders, &checkpoints)});
     let run = |(family, r): (usize, usize)| {
         let mut stats = [Stats::default(), Stats::default()];
         for offset in 0..2 {
@@ -310,7 +344,7 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
                 r,
                 args.target,
                 if arm == 0 { &candidate } else { &control },
-                &control,
+                defenders,
             );
         }
         stats
@@ -342,8 +376,9 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         "qs_breaks_hearts": true,
         "allow_moon_minus_26": true,
         "tie_at_target": "share_first",
-        "control_configuration": if has_candidate_models { "production" } else { "80e5dac" },
-        "defenders": "three control-tier copies",
+        "control_configuration": if research { "profile-on-production" } else if has_candidate_models { "production" } else { "80e5dac" },
+        "defenders": if research { "three frozen production GM copies" } else { "three control-tier copies" },
+        "effective_configurations": configs,
         "family_wins_order": ["candidate", "control"],
         "pool": args.pool,
         "first_family": args.first_family,

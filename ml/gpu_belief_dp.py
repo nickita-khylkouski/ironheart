@@ -169,26 +169,32 @@ def sinkhorn_marginals(
         torch.log((c / n_free).clamp_min(1e-12)),
         torch.full((), -20.0, device=dev),
     )
+    row_weights = free_rows[:, :, None].float()
+    live = (c > 0).float()
+    live_count = live.sum(1, keepdim=True).clamp_min(1.0)
+    identity = torch.eye(3, device=dev).unsqueeze(0)
+    zero = torch.zeros((), device=dev)
+    forbidden = torch.full((), _NEG, device=dev)
     for _ in range(int(num_iters)):
         adj = torch.where(
-            allowed_eff, logits + lam[:, None, :], torch.full((), _NEG, device=dev)
+            allowed_eff, logits + lam[:, None, :], forbidden
         )
         log_p = adj - torch.logsumexp(adj, dim=2, keepdim=True)
-        p = torch.exp(log_p) * free_rows[:, :, None].float()
+        p = torch.exp(log_p) * row_weights
         col = p.sum(dim=1)  # [B,3]
         step = torch.log((c / col.clamp_min(1e-12)).clamp_min(1e-12))
-        step = torch.where(c > 0, step, torch.zeros((), device=dev))
+        step = torch.where(c > 0, step, zero)
         step = step.clamp(-10.0, 10.0)
-        lam = lam + damping * torch.where(active[:, None], step, torch.zeros((), device=dev))
+        lam = lam + damping * torch.where(active[:, None], step, zero)
         lam = lam.clamp(-20.0, 20.0)
     # Quadratic finish: full Newton steps on the 3-dim dual. g = colsum - c,
     # H[j,k] = sum_t P[t,j] (d_jk - P[t,k]) + jitter (column covariance).
     # H has nullspace `ones` (gauge); jitter + mean-projection fixes it.
     for _ in range(int(newton_steps)):
         adj = torch.where(
-            allowed_eff, logits + lam[:, None, :], torch.full((), _NEG, device=dev)
+            allowed_eff, logits + lam[:, None, :], forbidden
         )
-        p = torch.softmax(adj, dim=2) * free_rows[:, :, None].float()
+        p = torch.softmax(adj, dim=2) * row_weights
         col = p.sum(dim=1)  # [B,3]
         gvec = col - c
         hess = -torch.einsum("btj,btk->bjk", p, p)
@@ -197,27 +203,26 @@ def sinkhorn_marginals(
         # so far-from-solution steps stay sane (exact Newton recovered as
         # |g| -> 0); plus 1e-6 jitter for the gauge nullspace before projection.
         gmax = gvec.abs().amax(dim=1).clamp_min(1.0)  # [B]
-        hess = hess + torch.eye(3, device=dev).unsqueeze(0) * (
+        hess = hess + identity * (
             1e-6 + 1e-2 * gmax[:, None, None]
         )
         step = _solve_3x3(hess, -gvec)
         # Gauge-projection over LIVE seats only: dead (zero-capacity) seats
         # stay frozen; projecting their garbage component would corrupt the
         # live-seat Newton direction on imbalanced rows like (14,6,0).
-        live = (c > 0).float()
-        step = step - (step * live).sum(1, keepdim=True) / live.sum(1, keepdim=True).clamp_min(1.0)
+        step = step - (step * live).sum(1, keepdim=True) / live_count
         step = step * live
         step = step.clamp(-5.0, 5.0)
-        lam = lam + torch.where(active[:, None], step, torch.zeros((), device=dev))
+        lam = lam + torch.where(active[:, None], step, zero)
         lam = lam.clamp(-20.0, 20.0)
     adj = torch.where(
-        allowed_eff, logits + lam[:, None, :], torch.full((), _NEG, device=dev)
+        allowed_eff, logits + lam[:, None, :], forbidden
     )
     log_p = adj - torch.logsumexp(adj, dim=2, keepdim=True)
-    p = torch.exp(log_p) * free_rows[:, :, None].float()
+    p = torch.exp(log_p) * row_weights
     # Re-zero forbidden cells exactly (exp(-1e9) is already 0; belt & braces
     # for the report's "0 on forbidden cells" guarantee).
-    p = torch.where(allowed_eff, p, torch.zeros((), device=dev))
+    p = torch.where(allowed_eff, p, zero)
     return p, lam
 
 
@@ -231,6 +236,7 @@ def sinkhorn_belief_loss_gpu(
     newton_steps: int = 5,
     qs_weight: float = 3.0,
     brier_weight: float = 1.0,
+    diagnostics: bool = True,
 ) -> tuple[torch.Tensor, dict]:
     """Differentiable capacity-calibrated belief loss (drop-in training loss).
 
@@ -267,6 +273,8 @@ def sinkhorn_belief_loss_gpu(
     brier = 1.0 + p_qs.square().sum(dim=1) - 2.0 * truth_prob
     qs_brier = (brier * qs_free).sum() / qs_free.sum().clamp_min(1)
     loss = nll + float(brier_weight) * qs_brier
+    if not diagnostics:
+        return loss, {}
     with torch.no_grad():
         col_sums = (p * free[:, :, None].float()).sum(dim=1)
         max_col_err = (col_sums - caps_d.float()).abs().max()
@@ -423,23 +431,22 @@ def exact_dp_bucket_loss(
         safe = torch.where(live[..., None], stacked, torch.zeros((), device=dev))
         h = torch.where(live, torch.logsumexp(safe, -1), h.new_full((), float("-inf")))
         bwd[t] = h
-    marg = torch.zeros((Bb, N, 3), device=dev)
-    lz = logz[:, None, None]
-    for t in range(N):
-        ft = fwd[:, t]
-        hn = bwd[t + 1]
-        for j in range(3):
-            shifted = torch.full_like(hn, float("-inf"))
-            if j == 0:
-                shifted[:, :-1, :] = hn[:, 1:, :]
-            elif j == 1:
-                shifted[:, :, :-1] = hn[:, :, 1:]
-            else:
-                shifted = hn
-            w = ft + fl[:, t, j][:, None, None] + shifted - lz
-            w = w.masked_fill(~free_allowed[:, t, j][:, None, None], float("-inf"))
-            w = torch.where(torch.isfinite(w), w, w.new_full((), float("-inf")))
-            marg[:, t, j] = torch.exp(w).masked_fill(~torch.isfinite(w), 0.0).sum(dim=(1, 2))
+    # Forward/backward partitions already cover all card positions. Contract
+    # them over both capacity axes in parallel, keeping card order and FP32.
+    prefix = fwd[:, :-1]
+    suffix = torch.stack(bwd[1:], dim=1)
+    marginals = []
+    for j in range(3):
+        if j == 0:
+            shifted = F.pad(suffix[:, :, 1:, :], (0, 0, 0, 1), value=-torch.inf)
+        elif j == 1:
+            shifted = F.pad(suffix[:, :, :, 1:], (0, 1), value=-torch.inf)
+        else:
+            shifted = suffix
+        w = prefix + fl[:, :, j, None, None] + shifted - logz[:, None, None, None]
+        w = w.masked_fill(~free_allowed[:, :, j, None, None], -torch.inf)
+        marginals.append(w.masked_fill(~torch.isfinite(w), -torch.inf).exp().sum((2, 3)))
+    marg = torch.stack(marginals, dim=-1)
     return loss, logz, marg
 
 

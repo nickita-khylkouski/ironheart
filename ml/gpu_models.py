@@ -29,6 +29,7 @@ NEON (`sdot`) and WASM SIMD128 engines:
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -94,10 +95,12 @@ def qat_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> tor
         bf = bias.float()
         max_abs = wf.abs().amax(dim=1, keepdim=True)
         scale = torch.where(max_abs > 1e-30, max_abs / 127.0, torch.ones_like(max_abs)).detach()
-        qw_int = torch.clamp(torch.round(wf / scale), -127.0, 127.0)
-        qw_ste = (wf / scale) + (qw_int - wf / scale).detach()
-        qx_int = torch.clamp(torch.round(127.0 * xf), 0.0, 127.0)
-        qx_ste = (127.0 * xf) + (qx_int - 127.0 * xf).detach()
+        scaled_w = wf / scale
+        qw_int = torch.clamp(torch.round(scaled_w), -127.0, 127.0)
+        qw_ste = scaled_w + (qw_int - scaled_w).detach()
+        scaled_x = 127.0 * xf
+        qx_int = torch.clamp(torch.round(scaled_x), 0.0, 127.0)
+        qx_ste = scaled_x + (qx_int - scaled_x).detach()
         dot = F.linear(qx_ste, qw_ste)
         return bf + dot * scale.squeeze(1) / 127.0
 
@@ -120,8 +123,9 @@ def qat_embed_bag_crelu(
         bf = bias.float()
         max_abs = wf.abs().amax(dim=0, keepdim=True)
         scale = torch.where(max_abs > 1e-30, max_abs / 127.0, torch.ones_like(max_abs)).detach()
-        qw_int = torch.clamp(torch.round(wf / scale), -127.0, 127.0)
-        qw_ste = (wf / scale) + (qw_int - wf / scale).detach()
+        scaled_w = wf / scale
+        qw_int = torch.clamp(torch.round(scaled_w), -127.0, 127.0)
+        qw_ste = scaled_w + (qw_int - scaled_w).detach()
         acc_bin = torch.mm(dense_bin.float(), qw_ste[:n_bin])
         acc_sp = F.embedding_bag(sparse_idx, qw_ste, mode="sum", padding_idx=padding_idx)
         return crelu(bf + (acc_bin + acc_sp) * scale.squeeze(0))
@@ -228,6 +232,10 @@ class PlayNetGPU(nn.Module):
         h = crelu(F.linear(h, self.l1.weight, self.l1.bias))
         h = crelu(F.linear(h, self.l2.weight, self.l2.bias))
         return h
+
+    def value_gpu(self, dense: torch.Tensor, sparse: torch.Tensor) -> torch.Tensor:
+        """Score fixed gate positions without constructing unused policy logits."""
+        return self._lin(self.trunk_gpu(dense, sparse), self.value)
 
     def forward_gpu(
         self,
@@ -753,9 +761,8 @@ class ValueLossGPU(nn.Module):
 
             comp_allowed_safe = comp_allowed_flat.clone()
             comp_allowed_safe[:, 0] = comp_allowed_flat[:, 0] | (~any_comp)
-            log_comp_norm = torch.logsumexp(
-                comp.reshape(B, 144).masked_fill(~comp_allowed_safe, -1e9), dim=1
-            )
+            cells = comp.reshape(B, 144).masked_fill(~comp_allowed_safe, -1e9)
+            log_comp_norm = torch.logsumexp(cells, dim=1)
 
             q_idx = tq.view(B, 1, 1, 1).expand(B, 4, 1, 9)
             comp_q = comp.gather(2, q_idx).squeeze(2)                               # [B, 4, 9]
@@ -792,7 +799,6 @@ class ValueLossGPU(nn.Module):
             if return_event_brier:
                 # Marginalize the SAME constrained mixture used in the NLL.
                 p_cls = log_p_cls.exp()
-                cells = comp.reshape(B, 144).masked_fill(~comp_allowed_safe, -1e9)
                 p_q_normal = cells.softmax(1).view(B, 4, 4, 9).sum((1, 3))
                 p_q = p_cls[:, 1:] + p_cls[:, :1] * p_q_normal
                 moon_class = torch.where(is_moon, tq + 1, 0)
@@ -800,6 +806,35 @@ class ValueLossGPU(nn.Module):
                 err_q = (p_q - F.one_hot(tq, 4)).square().sum(1)
                 return -logp, err_moon + err_q
             return -logp
+
+
+@contextmanager
+def cached_play_qat(*models):
+    """Reuse the integer weights while repeatedly scoring with fixed PlayNets.
+
+    The existing frozen-IHBN path consumes these same FP32 integer operands.
+    Scope the cache to inference so the next optimizer step uses the live STE.
+    """
+    cached = []
+    try:
+        with torch.no_grad():
+            for wrapped in models:
+                net = getattr(wrapped, "_orig_mod", wrapped)
+                if not isinstance(net, PlayNetGPU) or not net.qat:
+                    continue
+                for layer in (net.bag, net.l1, net.l2, net.policy, net.policy_tactical, net.value):
+                    w = layer.weight
+                    if hasattr(w, "ihbn_q"):
+                        continue  # Frozen export, or already covered by an outer scope.
+                    maximum = w.float().abs().amax(dim=0 if layer is net.bag else 1, keepdim=True)
+                    scale = torch.where(maximum > 1e-30, maximum / 127, torch.ones_like(maximum))
+                    w.ihbn_q = (w.float() / scale).round().clamp_(-127, 127)
+                    w.ihbn_scale = scale.flatten()
+                    cached.append(w)
+            yield
+    finally:
+        for w in cached:
+            del w.ihbn_q, w.ihbn_scale
 
 
 def frozen_ihbn(raw: bytes, device: torch.device):

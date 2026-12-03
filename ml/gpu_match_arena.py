@@ -1,5 +1,7 @@
 """V7 component-isolated, duplicate WTA matches against fixed opponents."""
 
+from math import gcd
+
 import torch
 
 from gpu_env import (
@@ -20,8 +22,13 @@ def paired_result(candidate_wins, control_wins):
     observed_positive = sum(d for d in delta if d > 0)
     # Exact within-pair arm swaps under exchangeability. dp[j] counts assignments
     # with positive differences totaling j twelfths. Binary outcomes reduce to McNemar.
+    # Divide out the lattice spacing. Binary wins typically have spacing 12.
+    # The assignments and their exact integer tail counts are identical.
+    spacing = gcd(*weights) or 1
+    observed_positive //= spacing
     dp = [1]
     for weight in weights:
+        weight //= spacing
         old = dp
         dp = old + [0] * weight
         for j, count in enumerate(old):

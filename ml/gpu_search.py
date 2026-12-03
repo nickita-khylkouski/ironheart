@@ -639,6 +639,14 @@ def _rollout_utility_gpu(
     play_rid = getattr(play_net, "ihbn_rules_id", None)
     for _ in range(n_play):
         legal = legal_mask_gpu(state)
+        if state.step_idx >= 48:
+            # Preserve the stochastic sampler's draws on singleton legal sets.
+            if cfg.rollout_temp <= 0:
+                action = legal.long().argmax(1)
+            else:
+                action = torch.multinomial(legal.float(), 1, replacement=True, generator=generator).squeeze(1)
+            step_gpu(state, action)
+            continue
         dense, sparse, tac, _ = encode_play_obs_gpu(state, legal_mask=legal)
         sparse = sparse_for_rules_id(sparse, play_rid, state.rules_id)
         with _autocast(dev, amp_dtype):
@@ -724,6 +732,7 @@ def gumbel_root_search_gpu(
     belief_net: Any = None,
     amp_dtype: Any = None,
     generator: torch.Generator | None = None,
+    collect_stats: bool = True,
     **cfg_overrides: Any,
 ) -> GumbelSearchResult:
     """Gumbel-Top-K root search with an ExIt target tilted toward higher estimated utility.
@@ -801,7 +810,7 @@ def gumbel_root_search_gpu(
         )
 
     dead = ~live
-    n_dead = int(dead.sum().item())
+    n_dead, n_max = torch.stack((dead.sum(), legal_cnt.max())).tolist()
     if n_dead:
         u_term = util_table.u01_hand_outcome(
             state.match_scores,
@@ -812,7 +821,6 @@ def gumbel_root_search_gpu(
         v_prior = torch.where(dead, u_term, v_prior)
 
     # ---- 2. Gumbel-Top-K candidate set -----------------------------------
-    n_max = int(legal_cnt.max().item())
     K = max(1, min(int(cfg.m), n_max))
     gumbel = _gumbel_like(pol, generator)
     cand = (log_pi + gumbel).topk(K, dim=1).indices                        # [B,K]
@@ -949,7 +957,7 @@ def gumbel_root_search_gpu(
         "det_violations": int(det_info.get("violations", 0)),
         "forced_rows": int((live & (legal_cnt == 1)).sum().item()),
         "dead_rows": n_dead,
-    }
+    } if collect_stats else {}
     return GumbelSearchResult(
         action=action,
         pi_improved=pi_improved,
@@ -1098,6 +1106,7 @@ def playout_cap_subset_search_gpu(
     belief_net: Any = None,
     amp_dtype: Any = None,
     generator: torch.Generator | None = None,
+    collect_stats: bool = True,
     **cfg_overrides: Any,
 ) -> PlayoutCapResult:
     """KataGo playout cap randomization + Gumbel search -> ExIt targets on the H100.
@@ -1133,7 +1142,7 @@ def playout_cap_subset_search_gpu(
     )
     idx = gate["idx"]
     N = int(idx.numel())
-    sel_lev = gate["leverage"][gate["selected"]]
+    sel_lev = gate["leverage"].index_select(0, idx)
     stats = {
         "batch": B,
         "eligible": int((gate["prob"] > 0).sum().item()),
@@ -1142,7 +1151,7 @@ def playout_cap_subset_search_gpu(
         "expected_searched": float(gate["prob"].sum().item()),
         "leverage_mean_selected": float(sel_lev.mean().item()) if N else 0.0,
         "leverage_mean_all": float(gate["leverage"].mean().item()) if B else 0.0,
-    }
+    } if collect_stats else {}
     if N == 0:
         stats["skipped"] = True
         return PlayoutCapResult(
@@ -1163,7 +1172,7 @@ def playout_cap_subset_search_gpu(
         oracle_net=oracle_net,
         belief_net=belief_net,
         amp_dtype=amp_dtype,
-        generator=generator,
+        generator=generator, collect_stats=collect_stats,
     )
     res.leverage = sel_lev
     stats.update({f"search_{k}": v for k, v in res.stats.items()})

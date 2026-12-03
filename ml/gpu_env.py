@@ -964,6 +964,18 @@ def precompute_oracle_hand_baselines(
     return u_pre_abs, moon_self_u_abs
 
 
+def oracle_pass_features(state: GPUHeartsState) -> torch.Tensor:
+    """Four pass features by absolute seat, fixed from deal to settlement."""
+    tb = _EnvTables.get(state.device)
+    out, received = state.out_cards.float(), state.in_cards.float()
+    return torch.stack((
+        (out * tb.card_points_f).sum(2) / 16,
+        ((out * tb.is_low_rank_f).sum(2) == 3).float(),
+        (received * tb.card_points_f).sum(2) / 16,
+        received[:, :, QS_INDEX],
+    ), dim=1)
+
+
 def _build_oracle_x_528(
     state: GPUHeartsState,
     my: torch.Tensor,
@@ -977,6 +989,7 @@ def _build_oracle_x_528(
     tb: _EnvTables,
     util_table=None,
     precomputed_u: tuple[torch.Tensor, torch.Tensor] | None = None,
+    pass_features: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Core lossless 528-dim Perfect-Information Oracle encoder (shared by standalone & fused rollout)."""
     B = state.batch_size
@@ -1028,8 +1041,8 @@ def _build_oracle_x_528(
     suit_lens = suit_lens_i.float() * (1.0 / 13.0)
     alive_desc = torch.flip((~state.played_bool).view(B, 4, 13).int(), dims=[2])
     hands_desc = torch.flip(hands_4x4x13, dims=[3])
-    alive_prefix = torch.cumsum(alive_desc, dim=2)
-    held_prefix = torch.cumsum(hands_desc, dim=3)
+    alive_prefix = torch.cumsum(alive_desc, dim=2, dtype=torch.int32)
+    held_prefix = torch.cumsum(hands_desc, dim=3, dtype=torch.int32)
     is_master = (hands_desc == 1) & (held_prefix == alive_prefix[:, None, :, :])
     masters_i = is_master.int().sum(dim=3)
     masters_cnt = masters_i.float() * (1.0 / 13.0)
@@ -1040,13 +1053,10 @@ def _build_oracle_x_528(
     key_played = played_f[:, tb.key_ids].unsqueeze(1)     # [B, 1, 6]
     key_owner_30 = torch.cat([key_held, key_played], dim=1).transpose(1, 2).reshape(B, 30)
 
-    # 7. Pass Tells Across All 4 Seats -> 16
-    out_4 = state.out_cards.gather(1, abs_of_rel[:, :, None].expand(B, 4, 52)).float()
-    in_4 = state.in_cards.gather(1, abs_of_rel[:, :, None].expand(B, 4, 52)).float()
-    out_pts = (out_4 * tb.card_points_f.view(1, 1, 52)).sum(dim=2) * (1.0 / 16.0)
-    out_all_low = ((out_4 * tb.is_low_rank_f.view(1, 1, 52)).sum(dim=2) == 3.0).float()
-    in_pts = (in_4 * tb.card_points_f.view(1, 1, 52)).sum(dim=2) * (1.0 / 16.0)
-    in_qs = in_4[:, :, QS_INDEX]
+    # 7. Put the absolute-seat pass features in the acting viewer's order.
+    if pass_features is None:
+        pass_features = oracle_pass_features(state)
+    pass_relative = pass_features.gather(2, abs_of_rel[:, None, :].expand(-1, 4, -1)).reshape(B, 16)
 
     # 8. Scalar Context (22 floats)
     cw_idx = tb.get_scalar_long(4).expand(B) if tl == 0 else ((state.cur_trick_winner - my) & 3)
@@ -1087,10 +1097,7 @@ def _build_oracle_x_528(
             masters_cnt.reshape(B, 16),  # 16
             losers_cnt.reshape(B, 16),   # 16
             key_owner_30,                # 30
-            out_pts,                     # 4
-            out_all_low,                 # 4
-            in_pts,                      # 4
-            in_qs,                       # 4
+            pass_relative,               # 16
             ctx_head,                    # 5
             cw_oh,                       # 5
             ls_oh,                       # 5
@@ -1169,6 +1176,8 @@ def encode_rollout_step_gpu(
     return_tactical_bits: bool = False,
     util_table=None,
     precomputed_u: tuple[torch.Tensor, torch.Tensor] | None = None,
+    unpack_tactical: bool = True,
+    pass_features: torch.Tensor | None = None,
 ):
     """Fused single-pass rollout encoder for `ml/gpu_train.py::collect_selfplay_rollout`.
 
@@ -1227,12 +1236,12 @@ def encode_rollout_step_gpu(
         state.cur_trick_win_rank, state.cur_trick_has_qs, tb,
     )
     tac_bits_52 = tac_bits_4x13.reshape(B, 52)
-    tactical_24 = unpack_tactical_bits_gpu(tac_bits_4x13, tb=tb, out_dtype=tactical_dtype)
+    tactical_24 = unpack_tactical_bits_gpu(tac_bits_4x13, tb=tb, out_dtype=tactical_dtype) if unpack_tactical else None
 
     oracle_x = _build_oracle_x_528(
         state, my, abs_of_rel, hands_rel_bool, scores_rel.to(torch.int32), hpts_rel.to(torch.int32),
         hearts_rel_i, hsizes_rel, voids_rel, tb,
-        util_table=util_table, precomputed_u=precomputed_u,
+        util_table=util_table, precomputed_u=precomputed_u, pass_features=pass_features,
     )
 
     h_rel_f = hearts_rel_i.float()

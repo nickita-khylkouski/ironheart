@@ -16,6 +16,8 @@ import subprocess
 import signal
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable
@@ -42,6 +44,7 @@ from gpu_env import (  # noqa: E402
     heuristic_pass_gpu,
     human_meta_pass_gpu,
     outcome_context_gpu,
+    oracle_pass_features,
     heuristic_play_gpu,
     legal_mask_gpu,
     precompute_oracle_hand_baselines,
@@ -50,6 +53,7 @@ from gpu_env import (  # noqa: E402
     unpack_tactical_bits_gpu,
 )
 from gpu_models import (  # noqa: E402
+    cached_play_qat,
     frozen_ihbn,
     BeliefNetGPU,
     OracleCriticGPU,
@@ -165,9 +169,18 @@ def _unwrap_mod(m: nn.Module) -> nn.Module:
     return m._orig_mod if hasattr(m, "_orig_mod") else m
 
 
-def _cuda_sync(device: torch.device) -> None:
+def _timestamp(device):
     if device.type == "cuda":
-        torch.cuda.synchronize(device)
+        event = torch.cuda.Event(enable_timing=True)
+        event.record(torch.cuda.current_stream(device))
+        return event
+    return time.perf_counter()
+
+
+def _seconds(start, end):
+    if isinstance(start, torch.cuda.Event):
+        return start.elapsed_time(end) / 1000.0
+    return end - start
 
 
 def _masked_log_softmax(logits: torch.Tensor, legal_mask: torch.Tensor, temp: float = 1.0) -> torch.Tensor:
@@ -286,6 +299,7 @@ def collect_selfplay_rollout(
     step_core=_step_core,
     policy_forward=_learner_policy,
     champ_pass=None,
+    device_metrics=False,
 ) -> dict[str, torch.Tensor]:
     """Run `cfg.batch_games` full 52-card Hearts hands on GPU with:
     - Stratified contiguous league cohorts (only runs hist/heuristic on their slices!)
@@ -331,6 +345,7 @@ def collect_selfplay_rollout(
         rules_id=cfg.rules_id, target_score=cfg.target_score,
     )
     # Precompute hand-invariant Oracle DP baselines ONCE per hand (52x faster than per-step!)
+    pass_features = oracle_pass_features(state)
     precomputed_u = precompute_oracle_hand_baselines(
         state.match_scores, util_table, target_score=cfg.target_score, rules_id=cfg.rules_id
     )
@@ -386,54 +401,70 @@ def collect_selfplay_rollout(
     use_reg = cfg.rnad_eta > 0.0
     t_explore = max(1e-4, float(cfg.explore_temp))
 
+    opponent_views = []
+    for start, stop, human in ((champ_end, human_start, False), (human_start, B, True)):
+        if stop > start:
+            sl = slice(start, stop)
+            opponent_views.append((sl, state.batch_view(sl), human))
+    reg_rid = getattr(_unwrap_mod(reg_exec), "ihbn_rules_id", None)
     for step in range(52):
         actor = state.current_actor
+        forced = step == 0 or step >= 48
+        is_learner = is_self_game | (actor == learner_seat)
         legal, dense_208, sparse_106, tactical_24, tac_bits, oracle_x, octx, owner_lbl, dom_val = encode_rollout_step_gpu(
             state,
             tactical_dtype=amp_dtype if amp_dtype is not None else torch.float32,
-            return_tactical_bits=True,
+            return_tactical_bits=True, unpack_tactical=not forced,
             util_table=util_table,
-            precomputed_u=precomputed_u,
+            precomputed_u=precomputed_u, pass_features=pass_features,
         )
 
-        reg_rid = getattr(_unwrap_mod(reg_exec), "ihbn_rules_id", None)
-        with ac_ctx:
-            pol_cur = policy_forward(play_exec, dense_208, sparse_106, tactical_24)
-            if use_reg or champ_end > hist_end:
-                sparse_reg = sparse_for_rules_id(sparse_106, reg_rid, state.rules_id)
-                pol_reg = reg_exec(dense_208, sparse_reg, tactical_24, policy_only=True)[0]
-            else:
-                pol_reg = None
-
-        act_cur, logp_cur, _ = _sample_categorical_gumbel(pol_cur, legal, temp=t_explore)
-        is_learner = is_self_game | (actor == learner_seat)
-
-        if use_reg:
-            anchor_logp[step] = _masked_log_softmax(pol_reg, legal, t_explore).masked_fill(~legal, 0).half()
-
-        action = act_cur.clone()
-
-        # Run hist_exec ONLY on its contiguous 20% slice (saves 80% of hist compute!)
-        if n_hist > 0:
+        if forced:
+            # A singleton softmax has log probability zero. Consume the original
+            # Gumbel draws so later stochastic decisions and permutations replay.
+            torch.rand((B, 52), dtype=torch.float32, device=device)
+            if n_hist:
+                torch.rand((n_hist, 52), dtype=torch.float32, device=device)
+            action = legal.long().argmax(1)
+            logp_cur = torch.zeros(B, device=device)
+            if use_reg:
+                anchor_logp[step].zero_()
+        else:
             with ac_ctx:
-                pol_h, _ = hist_exec(
-                    dense_208[hist_slice], sparse_106[hist_slice], tactical_24[hist_slice], policy_only=True
-                )
-            act_h, _, _ = _sample_categorical_gumbel(pol_h, legal[hist_slice], temp=1.0)
-            action[hist_slice] = torch.where(is_learner[hist_slice], act_cur[hist_slice], act_h)
+                pol_cur = policy_forward(play_exec, dense_208, sparse_106, tactical_24)
+                if use_reg or champ_end > hist_end:
+                    sparse_reg = sparse_for_rules_id(sparse_106, reg_rid, state.rules_id)
+                    pol_reg = reg_exec(dense_208, sparse_reg, tactical_24, policy_only=True)[0]
+                else:
+                    pol_reg = None
 
-        if champ_end > hist_end:
-            champ_action = pol_reg[champ_slice].masked_fill(~legal[champ_slice], -torch.inf).argmax(1)
-            action[champ_slice] = torch.where(is_learner[champ_slice], act_cur[champ_slice], champ_action)
+            act_cur, logp_cur, _ = _sample_categorical_gumbel(pol_cur, legal, temp=t_explore)
 
-        for start, stop, human in ((champ_end, human_start, False), (human_start, B, True)):
-            if stop > start:
-                sl = slice(start, stop)
-                other = heuristic_play_gpu(state.batch_view(sl), legal[sl], human_meta=human)
+            if use_reg:
+                anchor_logp[step] = _masked_log_softmax(pol_reg, legal, t_explore).masked_fill(~legal, 0).half()
+
+            action = act_cur
+
+            # Run hist_exec ONLY on its contiguous 20% slice (saves 80% of hist compute!)
+            if n_hist > 0:
+                with ac_ctx:
+                    pol_h, _ = hist_exec(
+                        dense_208[hist_slice], sparse_106[hist_slice], tactical_24[hist_slice], policy_only=True
+                    )
+                act_h, _, _ = _sample_categorical_gumbel(pol_h, legal[hist_slice], temp=1.0)
+                action[hist_slice] = torch.where(is_learner[hist_slice], act_cur[hist_slice], act_h)
+
+            if champ_end > hist_end:
+                champ_action = pol_reg[champ_slice].masked_fill(~legal[champ_slice], -torch.inf).argmax(1)
+                action[champ_slice] = torch.where(is_learner[champ_slice], act_cur[champ_slice], champ_action)
+
+            for sl, view, human in opponent_views:
+                view.step_idx = step
+                other = heuristic_play_gpu(view, legal[sl], human_meta=human)
                 action[sl] = torch.where(is_learner[sl], act_cur[sl], other)
 
         # Optional KataGo Playout Cap Randomization + Gumbel MuZero root search (uses eager nets!)
-        if run_search and step > 0 and step < 48:
+        if run_search and not forced:
             pcr = playout_cap_subset_search_gpu(
                 state,
                 play_eager if play_eager is not None else _unwrap_mod(play_exec),
@@ -444,25 +475,25 @@ def collect_selfplay_rollout(
                 belief_net=belief_eager,
                 prior=(legal, pol_cur, None),
                 oracle_net=oracle_eager if oracle_eager is not None else _unwrap_mod(oracle_exec),
-                amp_dtype=amp_dtype,
+                amp_dtype=amp_dtype, collect_stats=False,
             )
-            pi_t, has_t = pcr.dense_targets(B)
-            buf_pi_search[step] = pi_t.half()
-            buf_has_search[step] = has_t
+            if pcr.search is not None:
+                buf_pi_search[step].index_copy_(0, pcr.idx, pcr.search.pi_improved.half())
+            buf_has_search[step] = pcr.selected
 
-        buf_dense[step] = dense_208.to(torch.uint8)
-        buf_sparse[step] = sparse_106.to(torch.int16)
+        buf_dense[step] = dense_208
+        buf_sparse[step] = sparse_106
         buf_tac_bits[step] = tac_bits
-        buf_oracle_x[step] = oracle_x.to(torch.float16)
+        buf_oracle_x[step] = oracle_x
         buf_action[step] = action
         buf_actor[step] = actor
         buf_is_learner[step] = is_learner & (legal.sum(1) > 1)
         buf_logp_old[step] = logp_cur
 
-        buf_ctx_h[step] = octx["h"].to(torch.uint8)
-        buf_ctx_th[step] = octx["table_hearts"].to(torch.uint8)
+        buf_ctx_h[step] = octx["h"]
+        buf_ctx_th[step] = octx["table_hearts"]
         buf_ctx_cw[step] = octx["candidate_w"]
-        buf_ctx_qc[step] = octx["queen_completed"].to(torch.int8)
+        buf_ctx_qc[step] = octx["queen_completed"]
         buf_ctx_qb[step] = octx["queen_bundled"]
         buf_owner[step] = owner_lbl
         buf_dom_mask[step] = dom_val
@@ -513,8 +544,10 @@ def collect_selfplay_rollout(
     final_queen = state.queen_captor.clamp(0, 3)
     buf_queen_rel = (final_queen.unsqueeze(0) - buf_actor) & 3                 # [52, B]
 
-    moon_rate = (state.hand_points == 26).any(dim=1).float().mean().item()
-    learner_u = u_end.mean().item()
+    moon_rate = (state.hand_points == 26).any(dim=1).float().mean()
+    learner_u = u_end.mean()
+    if not device_metrics:
+        moon_rate, learner_u = torch.stack((moon_rate, learner_u)).tolist()
 
     out = {
         "dense": buf_dense.reshape(-1, 208),
@@ -581,6 +614,7 @@ def train_play_and_belief_step(
     amp_dtype=None,
     policy_active: bool = True,
     update_forward=_play_update,
+    device_metrics=False,
 ) -> dict[str, float]:
     """Run anchored PPO + ExIt + Value NLL + KataGo Aux + Oracle Critic + Sinkhorn Belief."""
     N = rollout["action"].shape[0]
@@ -739,7 +773,7 @@ def train_play_and_belief_step(
                     bel_logits = belief_exec(dense, sparse)
                 if cfg.use_sinkhorn_belief:
                     bel_loss, _ = sinkhorn_belief_loss_gpu(
-                        bel_logits, owner, dom_mask, num_iters=8, newton_steps=5, qs_weight=1.5, brier_weight=0.15
+                        bel_logits, owner, dom_mask, num_iters=8, newton_steps=5, qs_weight=1.5, brier_weight=0.15, diagnostics=False
                     )
                 else:
                     bel_loss = belief_constrained_loss_gpu(bel_logits, owner, dom_mask)
@@ -774,7 +808,9 @@ def train_play_and_belief_step(
             moon_nll_sum / moon_count.clamp_min(1),
             normal_nll_sum / (N * cfg.ppo_epochs - moon_count).clamp_min(1),
         ]
-    ).cpu().tolist()
+    )
+    if not device_metrics:
+        vec = vec.tolist()
     return {
         "pol": vec[0],
         "val": vec[1],
@@ -799,6 +835,8 @@ def train_pass_dmc_step(
     amp_dtype=None,
     policy_forward=_learner_policy,
     diagnostics: dict | None = None,
+    device_metrics=False,
+    step_core=_step_core,
 ) -> float:
     """DouZero-style GPU-Batched Counterfactual Pass DMC with Common Random Numbers (CRN).
 
@@ -825,7 +863,7 @@ def train_pass_dmc_step(
         else torch.no_grad()
     )
 
-    with torch.no_grad():
+    with cached_play_qat(play_exec):
         with ac_ctx:
             pred_scores = pass_exec(hand_52, glob_54, hc13, pass_dir).float()  # [P, 286]
 
@@ -872,6 +910,11 @@ def train_pass_dmc_step(
             exp_hands, exp_dir, exp_passes, exp_scores,
             rules_id=cfg.rules_id, target_score=cfg.target_score,
         )
+        # The H100 preset has P*W*K == B. Reuse the rollout's four warmed
+        # phase graphs only at its existing shape.
+        pass_core = step_core if PK == cfg.batch_games else _step_core
+        human_sl = slice(human_world_start * K, PK)
+        human_view = state.batch_view(human_sl) if human_world_start < P * W else None
         for step in range(52):
             legal = legal_mask_gpu(state)
             if step == 0 or step >= 48:
@@ -884,13 +927,16 @@ def train_pass_dmc_step(
                 with ac_ctx:
                     pol = policy_forward(play_exec, d208, s106, tac24)
                 # Shared CRN Exp(1) noise across all K candidates of each deal!
-                crn_exp = torch.empty((P * W, 52), device=device, dtype=torch.float32).exponential_().repeat_interleave(K, dim=0)
-                act, _, _ = _sample_categorical_gumbel(pol, legal, temp=0.35, exp_noise=crn_exp)
-                if human_world_start < P * W:
-                    sl = slice(human_world_start * K, PK)
-                    human_action = heuristic_play_gpu(state.batch_view(sl), legal[sl], human_meta=True)
-                    act[sl] = torch.where(state.current_actor[sl] == 0, act[sl], human_action)
-            step_gpu(state, act)
+                noise = torch.empty((P * W, 1, 52), dtype=torch.float32, device=device).exponential_()
+                gumbel = -torch.log(noise.clamp_min_(1e-6))
+                logp = _masked_log_softmax(pol, legal, temp=0.35)
+                scores = (logp.view(P * W, K, 52) + gumbel).view(PK, 52)
+                act = scores.masked_fill(~legal, -1e9).argmax(dim=1)
+                if human_view is not None:
+                    human_view.step_idx = step
+                    human_action = heuristic_play_gpu(human_view, legal[human_sl], human_meta=True)
+                    act[human_sl] = torch.where(human_view.current_actor == 0, act[human_sl], human_action)
+            step_gpu(state, act, core=pass_core)
 
         u_end = util_table.u01_hand_outcome(
             state.match_scores, state.hand_points, target_score=cfg.target_score, rules_id=cfg.rules_id
@@ -904,7 +950,9 @@ def train_pass_dmc_step(
             shrink = (1 - noise / power.clamp_min(1e-12)).clamp(0, 1)
             if diagnostics is not None:
                 dispersion = (effect.amax(1) - effect.amin(1)).mean()
-                scale, spread = torch.stack((shrink.mean(), dispersion)).tolist()
+                scale, spread = shrink.mean(), dispersion
+                if not device_metrics:
+                    scale, spread = torch.stack((scale, spread)).tolist()
                 diagnostics.update(pass_shrink_mean=scale, pass_raw_u_range=spread)
             effect *= shrink
 
@@ -930,7 +978,7 @@ def train_pass_dmc_step(
     loss.backward()
     nn.utils.clip_grad_norm_(pass_exec.parameters(), 1.0)
     opt_pass.step()
-    return float(loss.item())
+    return loss.detach() if device_metrics else float(loss.item())
 
 
 @torch.no_grad()
@@ -976,7 +1024,7 @@ def fixed_value_brier(net, positions, utility, target, seed):
     errors = []
     for dense, sparse, tac, ctx, scores, seat, truth in positions:
         native = sparse_for_rules_id(sparse, net.ihbn_rules_id, 3)
-        value = net(dense, native, tac)[1]
+        value = net.value_gpu(dense, native)
         estimate = value_head_expected_u01_gpu(value, ctx, scores, utility, viewer=seat,
             n_samples=256, target_score=target, rules_id=3, generator=generator)
         errors.append((estimate - truth).square())
@@ -1120,22 +1168,28 @@ def evaluate_gpu_arena(
                 calibration["val_terminal_brier"] = error[terminal].square().mean().item()
             calibration.update(val_u01_brier=error.square().mean().item(),
                                val_mae=error.abs().mean().item(), val_eval_n=truth.numel())
-        qs_seat0 = (state.queen_captor == 0).float().mean().item()
-        moon_shot0 = (state.hand_points[:, 0] == 26).float().mean().item()
-        moon_suffer0 = (state.hand_points[:, 1:] == 26).any(dim=1).float().mean().item()
+        qs_seat0 = (state.queen_captor == 0).float().mean()
+        moon_shot0 = moon_suffer0 = None
+        if cand_is_seat0:
+            moon_shot0 = (state.hand_points[:, 0] == 26).float().mean()
+            moon_suffer0 = (state.hand_points[:, 1:] == 26).any(dim=1).float().mean()
         return u[:, 0], qs_seat0, moon_shot0, moon_suffer0
 
-    u_c0_vec, qs_c, mshot_c, msuf_c = run_half(True)
-    u_o0_vec, qs_o, mshot_o, msuf_o = run_half(False)
+    with cached_play_qat(cand_play, opp_play):
+        u_c0_vec, qs_c, mshot_c, msuf_c = run_half(True)
+        u_o0_vec, qs_o, _, _ = run_half(False)
     diff_vec = u_c0_vec - u_o0_vec
-    delta_u = float(diff_vec.mean().item())
-    se_delta_u = float(diff_vec.std(unbiased=n_games > 1).item() / math.sqrt(max(1, n_games)))
+    cand_u, opp_u, delta_u, sd, qs_c, qs_o, mshot_c, msuf_c = torch.stack((
+        u_c0_vec.mean(), u_o0_vec.mean(), diff_vec.mean(), diff_vec.std(unbiased=n_games > 1),
+        qs_c, qs_o, mshot_c, msuf_c,
+    )).tolist()
+    se_delta_u = sd / math.sqrt(max(1, n_games))
     p_win = min(0.99, max(0.01, 0.5 + delta_u))
     elo_hand = 400.0 * math.log10(p_win / (1.0 - p_win))
     return {
         **calibration,
-        "u_cand": float(u_c0_vec.mean().item()),
-        "u_opp": float(u_o0_vec.mean().item()),
+        "u_cand": cand_u,
+        "u_opp": opp_u,
         "delta_u": delta_u,
         "se_delta_u": se_delta_u,
         "elo_hand": elo_hand,
@@ -1250,7 +1304,7 @@ def save_training_checkpoint(
             "reg": _unwrap_mod(reg_net).state_dict(),
             "hist": _unwrap_mod(hist_net).state_dict(),
         },
-        "hist_pool": hist_pool,
+        "hist_pool": [{k: v.cpu() for k, v in snap.items()} for snap in hist_pool],
         "optimizers": {
             "play": opt_play.state_dict(),
             "oracle": opt_oracle.state_dict(),
@@ -1280,6 +1334,7 @@ def run_training(
     cfg: TrainConfig,
     device_str: str = "auto",
     commit_fn: Callable[[], None] | None = None,
+    background_commits: bool = False,
 ) -> dict:
     if cfg.gate_every and cfg.rules_id == 3 and (
         cfg.eval_games < 1 or not math.isfinite(cfg.value_gate_margin) or cfg.value_gate_margin < 0
@@ -1404,9 +1459,9 @@ def run_training(
         for p in m.parameters():
             p.requires_grad_(False)
 
-    # Multi-generation historical snapshot pool stored on CPU RAM (negligible size, rich league diversity!)
+    # Rotate the bounded snapshot pool on-device. Only checkpointing needs a CPU copy.
     hist_pool: list[dict[str, torch.Tensor]] = [
-        {k: v.detach().cpu().clone() for k, v in play_net.state_dict().items()}
+        {k: v.detach().clone() for k, v in play_net.state_dict().items()}
     ]
 
     opt_play = _make_adamw(play_net.parameters(), lr=cfg.lr_play, weight_decay=cfg.weight_decay, device=device)
@@ -1464,7 +1519,7 @@ def run_training(
         reg_net.load_state_dict(ckpt["models"]["reg"])
         hist_net.load_state_dict(ckpt["models"]["hist"])
         if ckpt.get("hist_pool"):
-            hist_pool = [{k: v.cpu() for k, v in snap.items()} for snap in ckpt["hist_pool"]]
+            hist_pool = ckpt["hist_pool"]  # map_location already selected the training device
         opt_play.load_state_dict(ckpt["optimizers"]["play"])
         opt_oracle.load_state_dict(ckpt["optimizers"]["oracle"])
         opt_belief.load_state_dict(ckpt["optimizers"]["belief"])
@@ -1527,7 +1582,7 @@ def run_training(
     oracle_exec: nn.Module = oracle_net
     belief_exec: nn.Module = belief_net
     pass_exec: nn.Module = pass_net
-    frozen_history = [{k: v.detach().cpu().clone() for k, v in base_play.state_dict().items()}]
+    frozen_history = [base_play.state_dict()] if v7_raw is None else []
     if v5_raw is not None:
         fixed_nets = {head: frozen_ihbn(raw, device) for head, raw in fixed_parts.items()}
         anchors = {name: {**fixed_nets, "play": frozen_ihbn(raw, device)} for name, raw in anchor_bytes.items()}
@@ -1536,11 +1591,12 @@ def run_training(
             hist_net.load_from_ihbn(v5_raw)
             initialize_rules_row(hist_net.bag.weight, obs_mod.GLOBAL_BASE,
                                  ihbn_mod.read_ihbn(v5_raw)["rules_id"], cfg.rules_id)
-            frozen_history.append({k: v.detach().cpu().clone() for k, v in hist_net.state_dict().items()})
+            frozen_history.append({k: v.detach().clone() for k, v in hist_net.state_dict().items()})
         else:
             base_play, base_pass = reg_exec, fixed_nets["pass"]
     value_positions = None
     reference_brier = None
+    incumbent_play_raw = incumbent_brier = None
     step_core = _step_core
     policy_forward = _learner_policy
     update_forward = _play_update
@@ -1571,9 +1627,24 @@ def run_training(
     last_ckpt_time = t_start
     history = []
     last_completed_iter = start_iter - 1
+    loaded_history = None
+
+    # Only the remote commit runs on the worker. Checkpoint serialization,
+    # atomic replaces, and GPU/RNG snapshots stay on the training thread.
+    worker = ThreadPoolExecutor(max_workers=1) if commit_fn and background_commits else None
+    pending_commit = None
+
+    def finish_commit():
+        nonlocal pending_commit
+        if pending_commit is not None:
+            completed = pending_commit
+            pending_commit = None
+            completed.result()
 
     try:
         for it in range(start_iter, total_iters + 1):
+            if pending_commit is not None and pending_commit.done():
+                finish_commit()
             is_warmup = cfg.profile_only and it == 1
             elapsed_min = (prior_elapsed_sec + time.time() - t_start) / 60.0
             if cfg.max_wall_minutes and elapsed_min >= cfg.max_wall_minutes:
@@ -1598,7 +1669,9 @@ def run_training(
             opponents = frozen_history if it % 3 and v7_raw is None else hist_pool
             if opponents:
                 snap = opponents[(it - 1) % len(opponents)]
-                hist_net.load_state_dict({k: v.to(device) for k, v in snap.items()})
+                if snap is not loaded_history:
+                    hist_net.load_state_dict(snap)
+                    loaded_history = snap
                 hist_net.qat = play_net.qat
 
             policy_active = (it > warmup_iters) or cfg.profile_only
@@ -1609,21 +1682,21 @@ def run_training(
                 and (it % cfg.search_every == 0)
             )
 
-            _cuda_sync(device)
             t_it = time.time()
+            ro_start = _timestamp(device)
 
             target = cfg.target_score
             if cfg.rules_id == 3 and cfg.mixed_targets:
                 target = int(np.random.default_rng([cfg.seed, it]).choice([75, 100, 150], p=[.64, .29, .07]))
             batch_cfg = replace(cfg, target_score=target)
-            rollout = collect_selfplay_rollout(
-                play_exec, reg_exec, hist_exec, oracle_exec, pass_exec,
-                util_table, batch_cfg, device, amp_dtype=amp_dtype,
-                champ_pass=fixed_nets["pass"] if v5_raw is not None else base_pass,
-                policy_forward=policy_forward, step_core=step_core, belief_eager=belief_net, run_search=do_search, play_eager=play_net, oracle_eager=oracle_net,
-            )
-            _cuda_sync(device)
-            t_rollout = time.time() - t_it
+            with cached_play_qat(play_exec, reg_exec, hist_exec):
+                rollout = collect_selfplay_rollout(
+                    play_exec, reg_exec, hist_exec, oracle_exec, pass_exec,
+                    util_table, batch_cfg, device, amp_dtype=amp_dtype,
+                    device_metrics=True, champ_pass=fixed_nets["pass"] if v5_raw is not None else base_pass,
+                    policy_forward=policy_forward, step_core=step_core, belief_eager=belief_net, run_search=do_search, play_eager=play_net, oracle_eager=oracle_net,
+                )
+            ro_end = _timestamp(device)
 
             # Exact DP belief eval on small subset before deleting rollout
             run_eval = (
@@ -1642,11 +1715,11 @@ def run_training(
                     eligible_rows=_belief_gate_indices(rollout, cfg.batch_games))
                 bel_dp_stats.update({key.replace("bel_", "bel_gate_"): value for key, value in gate_stats.items()})
 
-            t_tr0 = time.time()
+            tr_start = _timestamp(device)
             losses = train_play_and_belief_step(
                 play_exec, oracle_exec, belief_exec, value_loss_fn,
                 opt_play, opt_oracle, opt_belief, rollout, cfg, device,
-                amp_dtype=amp_dtype, policy_active=policy_active, update_forward=update_forward,
+                amp_dtype=amp_dtype, policy_active=policy_active, update_forward=update_forward, device_metrics=True,
             )
             if cfg.exact_belief_every > 0 and it % cfg.exact_belief_every == 0:
                 opt_belief.zero_grad(set_to_none=True)
@@ -1668,7 +1741,7 @@ def run_training(
                             terms.append(exact_ply_nll(logits, rollout["owner"][rows], rollout["dom_mask"][rows], ply))
                     loss = torch.cat(terms).mean()
                     loss.backward()
-                    losses["bel_exact_train_nll"] = float(loss.detach())
+                    losses["bel_exact_train_nll"] = loss.detach()
                 else:
                     rows = torch.randint(rollout["owner"].shape[0], (32,), device=device)
                     logits = belief_net(rollout["dense"][rows].float(), rollout["sparse"][rows].long()).view(-1, 52, 3)
@@ -1686,17 +1759,15 @@ def run_training(
             if policy_active:
                 sched_play.step()
             if do_search:
-                losses["search_rows"] = int(rollout["has_search"].sum())
-                losses["search_eligible_rows"] = int(rollout["is_learner"].view(52, -1)[1:48].sum())
+                losses["search_rows"] = rollout["has_search"].sum()
+                losses["search_eligible_rows"] = rollout["is_learner"].view(52, -1)[1:48].sum()
             moon_rate = rollout["moon_rate"]
             del rollout
-            _cuda_sync(device)
-            t_train = time.time() - t_tr0
+            tr_end = _timestamp(device)
 
             if policy_active:
                 if cfg.hist_snapshot_every > 0 and it % cfg.hist_snapshot_every == 0:
-                    snap_cpu = {k: v.detach().cpu().clone() for k, v in play_net.state_dict().items()}
-                    hist_pool.append(snap_cpu)
+                    hist_pool.append({k: v.detach().clone() for k, v in play_net.state_dict().items()})
                     if len(hist_pool) > max(1, cfg.hist_pool_size):
                         hist_pool.pop(0)
 
@@ -1704,13 +1775,12 @@ def run_training(
             t_pass = 0.0
             run_pass = (cfg.pass_every > 0 and it % cfg.pass_every == 0) or (cfg.profile_only and it >= 2)
             if run_pass:
-                t_p0 = time.time()
+                ps_start = _timestamp(device)
                 pass_loss = train_pass_dmc_step(
                     pass_exec, play_exec, util_table, opt_pass, batch_cfg, device, amp_dtype=amp_dtype,
-                    policy_forward=policy_forward, diagnostics=losses,
+                    policy_forward=policy_forward, diagnostics=losses, device_metrics=True, step_core=step_core,
                 )
-                _cuda_sync(device)
-                t_pass = time.time() - t_p0
+                ps_end = _timestamp(device)
 
             t_eval = 0.0
             ev_base = ev_heur = None
@@ -1729,8 +1799,31 @@ def run_training(
                     n_games=cfg.eval_games, target_score=cfg.target_score, rules_id=cfg.rules_id,
                     device=device, amp_dtype=amp_dtype, seed=s_heur,
                 )
-                _cuda_sync(device)
                 t_eval = time.time() - t_e0
+
+            # One transfer fences all recorded phase events and collects the
+            # metrics needed by JSONL. Independent optimizer work can queue ahead.
+            losses["moon_rate"] = moon_rate
+            if run_pass:
+                losses["pass_loss"] = pass_loss
+            tensor_keys = [k for k, v in losses.items() if torch.is_tensor(v)]
+            # Use one FP32 transfer for normal batches. Preserve integer precision
+            # for search counts if even their upper bound exceeds the FP32 range.
+            if do_search and cfg.batch_games * 47 > 2**24:
+                for k in ("search_rows", "search_eligible_rows"):
+                    losses[k] = int(losses[k])
+                    tensor_keys.remove(k)
+            values = torch.stack([losses[k] for k in tensor_keys]).tolist()
+            losses.update(zip(tensor_keys, values))
+            if do_search:
+                for k in ("search_rows", "search_eligible_rows"):
+                    losses[k] = int(losses[k])
+            moon_rate = losses.pop("moon_rate")
+            pass_loss = losses.pop("pass_loss", None)
+            t_rollout = _seconds(ro_start, ro_end)
+            t_train = _seconds(tr_start, tr_end)
+            if run_pass:
+                t_pass = _seconds(ps_start, ps_end)
 
             dt = time.time() - t_it
             hands_per_sec = cfg.batch_games / max(1e-6, dt - t_eval)
@@ -1775,7 +1868,8 @@ def run_training(
                 candidate_raw = net.export_ihbn(cfg.rules_id)
                 candidate = frozen_ihbn(candidate_raw, device)
                 best_path = out_dir / f"{head}_best.ihbn"
-                incumbent = frozen_ihbn(best_path.read_bytes(), device) if best_path.exists() else None
+                best_raw = best_path.read_bytes() if best_path.exists() else None
+                incumbent = frozen_ihbn(best_raw, device) if best_raw is not None else None
                 evidence = {}
                 value_checks = {}
                 if head == "play":
@@ -1791,7 +1885,10 @@ def run_training(
                     measured = brier(candidate)
                     value_checks["v6"] = value_gate_result(measured, reference_brier, cfg.value_gate_margin)
                     if incumbent is not None:
-                        value_checks["incumbent"] = value_gate_result(measured, brier(incumbent), cfg.value_gate_margin)
+                        if best_raw != incumbent_play_raw:
+                            incumbent_brier = brier(incumbent)
+                            incumbent_play_raw = best_raw
+                        value_checks["incumbent"] = value_gate_result(measured, incumbent_brier, cfg.value_gate_margin)
                     evidence["fixed_value"] = dict(seed=value_seed, deals=cfg.eval_games, checks=value_checks)
                 for name, anchor in anchors.items():
                     if not all(check["passed"] for check in value_checks.values()):
@@ -1806,8 +1903,11 @@ def run_training(
                     if not all(result["passed"] for result in controls.values()):
                         break
                 else:
+                    finish_commit()
                     _atomic_write_bytes(best_path, candidate_raw)
                     promoted = True
+                    if head == "play":
+                        incumbent_play_raw, incumbent_brier = candidate_raw, measured
                 rec["match_gate"] = {"head": head, "promoted": promoted, "evidence": evidence,
                                      "seed": cfg.seed + 100000 + it}
                 print(f"[gate] {rec['match_gate']}", flush=True)
@@ -1851,13 +1951,17 @@ def run_training(
                 )
 
             if not cfg.profile_only:
-                did_save = False
                 if ev_base is not None:
                     best_delta_u = max(best_delta_u, ev_base["delta_u"])
 
                 wall_due = cfg.ckpt_minutes > 0 and (time.time() - last_ckpt_time) >= cfg.ckpt_minutes * 60.0
-                iter_due = (cfg.ckpt_every > 0 and it % cfg.ckpt_every == 0) or (ev_base is not None) or (it == total_iters)
-                if promoted or iter_due or wall_due or stop_state["requested"]:
+                iter_due = (cfg.ckpt_every > 0 and it % cfg.ckpt_every == 0) or it == 1
+                # Final/SIGTERM state is saved and committed once below.
+                final_due = it == total_iters or stop_state["requested"] or (
+                    cfg.max_wall_minutes > 0 and total_elapsed >= cfg.max_wall_minutes * 60
+                )
+                if (promoted or iter_due or wall_due) and not final_due:
+                    finish_commit()
                     export_all_ihbn(play_net, pass_net, belief_net, out_dir, cfg.rules_id, tag="latest")
                     save_training_checkpoint(
                         latest_ckpt_path,
@@ -1868,10 +1972,10 @@ def run_training(
                         opt_pass=opt_pass, sched_play=sched_play, device=device,
                     )
                     last_ckpt_time = time.time()
-                    did_save = True
-
-                if did_save:
-                    _commit(f"iter_{it}")
+                    if worker is not None and not promoted:
+                        pending_commit = worker.submit(copy_context().run, _commit, f"iter_{it}")
+                    else:
+                        _commit(f"iter_{it}")
 
             if stop_state["requested"]:
                 print(f"[gpu_train] clean stop after SIGTERM at iter {it}.", flush=True)
@@ -1911,6 +2015,7 @@ def run_training(
             print(f"[profile_only] SUMMARY: {json.dumps(summary, indent=2)}", flush=True)
             return summary
 
+        finish_commit()
         final_paths = export_all_ihbn(play_net, pass_net, belief_net, out_dir, cfg.rules_id, tag="latest")
         total_elapsed = prior_elapsed_sec + (time.time() - t_start)
         save_training_checkpoint(
@@ -1942,7 +2047,12 @@ def run_training(
             signal.signal(signal.SIGTERM, prev_sigterm)
         except ValueError:
             pass
-        _commit("final")
+        try:
+            finish_commit()
+        finally:
+            if worker is not None:
+                worker.shutdown(wait=True)
+            _commit("final")
 
 
 def main():
