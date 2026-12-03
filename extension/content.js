@@ -638,8 +638,144 @@
     if (hud && hud._syncUI) hud._syncUI();
   }
 
+  // Live hand recorder: captures every public trick, pass, score, rating, and engine decision
+  // (strictly fair public info) and flushes to background (chrome.storage.local + native /log).
+  let activeHandLog = null;
+  let lastLoggedHandId = "";
+  let loggedHandsCount = 0;
+
+  function makeHandId(state) {
+    return `${state.site || "web"}:${state.tableId || "0"}:${state.handSerial || 0}`;
+  }
+
+  function flushActiveHandLog(reason, endScores, endRating) {
+    if (!activeHandLog) return;
+    if (activeHandLog.flushed) return;
+    if (!activeHandLog.completed_tricks || activeHandLog.completed_tricks.length === 0) return;
+    if (activeHandLog.id === lastLoggedHandId) return;
+
+    activeHandLog.flushed = true;
+    lastLoggedHandId = activeHandLog.id;
+    activeHandLog.ts_end = Date.now();
+    activeHandLog.flush_reason = reason;
+    if (Array.isArray(endScores) && endScores.length === 4) {
+      activeHandLog.end_match_scores = endScores.slice();
+    }
+    if (endRating) activeHandLog.end_rating = endRating;
+
+    const record = { ...activeHandLog };
+    delete record.flushed;
+    if (chrome.runtime && chrome.runtime.sendMessage) {
+      chrome.runtime.sendMessage(
+        {
+          type: "IRONHEART_LOG_HAND",
+          nativeUrl: settings.nativeUrl,
+          payload: record,
+        },
+        (res) => {
+          if (!chrome.runtime.lastError && res && typeof res.localCount === "number") {
+            loggedHandsCount = res.localCount;
+          }
+        }
+      );
+    }
+  }
+
+  function updateHandRecorder(state) {
+    if (!state) return;
+    const isTerminalPhase =
+      state.phase === "lobby" ||
+      state.phase === "waiting_table" ||
+      state.phase === "deal" ||
+      state.phase === "hand_over";
+
+    if (isTerminalPhase) {
+      if (activeHandLog && !activeHandLog.flushed) {
+        if (Array.isArray(state.completed_tricks) && state.completed_tricks.length > activeHandLog.completed_tricks.length) {
+          activeHandLog.completed_tricks = state.completed_tricks.slice();
+        }
+        flushActiveHandLog(state.phase, state.match_scores, state.my_rating);
+      }
+      if (state.phase === "lobby" || state.phase === "waiting_table") {
+        activeHandLog = null;
+      }
+      return;
+    }
+
+    const hid = makeHandId(state);
+    if (!activeHandLog || activeHandLog.id !== hid) {
+      if (activeHandLog && !activeHandLog.flushed) {
+        flushActiveHandLog("next_hand", state.match_scores, state.my_rating);
+      }
+      activeHandLog = {
+        id: hid,
+        site: state.site || (isPlayOk ? "playok" : "cardgames"),
+        tableId: state.tableId || null,
+        handSerial: state.handSerial || 0,
+        ts_start: Date.now(),
+        my_rating: state.my_rating || null,
+        target_score: state.target_score || 100,
+        objective: state.site === "playok" ? "playok_pairwise" : state.objective || "winner_take_all",
+        allow_moon_minus_26: state.site === "playok" ? true : Boolean(state.allow_moon_minus_26),
+        jack_minus_10: Boolean(state.jack_minus_10),
+        pass_dir: state.pass_dir || "hold",
+        start_match_scores: Array.isArray(state.match_scores) ? state.match_scores.slice() : [0, 0, 0, 0],
+        initial_hand: Array.isArray(state.hand) && state.hand.length === 13 ? state.hand.slice() : [],
+        post_pass_hand: [],
+        passed_out: Array.isArray(state.passed_out) ? state.passed_out.slice() : [],
+        received: Array.isArray(state.received) ? state.received.slice() : [],
+        completed_tricks: Array.isArray(state.completed_tricks) ? state.completed_tricks.slice() : [],
+        decisions: [],
+        bot: settings.bot,
+        engine: settings.engine,
+        flushed: false,
+      };
+    }
+
+    if (state.pass_dir && state.pass_dir !== "hold") activeHandLog.pass_dir = state.pass_dir;
+    if (Array.isArray(state.passed_out) && state.passed_out.length > 0) {
+      activeHandLog.passed_out = state.passed_out.slice();
+    }
+    if (Array.isArray(state.received) && state.received.length > 0) {
+      activeHandLog.received = state.received.slice();
+    }
+    if (
+      activeHandLog.post_pass_hand.length === 0 &&
+      (state.phase === "play" || state.phase === "confirm_ok") &&
+      Array.isArray(state.hand) &&
+      state.hand.length === 13 &&
+      (!state.completed_tricks || state.completed_tricks.length === 0)
+    ) {
+      activeHandLog.post_pass_hand = state.hand.slice();
+    }
+    if (Array.isArray(state.completed_tricks) && state.completed_tricks.length >= activeHandLog.completed_tricks.length) {
+      activeHandLog.completed_tricks = state.completed_tricks.slice();
+    }
+    if (activeHandLog.completed_tricks.length >= 13) {
+      flushActiveHandLog("13_tricks", state.match_scores, state.my_rating);
+    }
+  }
+
+  function recordEvalDecision(payload, resp) {
+    if (!activeHandLog || activeHandLog.flushed || !resp || !resp.ok) return;
+    activeHandLog.decisions.push({
+      ts: Date.now(),
+      mode: payload.mode,
+      trick_idx: (payload.completed_tricks || []).length,
+      trick_len: payload.current_trick && Array.isArray(payload.current_trick.cards) ? payload.current_trick.cards.length : 0,
+      bot: payload.bot,
+      backend: resp.backend || settings.engine,
+      best_card: resp.best_card || null,
+      best_pass: resp.best_pass || null,
+      top_ev: resp.move_candidates && resp.move_candidates[0] ? resp.move_candidates[0].score : (resp.pass_candidates && resp.pass_candidates[0] ? resp.pass_candidates[0].score : null),
+      second_ev: resp.move_candidates && resp.move_candidates[1] ? resp.move_candidates[1].score : (resp.pass_candidates && resp.pass_candidates[1] ? resp.pass_candidates[1].score : null),
+      is_dd: Boolean(resp.is_endgame_dd),
+    });
+  }
+
   function handleState(state) {
     latestState = state;
+    updateHandRecorder(state);
     updateBackendFooter();
 
     const phaseEl = document.getElementById("ih-phase-label");
@@ -825,6 +961,7 @@
         else if (resp.native_fallback_reason) nativeOnline = false;
         renderEval(resp);
         if (resp.ok) {
+          recordEvalDecision(payload, resp);
           pushHighlights(resp);
           maybeAutoAct();
         }

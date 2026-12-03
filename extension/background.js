@@ -124,8 +124,24 @@ async function pingNative(nativeUrl) {
   }
 }
 
+const MAX_STORED_HANDS = 2000;
+
+async function persistHandLocally(handRecord) {
+  if (!chrome.storage || !chrome.storage.local) return 0;
+  return new Promise((resolve) => {
+    chrome.storage.local.get(["ironheart_hand_log"], (res) => {
+      const list = Array.isArray(res && res.ironheart_hand_log) ? res.ironheart_hand_log : [];
+      list.push(handRecord);
+      if (list.length > MAX_STORED_HANDS) {
+        list.splice(0, list.length - MAX_STORED_HANDS);
+      }
+      chrome.storage.local.set({ ironheart_hand_log: list }, () => resolve(list.length));
+    });
+  });
+}
+
 async function logHandToNative(nativeUrl, handRecord) {
-  if (Date.now() < nativeDeadUntil) return { ok: false, skipped: true };
+  const localCount = await persistHandLocally(handRecord).catch(() => 0);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 1500);
   try {
@@ -136,9 +152,9 @@ async function logHandToNative(nativeUrl, handRecord) {
       body: JSON.stringify(handRecord),
       signal: ctrl.signal,
     });
-    return { ok: resp.ok };
+    return { ok: true, streamed: resp.ok, localCount };
   } catch {
-    return { ok: false };
+    return { ok: true, streamed: false, localCount };
   } finally {
     clearTimeout(timer);
   }
@@ -185,6 +201,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === "IRONHEART_LOG_HAND") {
     logHandToNative(msg.nativeUrl, msg.payload).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "IRONHEART_GET_LOGS") {
+    chrome.storage.local.get(["ironheart_hand_log"], (res) => {
+      const list = Array.isArray(res && res.ironheart_hand_log) ? res.ironheart_hand_log : [];
+      sendResponse({ ok: true, count: list.length, hands: list });
+    });
     return true;
   }
 
