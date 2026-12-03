@@ -127,7 +127,7 @@ sleep 0.8
 curl -sf -H 'X-Token: {token}' http://127.0.0.1:{port}/ | grep -q TOKEN_OK
 """
     lb64 = base64.b64encode(launcher.encode()).decode()
-    run_box(["exec", "--timeout", "60", master_id, "--", "sh", "-c", f"echo {lb64} | base64 -d | bash"], timeout=90)
+    run_box(["ssh", master_id, "--", f"bash -lc 'echo {lb64} | base64 -d | bash'"], timeout=90)
     host_out = run_box(["host", "--public", "--json", master_id, str(port)], timeout=60)
     events = parse_json_lines(host_out)
     for ev in reversed(events):
