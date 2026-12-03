@@ -5,7 +5,7 @@
 //! `[32..EOF)`. `op=1` embedding bag (per-column scale/bias, i32 accumulation),
 //! `op=2` affine (per-row scale/bias, `bias + dot_i32(qw,qx)*s/127`), CReLU
 //! activation quantization `round_ties_even(127*x)`. Output heads stay f32.
-//! The same scalar kernels are WASM-compatible (no std-only tricks, no deps).
+//! Integer kernels dispatch to NEON or WASM SIMD128 when available at compile time.
 
 use crate::ml::obs::{OBS_SCHEMA, RulesId};
 
@@ -101,6 +101,213 @@ pub fn quantize_activation(x: f32) -> i32 {
 #[inline]
 pub fn crelu(x: f32) -> f32 {
     x.clamp(0.0, 1.0)
+}
+
+fn quantize_input(input: &[f32]) -> Vec<i8> {
+    input
+        .iter()
+        .map(|&x| quantize_activation(x) as i8)
+        .collect()
+}
+
+/// Scalar reference dot product of equal-length signed byte slices.
+/// Sums outside the `i32` range wrap.
+#[inline]
+pub fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold(0i32, |sum, (&a, &b)| {
+        sum.wrapping_add(i32::from(a) * i32::from(b))
+    })
+}
+
+/// Scalar reference accumulation of one signed byte row into equal-length lanes.
+/// Sums outside the `i32` range wrap.
+#[inline]
+pub fn bag_sum_scalar(acc: &mut [i32], row: &[i8]) {
+    assert_eq!(acc.len(), row.len());
+    for (acc, &q) in acc.iter_mut().zip(row) {
+        *acc = acc.wrapping_add(i32::from(q));
+    }
+}
+
+/// Dot product with the same semantics as [`dot_i8_scalar`].
+#[inline]
+pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    {
+        assert_eq!(a.len(), b.len());
+        simd::dot(a, b)
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    dot_i8_scalar(a, b)
+}
+
+/// Add a row with the same semantics as [`bag_sum_scalar`].
+#[inline]
+pub fn bag_accumulate_i32(acc: &mut [i32], row: &[i8]) {
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    {
+        assert_eq!(acc.len(), row.len());
+        simd::bag(acc, row);
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    bag_sum_scalar(acc, row);
+}
+
+#[cfg(target_arch = "aarch64")]
+mod simd {
+    use super::{bag_sum_scalar, dot_i8_scalar};
+    use std::arch::aarch64::*;
+
+    #[cfg(target_feature = "dotprod")]
+    #[inline]
+    pub(super) fn dot(a: &[i8], b: &[i8]) -> i32 {
+        let (a, mut a_tail) = a.as_chunks::<32>();
+        let (b, mut b_tail) = b.as_chunks::<32>();
+        // SAFETY: The target has dotprod. Loads are unaligned and each one
+        // reads 16 bytes from a full chunk or a remainder of at least 16.
+        let sum = unsafe {
+            let mut low = vdupq_n_s32(0);
+            let mut high = vdupq_n_s32(0);
+            for (a, b) in a.iter().zip(b) {
+                let a = a.as_ptr();
+                let b = b.as_ptr();
+                low = vdotq_s32(low, vld1q_s8(a), vld1q_s8(b));
+                high = vdotq_s32(high, vld1q_s8(a.add(16)), vld1q_s8(b.add(16)));
+            }
+            if a_tail.len() >= 16 {
+                low = vdotq_s32(low, vld1q_s8(a_tail.as_ptr()), vld1q_s8(b_tail.as_ptr()));
+                a_tail = &a_tail[16..];
+                b_tail = &b_tail[16..];
+            }
+            vaddvq_s32(vaddq_s32(low, high))
+        };
+        sum.wrapping_add(dot_i8_scalar(a_tail, b_tail))
+    }
+
+    #[cfg(not(target_feature = "dotprod"))]
+    #[inline]
+    pub(super) fn dot(a: &[i8], b: &[i8]) -> i32 {
+        let (a, a_tail) = a.as_chunks::<16>();
+        let (b, b_tail) = b.as_chunks::<16>();
+        // SAFETY: NEON is available on the target. Loads support unaligned
+        // addresses and read exactly one complete chunk.
+        let sum = unsafe {
+            let mut low = vdupq_n_s32(0);
+            let mut high = vdupq_n_s32(0);
+
+            for (a, b) in a.iter().zip(b) {
+                let a = vld1q_s8(a.as_ptr());
+                let b = vld1q_s8(b.as_ptr());
+                let a_low = vmovl_s8(vget_low_s8(a));
+                let b_low = vmovl_s8(vget_low_s8(b));
+                let a_high = vmovl_high_s8(a);
+                let b_high = vmovl_high_s8(b);
+                low = vmlal_s16(low, vget_low_s16(a_low), vget_low_s16(b_low));
+                high = vmlal_s16(high, vget_low_s16(a_high), vget_low_s16(b_high));
+                low = vmlal_high_s16(low, a_low, b_low);
+                high = vmlal_high_s16(high, a_high, b_high);
+            }
+
+            vaddvq_s32(vaddq_s32(low, high))
+        };
+        sum.wrapping_add(dot_i8_scalar(a_tail, b_tail))
+    }
+
+    #[inline]
+    pub(super) fn bag(acc: &mut [i32], row: &[i8]) {
+        let (acc, acc_tail) = acc.as_chunks_mut::<16>();
+        let (row, row_tail) = row.as_chunks::<16>();
+        for (acc, row) in acc.iter_mut().zip(row) {
+            // SAFETY: Each load and store fits in a complete 16-element chunk.
+            // NEON permits vector loads and stores at these slice alignments.
+            unsafe {
+                let q = vld1q_s8(row.as_ptr());
+                let low = vmovl_s8(vget_low_s8(q));
+                let high = vmovl_high_s8(q);
+                let ptr = acc.as_mut_ptr();
+                let a = vaddw_s16(vld1q_s32(ptr), vget_low_s16(low));
+                let b = vaddw_high_s16(vld1q_s32(ptr.add(4)), low);
+                let c = vaddw_s16(vld1q_s32(ptr.add(8)), vget_low_s16(high));
+                let d = vaddw_high_s16(vld1q_s32(ptr.add(12)), high);
+                vst1q_s32(ptr, a);
+                vst1q_s32(ptr.add(4), b);
+                vst1q_s32(ptr.add(8), c);
+                vst1q_s32(ptr.add(12), d);
+            }
+        }
+        bag_sum_scalar(acc_tail, row_tail);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd {
+    use super::{bag_sum_scalar, dot_i8_scalar};
+    use core::arch::wasm32::*;
+
+    #[inline]
+    pub(super) fn dot(a: &[i8], b: &[i8]) -> i32 {
+        let (a, a_tail) = a.as_chunks::<16>();
+        let (b, b_tail) = b.as_chunks::<16>();
+        let mut low = i32x4_splat(0);
+        let mut high = i32x4_splat(0);
+        for (a, b) in a.iter().zip(b) {
+            // SAFETY: v128_load reads 16 bytes and allows unaligned addresses.
+            let (a, b) = unsafe { (v128_load(a.as_ptr().cast()), v128_load(b.as_ptr().cast())) };
+            low = i32x4_add(
+                low,
+                i32x4_dot_i16x8(i16x8_extend_low_i8x16(a), i16x8_extend_low_i8x16(b)),
+            );
+            high = i32x4_add(
+                high,
+                i32x4_dot_i16x8(i16x8_extend_high_i8x16(a), i16x8_extend_high_i8x16(b)),
+            );
+        }
+        let sum = i32x4_add(low, high);
+        let mut dot = dot_i8_scalar(a_tail, b_tail);
+        dot = dot.wrapping_add(i32x4_extract_lane::<0>(sum));
+        dot = dot.wrapping_add(i32x4_extract_lane::<1>(sum));
+        dot = dot.wrapping_add(i32x4_extract_lane::<2>(sum));
+        dot.wrapping_add(i32x4_extract_lane::<3>(sum))
+    }
+
+    #[inline]
+    pub(super) fn bag(acc: &mut [i32], row: &[i8]) {
+        let (acc, acc_tail) = acc.as_chunks_mut::<16>();
+        let (row, row_tail) = row.as_chunks::<16>();
+        for (acc, row) in acc.iter_mut().zip(row) {
+            // SAFETY: v128_load/store allow unaligned addresses. Each access
+            // reads or writes only within its complete 16-element chunk.
+            unsafe {
+                let q = v128_load(row.as_ptr().cast());
+                let low = i16x8_extend_low_i8x16(q);
+                let high = i16x8_extend_high_i8x16(q);
+                let widened = [
+                    i32x4_extend_low_i16x8(low),
+                    i32x4_extend_high_i16x8(low),
+                    i32x4_extend_low_i16x8(high),
+                    i32x4_extend_high_i16x8(high),
+                ];
+                for (acc, q) in acc.as_chunks_mut::<4>().0.iter_mut().zip(widened) {
+                    let ptr = acc.as_mut_ptr().cast();
+                    v128_store(ptr, i32x4_add(v128_load(ptr), q));
+                }
+            }
+        }
+        bag_sum_scalar(acc_tail, row_tail);
+    }
 }
 
 fn ru16(b: &[u8], o: usize) -> u16 {
@@ -328,8 +535,11 @@ impl IhbnModel {
         rf32(&self.data, d.bias_offset + k * 4)
     }
     #[inline]
-    fn q(&self, d: &Descriptor, idx: usize) -> i32 {
-        self.data[d.q_offset + idx] as i8 as i32
+    fn q_row(&self, d: &Descriptor, row: usize) -> &[i8] {
+        let start = d.q_offset + row * d.cols;
+        let bytes = &self.data[start..start + d.cols];
+        // SAFETY: i8 and u8 have the same layout and all bit patterns are valid.
+        unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len()) }
     }
 
     /// i32 sparse embedding-bag accumulator for one op=1 descriptor.
@@ -352,10 +562,7 @@ impl IhbnModel {
             if row >= d.rows {
                 return err(format!("bag row {row} >= rows {}", d.rows));
             }
-            let base = row * d.cols;
-            for c in 0..d.cols {
-                acc[c] += self.q(d, base + c);
-            }
+            bag_accumulate_i32(acc, self.q_row(d, row));
         }
         Ok(())
     }
@@ -376,12 +583,12 @@ impl IhbnModel {
         if row >= d.rows || qx.len() != d.cols {
             return err("affine shape mismatch");
         }
-        let mut acc: i64 = 0;
-        let base = row * d.cols;
-        for k in 0..d.cols {
-            acc += (self.q(&d, base + k) as i64) * (qx[k] as i64);
-        }
-        Ok(acc)
+        Ok(self
+            .q_row(&d, row)
+            .iter()
+            .zip(qx)
+            .map(|(&w, &x)| i64::from(w) * i64::from(x))
+            .sum())
     }
     /// Affine `bias[row] + dot_i32(qw,qx)*s/127` for all rows (input is
     /// quantized internally with `round_ties_even(127*x)`).
@@ -393,16 +600,23 @@ impl IhbnModel {
         if input.len() != d.cols {
             return err("affine input width mismatch");
         }
-        let qx: Vec<i32> = input.iter().map(|&x| quantize_activation(x)).collect();
-        self.affine_q(&d, &qx)
+        Ok(self.affine_q(&d, &quantize_input(input)))
     }
-    fn affine_q(&self, d: &Descriptor, qx: &[i32]) -> IhbnResult<Vec<f32>> {
-        let mut out = Vec::with_capacity(d.rows);
-        for row in 0..d.rows {
-            let dot = self.affine_dot_i32(d.id as usize, row, qx)?;
-            out.push(self.bias(d, row) + dot as f32 * self.scale(d, row) / 127.0);
-        }
-        Ok(out)
+    fn affine_q(&self, d: &Descriptor, qx: &[i8]) -> Vec<f32> {
+        (0..d.rows).map(|row| self.affine_row(d, row, qx)).collect()
+    }
+    #[inline]
+    fn affine_row(&self, d: &Descriptor, row: usize, qx: &[i8]) -> f32 {
+        // The loader also accepts non-network shapes. Widen the partial sums
+        // so rows larger than the largest safe i32 dot retain i64 precision.
+        const MAX_DOT_COLS: usize = (i32::MAX / (128 * 128)) as usize;
+        let dot: i64 = self
+            .q_row(d, row)
+            .chunks(MAX_DOT_COLS)
+            .zip(qx.chunks(MAX_DOT_COLS))
+            .map(|(w, x)| i64::from(dot_i8(w, x)))
+            .sum();
+        self.bias(d, row) + dot as f32 * self.scale(d, row) / 127.0
     }
     pub fn affine_crelu(&self, desc_id: usize, input: &[f32]) -> IhbnResult<Vec<f32>> {
         Ok(self
@@ -425,11 +639,13 @@ impl IhbnModel {
         if input.len() != d.cols {
             return err("affine input width mismatch");
         }
-        let qx: Vec<i32> = input.iter().map(|&x| quantize_activation(x)).collect();
+        let qx = quantize_input(input);
         let mut out = Vec::with_capacity(rows.len());
         for &row in rows {
-            let dot = self.affine_dot_i32(desc_id, row, &qx)?;
-            out.push(self.bias(&d, row) + dot as f32 * self.scale(&d, row) / 127.0);
+            if row >= d.rows {
+                return err("affine shape mismatch");
+            }
+            out.push(self.affine_row(&d, row, &qx));
         }
         Ok(out)
     }
@@ -466,27 +682,27 @@ impl IhbnModel {
         let bag_act: Vec<f32> = (0..64)
             .map(|c| crelu(self.bias(&bag, c) + bag_accum[c] as f32 * self.scale(&bag, c)))
             .collect();
-        let q1: Vec<i32> = bag_act.iter().map(|&x| quantize_activation(x)).collect();
-        let h1_raw = self.affine_q(&l1, &q1)?;
+        let q1 = quantize_input(&bag_act);
+        let h1_raw = self.affine_q(&l1, &q1);
         let h1: Vec<f32> = h1_raw.iter().map(|&x| crelu(x)).collect();
-        let q2: Vec<i32> = h1.iter().map(|&x| quantize_activation(x)).collect();
-        let h2_raw = self.affine_q(&l2, &q2)?;
+        let q2 = quantize_input(&h1);
+        let h2_raw = self.affine_q(&l2, &q2);
         let h2: Vec<f32> = h2_raw.iter().map(|&x| crelu(x)).collect();
-        let q3: Vec<i32> = h2.iter().map(|&x| quantize_activation(x)).collect();
-        let logits = self.affine_q(&head, &q3)?;
+        let q3 = quantize_input(&h2);
+        let logits = self.affine_q(&head, &q3);
         if logits.iter().any(|x| !x.is_finite()) {
             return err("non-finite belief logits");
         }
         Ok(BeliefForward {
             bag_accum,
             bag_activation: bag_act,
-            q_bag: q1,
+            q_bag: q1.into_iter().map(i32::from).collect(),
             h1_raw,
             h1,
-            q_h1: q2,
+            q_h1: q2.into_iter().map(i32::from).collect(),
             h2_raw,
             h2,
-            q_h2: q3,
+            q_h2: q3.into_iter().map(i32::from).collect(),
             logits,
         })
     }
@@ -522,6 +738,170 @@ pub fn quantize_channel(values: &[f32]) -> (Vec<i8>, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{RngCore, SeedableRng, rngs::SmallRng};
+
+    #[test]
+    fn integer_kernel_parity() {
+        let mut rng = SmallRng::seed_from_u64(0x1_48_42_4e);
+        for case in 0..5_000 {
+            let len = 1 + case % 512;
+            let a_start = 1 + (rng.next_u32() % 15) as usize;
+            let b_start = 1 + (rng.next_u32() % 15) as usize;
+            let acc_start = 1 + (rng.next_u32() % 3) as usize;
+            let mut a = [0; 528];
+            let mut b = [0; 528];
+            let mut acc = [0; 516];
+            let a = &mut a[a_start..a_start + len];
+            let b = &mut b[b_start..b_start + len];
+            for (i, ((a, b), acc)) in a
+                .iter_mut()
+                .zip(b.iter_mut())
+                .zip(&mut acc[acc_start..acc_start + len])
+                .enumerate()
+            {
+                (*a, *b, *acc) = match (case + i) % 16 {
+                    0 => (-128, -128, i32::MIN),
+                    1 => (-127, 127, i32::MAX),
+                    2 => (127, -128, i32::MIN),
+                    _ => (
+                        rng.next_u32() as i8,
+                        rng.next_u32() as i8,
+                        rng.next_u32() as i32,
+                    ),
+                };
+            }
+            assert_eq!(dot_i8(a, b), dot_i8_scalar(a, b), "dot case {case} ({len})");
+
+            let mut expected = acc;
+            bag_sum_scalar(&mut expected[acc_start..acc_start + len], b);
+            bag_accumulate_i32(&mut acc[acc_start..acc_start + len], b);
+            assert_eq!(acc, expected, "bag case {case} ({len})");
+        }
+        let min = [i8::MIN; 512];
+        assert_eq!(dot_i8(&min, &min), dot_i8_scalar(&min, &min));
+        assert_eq!(dot_i8(&[], &[]), 0);
+        bag_accumulate_i32(&mut [], &[]);
+    }
+
+    #[test]
+    fn gathered_affine_matches_full_affine() {
+        let model =
+            IhbnModel::load(include_bytes!("../../tests/fixtures/v5_belief_golden.ihbn")).unwrap();
+        let input = std::array::from_fn::<_, 64, _>(|i| i as f32 / 63.0);
+        let dense = model.affine(1, &input).unwrap();
+        let rows = [191, 0, 17, 191];
+        assert_eq!(
+            model.affine_gather_rows(1, &input, &rows).unwrap(),
+            rows.map(|row| dense[row]),
+        );
+        assert!(model.affine_gather_rows(1, &input, &[192]).is_err());
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    #[ignore = "release microbenchmark"]
+    fn simd_microbenchmark() {
+        use std::{hint::black_box, time::Instant};
+
+        fn compare(
+            name: &str,
+            ops_per_batch: usize,
+            mut scalar: impl FnMut(),
+            mut neon: impl FnMut(),
+        ) {
+            const BATCHES: usize = 50_000;
+            fn measure(run: &mut impl FnMut(), ops_per_batch: usize) -> f64 {
+                let start = Instant::now();
+                for _ in 0..BATCHES {
+                    run();
+                }
+                start.elapsed().as_secs_f64() * 1e9 / (BATCHES * ops_per_batch) as f64
+            }
+            for _ in 0..1_000 {
+                scalar();
+                neon();
+            }
+            let mut scalar_ns = [0.0; 5];
+            let mut neon_ns = [0.0; 5];
+            for (sample, (scalar_ns, neon_ns)) in scalar_ns.iter_mut().zip(&mut neon_ns).enumerate()
+            {
+                if sample % 2 == 0 {
+                    *scalar_ns = measure(&mut scalar, ops_per_batch);
+                    *neon_ns = measure(&mut neon, ops_per_batch);
+                } else {
+                    *neon_ns = measure(&mut neon, ops_per_batch);
+                    *scalar_ns = measure(&mut scalar, ops_per_batch);
+                }
+            }
+            scalar_ns.sort_by(f64::total_cmp);
+            neon_ns.sort_by(f64::total_cmp);
+            let (scalar, neon) = (scalar_ns[2], neon_ns[2]);
+            println!(
+                "{name}: scalar {scalar:.3} ns/op, NEON {neon:.3} ns/op, {:.3}x",
+                scalar / neon
+            );
+        }
+
+        fn bench_bag<const D: usize>(rng: &mut SmallRng) {
+            fn run(acc: &mut [i32], weights: &[i8], add: impl Fn(&mut [i32], &[i8])) {
+                // Model descriptors supply widths at runtime.
+                let acc = black_box(acc);
+                for row in black_box(weights).chunks_exact(acc.len()) {
+                    add(acc, row);
+                }
+            }
+            const ROWS: usize = 64;
+            let weights: [[i8; D]; ROWS] =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.next_u32() as i8));
+            let weights = weights.as_flattened();
+            let mut scalar_acc = [0; D];
+            let mut neon_acc = [0; D];
+            compare(
+                &format!("D={D} (one bag row)"),
+                ROWS,
+                || run(&mut scalar_acc, weights, bag_sum_scalar),
+                || run(&mut neon_acc, weights, bag_accumulate_i32),
+            );
+            assert_eq!(scalar_acc, neon_acc);
+        }
+
+        fn bench_linear<const IN: usize, const OUT: usize>(rng: &mut SmallRng) {
+            fn run(
+                out: &mut [i32],
+                weights: &[i8],
+                input: &[i8],
+                dot: impl Fn(&[i8], &[i8]) -> i32,
+            ) {
+                let input = black_box(input);
+                for (out, row) in black_box(out)
+                    .iter_mut()
+                    .zip(black_box(weights).chunks_exact(input.len()))
+                {
+                    *out = dot(row, input);
+                }
+            }
+            let weights: [[i8; IN]; OUT] =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.next_u32() as i8));
+            let weights = weights.as_flattened();
+            let input: [i8; IN] = std::array::from_fn(|_| rng.next_u32() as i8);
+            let mut scalar_out = [0; OUT];
+            let mut neon_out = [0; OUT];
+            compare(
+                &format!("Linear({IN},{OUT}) (integer dots)"),
+                1,
+                || run(&mut scalar_out, weights, &input, dot_i8_scalar),
+                || run(&mut neon_out, weights, &input, dot_i8),
+            );
+            assert_eq!(scalar_out, neon_out);
+        }
+
+        let mut rng = SmallRng::seed_from_u64(0x1_48_42_4e);
+        bench_bag::<64>(&mut rng);
+        bench_bag::<144>(&mut rng);
+        bench_linear::<144, 128>(&mut rng);
+        bench_linear::<128, 96>(&mut rng);
+        bench_linear::<96, 149>(&mut rng);
+    }
 
     fn build_tiny() -> Vec<u8> {
         // Hand-build a minimal valid belief-kind container with 1 descriptor
@@ -532,9 +912,7 @@ mod tests {
         let q_off = 64usize;
         let s_off = 80usize; // 64+8=72 -> align 80
         let b_off = 96usize; // 80+8=88 -> align 96
-        let total = 112usize; // 96+8=104 -> pad to file len 112? keep 104
         let total = 104usize;
-        let _ = total;
         desc.extend_from_slice(&0u16.to_le_bytes());
         desc.push(OP_EMBED_BAG);
         desc.push(0);
