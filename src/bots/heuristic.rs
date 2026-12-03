@@ -2501,6 +2501,16 @@ impl HeuristicBot {
         }
     }
 
+    pub(crate) fn policy_scores(&self, view: &PlayerView) -> [f32; 52] {
+        let ctx = PlayCtx::from_view(view, &self.w);
+        let mode = self.detect_mode_ctx(&ctx);
+        let mut scores = [f32::NEG_INFINITY; 52];
+        for c in view.legal_moves().iter() {
+            scores[c.index()] = self.score_play_ctx(&ctx, c, mode).0 as f32;
+        }
+        scores
+    }
+
     /// Fast zero-copy direct `&HandState` rollout policy for `GrandmasterBot v4`:
     /// avoids copying the 200-byte `PlayerView` (`history: [CompletedTrick; 13]`),
     /// exits immediately on forced singletons, and caches base utility + marginal point deltas

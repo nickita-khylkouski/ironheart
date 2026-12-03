@@ -228,7 +228,29 @@ pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
     sw: &SearchWeights,
     rng: &mut R,
 ) -> Vec<SampledWorld> {
-    let target_worlds = num_worlds.max(1);
+    sample_prepared(&prepare_sampler(view, sw), num_worlds, 4, rng)
+}
+
+pub(crate) struct PreparedSampler<'a> {
+    view: &'a PlayerView,
+    sw: &'a SearchWeights,
+    base_hands: [CardSet; 4],
+    need: [u8; 3],
+    opps: [usize; 3],
+    locked_by_opp: [u64; 3],
+    free_allowed: [u64; 3],
+    clues: PlayClues,
+    effective_mh: usize,
+    free_cards: [(Card, u8); 39],
+    n_free: usize,
+    c1_end: usize,
+    c2_end: usize,
+}
+
+pub(crate) fn prepare_sampler<'a>(
+    view: &'a PlayerView,
+    sw: &'a SearchWeights,
+) -> PreparedSampler<'a> {
     let my = view.seat;
     let opps: [usize; 3] = [(my + 1) & 3, (my + 2) & 3, (my + 3) & 3];
 
@@ -335,14 +357,6 @@ pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
         }
     }
 
-    // Fast path: all remaining opponent cards are 100% uniquely determined!
-    if rem_pool.is_empty() {
-        return vec![SampledWorld {
-            hands: base_hands,
-            weight: 1.0,
-        }];
-    }
-
     // Build compact free-card list (cards with 2 or 3 allowed opponents)
     let mut free_cards = [(Card::TWO_CLUBS, 0u8); 39];
     let mut n_free = 0usize;
@@ -397,6 +411,33 @@ pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
         mh_steps.min(n_free * 3)
     };
 
+    PreparedSampler {
+        view, sw, base_hands, need, opps, locked_by_opp, free_allowed, clues,
+        effective_mh, free_cards, n_free, c1_end, c2_end,
+    }
+}
+
+impl PreparedSampler<'_> {
+    pub(crate) fn draw_independent(&self, rng: &mut impl Rng) -> [CardSet; 4] {
+        // Fresh chain per independent draw, including its own burn-in.
+        sample_prepared(self, 1, 1, rng)[0].hands
+    }
+}
+
+fn sample_prepared<R: Rng + ?Sized>(
+    prepared: &PreparedSampler<'_>,
+    num_worlds: usize,
+    chain_count: usize,
+    rng: &mut R,
+) -> Vec<SampledWorld> {
+    let PreparedSampler {
+        view, sw, base_hands, need, opps, locked_by_opp, free_allowed,
+        ref clues, effective_mh, mut free_cards, n_free, c1_end, c2_end,
+    } = *prepared;
+    let target_worlds = num_worlds.max(1);
+    if n_free == 0 {
+        return vec![SampledWorld { hands: base_hands, weight: 1.0 }];
+    }
     // Ergodic multi-chain fast path (used whenever MH is enabled): 4 chains
     // with burn-in + thinning. Falls through to the per-world paths below
     // when MH is disabled (effective_mh == 0) or no chain could start.
@@ -404,6 +445,7 @@ pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
         if let Some(worlds) = sample_worlds_multichain(
             view,
             target_worlds,
+            chain_count,
             sw,
             rng,
             base_hands,
@@ -411,7 +453,7 @@ pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
             &opps,
             &locked_by_opp,
             &free_allowed,
-            &clues,
+            clues,
             effective_mh,
             &mut free_cards[..n_free],
             c1_end,
@@ -478,7 +520,7 @@ pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
                 &opps,
                 &locked_by_opp,
                 &free_allowed,
-                &clues,
+                clues,
                 sw,
                 effective_mh,
                 rng,
@@ -513,7 +555,7 @@ pub fn sample_worlds_with_weights<R: Rng + ?Sized>(
                 &opps,
                 &locked_by_opp,
                 &free_allowed,
-                &clues,
+                clues,
                 sw,
                 effective_mh,
                 rng,
@@ -897,6 +939,7 @@ fn try_backtrack_assignment<R: Rng + ?Sized>(
 fn sample_worlds_multichain<R: Rng + ?Sized>(
     view: &PlayerView,
     target_worlds: usize,
+    chain_count: usize,
     sw: &SearchWeights,
     rng: &mut R,
     base_hands: [CardSet; 4],
@@ -910,11 +953,10 @@ fn sample_worlds_multichain<R: Rng + ?Sized>(
     c1_end: usize,
     c2_end: usize,
 ) -> Option<Vec<SampledWorld>> {
-    const NUM_CHAINS: usize = 4;
     let burn_in = (2 * effective_mh).max(64);
     let thin = (effective_mh / 2).max(12);
-    let mut chains: Vec<MhChain> = Vec::with_capacity(NUM_CHAINS);
-    for _ in 0..NUM_CHAINS {
+    let mut chains: Vec<MhChain> = Vec::with_capacity(chain_count);
+    for _ in 0..chain_count {
         let mut initial = None;
         for _ in 0..16 {
             initial =

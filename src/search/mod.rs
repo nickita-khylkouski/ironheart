@@ -1,4 +1,5 @@
 pub mod endgame;
+pub mod is_search;
 pub mod neural_belief;
 pub mod pimc;
 pub mod sampler;

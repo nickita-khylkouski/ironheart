@@ -1211,6 +1211,15 @@ impl EndgameSolver {
         state: &EndgameState,
         active_moves: CardSet,
     ) -> Option<[f32; 52]> {
+        self.solve_root_until(state, active_moves, &|| false)
+    }
+
+    pub(crate) fn solve_root_until(
+        &mut self,
+        state: &EndgameState,
+        active_moves: CardSet,
+        expired: &impl Fn() -> bool,
+    ) -> Option<[f32; 52]> {
         let player = state.current_player();
         if state.hands[player].is_empty() {
             return Some([0.0f32; 52]);
@@ -1254,9 +1263,12 @@ impl EndgameSolver {
 
         let mut rep_vals = [0.0f32; 52];
         for &rep in ordered.iter().take(move_count) {
+            if expired() {
+                return None;
+            }
             let mut child = root_node;
             child.apply_in_place(rep);
-            let (value, exact, _korf_cut) = self.search_node(child, &ctx, 4, 0.0);
+            let (value, exact, _korf_cut) = self.search_node_until(child, &ctx, 4, 0.0, expired);
             if !exact {
                 return None;
             }
@@ -1349,16 +1361,30 @@ impl EndgameSolver {
     ///   (via Parent-UB or 4-seat LB-Korf), so parent strictly rejects this subtree.
     fn search_node(
         &mut self,
+        node: NodeState,
+        ctx: &SearchCtx,
+        korf_parent: u8,
+        korf_parent_best: f32,
+    ) -> ([f32; 4], bool, bool) {
+        self.search_node_until(node, ctx, korf_parent, korf_parent_best, &|| false)
+    }
+
+    fn search_node_until(
+        &mut self,
         mut node: NodeState,
         ctx: &SearchCtx,
         korf_parent: u8,
         korf_parent_best: f32,
+        expired: &impl Fn() -> bool,
     ) -> ([f32; 4], bool, bool) {
         // In-place forced-move unrolling loop: handles terminal, zero-point,
         // last-trick O(1), mid-trick final-points, and single-move chains
         // without recursion overhead.
         loop {
             self.node_count += 1;
+            if self.node_count & 31 == 0 && expired() {
+                return ([0.0; 4], false, false);
+            }
             #[cfg(test)]
             {
                 self.prof.by_tlen[node.trick_len as usize] += 1;
@@ -1650,7 +1676,10 @@ impl EndgameSolver {
                 };
 
                 let (value, child_exact, child_korf_cut) =
-                    self.search_node(child, ctx, c_kp, c_kb);
+                    self.search_node_until(child, ctx, c_kp, c_kb, expired);
+                if !child_exact && expired() {
+                    return ([0.0; 4], false, false);
+                }
                 exact = exact && child_exact;
 
                 if !child_korf_cut {
