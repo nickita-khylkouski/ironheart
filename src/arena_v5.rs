@@ -1,14 +1,23 @@
 //! Single-threaded, matched-clock duplicate matches. The statistical unit is
 //! one family of four focal seat rotations, with its own sequence of deals.
+use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet, UtilityExpectationCache, rules_id_from_view};
 use crate::bots::{HeuristicBot, HeuristicWeights};
 use crate::core::*;
+use crate::dataset::NeuralModels;
+use crate::ml::{
+    ihbn::IhbnModel,
+    obs::{CanonicalObs, RulesId},
+};
 use crate::search::is_search::{self, *};
+use crate::search::neural_belief::PreparedBelief;
+use crate::search::pimc::rollout_observation;
 use crate::search::{GrandmasterBot, PimcConfig};
 use VariantMode::*;
 use clap::{Args, ValueEnum};
 use rand::{Rng, SeedableRng, rngs::SmallRng};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const BOOTSTRAPS: usize = 10_000;
@@ -75,6 +84,90 @@ impl PassProvider for HeuristicBot {
     }
 }
 
+struct ArenaBelief {
+    net: Option<Arc<IhbnModel>>,
+    mh: Wave1MhBeliefProvider,
+}
+
+impl BeliefProvider for ArenaBelief {
+    type Error = std::convert::Infallible;
+
+    fn prepare<'a>(
+        &'a self,
+        view: &'a PlayerView,
+    ) -> Result<impl Fn(u64) -> [CardSet; 4] + 'a, Self::Error> {
+        let draw: Box<dyn Fn(u64) -> [CardSet; 4] + 'a> = match self.net.as_ref().and_then(|net| {
+            PreparedBelief::prepare_with_model(view, net, rules_id_from_view(view)).ok()
+        }) {
+            Some(prepared) => {
+                Box::new(move |seed| prepared.sample(&mut SmallRng::seed_from_u64(seed)).hands)
+            }
+            None => Box::new(self.mh.prepare(view)?),
+        };
+        Ok(draw)
+    }
+}
+
+struct ArenaPlay {
+    net: Option<Arc<PlayPolicyValueNet>>,
+    heuristic: Wave1HeuristicProvider,
+    cache: Mutex<Option<UtilityExpectationCache>>,
+}
+impl PolicyValueProvider for ArenaPlay {
+    fn policy_scores(&self, view: &PlayerView) -> [f32; 52] {
+        match &self.net {
+            Some(net) => net.policy_logits_from_trunk(&net.trunk(&rollout_observation(view))),
+            None => self.heuristic.policy_scores(view),
+        }
+    }
+    fn value_u01(&self, view: &PlayerView) -> f32 {
+        let Some(net) = &self.net else {
+            return self.heuristic.value_u01(view);
+        };
+        let key = (view.match_scores, view.target_score, net.rules);
+        let mut guard = self.cache.lock().unwrap();
+        if guard.as_ref().is_none_or(|c| c.key() != key) {
+            *guard = Some(UtilityExpectationCache::new(key.0, key.1, key.2));
+        }
+        net.policy_value(
+            &rollout_observation(view),
+            guard.as_ref().unwrap(),
+            view.seat,
+        )
+        .value_rel[0]
+    }
+}
+
+struct ArenaPass {
+    net: Option<Arc<PassRankerNet>>,
+    heuristic: HeuristicBot,
+}
+impl PassProvider for ArenaPass {
+    fn pass(
+        &self,
+        seat: usize,
+        hand: CardSet,
+        dir: PassDirection,
+        scores: [i16; 4],
+        rules: Rules,
+    ) -> [Card; 3] {
+        match &self.net {
+            Some(net) => net
+                .score_all(&CanonicalObs::from_pass_hand(
+                    seat,
+                    hand,
+                    dir,
+                    scores,
+                    rules.target(),
+                    net.rules,
+                ))
+                .best_cards
+                .map(Card),
+            None => self.heuristic.pass(seat, hand, dir, scores, rules),
+        }
+    }
+}
+
 /// An integration supplies a single frozen model bundle, validated against the
 /// rules at load. All arms C..H and the neural PIMC opponent share its weights.
 pub struct Models<B, P, S> {
@@ -83,6 +176,7 @@ pub struct Models<B, P, S> {
     pub pass: S,
     pub rules: Rules,
     pub checkpoint_id: String,
+    /// All three providers use frozen neural checkpoints.
     pub neural: bool,
 }
 
@@ -91,6 +185,18 @@ pub struct ArenaArgs {
     /// Number of independent four-rotation families per clock.
     #[arg(long, default_value_t = 1)]
     pub families: usize,
+    /// Global index of the first duplicate family in this shard.
+    #[arg(long, default_value_t = 0)]
+    pub first_family: usize,
+    /// Belief checkpoint (.ihbn) for B through H.
+    #[arg(long)]
+    pub belief_model: Option<PathBuf>,
+    /// Play/value checkpoint (.ihbn) for C through H.
+    #[arg(long)]
+    pub play_model: Option<PathBuf>,
+    /// Pass ranker checkpoint (.ihbn) for C through H.
+    #[arg(long)]
+    pub pass_model: Option<PathBuf>,
     /// Comma-separated subset of 10,25,50. Primary clock is always 25 ms.
     #[arg(long, value_delimiter = ',', default_value = "25")]
     pub clocks: Vec<u64>,
@@ -115,6 +221,7 @@ pub struct ArenaArgs {
 }
 
 pub struct ArenaConfig {
+    pub first_family: usize,
     pub families: usize,
     pub clocks: Vec<u64>,
     pub variants: Vec<VariantMode>,
@@ -122,6 +229,14 @@ pub struct ArenaConfig {
     pub pool: Pool,
     pub development_variance: Option<f64>,
     pub costs: CostTable,
+}
+
+fn family_indices(first: usize, count: usize) -> Result<std::ops::Range<usize>, String> {
+    let end = first.checked_add(count).ok_or("family range overflows")?;
+    if count == 0 || (end - 1) as u64 > u64::MAX / 2 {
+        return Err("empty family range or index outside seed domain".into());
+    }
+    Ok(first..end)
 }
 
 pub fn powered_family_count(variance: f64) -> usize {
@@ -192,9 +307,11 @@ pub struct ClockReport {
 }
 #[derive(Serialize)]
 pub struct ArenaReport {
+    pub first_family: usize,
     pub rules_id: Rules,
     pub pool: Pool,
     pub checkpoint_id: String,
+    /// All three providers use frozen neural checkpoints.
     pub neural: bool,
     pub families: usize,
     pub primary_ms: u64,
@@ -271,8 +388,7 @@ impl<'a, B: BeliefProvider, P: PolicyValueProvider, S: PassProvider> Lineup<'a, 
             if dir != PassDirection::Hold {
                 let passes = std::array::from_fn(|seat| match role(seat) {
                     Some(A_Wave1Pimc | B_NeuralBelief) => {
-                        self.wave1
-                            .choose_pass(seat, st.hands[seat], dir, scores, rules.target())
+                        self.wave1.choose_pass_for(st.pass_view(seat))
                     }
                     None => self
                         .heuristic
@@ -385,13 +501,15 @@ pub fn run_arena<B: BeliefProvider, P: PolicyValueProvider, S: PassProvider>(
         .into_iter()
         .filter(|m| cfg.variants.contains(m) || *m == C_Wave2Pimc)
         .collect();
+    let mut complete_final = false;
     if cfg.pool == Pool::Final {
         let variance = cfg
             .development_variance
             .filter(|x| x.is_finite() && *x >= 0.)
             .ok_or("final pool requires development F-C family variance")?;
-        if cfg.families < powered_family_count(variance)
-            || !models.neural
+        // Final shards contribute family scores; only a full powered run can promote F.
+        complete_final = cfg.first_family == 0 && cfg.families >= powered_family_count(variance);
+        if !models.neural
             || models.checkpoint_id.is_empty()
             || ![10, 25, 50].iter().all(|ms| cfg.clocks.contains(ms))
             || cfg.costs.runtime != Runtime::CURRENT
@@ -404,7 +522,7 @@ pub fn run_arena<B: BeliefProvider, P: PolicyValueProvider, S: PassProvider>(
             || !modes.contains(&F_FullGatedBucket)
             || cfg.rules != Rules::PlayOk75Pairwise
         {
-            return Err("final comparison requires frozen neural models, calibrated PlayOK C/F at 10/25/50 ms and the predeclared powered family count (minimum 2000)".into());
+            return Err("final comparison requires frozen neural models, calibrated PlayOK C/F at 10/25/50 ms".into());
         }
     }
     let lineup = Lineup::new(models);
@@ -418,12 +536,10 @@ pub fn run_arena<B: BeliefProvider, P: PolicyValueProvider, S: PassProvider>(
             .and_then(|f| f.paired_family_variance)
             .filter(|_| primary && cfg.pool == Pool::Development && models.neural)
             .map(powered_family_count);
-        let promote = full
-            .filter(|_| primary && cfg.pool == Pool::Final)
-            .map(|f| {
-                f.family_bootstrap_95_ci[0] > 0.
-                    && f.deadline_miss_rate <= reference.deadline_miss_rate + 0.001
-            });
+        let promote = full.filter(|_| primary && complete_final).map(|f| {
+            f.family_bootstrap_95_ci[0] > 0.
+                && f.deadline_miss_rate <= reference.deadline_miss_rate + 0.001
+        });
         clocks.push(ClockReport {
             budget_ms: ms,
             arms: results,
@@ -437,6 +553,7 @@ pub fn run_arena<B: BeliefProvider, P: PolicyValueProvider, S: PassProvider>(
         checkpoint_id: models.checkpoint_id.clone(),
         neural: models.neural,
         families: cfg.families,
+        first_family: cfg.first_family,
         primary_ms: PRIMARY_MS,
         bootstrap_resamples: BOOTSTRAPS,
         opponents: ["A_Wave1Pimc", "C_Wave2Pimc", "Gen8"],
@@ -456,10 +573,10 @@ fn run_families<B: BeliefProvider, P: PolicyValueProvider, S: PassProvider>(
         .iter()
         .map(|_| (Vec::new(), Counters::default()))
         .collect();
-    for i in 0..cfg.families {
+    for i in family_indices(cfg.first_family, cfg.families)? {
         for step in 0..modes.len() {
             // Counterbalance execution order across families.
-            let j = (step + i) % modes.len();
+            let j = (step + i % modes.len()) % modes.len();
             let (scores, counts) = &mut totals[j];
             let sum: f64 = (0..4)
                 .map(|seat| {
@@ -582,13 +699,37 @@ fn calibration_device() -> Result<String, String> {
 }
 
 pub fn cli(args: ArenaArgs) -> Result<(), String> {
+    let rules_id = match args.rules {
+        Rules::PlayOk75Pairwise => RulesId::PlayOk75Pairwise,
+        Rules::CardGames100Wta => RulesId::CardGamesIo100,
+    };
+    let nets = NeuralModels::load(
+        args.belief_model.as_deref(),
+        args.play_model.as_deref(),
+        args.pass_model.as_deref(),
+        rules_id,
+    )?;
     let models = Models {
-        belief: Wave1MhBeliefProvider::default(),
-        play: Wave1HeuristicProvider::default(),
-        pass: HeuristicBot::gen8(),
+        neural: nets.belief.is_some() && nets.play.is_some() && nets.pass.is_some(),
+        checkpoint_id: if nets.checkpoint_id.is_empty() {
+            "wave1-mh-gen8-development-substitutes".into()
+        } else {
+            nets.checkpoint_id
+        },
+        belief: ArenaBelief {
+            net: nets.belief,
+            mh: Default::default(),
+        },
+        play: ArenaPlay {
+            net: nets.play,
+            heuristic: Default::default(),
+            cache: Mutex::default(),
+        },
+        pass: ArenaPass {
+            net: nets.pass,
+            heuristic: HeuristicBot::gen8(),
+        },
         rules: args.rules,
-        checkpoint_id: "wave1-mh-gen8-development-substitutes".into(),
-        neural: false,
     };
     if let Some(path) = args.calibrate_costs {
         if args.calibration_samples == 0 {
@@ -634,6 +775,7 @@ pub fn cli(args: ArenaArgs) -> Result<(), String> {
         .collect::<Result<_, _>>()?;
     let cfg = ArenaConfig {
         families: args.families,
+        first_family: args.first_family,
         clocks: args.clocks,
         variants,
         rules: args.rules,
@@ -661,6 +803,20 @@ mod tests {
         assert_eq!(powered_family_count(0.01), 3140);
     }
     #[test]
+    fn distributed_ranges_preserve_family_seeds() {
+        for pool in [Pool::Development, Pool::Final] {
+            let seeds = |first, count| {
+                family_indices(first, count)
+                    .unwrap()
+                    .map(|i| pool.family(i))
+            };
+            assert!(seeds(0, 100).chain(seeds(100, 100)).eq(seeds(0, 200)));
+            assert_ne!(pool.family(0), pool.family(100));
+        }
+        assert!(family_indices(usize::MAX, 2).is_err());
+    }
+
+    #[test]
     fn matched_clock_duplicate_family_smoke() {
         let models = Models {
             belief: Wave1MhBeliefProvider::default(),
@@ -682,6 +838,7 @@ mod tests {
         ];
         let cfg = ArenaConfig {
             families: 1,
+            first_family: 100,
             clocks: vec![10],
             variants: modes.to_vec(),
             rules: models.rules,

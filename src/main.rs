@@ -3,13 +3,14 @@ use ironheart::arena::{
     collect_empirical_outcomes, run_challenger_benchmark_with_rules, run_diagnostics, run_move_diff,
     run_single_hand_benchmark_with_rules,
 };
-use ironheart::bots::nnue::{NnueBot, PassRankerNet, PlayPolicyValueNet};
+use ironheart::bots::nnue::NnueBot;
 use ironheart::bots::{GreedyBot, HeuristicBot, HeuristicWeights, RandomBot};
 use ironheart::cli::{run_interactive_play, run_live_advisor, run_local_server};
 use ironheart::core::MatchObjective;
 use ironheart::core::utility::calibrate_utility_table_with_objective;
 use ironheart::core::{Bot, DEFAULT_TARGET_SCORE, Deal, PassDirection, play_hand};
-use ironheart::ml::ihbn::IhbnModel;
+use ironheart::dataset::NeuralModels;
+use ironheart::ml::obs::RulesId;
 use ironheart::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use ironheart::tuner::{
     TuneConfig, run_cma_es_search_weights, run_cma_es_self_play, run_spsa_self_play,
@@ -19,7 +20,6 @@ use rand::rngs::SmallRng;
 use rayon::prelude::*;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -267,8 +267,17 @@ enum Commands {
         games: u64,
         #[arg(long, default_value_t = 0)]
         seed: u64,
-        #[arg(long, default_value = "wave1")]
+        #[arg(long, default_value = "wave1", value_parser = ["wave1", "heuristic", "gen8", "gm-fast", "gm_fast", "gmfast", "neural"], ignore_case = true)]
         teacher: String,
+        /// Belief checkpoint (.ihbn) for sampling label worlds.
+        #[arg(long)]
+        belief_model: Option<PathBuf>,
+        /// Play/value checkpoint (.ihbn) for the neural teacher.
+        #[arg(long)]
+        play_model: Option<PathBuf>,
+        /// Pass ranker checkpoint (.ihbn) for the neural teacher.
+        #[arg(long)]
+        pass_model: Option<PathBuf>,
         #[arg(long, default_value = "cardgames100")]
         rules: String,
         #[arg(long, default_value_t = 4)]
@@ -317,45 +326,6 @@ fn load_search_weights(path: &Option<PathBuf>) -> SearchWeights {
     }
 }
 
-/// Optional neural models loaded from `.ihbn` files (shared via `Arc`).
-#[derive(Default, Clone)]
-struct NeuralModels {
-    belief: Option<Arc<IhbnModel>>,
-    play: Option<Arc<PlayPolicyValueNet>>,
-    pass: Option<Arc<PassRankerNet>>,
-}
-
-fn load_neural_models(
-    belief_model: &Option<PathBuf>,
-    play_model: &Option<PathBuf>,
-    pass_model: &Option<PathBuf>,
-) -> NeuralModels {
-    let load = |p: &PathBuf, what: &str| -> Vec<u8> {
-        fs::read(p).unwrap_or_else(|e| panic!("Failed to read {what} model {}: {}", p.display(), e))
-    };
-    NeuralModels {
-        belief: belief_model.as_ref().map(|p| {
-            Arc::new(
-                IhbnModel::from_ihbn_bytes(&load(p, "belief")).unwrap_or_else(|e| {
-                    panic!("Failed to load belief model {}: {}", p.display(), e)
-                }),
-            )
-        }),
-        play: play_model.as_ref().map(|p| {
-            Arc::new(
-                PlayPolicyValueNet::from_ihbn_bytes(&load(p, "play"))
-                    .unwrap_or_else(|e| panic!("Failed to load play model {}: {}", p.display(), e)),
-            )
-        }),
-        pass: pass_model.as_ref().map(|p| {
-            Arc::new(
-                PassRankerNet::from_ihbn_bytes(&load(p, "pass"))
-                    .unwrap_or_else(|e| panic!("Failed to load pass model {}: {}", p.display(), e)),
-            )
-        }),
-    }
-}
-
 /// Build a bot, attaching neural models to gm / nnue challengers.
 /// Benchmarks this enables: `gm` vs `gm + neural_belief` (pass only
 /// `--belief-model`), `gm + neural_belief + pass_net` (add `--pass-model`),
@@ -366,6 +336,7 @@ fn build_bot_with_neural(
     sw: &SearchWeights,
     seed: u64,
     neural: &NeuralModels,
+    rules: &MatchArgs,
 ) -> Box<dyn Bot> {
     match spec.to_ascii_lowercase().as_str() {
         "nnue" => Box::new(NnueBot::new(
@@ -389,7 +360,7 @@ fn build_bot_with_neural(
                 neural.play.clone(),
                 neural.pass.clone(),
             );
-            Box::new(gm)
+            Box::new(gm.with_pass_rules(rules.objective(), rules.allow_moon_minus_26))
         }
         other => build_bot_with_sw(other, weights, sw, seed),
     }
@@ -556,9 +527,25 @@ fn main() {
             let dw = load_weights(&defender_weights);
             let csw = load_search_weights(&search_weights);
             let dsw = load_search_weights(&defender_search_weights);
-            let neural = load_neural_models(&belief_model, &play_model, &pass_model);
-            let c_bot = build_bot_with_neural(&challenger, &cw, &csw, seed, &neural);
-            let d_bot = build_bot_with_sw(&defender, &dw, &dsw, seed + 100);
+            let neural = NeuralModels::load(
+                belief_model.as_deref(),
+                play_model.as_deref(),
+                pass_model.as_deref(),
+                match rules.objective() {
+                    MatchObjective::PlayOkPairwise => RulesId::PlayOk75Pairwise,
+                    MatchObjective::WinnerTakeAll => RulesId::CardGamesIo100,
+                },
+            )
+            .unwrap_or_else(|e| panic!("arena model: {e}"));
+            let c_bot = build_bot_with_neural(&challenger, &cw, &csw, seed, &neural, &rules);
+            let d_bot = build_bot_with_neural(
+                &defender,
+                &dw,
+                &dsw,
+                seed + 100,
+                &NeuralModels::default(),
+                &rules,
+            );
 
             println!(
                 "Arena objective: {} (allow_moon_minus_26={}) target={}",
@@ -746,7 +733,14 @@ fn main() {
                 "pattern" => {
                     let anchor_w = HeuristicWeights::default();
                     let sw = SearchWeights::default();
-                    let anchor_bot = build_bot_with_sw(&anchor, &anchor_w, &sw, seed ^ 0x5555);
+                    let anchor_bot = build_bot_with_neural(
+                        &anchor,
+                        &anchor_w,
+                        &sw,
+                        seed ^ 0x5555,
+                        &NeuralModels::default(),
+                        &rules,
+                    );
                     let (best_w, logs) = run_spsa_self_play(initial, anchor_bot.as_ref(), &cfg);
                     write_json_if(&Some(out_weights), &best_w, "tuned weights");
                     write_json_if(&log_out, &logs, "tuning telemetry");
@@ -754,7 +748,14 @@ fn main() {
                 _ => {
                     let anchor_w = HeuristicWeights::default();
                     let sw = SearchWeights::default();
-                    let anchor_bot = build_bot_with_sw(&anchor, &anchor_w, &sw, seed ^ 0x5555);
+                    let anchor_bot = build_bot_with_neural(
+                        &anchor,
+                        &anchor_w,
+                        &sw,
+                        seed ^ 0x5555,
+                        &NeuralModels::default(),
+                        &rules,
+                    );
                     let (best_w, logs) = run_cma_es_self_play(initial, anchor_bot.as_ref(), &cfg);
                     write_json_if(&Some(out_weights), &best_w, "tuned weights");
                     write_json_if(&log_out, &logs, "tuning telemetry");
@@ -803,6 +804,9 @@ fn main() {
             games,
             seed,
             teacher,
+            belief_model,
+            play_model,
+            pass_model,
             rules,
             workers,
             out,
@@ -819,7 +823,10 @@ fn main() {
                 first_game,
                 games,
                 run_seed: seed,
-                teacher: teacher.clone(),
+                teacher,
+                belief_model,
+                play_model,
+                pass_model,
                 rules: rules_cfg,
                 workers: workers.max(1),
                 out_dir: out.clone(),
