@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "IronHeart v4 — Grandmaster Hearts Engine",
-  "version": "4.0.0",
-  "description": "Zero-NN Rust Grandmaster Hearts AI (Gen 7 + Posterior MH-PIMC + 7-trick Exact DD) running locally via WebAssembly on CardGames.io Hearts.",
+  "version": "4.1.0",
+  "description": "Zero-NN Rust Grandmaster Hearts AI (Gen 7 + Posterior MH-PIMC + 7-trick Exact DD) running locally via WebAssembly on CardGames.io & PlayOK Hearts.",
   "permissions": [
     "storage"
   ],
@@ -19,7 +19,7 @@
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "IronHeart v4 — CardGames.io Hearts AI",
+    "default_title": "IronHeart v4 — Grandmaster Hearts AI",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
@@ -36,7 +36,9 @@
         "wasm/ironheart.wasm"
       ],
       "matches": [
-        "https://cardgames.io/*"
+        "https://cardgames.io/*",
+        "https://www.playok.com/*",
+        "https://playok.com/*"
       ]
     }
   ],
@@ -54,8 +56,25 @@
     },
     {
       "matches": [
+        "https://www.playok.com/hearts/*",
+        "https://www.playok.com/*/hearts/*",
+        "https://playok.com/hearts/*",
+        "https://playok.com/*/hearts/*"
+      ],
+      "js": [
+        "playok_bridge.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
         "https://cardgames.io/hearts/*",
-        "https://cardgames.io/*/hearts/*"
+        "https://cardgames.io/*/hearts/*",
+        "https://www.playok.com/hearts/*",
+        "https://www.playok.com/*/hearts/*",
+        "https://playok.com/hearts/*",
+        "https://playok.com/*/hearts/*"
       ],
       "js": [
         "content.js"

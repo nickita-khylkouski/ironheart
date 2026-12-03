@@ -1,4 +1,5 @@
-// IronHeart v4 — ISOLATED content script (HUD overlay, evaluation scheduler, auto-play loop)
+// IronHeart v4.1 — ISOLATED content script (HUD overlay, evaluation scheduler, auto-play + retry watchdog)
+// Supports both CardGames.io Hearts and PlayOK Hearts seamlessly.
 (() => {
   if (window.__IRONHEART_HUD_LOADED__) return;
   window.__IRONHEART_HUD_LOADED__ = true;
@@ -20,7 +21,11 @@
   let lastEvalKey = "";
   let evalSeq = 0;
   let autoTimer = null;
+  let retryTimer = null;
+  let retryCount = 0;
   let nativeOnline = false;
+
+  const isPlayOk = window.location.hostname.includes("playok.com");
 
   function loadSettings() {
     return new Promise((resolve) => {
@@ -43,6 +48,18 @@
     }
   }
 
+  function clearAutoTimers() {
+    if (autoTimer) {
+      clearTimeout(autoTimer);
+      autoTimer = null;
+    }
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retryCount = 0;
+  }
+
   function formatCardHtml(code) {
     const r = code[0] === "T" ? "10" : code[0];
     const s = code[1];
@@ -56,10 +73,50 @@
     window.postMessage({ source: "IRONHEART_HUD", type, ...extra }, "*");
   }
 
+  // Optimal Shoot-the-Moon choice for PlayOK (-1 = -26 to self, +1 = +26 to opponents)
+  function chooseOptimalMoonOption(scores, targetScore) {
+    const target = targetScore || 100;
+    const me = scores[0] || 0;
+    const opps = [scores[1] || 0, scores[2] || 0, scores[3] || 0];
+    const oppPlus = opps.map((s) => s + 26);
+    const someoneBusts = oppPlus.some((s) => s >= target);
+    const minOppPlus = Math.min(...oppPlus);
+    // If +26 ends the match AND we strictly beat every opponent, take +26 immediately to win!
+    if (someoneBusts) {
+      if (me < minOppPlus) return 1; // guaranteed win!
+      // Otherwise +26 would end the match while we're tied/behind -> take -26 to stay alive!
+      return -1;
+    }
+    // If no one busts, +26 vs -26 has identical point spread EXCEPT +26 shortens the match
+    // (good when we're ahead, bad when we're behind).
+    const minOpp = Math.min(...opps);
+    return me <= minOpp ? 1 : -1;
+  }
+
+  function pickLegalBestCard(ev, state) {
+    if (!ev || !ev.best_card) return null;
+    const legal = state && Array.isArray(state.legal_moves) && state.legal_moves.length > 0
+      ? state.legal_moves
+      : null;
+    if (!legal || legal.includes(ev.best_card)) {
+      return ev.best_card;
+    }
+    if (Array.isArray(ev.move_candidates)) {
+      for (const m of ev.move_candidates) {
+        if (legal.includes(m.card)) return m.card;
+      }
+    }
+    return legal[0];
+  }
+
   function buildHud() {
     const hud = document.createElement("div");
     hud.id = "ih-hud";
     if (settings.collapsed) hud.classList.add("ih-collapsed");
+
+    const siteHint = isPlayOk
+      ? "Join & sit at a PlayOK Hearts table to begin."
+      : "Click Deal on CardGames.io to begin.";
 
     hud.innerHTML = `
       <div class="ih-header" id="ih-drag-handle">
@@ -73,7 +130,7 @@
       <div class="ih-body">
         <div class="ih-toggle-grid">
           <button class="ih-btn" id="ih-btn-auto">Auto-Play: OFF</button>
-          <button class="ih-btn" id="ih-btn-deal">Auto-Deal: OFF</button>
+          <button class="ih-btn" id="ih-btn-deal">${isPlayOk ? "Auto-Start: OFF" : "Auto-Deal: OFF"}</button>
         </div>
 
         <div class="ih-row">
@@ -106,7 +163,7 @@
             <span class="ih-mono" id="ih-timing-label"></span>
           </div>
           <div class="ih-cands" id="ih-cands">
-            <div class="ih-label" style="font-size:11px;">Click Deal on CardGames.io to begin.</div>
+            <div class="ih-label" style="font-size:11px;">${siteHint}</div>
           </div>
         </div>
 
@@ -167,7 +224,8 @@
       autoBtn.textContent = settings.autoPlay ? "Auto-Play: ON" : "Auto-Play: OFF";
       autoBtn.classList.toggle("ih-active-auto", settings.autoPlay);
 
-      dealBtn.textContent = settings.autoDeal ? "Auto-Deal: ON" : "Auto-Deal: OFF";
+      const dealPrefix = isPlayOk ? "Auto-Start" : "Auto-Deal";
+      dealBtn.textContent = settings.autoDeal ? `${dealPrefix}: ON` : `${dealPrefix}: OFF`;
       dealBtn.classList.toggle("ih-active-on", settings.autoDeal);
 
       botSel.value = settings.bot;
@@ -198,13 +256,15 @@
 
     autoBtn.addEventListener("click", () => {
       settings.autoPlay = !settings.autoPlay;
+      if (settings.autoPlay && !settings.autoDeal) {
+        settings.autoDeal = true;
+      }
       saveSettings();
       syncControlsUI();
       if (settings.autoPlay) {
         maybeAutoAct();
-      } else if (autoTimer) {
-        clearTimeout(autoTimer);
-        autoTimer = null;
+      } else {
+        clearAutoTimers();
       }
     });
 
@@ -213,7 +273,7 @@
       saveSettings();
       syncControlsUI();
       if (settings.autoDeal && latestState && (latestState.phase === "deal" || latestState.phase === "hand_over")) {
-        sendToPage("DEAL_OR_NEXT");
+        maybeAutoAct();
       }
     });
 
@@ -260,14 +320,18 @@
   function updateBackendFooter() {
     const el = document.getElementById("ih-backend-status");
     if (!el) return;
+    const ruleTag =
+      latestState && latestState.site === "playok"
+        ? ` · ${latestState.target_score || 100}pt${latestState.jack_minus_10 ? " ⚠J♦" : ""}`
+        : "";
     if (settings.engine === "native") {
       if (nativeOnline) {
-        el.innerHTML = `<span class="ih-dot"></span>Native :7878 Online`;
+        el.innerHTML = `<span class="ih-dot"></span>Native :7878${ruleTag}`;
       } else {
-        el.innerHTML = `<span class="ih-dot ih-dot-off"></span>Native offline → WASM`;
+        el.innerHTML = `<span class="ih-dot ih-dot-off"></span>Native off → WASM${ruleTag}`;
       }
     } else {
-      el.innerHTML = `<span class="ih-dot"></span>Built-in WASM`;
+      el.innerHTML = `<span class="ih-dot"></span>WASM${ruleTag}`;
     }
   }
 
@@ -300,34 +364,100 @@
   }
 
   function executeRecommended() {
-    if (!latestEval || !latestEval.ok || !latestState) return;
+    if (!latestState) return;
+    if (latestState.phase === "deal" || latestState.phase === "hand_over") {
+      sendToPage("DEAL_OR_NEXT");
+      return;
+    }
+    if (latestState.phase === "confirm_ok") {
+      sendToPage("CONFIRM_OK");
+      return;
+    }
+    if (latestState.phase === "moon_choice") {
+      const opt = chooseOptimalMoonOption(latestState.match_scores, latestState.target_score);
+      sendToPage("MOON_CHOICE", { choice: opt });
+      return;
+    }
+    if (!latestEval || !latestEval.ok) return;
     if (latestState.phase === "pass" && latestEval.mode === "pass" && latestEval.best_pass) {
       sendToPage("PASS_CARDS", { cards: latestEval.best_pass });
-    } else if (latestState.phase === "play" && latestEval.mode === "play" && latestEval.best_card) {
-      sendToPage("PLAY_CARD", { card: latestEval.best_card });
+    } else if (latestState.phase === "play" && latestEval.mode === "play") {
+      const card = pickLegalBestCard(latestEval, latestState);
+      if (card) sendToPage("PLAY_CARD", { card });
     }
   }
 
-  function maybeAutoAct() {
-    if (autoTimer) {
-      clearTimeout(autoTimer);
-      autoTimer = null;
+  function scheduleAutoRetry(expectedPhase, expectedKey) {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
     }
+    if (retryCount >= 10) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!latestState) return;
+      const stillSamePhase = latestState.phase === expectedPhase;
+      const stillSameKey = expectedKey === null || lastEvalKey === expectedKey;
+      if (!stillSamePhase || !stillSameKey) return;
+
+      const wantDeal = settings.autoDeal && (expectedPhase === "deal" || expectedPhase === "hand_over");
+      const wantPlay =
+        settings.autoPlay &&
+        (expectedPhase === "pass" ||
+          expectedPhase === "play" ||
+          expectedPhase === "confirm_ok" ||
+          expectedPhase === "moon_choice");
+
+      if (!wantDeal && !wantPlay) return;
+      retryCount += 1;
+      executeRecommended();
+      scheduleAutoRetry(expectedPhase, expectedKey);
+    }, 750);
+  }
+
+  function maybeAutoAct() {
+    clearAutoTimers();
     if (!latestState) return;
 
-    if (settings.autoDeal && (latestState.phase === "deal" || latestState.phase === "hand_over")) {
-      autoTimer = setTimeout(() => sendToPage("DEAL_OR_NEXT"), Math.max(400, settings.delayMs));
+    const phase = latestState.phase;
+
+    if (settings.autoDeal && (phase === "deal" || phase === "hand_over")) {
+      autoTimer = setTimeout(() => {
+        autoTimer = null;
+        if (!settings.autoDeal || !latestState || latestState.phase !== phase) return;
+        sendToPage("DEAL_OR_NEXT");
+        scheduleAutoRetry(phase, null);
+      }, Math.max(420, settings.delayMs));
       return;
     }
 
-    if (!settings.autoPlay || !latestEval || !latestEval.ok) return;
+    if (!settings.autoPlay) return;
+
+    if (phase === "confirm_ok" || phase === "moon_choice") {
+      const jitter = Math.floor(Math.random() * 100);
+      autoTimer = setTimeout(() => {
+        autoTimer = null;
+        if (!settings.autoPlay || !latestState || latestState.phase !== phase) return;
+        executeRecommended();
+        scheduleAutoRetry(phase, null);
+      }, Math.max(250, settings.delayMs) + jitter);
+      return;
+    }
+
+    if (!latestEval || !latestEval.ok) return;
     if (
-      (latestState.phase === "pass" && latestEval.mode === "pass") ||
-      (latestState.phase === "play" && latestEval.mode === "play")
+      (phase === "pass" && latestEval.mode === "pass") ||
+      (phase === "play" && latestEval.mode === "play")
     ) {
+      const keySnap = lastEvalKey;
       const jitter = Math.floor(Math.random() * 120);
       autoTimer = setTimeout(() => {
+        autoTimer = null;
+        if (!settings.autoPlay || !latestState || latestState.phase !== phase || lastEvalKey !== keySnap) {
+          return;
+        }
         executeRecommended();
+        scheduleAutoRetry(phase, keySnap);
       }, settings.delayMs + jitter);
     }
   }
@@ -350,7 +480,7 @@
     timeEl.textContent = `${tag} · ${ev.elapsed_ms ?? 0}ms (${ev.backend || "wasm"})`;
 
     if (ev.mode === "pass" && ev.pass_candidates) {
-      phaseEl.textContent = `Pass 3 (${latestState.pass_dir.toUpperCase()})`;
+      phaseEl.textContent = `Pass 3 (${(latestState.pass_dir || "left").toUpperCase()})`;
       candsEl.innerHTML = "";
       ev.pass_candidates.slice(0, 3).forEach((p, idx) => {
         const row = document.createElement("div");
@@ -368,7 +498,16 @@
     } else if (ev.mode === "play" && ev.move_candidates) {
       phaseEl.textContent = `Trick ${ev.tricks_played + 1}/13 · ${ev.hearts_broken ? "♥ Broken" : "♥ Safe"}`;
       candsEl.innerHTML = "";
-      ev.move_candidates.slice(0, 4).forEach((m, idx) => {
+      const legalSet =
+        latestState && Array.isArray(latestState.legal_moves) && latestState.legal_moves.length > 0
+          ? new Set(latestState.legal_moves)
+          : null;
+      const shown = legalSet
+        ? ev.move_candidates.filter((m) => legalSet.has(m.card))
+        : ev.move_candidates;
+      const list = shown.length > 0 ? shown : ev.move_candidates;
+
+      list.slice(0, 4).forEach((m, idx) => {
         const row = document.createElement("div");
         row.className = idx === 0 ? "ih-cand ih-cand-top" : "ih-cand";
         row.title = m.reason || "";
@@ -379,7 +518,8 @@
         row.addEventListener("click", () => sendToPage("PLAY_CARD", { card: m.card }));
         candsEl.appendChild(row);
       });
-      playBtn.textContent = `Play ${ev.best_card}`;
+      const bestCard = pickLegalBestCard(ev, latestState) || ev.best_card;
+      playBtn.textContent = `Play ${bestCard}`;
       playBtn.disabled = false;
     }
 
@@ -388,33 +528,110 @@
 
   function handleState(state) {
     latestState = state;
+    updateBackendFooter();
+
     const phaseEl = document.getElementById("ih-phase-label");
     const candsEl = document.getElementById("ih-cands");
     const playBtn = document.getElementById("ih-btn-play-now");
+
+    if (state.phase === "lobby" || state.phase === "waiting_table") {
+      clearAutoTimers();
+      latestEval = null;
+      lastEvalKey = "";
+      sendToPage("CLEAR_HIGHLIGHTS");
+      if (phaseEl) {
+        phaseEl.textContent =
+          state.phase === "lobby" ? "PlayOK Lobby" : `Table #${state.tableId || ""} · Waiting for players`;
+      }
+      if (candsEl) {
+        candsEl.innerHTML = `<div class="ih-label" style="font-size:11px;">${
+          state.phase === "lobby"
+            ? "Open or join a table and take a seat (#1–#4)."
+            : "Seated! Waiting for table to fill or start."
+        }</div>`;
+      }
+      if (playBtn) {
+        playBtn.textContent = "Waiting for Table";
+        playBtn.disabled = true;
+      }
+      return;
+    }
 
     if (state.phase === "deal" || state.phase === "hand_over") {
       latestEval = null;
       lastEvalKey = "";
       sendToPage("CLEAR_HIGHLIGHTS");
-      if (phaseEl) phaseEl.textContent = state.phase === "deal" ? "Ready to Deal" : "Hand Complete";
+      if (phaseEl) {
+        phaseEl.textContent =
+          state.phase === "deal"
+            ? (state.site === "playok" ? "Ready to Start" : "Ready to Deal")
+            : "Hand Complete";
+      }
       if (candsEl) {
         candsEl.innerHTML = `<div class="ih-label" style="font-size:11px;">Scores: You ${state.match_scores[0]} · L ${state.match_scores[1]} · T ${state.match_scores[2]} · R ${state.match_scores[3]}</div>`;
       }
       if (playBtn) {
-        playBtn.textContent = state.phase === "deal" ? "Deal Hand" : "Next Hand";
+        playBtn.textContent =
+          state.phase === "deal"
+            ? (state.site === "playok" ? "Start Game" : "Deal Hand")
+            : "Next Hand";
         playBtn.disabled = false;
-        playBtn.onclick = () => sendToPage("DEAL_OR_NEXT");
       }
       maybeAutoAct();
       return;
     }
 
-    if (playBtn) {
-      playBtn.onclick = () => executeRecommended();
+    if (state.phase === "confirm_ok") {
+      latestEval = null;
+      lastEvalKey = "";
+      if (phaseEl) phaseEl.textContent = "Pass Complete";
+      if (candsEl) {
+        const rec = state.received && state.received.length > 0
+          ? `Received: ${state.received.map(formatCardHtml).join(" ")}`
+          : "Confirm received cards to begin play.";
+        candsEl.innerHTML = `<div class="ih-label" style="font-size:11px;">${rec}</div>`;
+      }
+      if (playBtn) {
+        playBtn.textContent = "Confirm OK";
+        playBtn.disabled = false;
+      }
+      maybeAutoAct();
+      return;
+    }
+
+    if (state.phase === "moon_choice") {
+      latestEval = null;
+      lastEvalKey = "";
+      const opt = chooseOptimalMoonOption(state.match_scores, state.target_score);
+      if (phaseEl) phaseEl.textContent = "Shoot the Moon!";
+      if (candsEl) {
+        candsEl.innerHTML = "";
+        [
+          { val: 1, label: "+26 to Opponents" },
+          { val: -1, label: "-26 from Your Score" },
+        ].forEach((item) => {
+          const row = document.createElement("div");
+          row.className = item.val === opt ? "ih-cand ih-cand-top" : "ih-cand";
+          row.innerHTML = `
+            <span class="ih-cand-cards">${item.val === opt ? "★ " : ""}${item.label}</span>
+            <span class="ih-cand-ev">${item.val === opt ? "BEST" : "ALT"}</span>
+          `;
+          row.addEventListener("click", () => sendToPage("MOON_CHOICE", { choice: item.val }));
+          candsEl.appendChild(row);
+        });
+      }
+      if (playBtn) {
+        playBtn.textContent = opt === 1 ? "Choose +26 to Opponents" : "Choose -26 from Self";
+        playBtn.disabled = false;
+      }
+      maybeAutoAct();
+      return;
     }
 
     if (state.phase !== "pass" && state.phase !== "play") {
+      clearAutoTimers();
       latestEval = null;
+      lastEvalKey = "";
       sendToPage("CLEAR_HIGHLIGHTS");
       if (phaseEl) {
         phaseEl.textContent =
@@ -426,10 +643,9 @@
       return;
     }
 
-    // Fast path: if only 1 legal move in play mode, we still run engine for EV display,
-    // or execute immediately if auto-play is on.
     const evalKey = JSON.stringify({
       m: state.phase,
+      hs: state.handSerial,
       b: settings.bot,
       e: settings.engine,
       h: state.hand,
@@ -437,8 +653,10 @@
       cur: state.current_trick,
       pd: state.pass_dir,
       po: state.passed_out,
+      ts: state.target_score,
     });
     if (evalKey === lastEvalKey) return;
+    clearAutoTimers();
     lastEvalKey = evalKey;
 
     const mySeq = ++evalSeq;

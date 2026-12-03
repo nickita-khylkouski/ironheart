@@ -7,7 +7,7 @@
   body {
     margin: 0;
     padding: 14px;
-    width: 270px;
+    width: 276px;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     background: #0f1117;
     color: #f3f4f6;
@@ -36,6 +36,11 @@
     color: #d1d5db;
   }
   .box strong { color: #f9fafb; }
+  .btns {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
   a.btn {
     display: block;
     text-align: center;
@@ -46,6 +51,9 @@
     padding: 8px 10px;
     border-radius: 8px;
     font-size: 12.5px;
+  }
+  a.btn.alt {
+    background: linear-gradient(135deg, #059669, #047857);
   }
   a.btn:hover { filter: brightness(1.1); }
   code {
@@ -59,14 +67,17 @@
 </style>
 </head>
 <body>
-  <h1>♠️ IronHeart v4</h1>
+  <h1>♠️ IronHeart v4.1</h1>
   <p class="sub">Zero-NN Rust Grandmaster Hearts Engine (WASM + Exact 7-Trick DD)</p>
   <div class="box">
-    <strong>Zero Setup:</strong> Open CardGames.io Hearts and the floating IronHeart HUD appears automatically. Toggle <strong>Auto-Play</strong> or use <strong>Advisor</strong> highlights.
+    <strong>Zero Setup:</strong> Open <strong>CardGames.io Hearts</strong> or <strong>PlayOK Hearts</strong> and the floating IronHeart HUD appears automatically. Toggle <strong>Auto-Play</strong> or use <strong>Advisor</strong> mode.
   </div>
   <div class="box">
     <strong>Optional Turbo Mode:</strong> Run <code>ironheart serve</code> locally for multi-core native <code>gm-deep</code>, then select <em>Local Native (:7878)</em> in the HUD.
   </div>
-  <a class="btn" href="https://cardgames.io/hearts/" target="_blank" rel="noopener">Open CardGames.io Hearts →</a>
+  <div class="btns">
+    <a class="btn" href="https://cardgames.io/hearts/" target="_blank" rel="noopener">Open CardGames.io Hearts →</a>
+    <a class="btn alt" href="https://www.playok.com/en/hearts/" target="_blank" rel="noopener">Open PlayOK Hearts →</a>
+  </div>
 </body>
 </html>

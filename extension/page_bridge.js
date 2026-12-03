@@ -1,4 +1,4 @@
-// IronHeart v4 — MAIN-world CardGames.io Hearts DOM bridge.
+// IronHeart v4.1 — MAIN-world CardGames.io Hearts DOM bridge.
 // Strictly observes ONLY public / human-visible information (never reads opponents' hidden hands).
 (() => {
   if (window.__IRONHEART_BRIDGE_LOADED__) return;
@@ -102,7 +102,6 @@
     }
     if (foundAny) return scores;
 
-    // Fallback: read totals row of #scorecard if inline scores aren't populated yet
     const rows = document.querySelectorAll("#scorecard tbody tr, #scorecard tr");
     if (rows.length > 0) {
       const last = rows[rows.length - 1];
@@ -138,6 +137,8 @@
     expectedLeader: null,
     seenPlayedCodes: new Set(),
     lastKnownDeckEl: null,
+    // Strictly our own bottom-player reference (only read .canPlay boolean to avoid stale card.playable)
+    myPlayerObj: null,
     busyAction: false,
   };
 
@@ -151,11 +152,10 @@
     tracker.currentTrickMap = new Map();
     tracker.expectedLeader = null;
     tracker.seenPlayedCodes = new Set();
+    tracker.myPlayerObj = null;
   }
 
   function ingestPublicPlayedCards(cardEls) {
-    // Detect fresh deal: if previously played card codes are no longer in the DOM with playedBy,
-    // or all cards were replaced by clearTable().
     const nowPlayed = [];
     for (const el of cardEls) {
       if (el.card && el.card.playedBy) {
@@ -163,6 +163,9 @@
         const seat = seatFromPlayedBy(el.card);
         if (code && seat !== null) {
           nowPlayed.push({ code, seat });
+          if (seat === 0 && !tracker.myPlayerObj) {
+            tracker.myPlayerObj = el.card.playedBy;
+          }
         }
       }
     }
@@ -179,7 +182,6 @@
     }
     if (newlyPlayed.length === 0) return;
 
-    // Place newly observed played cards into exact chronological trick order.
     // On trick 0, whoever played 2C is guaranteed to be leader.
     if (tracker.expectedLeader === null) {
       const twoClubs = newlyPlayed.find((x) => x.code === "2C") || nowPlayed.find((x) => x.code === "2C");
@@ -190,21 +192,19 @@
       }
     }
 
-    // Consume cards in trick rounds (handles rapid veryFast opponent plays cleanly).
+    // Consume cards in exact clockwise trick order (handles rapid veryFast opponent plays cleanly).
     let pending = newlyPlayed.slice();
     let safety = 0;
-    while (pending.length > 0 && safety < 20) {
+    while (pending.length > 0 && safety < 24) {
       safety++;
       const leader = tracker.expectedLeader !== null ? tracker.expectedLeader : pending[0].seat;
       if (tracker.expectedLeader === null) tracker.expectedLeader = leader;
 
-      // Next expected seat in clockwise order
       const nextOffset = tracker.currentTrickMap.size;
       const expectedSeat = (leader + nextOffset) & 3;
       const matchIdx = pending.findIndex((x) => x.seat === expectedSeat);
 
       if (matchIdx === -1) {
-        // Fallback: if we somehow missed an ordering signal, consume first pending
         const item = pending.shift();
         tracker.seenPlayedCodes.add(item.code);
         tracker.currentTrickMap.set(item.seat, item.code);
@@ -235,6 +235,27 @@
     }
   }
 
+  function findDealButton() {
+    const direct = document.getElementById("deal");
+    if (direct && isVisible(direct)) return direct;
+    const inner = document.querySelector("#deal button");
+    if (inner && isVisible(inner)) return inner;
+    return null;
+  }
+
+  function findNextHandButton() {
+    const nextBtn = document.getElementById("start-new-game");
+    if (
+      nextBtn &&
+      isVisible(nextBtn) &&
+      !nextBtn.disabled &&
+      nextBtn.getAttribute("disabled") !== "disabled"
+    ) {
+      return nextBtn;
+    }
+    return null;
+  }
+
   function snapshotState() {
     const cardEls = Array.from(document.querySelectorAll("#play-page .card"));
 
@@ -245,10 +266,9 @@
       }
     }
 
-    // Detect fresh deal when first card element identity changed
+    // Detect fresh deal when first card element identity changed and old deck was removed
     const firstEl = cardEls[0] || null;
     if (firstEl && tracker.lastKnownDeckEl && firstEl !== tracker.lastKnownDeckEl) {
-      // Only reset if old deck element is detached from DOM
       if (!document.contains(tracker.lastKnownDeckEl)) {
         resetHandTracker();
       }
@@ -279,23 +299,41 @@
     // 2. Ingest publicly played face-up cards
     ingestPublicPlayedCards(cardEls);
 
-    // 3. Determine UI phase
+    // 3. Determine UI phase with exact turn-slot verification
+    // NOTE: CardGames.io never resets el.card.playable=false after you play a card,
+    // so we MUST combine mathematical turn-slot math with bottomPlayer.canPlay!
     const passBtn = document.getElementById("passCards");
     const passBtnVisible = passBtn && isVisible(passBtn);
     const passAlreadySubmitted =
       passBtnVisible && Math.abs(parseFloat(window.getComputedStyle(passBtn).opacity) - 0.5) < 0.08;
     const domPassDir = readPassDirFromDom();
 
-    const dealBtn = document.querySelector("#deal button");
-    const dealVisible = dealBtn && isVisible(dealBtn);
-    const nextHandBtn = document.getElementById("start-new-game");
-    const nextHandVisible =
-      nextHandBtn && isVisible(nextHandBtn) && !nextHandBtn.disabled && nextHandBtn.getAttribute("disabled") !== "disabled";
+    const dealBtn = findDealButton();
+    const nextHandBtn = findNextHandButton();
+
+    const T = tracker.completedTricks.length;
+    const L = tracker.currentTrickMap.size;
+
+    const isMathMyTurn =
+      myHand.length > 0 &&
+      myHand.length === 13 - T &&
+      !tracker.currentTrickMap.has(0) &&
+      (T === 0 && L === 0
+        ? myHand.includes("2C")
+        : tracker.expectedLeader !== null && ((tracker.expectedLeader + L) & 3) === 0);
+
+    // Before our first play of the hand, CardGames.io starts every card with playable=false
+    // and flips playable=true ONLY when bottomPlayer.canPlay becomes true.
+    // After our first play, tracker.myPlayerObj is our own bottom-player object whose .canPlay
+    // is the exact authoritative UI gate.
+    const isUiReadyToPlay = tracker.myPlayerObj
+      ? Boolean(tracker.myPlayerObj.canPlay)
+      : playableCodes.length > 0;
 
     let phase = "waiting";
-    if (dealVisible) {
+    if (dealBtn) {
       phase = "deal";
-    } else if (nextHandVisible) {
+    } else if (nextHandBtn) {
       phase = "hand_over";
     } else if (passBtnVisible && !passAlreadySubmitted && myHand.length === 13 && domPassDir) {
       phase = "pass";
@@ -305,14 +343,14 @@
       }
     } else if (passBtnVisible && passAlreadySubmitted) {
       phase = "waiting_pass";
-    } else if (playableCodes.length > 0) {
+    } else if (isMathMyTurn && isUiReadyToPlay) {
       phase = "play";
       // Capture exact passed_out / received once play starts after a pass hand
       if (
         tracker.prePassHand &&
         tracker.passedOut.length === 0 &&
-        tracker.completedTricks.length === 0 &&
-        tracker.currentTrickMap.size <= 3 &&
+        T === 0 &&
+        L <= 3 &&
         myHand.length === 13
       ) {
         const preSet = new Set(tracker.prePassHand);
@@ -328,9 +366,9 @@
 
     // Build ordered current trick array
     let currentTrick = null;
-    if (tracker.currentTrickMap.size > 0 && tracker.expectedLeader !== null) {
+    if (L > 0 && tracker.expectedLeader !== null) {
       const cards = [];
-      for (let i = 0; i < tracker.currentTrickMap.size; i++) {
+      for (let i = 0; i < L; i++) {
         const s = (tracker.expectedLeader + i) & 3;
         const c = tracker.currentTrickMap.get(s);
         if (c) cards.push(c);
@@ -343,13 +381,14 @@
     const matchScores = readMatchScores();
 
     return {
+      site: "cardgames",
       phase,
       handSerial: tracker.handSerial,
       pass_dir: tracker.passDir,
       match_scores: matchScores,
       target_score: 100,
       hand: myHand,
-      playable: playableCodes,
+      playable: isUiReadyToPlay ? playableCodes : [],
       selected: selectedCodes,
       passed_out: tracker.passedOut,
       received: tracker.received,
@@ -359,7 +398,7 @@
     };
   }
 
-  function clickCardElement(el) {
+  function clickElement(el) {
     if (!el) return false;
     const rect = el.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
@@ -373,24 +412,6 @@
       which: 1,
       clientX: cx,
       clientY: cy,
-    };
-    el.dispatchEvent(new MouseEvent("mousedown", opts));
-    el.dispatchEvent(new MouseEvent("mouseup", opts));
-    el.dispatchEvent(new MouseEvent("click", opts));
-    return true;
-  }
-
-  function clickButton(el) {
-    if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    const opts = {
-      bubbles: true,
-      cancelable: true,
-      view: window,
-      button: 0,
-      which: 1,
-      clientX: rect.left + rect.width / 2,
-      clientY: rect.top + rect.height / 2,
     };
     el.dispatchEvent(new MouseEvent("mousedown", opts));
     el.dispatchEvent(new MouseEvent("mouseup", opts));
@@ -445,13 +466,14 @@
       const snap = snapshotState();
       if (snap.phase !== "play") return;
       const el = snap._elements.get(cardCode);
-      if (el && el.card && el.card.playable) {
-        clickCardElement(el);
+      if (el) {
+        clickElement(el);
       }
     } finally {
       setTimeout(() => {
         tracker.busyAction = false;
-      }, 120);
+        publishState(false);
+      }, 150);
     }
   }
 
@@ -468,7 +490,7 @@
         if (!targetSet.has(sel)) {
           const el = snap._elements.get(sel);
           if (el) {
-            clickCardElement(el);
+            clickElement(el);
             await sleep(90);
           }
         }
@@ -482,41 +504,49 @@
         if (!already.has(code)) {
           const el = snap._elements.get(code);
           if (el) {
-            clickCardElement(el);
+            clickElement(el);
             await sleep(110);
           }
         }
       }
 
-      await sleep(140);
+      await sleep(150);
       snap = snapshotState();
       if (snap.phase === "pass" && snap.selected.length === 3) {
         const passBtn = document.getElementById("passCards");
         if (passBtn && isVisible(passBtn)) {
-          clickButton(passBtn);
+          clickElement(passBtn);
         }
       }
     } finally {
       setTimeout(() => {
         tracker.busyAction = false;
-      }, 250);
+        publishState(false);
+      }, 280);
     }
   }
 
   function executeDealOrNext() {
     if (tracker.busyAction) return;
-    const dealBtn = document.querySelector("#deal button");
-    if (dealBtn && isVisible(dealBtn)) {
-      clickButton(dealBtn);
-      return;
-    }
-    const nextBtn = document.getElementById("start-new-game");
-    if (nextBtn && isVisible(nextBtn) && !nextBtn.disabled && nextBtn.getAttribute("disabled") !== "disabled") {
-      clickButton(nextBtn);
+    tracker.busyAction = true;
+    try {
+      const dealBtn = findDealButton();
+      if (dealBtn) {
+        clickElement(dealBtn);
+        return;
+      }
+      const nextBtn = findNextHandButton();
+      if (nextBtn) {
+        clickElement(nextBtn);
+      }
+    } finally {
+      setTimeout(() => {
+        tracker.busyAction = false;
+        publishState(false);
+      }, 300);
     }
   }
 
-  // Listen for commands from the ISOLATED content script (HUD)
   window.addEventListener("message", (ev) => {
     if (ev.source !== window || !ev.data || ev.data.source !== "IRONHEART_HUD") return;
     const msg = ev.data;
@@ -541,8 +571,8 @@
     const { _elements, ...publicSnap } = snap;
     const sig = JSON.stringify({
       p: publicSnap.phase,
+      hs: publicSnap.handSerial,
       h: publicSnap.hand,
-      pl: publicSnap.playable,
       ct: publicSnap.completed_tricks.length,
       cur: publicSnap.current_trick,
       pd: publicSnap.pass_dir,
@@ -557,15 +587,14 @@
     }
   }
 
-  // Observe #play-page mutations + lightweight 120ms heartbeat for smooth real-time tracking
   const playPage = document.getElementById("play-page") || document.body;
   const obs = new MutationObserver(() => publishState(false));
   obs.observe(playPage, {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["class", "style"],
+    attributeFilter: ["class", "style", "disabled"],
   });
   setInterval(() => publishState(false), 120);
-  setTimeout(() => publishState(true), 300);
+  setTimeout(() => publishState(true), 250);
 })();
