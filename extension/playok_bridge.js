@@ -716,6 +716,7 @@
         matchEndedAt: 0,
         startClickedAt: 0,
         leaveAttemptedAt: 0,
+        lastHand13At: 0,
         optionsConfigured: false,
         hostTtype: 0,
         hostGateRelaxed: false,
@@ -1084,21 +1085,35 @@
         recentLeaveAttempts.delete(tableId);
         if (!prevInGame) {
           if (t.wasInGame) {
-            forgetHand(t);
-            t.scoreMask = 0;
-            resetHandState(t);
-            t.prevHandLen = 0;
-            t.myHandRaw = [];
-            t.myHandCodes = [];
-            t.scores = [0, 0, 0, 0];
-            t.gameOutcome = 8;
-            t.activeSeat = -1;
-            t.joinedAt = Date.now();
-            t.epoch = t.joinedAt;
+            const alreadyDealtFresh =
+              t.matchEndedAt > 0 &&
+              t.lastHand13At >= t.matchEndedAt &&
+              t.myHandCodes.length === 13 &&
+              t.completedTricks.length === 0 &&
+              t.seenPlayedCodes.size === 0;
+            if (alreadyDealtFresh) {
+              t.gameOutcome = 8;
+              t.joinedAt = Date.now();
+              t.epoch = t.joinedAt;
+            } else {
+              forgetHand(t);
+              t.scoreMask = 0;
+              resetHandState(t);
+              t.prevHandLen = 0;
+              t.myHandRaw = [];
+              t.myHandCodes = [];
+              t.scores = [0, 0, 0, 0];
+              t.gameOutcome = 8;
+              t.activeSeat = -1;
+              t.joinedAt = Date.now();
+              t.epoch = t.joinedAt;
+            }
           }
-          t.lastPassDir = null;
-          t.lastPassHandSerial = 0;
-          t.unknownPassLoggedSerial = -1;
+          if (!(t.matchEndedAt > 0 && t.lastHand13At >= t.matchEndedAt && t.myHandCodes.length === 13 && t.completedTricks.length === 0)) {
+            t.lastPassDir = null;
+            t.lastPassHandSerial = 0;
+            t.unknownPassLoggedSerial = -1;
+          }
           // Reset empty-room strikes for this room since a real game started here!
           if (currentRoomName) {
             const h = getRoomHist(currentRoomName);
@@ -1118,6 +1133,8 @@
         // Match just ended!
         t.matchEndedAt = Date.now();
         t.joinedAt = t.matchEndedAt;
+        t.startClickedAt = 0;
+      } else if (!nowInGame && (t.ja & 8) === 0 && (t.Ka & 8) === 0) {
         t.startClickedAt = 0;
       }
 
@@ -1432,6 +1449,7 @@
         t.prevHandLen = myHandUpdate.codes.length;
         t.myHandRaw = myHandUpdate.rawCards;
         t.myHandCodes = myHandUpdate.codes;
+        if (myHandUpdate.codes.length === 13) t.lastHand13At = Date.now();
         sawHand13 = true;
       }
 
@@ -1733,26 +1751,31 @@
     }, 450);
   }
 
-  function leaveTable(tableId, cooldownMs = 35000) {
+  function leaveTable(tableId, cooldownMs = 35000, retryUiClose = false) {
     if (!tableId) return;
+    const t = tables.get(tableId);
+    // Never leave an active live match; only allow post-game / non-game / stuck terminal exits.
+    if (t && (t.ja & 1) !== 0 && t.gameOutcome === 8) return;
     const now = Date.now();
     if (!recentLeaveAttempts.has(tableId)) {
       recentLeaveAttempts.set(tableId, now);
     }
     blockedTables.set(tableId, now + cooldownMs);
+    if (t) t.leaveAttemptedAt = now;
+    // Keep table entry until server confirms close via op=74 so an in-flight rematch start
+    // never drops mySeat or ignores Hand 1's rack/prompt.
     sendWsInts([73, tableId]);
-    if (createdByUsTableId === tableId) createdByUsTableId = null;
-    if (currentOpenTableId === tableId) currentOpenTableId = null;
-    if (activeTableId === tableId) activeTableId = null;
-    tables.delete(tableId);
-    // Also click PlayOK's close-table button ("X") if currently visible so UI returns cleanly to lobby
-    try {
-      const closeBtn = Array.from(document.querySelectorAll("button")).find(
-        (b) => b.textContent && b.textContent.trim() === "X" && b.offsetParent !== null
-      );
-      if (closeBtn) closeBtn.click();
-    } catch (_) {
-      // ignore
+    // Only click PlayOK's close-table button ("X") on retry if server [74] didn't close the UI,
+    // so an in-flight rematch never has its table panel closed out from under it.
+    if (retryUiClose) {
+      try {
+        const closeBtn = Array.from(document.querySelectorAll("button")).find(
+          (b) => b.textContent && b.textContent.trim() === "X" && b.offsetParent !== null
+        );
+        if (closeBtn) closeBtn.click();
+      } catch (_) {
+        // ignore
+      }
     }
   }
 
@@ -1829,6 +1852,17 @@
         return;
       }
 
+      // If we already asked the server to close this table, wait for op=74 (or retry every 4s)
+      // rather than double-booking into a second table while PlayOK may still seat us here.
+      if (t.leaveAttemptedAt > 0) {
+        if (now - t.leaveAttemptedAt >= 4000) {
+          lastJoinActionAt = now;
+          leaveTable(t.tableId, 30000, true);
+          publishState(false);
+        }
+        return;
+      }
+
       // Watchdog 2b: Match ended > 45s ago and we're still trapped at the table -> hard-recover to lobby
       if (t.matchEndedAt > 0 && now - t.matchEndedAt > 45000) {
         recoverToLobby("post_match_stuck", {
@@ -1856,8 +1890,10 @@
         return;
       }
 
-      // 2b. Post-match rematch timeout: if match ended and others didn't restart within 12s -> leave & find fresh game!
-      if (t.matchEndedAt > 0 && now - t.matchEndedAt > 12000) {
+      // 2b. Post-match rematch timeout: leave after 12s ONLY if we have NOT committed to Start
+      // (once we click Start, let 2d give the table 15s from startClickedAt so we never race a live start).
+      const recentlyClickedStart = t.startClickedAt > 0 && now - t.startClickedAt < 3000;
+      if (t.matchEndedAt > 0 && !alreadyClickedStart && !recentlyClickedStart && now - t.matchEndedAt > 12000) {
         autoJoinStatus = `Rematch stalled #${t.tableId} → next table`;
         lastJoinActionAt = now;
         leaveTable(t.tableId, 30000);
@@ -1866,7 +1902,7 @@
       }
 
       // 2c. All 4 seats ready -> click Start!
-      if (canClickStart) {
+      if (canClickStart && !t.startClickedAt) {
         t.startClickedAt = now;
         lastJoinActionAt = now;
         autoJoinStatus = `Starting #${t.tableId}…`;
@@ -1926,9 +1962,12 @@
         if (waitedMs > roomHopThresholdMs && now - lastRoomSwitchAt >= 18000) {
           const altRoom = findBestAlternateRoom(4);
           if (altRoom) {
-            leaveTable(t.tableId, 30000);
+            const leavingTid = t.tableId;
+            leaveTable(leavingTid, 30000);
             setTimeout(() => {
-              if (!autoJoinConfig.enabled || selectActiveTable()) return;
+              const cur = selectActiveTable();
+              if (!autoJoinConfig.enabled || (cur && (cur.ja & 1))) return;
+              if (cur && cur.tableId !== leavingTid) return;
               switchToRoom(altRoom, "empty_table_room_hop", 150000);
             }, 350);
             lastJoinActionAt = now;
@@ -1955,6 +1994,22 @@
 
     // Case 3: Spectating an open table (mySeat === -1)
     if (t && t.mySeat === -1) {
+      const firstLeaveAt = recentLeaveAttempts.get(t.tableId) || 0;
+      if (firstLeaveAt > 0 && now - firstLeaveAt > 30000) {
+        recoverToLobby("leave_table_stuck", {
+          tableId: t.tableId,
+          stuckMs: now - firstLeaveAt,
+        });
+        return;
+      }
+      if (t.leaveAttemptedAt > 0) {
+        if (now - t.leaveAttemptedAt >= 4000) {
+          lastJoinActionAt = now;
+          leaveTable(t.tableId, 35000);
+          publishState(false);
+        }
+        return;
+      }
       const lt = lobbyTables.get(t.tableId);
       if (lt && isTableEligible(lt, autoJoinConfig.allowJack, rating) && lt.openSeats.length > 0) {
         lastJoinActionAt = now;

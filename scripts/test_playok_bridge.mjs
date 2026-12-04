@@ -1076,4 +1076,71 @@ const playState = {
     assert.equal(h.sentPackets.filter(p => p.i[0] === 92).length, 2, "distinct turn can submit");
   }
 }
-console.log("All 24 PlayOK simulation tests passed");
+{
+  // Test 25: Post-match Start clicked at t=10s (Ka|=8) must NOT be ambushed by 12s rematch timeout (2b).
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [32, 0], s: ["dublin (40)"] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h.serverSend({ i: [73, 214] });
+  h.serverSend({ i: [88, 214, 4, 1, 0] }); // in-game
+  h.advance(5000);
+  h.serverSend({ i: [88, 214, 4, 4, 0] }); // match ended, waiting for 4th player (ja&8 === 0)
+  h.advance(9500); // 9.5s after match end -> 4th player sits down, canClickStart turns on!
+  h.clearSent();
+  h.serverSend({ i: [88, 214, 4, 8, 0] }); // all 4 seated, canClickStart = true
+  h.advance(2500); // autoJoinTick clicks Start ([85, 214])
+  assert.ok(h.sentPackets.some(p => p.i[0] === 85 && p.i[1] === 214), "must click Start when table refills");
+  h.serverSend({ i: [88, 214, 12, 8, 0] }); // server acknowledges Ka|=8 (alreadyClickedStart)
+  h.clearSent();
+  h.advance(5000); // now 17s after matchEndedAt (>12s), only 5s after startClickedAt (<15s)
+  assert.equal(h.sentPackets.some(p => p.i[0] === 73 && p.i[1] === 214), false, "must NOT leave at 12s after clicking Start");
+  console.log("PASS Test 25: post-match Start click is not ambushed by 12s rematch timeout");
+}
+{
+  // Test 26: If a rematch starts in-flight AFTER leaveTable sent [73, tid] (before op=74),
+  // table state & mySeat remain intact so Hand 1 pass prompt still fires (no silent 2-min boot!).
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [32, 0], s: ["dublin (40)"] });
+  h.serverSend({ i: [70, 209, 0, 1, 1, 1, 0], s: ["75, 7m", "a", "b", "c", ""] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h.serverSend({ i: [73, 214] });
+  h.serverSend({ i: [88, 214, 4, 1, 0] }); // in-game match 1
+  h.advance(5000);
+  h.serverSend({ i: [88, 214, 4, 4, 0] }); // match 1 ended
+  h.advance(14000); // 2b fires leaveTable(214) -> sends [73, 214], NO [74, 214] yet!
+  assert.ok(h.sentPackets.some(p => p.i[0] === 73 && p.i[1] === 214), "sent leave [73, 214]");
+  h.clearSent();
+  // While waiting for [74, 214], must NOT try to join another lobby table (#209)!
+  h.advance(2500);
+  assert.equal(h.sentPackets.some(p => p.i[0] === 72), false, "must not join another table before op=74 confirms leave");
+  // Server starts rematch in-flight on #214 instead of closing it!
+  const hand13 = Array.from({ length: 13 }, (_, i) => encodeCardRaw(i + 2, 2));
+  const passPrompt = [14, 0, 1, 0, 6, 1, 0, 1, 3, 0]; // unrestricted 3-card left pass
+  h.serverSend({ i: [88, 214, 4, 1, 0] }); // nowInGame!
+  h.serverSend(frame(214, [...rack(hand13), ...passPrompt], 0));
+  assert.equal(h.latestState.tableId, 214, "must remain bound to #214");
+  assert.equal(h.latestState.mySeat, 0, "mySeat must remain intact");
+  assert.equal(h.latestState.phase, "pass", "must publish pass phase on Hand 1");
+  assert.equal(h.latestState.hand.length, 13, "must retain full 13-card rack");
+  h.hudSend({ type: "PASS_CARDS", cards: ["2C", "3C", "4C"], actionKey: h.latestState.actionKey });
+  assert.ok(h.sentPackets.some(p => p.i[0] === 92 && p.i[1] === 214), "must submit Hand 1 pass");
+  console.log("PASS Test 26: in-flight rematch after leaveTable keeps mySeat and submits Hand 1 pass");
+}
+{
+  // Test 27: Rematch op=90 (Hand 1 deal + pass prompt) arriving BEFORE op=88 (ja: 0->1)
+  // must NOT be wiped by op=88's rematch reset.
+  const h = createHarness();
+  seat(h.serverSend, 212);
+  h.serverSend({ i: [88, 212, 4, 4, 0] }); // match 1 ended (matchEndedAt set)
+  h.advance(1000);
+  const hand13 = Array.from({ length: 13 }, (_, i) => encodeCardRaw(i + 2, 1));
+  const passPrompt = [14, 0, 1, 0, 6, 1, 0, 1, 3, 0];
+  h.serverSend(frame(212, [...rack(hand13), ...passPrompt], 0)); // op=90 arrives first!
+  h.serverSend({ i: [88, 212, 4, 1, 0] }); // op=88 arrives second!
+  assert.equal(h.latestState.phase, "pass", "op=88 must not wipe freshly dealt Hand 1 pass prompt");
+  assert.equal(h.latestState.hand.length, 13, "op=88 must not wipe freshly dealt 13-card rack");
+  console.log("PASS Test 27: rematch op=90 arriving before op=88 preserves Hand 1 rack and prompt");
+}
+console.log("All 27 PlayOK simulation tests passed");
