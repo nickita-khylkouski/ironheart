@@ -129,6 +129,11 @@ pub struct EvalRequest {
     /// Current in-progress trick (0..=3 cards played before seat 0 acts).
     #[serde(default)]
     pub current_trick: Option<TrickInput>,
+    /// Optional remaining player match clock in milliseconds (e.g. PlayOK 7-minute timer).
+    /// When provided, `GrandmasterBot::apply_clock_guardrails` smoothly throttles adaptive search
+    /// depth as time drops below 120s / 60s / 25s.
+    #[serde(default)]
+    pub time_remaining_ms: Option<u64>,
 }
 
 fn default_bot_tier() -> String {
@@ -462,6 +467,7 @@ fn build_bot(
     objective: MatchObjective,
     minus: bool,
     qs_breaks_hearts: bool,
+    time_remaining_ms: Option<u64>,
 ) -> (Box<dyn Bot>, u8) {
     match tier.trim().to_ascii_lowercase().as_str() {
         "gen7" => (Box::new(HeuristicBot::gen7()), 0),
@@ -470,7 +476,10 @@ fn build_bot(
             0,
         ),
         name => {
-            let bot = production_gm(name, objective, minus, qs_breaks_hearts);
+            let mut bot = production_gm(name, objective, minus, qs_breaks_hearts);
+            if let Some(ms) = time_remaining_ms {
+                bot.apply_clock_guardrails(ms);
+            }
             let dd = bot.cfg.endgame_exact_cards;
             (Box::new(bot), dd)
         }
@@ -540,6 +549,7 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         objective,
         allow_moon_minus_26,
         qs_breaks_hearts,
+        req.time_remaining_ms,
     );
 
     if mode == "pass" {
@@ -1518,5 +1528,32 @@ mod tests {
             !classic_legal.contains(&"QH"),
             "Classic Hearts must NOT allow leading Hearts after Q♠ alone: {classic_legal:?}"
         );
+    }
+
+    #[test]
+    fn eval_request_time_remaining_ms_clock_guardrails() {
+        // Optional `time_remaining_ms` defaults to None and parses cleanly when provided.
+        let req_with_clock = r#"{
+            "bot": "gm",
+            "mode": "play",
+            "match_scores": [12, 18, 24, 30],
+            "target_score": 75,
+            "pass_dir": "hold",
+            "objective": "winner_take_all",
+            "allow_moon_minus_26": true,
+            "time_remaining_ms": 15000,
+            "hand": ["QH", "3H", "2H", "5C", "4C", "9D", "7D", "JS", "5S", "3S", "8H", "TC", "2C"],
+            "completed_tricks": []
+        }"#;
+        let parsed: EvalRequest = serde_json::from_str(req_with_clock).unwrap();
+        assert_eq!(parsed.time_remaining_ms, Some(15_000));
+        let out = evaluate_json(req_with_clock);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], true, "clock-guardrailed eval failed: {out}");
+        assert!(v["best_card"].as_str().is_some());
+
+        let req_no_clock = req_with_clock.replace(r#""time_remaining_ms": 15000,"#, "");
+        let parsed_none: EvalRequest = serde_json::from_str(&req_no_clock).unwrap();
+        assert_eq!(parsed_none.time_remaining_ms, None);
     }
 }
