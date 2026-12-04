@@ -121,6 +121,19 @@ from playok_wild_eval import (  # noqa: E402
     load_clean_playok_hands,
     parse_card,
 )
+from v13_league_zoo import (  # noqa: E402
+    AuxHandValueHeads,
+    GPUHumanCloneZoo,
+    PFSPPoolTracker,
+    SeatLayout,
+    V13LeagueConfig,
+    build_seat_layout,
+    compute_multistep_rnad_targets,
+    compute_v13_aux_value_losses,
+    load_frozen_pass_ihbn,
+    rebalance_cohort_fractions,
+    trick_stratified_normalize_adv,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +178,25 @@ class V12Config:
     human_temp_max: float = 1.35
     league_pool_size: int = 6             # max frozen historical snapshots kept in league pool
     league_snapshot_every: int = 100      # push new frozen learner snapshot every N optimizer steps
+
+    # v13 GPU Human-Clone Zoo + Multi-Step R-NaD / TD(λ) Value Targets (0/False preserves exact v12 behavior)
+    human_zoo_frac: float = 0.0           # >0 activates v13 GPUHumanCloneZoo & rebalances cohorts cleanly
+    human_zoo_mixed_frac: float = 0.30    # fraction of human-zoo games using 2v2 opposite/adjacent learner+human seats
+    human_play_paths: str = ""            # comma-separated frozen HumanPlayNet .ihbn paths (defaults to human_play_path)
+    human_pass_paths: str = ""            # comma-separated optional neural HumanPassNet .ihbn paths
+    human_neural_pass_frac: float = 0.25  # fraction of human-zoo passes from neural pass net when provided
+    human_aggression_frac: float = 0.25   # fraction of human-zoo seats with style aggression perturbation
+    human_aggression_scale: float = 0.45  # style logit bias amplitude (nats)
+    human_heur_frac: float = 0.12         # fraction of human-zoo seats using human_meta heuristic
+    pfsp_beta: float = 0.0                # >0 enables PFSP weighted league sampling (e.g. 1.5)
+    multistep_rnad_eta: float = 0.0       # >0 enables trajectory-level multi-step R-NaD reward transform (e.g. 0.05)
+    rnad_log_ratio_clip: float = 4.0      # clamp |log(pi_old / pi_mag)| in multi-step R-NaD
+    value_target_mode: str = "mc"         # "mc" | "td_lambda" | "td_lambda_mc"
+    value_mc_blend: float = 0.50          # MC blend weight when value_target_mode == "td_lambda_mc"
+    trick_stratified_adv: bool = False    # normalize advantages per trick phase (0..3, 4..7, 8..11)
+    w_aux_hand_pts: float = 0.0           # >0 enables AuxHandValueHeads exact raw & moon-adjusted hand points Huber loss
+    w_aux_moon_brier: float = 0.0         # >0 enables calibrated 5-class moon probability Brier + focal CE loss
+    aux_hidden_dim: int = 128             # hidden width of training-only AuxHandValueHeads
 
     # Loss weights & regularization
     dropout: float = 0.08                 # Transformer dropout to prevent belief overconfidence on unseen humans
@@ -346,7 +378,7 @@ def compute_scaled_lr_schedule(
     return eff_lr, eff_lr_min, eff_warmup, mult
 
 
-_FP8_BLOCK_PREFIXES = ("hist_blocks.", "card_blocks.", "axial_blocks.", "blocks.")
+_FP8_BLOCK_PREFIXES = ("hist_blocks.", "card_blocks.", "axial_blocks.", "stem_blocks.", "blocks.")
 _FP8_EXCLUDE_SUBSTRINGS = (
     "head",
     "emb",
@@ -358,6 +390,7 @@ _FP8_EXCLUDE_SUBSTRINGS = (
     "value",
     "pass",
     "sinkhorn",
+    "film",
 )
 
 
@@ -436,6 +469,138 @@ def apply_fp8_linear_training(
         "sm": f"sm_{cap[0]}{cap[1]}",
         "converted_layers": len(eligible),
     }
+
+
+def configure_sdpa_for_device(
+    device: torch.device,
+    *,
+    arch: str = "v4c",
+    minibatch_size: int = 4096,
+    batch_games: int = 2048,
+    is_main: bool = True,
+) -> dict[str, Any]:
+    """Configure SDPA backends safely across Hopper (`sm_90`) and Blackwell (`sm_100`).
+
+    Root cause discovered on NVIDIA B200 (`sm_100`, PyTorch 2.11+cu128):
+      - `V4C` axial suit-attention reshapes `[B, 4, 13, D] -> [B*13, H, 4, Dh]`.
+      - CUDA hardware limits `gridDim.y` and `gridDim.z` to 16-bit (`65,535`).
+      - Whenever `max(minibatch_size, batch_games) * 13 > 65,535` (i.e. `B >= 5042`, e.g. `8192 * 13 = 106,496`),
+        `cudnn_sdp`, `flash_sdp` (`_scaled_dot_product_flash_attention`), AND `mem_efficient_sdp` ALL crash with
+        `cudaErrorInvalidConfiguration`! Disabling all three routes cleanly to Inductor-compiled `math_sdp`
+        (cuBLAS strided batched BF16 GEMM + fused softmax, no 16-bit grid limit).
+      - When `max(B) * 13 <= 65,535` (e.g. `MB=4096, batch_games=4096 -> 53,248`), `flash_sdp` +
+        `mem_efficient_sdp` run cleanly at full Tensor Core speed on Blackwell (`sm_100`), with only
+        `cudnn_sdp` disabled to avoid cuDNN 9.19 short-sequence graph issues.
+    """
+    configure_h100_sdpa_for_short_seq()
+    if device.type != "cuda":
+        return {"cudnn_sdp": False, "mem_efficient_sdp": False, "flash_sdp": False, "math_sdp": True}
+
+    cap = torch.cuda.get_device_capability(device)
+    max_b = max(int(minibatch_size), int(batch_games))
+    force_math = os.environ.get("IRONHEART_FORCE_MATH_SDP", "0") == "1"
+    is_v4c_large_axial = arch.lower().startswith("v4c") and (max_b * 13 > 65535)
+
+    if force_math or is_v4c_large_axial:
+        if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+            torch.backends.cuda.enable_cudnn_sdp(False)
+        if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+            torch.backends.cuda.enable_flash_sdp(False)
+        if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
+            torch.backends.cuda.enable_mem_efficient_sdp(False)
+        if hasattr(torch.backends.cuda, "enable_math_sdp"):
+            torch.backends.cuda.enable_math_sdp(True)
+        if is_main:
+            reason = (
+                "IRONHEART_FORCE_MATH_SDP=1"
+                if force_math
+                else f"v4c max_B*13={max_b * 13}>65535 (16-bit CUDA gridDim.z overflow)"
+            )
+            print(
+                f"[v12] SDPA guard (sm_{cap[0]}{cap[1]}, {reason}): "
+                f"disabled cudnn/flash/mem_efficient_sdp -> Inductor math_sdp",
+                flush=True,
+            )
+    elif cap >= (10, 0):
+        use_flash = os.environ.get("IRONHEART_DISABLE_FLASH_SDP", "0") != "1"
+        use_mem = os.environ.get("IRONHEART_DISABLE_MEM_EFFICIENT_SDP", "0") != "1"
+        if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+            torch.backends.cuda.enable_cudnn_sdp(False)
+        if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
+            torch.backends.cuda.enable_mem_efficient_sdp(use_mem)
+        if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+            torch.backends.cuda.enable_flash_sdp(use_flash)
+        if hasattr(torch.backends.cuda, "enable_math_sdp"):
+            torch.backends.cuda.enable_math_sdp(True)
+        if is_main:
+            print(
+                f"[v12] SDPA guard (sm_{cap[0]}{cap[1]}, max_B*13={max_b * 13}<=65535): "
+                f"cudnn_sdp=False flash_sdp={use_flash} mem_efficient_sdp={use_mem} math_sdp=True",
+                flush=True,
+            )
+
+    return {
+        "sm": f"sm_{cap[0]}{cap[1]}",
+        "cudnn_sdp": bool(torch.backends.cuda.cudnn_sdp_enabled()) if hasattr(torch.backends.cuda, "cudnn_sdp_enabled") else False,
+        "mem_efficient_sdp": bool(torch.backends.cuda.mem_efficient_sdp_enabled()) if hasattr(torch.backends.cuda, "mem_efficient_sdp_enabled") else True,
+        "flash_sdp": bool(torch.backends.cuda.flash_sdp_enabled()) if hasattr(torch.backends.cuda, "flash_sdp_enabled") else False,
+        "math_sdp": bool(torch.backends.cuda.math_sdp_enabled()) if hasattr(torch.backends.cuda, "math_sdp_enabled") else True,
+    }
+
+
+def _detach_plain_tensor(t: torch.Tensor) -> torch.Tensor:
+    """Return a plain detached `torch.Tensor` (safely dequantizing any torchao tensor subclass)."""
+    d = t.detach()
+    if type(d) is not torch.Tensor:
+        if hasattr(d, "dequantize"):
+            d = d.dequantize()
+        else:
+            d = d.to(dtype=torch.float32)
+    return d
+
+
+def _plain_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Extract a clean BF16/FP32-compatible `state_dict` free of FP8 wrapper metadata."""
+    raw = _unwrap_model(model)
+    return {k: _detach_plain_tensor(v) for k, v in raw.state_dict().items()}
+
+
+def _match_params_by_name(
+    dst_model: nn.Module,
+    src_model: nn.Module,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Match parameters between a clean BF16 shadow/EMA model and a live (possibly FP8) model by name."""
+    src_map = dict(_unwrap_model(src_model).named_parameters())
+    dst_list: list[torch.Tensor] = []
+    src_list: list[torch.Tensor] = []
+    for name, p_dst in _unwrap_model(dst_model).named_parameters():
+        p_src = src_map.get(name)
+        if p_src is not None and p_src.shape == p_dst.shape:
+            dst_list.append(p_dst)
+            src_list.append(_detach_plain_tensor(p_src))
+    return dst_list, src_list
+
+
+@torch.no_grad()
+def _foreach_copy_safe(dst_list: list[torch.Tensor], src_list: list[torch.Tensor]) -> None:
+    if not dst_list:
+        return
+    try:
+        torch._foreach_copy_(dst_list, src_list)
+    except Exception:
+        for d, s in zip(dst_list, src_list):
+            d.copy_(_detach_plain_tensor(s))
+
+
+@torch.no_grad()
+def _foreach_lerp_safe(dst_list: list[torch.Tensor], src_list: list[torch.Tensor], weight: float) -> None:
+    if not dst_list:
+        return
+    try:
+        torch._foreach_lerp_(dst_list, src_list, weight)
+    except Exception:
+        for d, s in zip(dst_list, src_list):
+            d.lerp_(_detach_plain_tensor(s).to(dtype=d.dtype), weight)
 
 
 # ---------------------------------------------------------------------------
@@ -1683,15 +1848,16 @@ def sample_perturbed_human_passes(
 
 
 class LeaguePool:
-    """Ring buffer of frozen historical Transformer checkpoints (Fictitious Self-Play).
+    """Ring buffer of frozen historical Transformer checkpoints (Fictitious / PFSP Self-Play).
 
     Uses pinned host memory with `non_blocking=True` async GPU->CPU copies (synchronized via a
     per-snapshot CUDA event before consumption) and supports checkpoint persistence across resumes.
     """
 
-    def __init__(self, max_size: int = 6, *, store_bf16: bool = True):
+    def __init__(self, max_size: int = 6, *, store_bf16: bool = True, pfsp_beta: float = 0.0):
         self.max_size = max(1, int(max_size))
         self.store_bf16 = bool(store_bf16)
+        self.pfsp = PFSPPoolTracker(self.max_size, beta=float(pfsp_beta))
         self._snapshots: deque[tuple[dict[str, torch.Tensor], torch.cuda.Event | None]] = deque(maxlen=self.max_size)
         self._shadow: nn.Module | None = None
         self._shadow_run: nn.Module | None = None
@@ -1705,7 +1871,7 @@ class LeaguePool:
         sd: dict[str, torch.Tensor] = {}
         has_cuda = False
         for k, v in raw.state_dict().items():
-            src = v.detach()
+            src = _detach_plain_tensor(v)
             dst_dtype = torch.bfloat16 if (self.store_bf16 and src.is_floating_point()) else src.dtype
             if src.is_cuda:
                 has_cuda = True
@@ -1723,6 +1889,13 @@ class LeaguePool:
             ev = torch.cuda.Event()
             ev.record()
         self._snapshots.append((sd, ev))
+        self.pfsp.on_push()
+
+    def record_outcome(self, learner_u: float) -> None:
+        """Update PFSP win-rate EMA for the most recently sampled league opponent."""
+        if self.pfsp.last_sampled_idx >= 0 and len(self._snapshots) > 0:
+            self.pfsp.sync_len(len(self._snapshots))
+            self.pfsp.update(self.pfsp.last_sampled_idx, learner_u)
 
     @torch.no_grad()
     def state_dict(self) -> list[dict[str, torch.Tensor]]:
@@ -1739,10 +1912,12 @@ class LeaguePool:
         """Restore league snapshots from a checkpoint; returns number of restored snapshots."""
         self._snapshots.clear()
         if not snaps:
+            self.pfsp.sync_len(0)
             return 0
         for sd in snaps[-self.max_size :]:
             if isinstance(sd, dict) and sd:
                 self._snapshots.append(({k: v.detach().cpu().clone() for k, v in sd.items()}, None))
+        self.pfsp.sync_len(len(self._snapshots))
         return len(self._snapshots)
 
     @torch.no_grad()
@@ -1797,7 +1972,7 @@ class LeaguePool:
         if not self._snapshots:
             return None
         shadow_run = self._ensure_shadow(template_model, device, compile_shadow=compile_shadow)
-        idx = int(rng.integers(0, len(self._snapshots)))
+        idx = self.pfsp.sample_index(len(self._snapshots), rng)
         sd, ev = self._snapshots[idx]
         if ev is not None:
             ev.synchronize()
@@ -1881,7 +2056,7 @@ class _FastPlayNetPolicyWrapper(nn.Module):
 
 
 class OnlineZooRolloutEngine:
-    """Zero-sync, compiled BF16 GPU rollout collector blending Self-Play, League, Human-Meta Zoo, & Exploiter."""
+    """Zero-sync, compiled BF16 GPU rollout collector blending Self-Play, PFSP League, Human-Clone Zoo, & Exploiter."""
 
     def __init__(
         self,
@@ -1903,25 +2078,37 @@ class OnlineZooRolloutEngine:
         self.v10_rid = int(getattr(play_v10, "ihbn_rules_id", cfg.rules_id))
         self.hp_rid = int(getattr(human_play, "ihbn_rules_id", cfg.rules_id)) if human_play is not None else cfg.rules_id
 
-        # Fast rollout wrappers for frozen opponents (weights already quantized; skip eager FP32 fake-quant)
-        self.play_v10_run: nn.Module = _FastPlayNetPolicyWrapper(play_v10).to(device)
-        self.human_play_run: nn.Module | None = (
-            _FastPlayNetPolicyWrapper(human_play).to(device) if human_play is not None else None
+        # Rebalance cohort fractions cleanly when v13 `--human-zoo-frac` is set
+        fs, fl, fh, fe = rebalance_cohort_fractions(
+            cfg.frac_self,
+            cfg.frac_league,
+            cfg.frac_human,
+            cfg.frac_heur,
+            human_zoo_frac=cfg.human_zoo_frac,
         )
+        self.effective_fracs = (fs, fl, fh, fe)
+        hp_paths = tuple(p.strip() for p in cfg.human_play_paths.split(",") if p.strip())
+        hpass_paths = tuple(p.strip() for p in cfg.human_pass_paths.split(",") if p.strip())
+        self.use_v13_human_zoo = bool(cfg.human_zoo_frac > 0.0 or hp_paths or hpass_paths)
 
-        # Cached compiled policy-only learner wrapper (shares weights with live `model` in-place!)
-        self._rollout_learner_id: int | None = None
-        self._rollout_learner_run: nn.Module | None = None
-
-        # Precompute static cohort slices & masks (eliminates ALL per-ply .nonzero() GPU-CPU syncs!)
+        # Precompute static cohort slices & `[B, 4]` learner seat mask (1v3 + 2v2, zero CPU sync!)
         B = cfg.batch_games
-        self.n_self = round(B * cfg.frac_self)
-        self.n_league = min(B - self.n_self, round(B * cfg.frac_league))
-        self.n_human = min(B - self.n_self - self.n_league, round(B * cfg.frac_human))
-        self.n_heur = B - self.n_self - self.n_league - self.n_human
-        self.league_sl = slice(self.n_self, self.n_self + self.n_league)
-        self.human_sl = slice(self.n_self + self.n_league, self.n_self + self.n_league + self.n_human)
-        self.heur_sl = slice(self.n_self + self.n_league + self.n_human, B)
+        self.seat_layout: SeatLayout = build_seat_layout(
+            B,
+            fs,
+            fl,
+            fh,
+            fe,
+            device,
+            mixed_2v2_frac=(cfg.human_zoo_mixed_frac if self.use_v13_human_zoo else 0.0),
+        )
+        self.n_self = self.seat_layout.n_self
+        self.n_league = self.seat_layout.n_league
+        self.n_human = self.seat_layout.n_human
+        self.n_heur = self.seat_layout.n_heur
+        self.league_sl = self.seat_layout.league_sl
+        self.human_sl = self.seat_layout.human_sl
+        self.heur_sl = self.seat_layout.heur_sl
         self._use_hm_heur = (
             (torch.arange(self.n_human, device=device) >= int(self.n_human * 0.85))
             if self.n_human >= 8
@@ -1932,14 +2119,28 @@ class OnlineZooRolloutEngine:
             if self.n_heur > 0
             else None
         )
-        # Branchless static-shape topk packing for learner_fwd: only ~51% of games are learner turns
-        # on any given ply (all self games + 25% of zoo games), so packing to mean + 8*sigma (rounded to 64)
-        # cuts rollout Transformer FLOPs by ~41% with ZERO .nonzero() sync and a 100% legal fallback guard.
-        n_zoo = B - self.n_self
-        est_lrn_k = int(self.n_self + 0.25 * n_zoo + 8.0 * math.sqrt(max(1, n_zoo) * 0.1875))
+
+        # Branchless static-shape topk packing for learner_fwd (adapts cleanly to 1v3 + 2v2 mixed tables!)
+        exp_lrn = self.seat_layout.expected_learner_frac * B
+        n_zoo = max(1, B - self.n_self)
+        est_lrn_k = int(math.ceil(exp_lrn + 8.0 * math.sqrt(n_zoo * 0.25)))
         packed_k = min(B, ((est_lrn_k + 63) // 64) * 64)
-        self.rollout_lrn_k: int = packed_k if (B >= 256 and packed_k <= int(B * 0.85)) else B
+        self.rollout_lrn_k: int = packed_k if (B >= 256 and packed_k <= int(B * 0.88)) else B
         self._tgt_buf = torch.full((B, 1), float(cfg.target_score), device=device, dtype=torch.float32)
+
+        # Fast rollout wrappers for frozen opponents
+        self.play_v10_run: nn.Module = _FastPlayNetPolicyWrapper(play_v10).to(device)
+        self.human_play_run: nn.Module | None = (
+            _FastPlayNetPolicyWrapper(human_play).to(device)
+            if (human_play is not None and not self.use_v13_human_zoo)
+            else None
+        )
+
+        # Cached compiled policy-only learner & EMA-magnet wrappers
+        self._rollout_learner_id: int | None = None
+        self._rollout_learner_run: nn.Module | None = None
+        self._rollout_magnet_id: int | None = None
+        self._rollout_magnet_run: nn.Module | None = None
 
         # Compile pure-tensor env step, rollout encoder, V4 extractor, & frozen opponent nets
         self.step_core = _step_core
@@ -1959,6 +2160,33 @@ class OnlineZooRolloutEngine:
             except Exception as exc:
                 print(f"[v12] env compile fallback to eager: {exc}", flush=True)
 
+        # Optional v13 GPU-batched multi-clone Human-Clone Zoo (compiled BF16, zero CPU sync!)
+        self.v13_human_zoo: GPUHumanCloneZoo | None = None
+        if self.use_v13_human_zoo and self.n_human > 0:
+            v13_cfg = V13LeagueConfig(
+                human_zoo_frac=fh,
+                mixed_2v2_frac=cfg.human_zoo_mixed_frac,
+                human_play_paths=hp_paths,
+                human_pass_paths=hpass_paths,
+                neural_pass_mix_frac=cfg.human_neural_pass_frac,
+                temp_min=cfg.human_temp_min,
+                temp_max=cfg.human_temp_max,
+                aggression_frac=cfg.human_aggression_frac,
+                aggression_scale=cfg.human_aggression_scale,
+                human_heur_frac=cfg.human_heur_frac,
+                pfsp_beta=cfg.pfsp_beta,
+            )
+            self.v13_human_zoo = GPUHumanCloneZoo.from_paths(
+                self.n_human,
+                cfg.rules_id,
+                device,
+                cfg=v13_cfg,
+                default_human_play=human_play,
+                human_pass_empirical=human_pass,
+                compile_models=cfg.compile_env,
+                heur_core=self.heur_core,
+            )
+
     def _get_rollout_learner(self, learner_raw: nn.Module) -> nn.Module:
         lid = id(learner_raw)
         if self._rollout_learner_id != lid or self._rollout_learner_run is None:
@@ -1972,6 +2200,21 @@ class OnlineZooRolloutEngine:
             self._rollout_learner_run = wrapped
         return self._rollout_learner_run
 
+    def _get_rollout_magnet(self, magnet_raw: nn.Module | None) -> nn.Module | None:
+        if magnet_raw is None:
+            return None
+        mid = id(magnet_raw)
+        if self._rollout_magnet_id != mid or self._rollout_magnet_run is None:
+            wrapped: nn.Module = _PolicyOnlyWrapper(magnet_raw)
+            if self.cfg.compile_env and self.device.type == "cuda":
+                try:
+                    wrapped = torch.compile(wrapped, dynamic=False)
+                except Exception as exc:
+                    print(f"[v12] rollout magnet compile fallback to eager: {exc}", flush=True)
+            self._rollout_magnet_id = mid
+            self._rollout_magnet_run = wrapped
+        return self._rollout_magnet_run
+
     @torch.no_grad()
     def collect(
         self,
@@ -1983,6 +2226,7 @@ class OnlineZooRolloutEngine:
         generator: torch.Generator | None = None,
         profile: bool = False,
         async_mode: bool = False,
+        ema_magnet: nn.Module | None = None,
     ) -> dict[str, Any]:
         cfg = self.cfg
         B = cfg.batch_games
@@ -2023,6 +2267,13 @@ class OnlineZooRolloutEngine:
         learner_raw.eval()
         rollout_learner = self._get_rollout_learner(learner_raw)
 
+        use_multistep_rnad = float(cfg.multistep_rnad_eta) > 0.0
+        rollout_magnet: nn.Module | None = None
+        if use_multistep_rnad and ema_magnet is not None:
+            mag_raw = _unwrap_model(ema_magnet)
+            mag_raw.eval()
+            rollout_magnet = self._get_rollout_magnet(mag_raw)
+
         ev_dp0 = _mark()
 
         # 1. Deal hands & contiguous opponent-zoo cohorts (static slices -> zero-copy views!)
@@ -2035,12 +2286,9 @@ class OnlineZooRolloutEngine:
         league_sl = self.league_sl
         human_sl = self.human_sl
         heur_sl = self.heur_sl
+        learner_seat_mask = self.seat_layout.learner_seat_mask  # [B, 4] bool
 
-        # Learner seat = 0 in zoo cohorts (WLOG since hands are uniform random across seats)
-        is_self_game = b_idx < n_self
-        learner_seat = torch.zeros((B,), device=dev, dtype=torch.long)
-
-        # 2. Choose passes per cohort
+        # 2. Choose passes per cohort (preserves learner passer on 2v2 learner seats!)
         chosen_passes = _choose_passes_with_net(
             self.pass_v10,
             pre_hands,
@@ -2052,10 +2300,22 @@ class OnlineZooRolloutEngine:
             generator=generator,
         )
         if n_human > 0:
-            hp = sample_perturbed_human_passes(
-                self.human_pass, pre_hands[human_sl], pass_dir[human_sl], generator=generator
-            )
-            chosen_passes[human_sl, 1:] = hp[:, 1:]
+            if self.v13_human_zoo is not None:
+                self.v13_human_zoo.sample_hand_profiles(generator=generator)
+                hp = self.v13_human_zoo.sample_passes(
+                    pre_hands[human_sl],
+                    pass_dir[human_sl],
+                    match_scores[human_sl],
+                    cfg.target_score,
+                    generator=generator,
+                )
+                hum_opp_mask = (~learner_seat_mask[human_sl]).unsqueeze(-1)
+                chosen_passes[human_sl] = torch.where(hum_opp_mask, hp, chosen_passes[human_sl])
+            else:
+                hp = sample_perturbed_human_passes(
+                    self.human_pass, pre_hands[human_sl], pass_dir[human_sl], generator=generator
+                )
+                chosen_passes[human_sl, 1:] = hp[:, 1:]
         if self.n_heur > 0:
             mid_h = (heur_sl.start + heur_sl.stop) // 2
             if heur_sl.stop > mid_h:
@@ -2075,7 +2335,7 @@ class OnlineZooRolloutEngine:
         u_live_buf = precomputed_u[0].clone()
 
         human_temps = torch.empty((max(1, n_human),), device=dev, dtype=torch.float32)
-        if n_human > 0:
+        if n_human > 0 and self.v13_human_zoo is None:
             human_temps.uniform_(cfg.human_temp_min, cfg.human_temp_max, generator=generator)
 
         heur_view = state.batch_view(heur_sl) if self.n_heur > 0 else None
@@ -2104,6 +2364,7 @@ class OnlineZooRolloutEngine:
         buf_actor = torch.empty((P, B), device=dev, dtype=torch.long)
         buf_is_learner = torch.empty((P, B), device=dev, dtype=torch.bool)
         buf_logp_old = torch.empty((P, B), device=dev, dtype=torch.float32)
+        buf_logp_mag = torch.zeros((P, B), device=dev, dtype=torch.float32) if use_multistep_rnad else None
         buf_anchor_logp = torch.empty((P, B, 52), device=dev, dtype=torch.float16)
         buf_v10_pol = torch.empty((P, B, 52), device=dev, dtype=torch.float16)
 
@@ -2161,7 +2422,7 @@ class OnlineZooRolloutEngine:
             v4_in = tracker.extract_step(
                 state, legal, tactical_24, dom_u8, out_known=True, in_known=True, tgt_buf=self._tgt_buf
             )
-            is_learner = is_self_game | (actor == learner_seat)
+            is_learner = learner_seat_mask[b_idx, actor]
             ev_s2 = _rec("v4_extract", ev_s1)
 
             # Fast compiled BF16 v10 policy (anchor + distillation + champ/fallback opponent)
@@ -2181,16 +2442,19 @@ class OnlineZooRolloutEngine:
             if forced:
                 act = legal.long().argmax(dim=1)
                 logp_old = torch.zeros((B,), device=dev, dtype=torch.float32)
+                logp_mag = torch.zeros((B,), device=dev, dtype=torch.float32) if buf_logp_mag is not None else None
                 is_lrn_dec = torch.zeros((B,), device=dev, dtype=torch.bool)
                 ev_s5 = _mark()
             else:
                 # 1. Static-shape compiled BF16 learner forward (ZERO .nonzero() sync!)
                 if self.rollout_lrn_k < B:
                     _, lrn_idx = torch.topk(is_learner.to(torch.int8), k=self.rollout_lrn_k, sorted=False)
+                    v4_sub = slice_v4_inputs(v4_in, lrn_idx)
+                    leg_sub = legal[lrn_idx]
                     with ac_ctx:
-                        lrn_logits_sub = rollout_learner(slice_v4_inputs(v4_in, lrn_idx))
+                        lrn_logits_sub = rollout_learner(v4_sub)
                     a_sub, lp_sub = _sample_gumbel_cat(
-                        lrn_logits_sub, legal[lrn_idx], temp=cfg.explore_temp, generator=generator
+                        lrn_logits_sub, leg_sub, temp=cfg.explore_temp, generator=generator
                     )
                     a_lrn = v10_pol_f.masked_fill(~legal, -1e9).argmax(dim=1)
                     a_lrn.scatter_(0, lrn_idx, a_sub)
@@ -2201,6 +2465,25 @@ class OnlineZooRolloutEngine:
                     logp_old = torch.where(is_learner & packed_m, logp_old, torch.zeros_like(logp_old))
                     act = a_lrn.clone()
                     is_lrn_dec = is_learner & packed_m & (legal.sum(dim=1) > 1)
+                    if buf_logp_mag is not None:
+                        if rollout_magnet is not None:
+                            with ac_ctx:
+                                mag_logits_sub = rollout_magnet(v4_sub)
+                            mag_lp_all = F.log_softmax(
+                                (mag_logits_sub.float() * inv_explore_t).masked_fill(~leg_sub, -1e9), dim=1
+                            )
+                            mag_lp_sub = mag_lp_all.gather(1, a_sub.unsqueeze(1)).squeeze(1)
+                            logp_mag = torch.zeros((B,), device=dev, dtype=torch.float32)
+                            logp_mag.scatter_(0, lrn_idx, mag_lp_sub)
+                            logp_mag = torch.where(is_lrn_dec, logp_mag, torch.zeros_like(logp_mag))
+                        else:
+                            logp_mag = torch.where(
+                                is_lrn_dec,
+                                anc_logp.gather(1, a_lrn.unsqueeze(1)).squeeze(1),
+                                torch.zeros((B,), device=dev, dtype=torch.float32),
+                            )
+                    else:
+                        logp_mag = None
                 else:
                     with ac_ctx:
                         lrn_logits = rollout_learner(v4_in)
@@ -2210,6 +2493,26 @@ class OnlineZooRolloutEngine:
                     act = a_lrn.clone()
                     logp_old = torch.where(is_learner, lp_lrn, torch.zeros_like(lp_lrn))
                     is_lrn_dec = is_learner & (legal.sum(dim=1) > 1)
+                    if buf_logp_mag is not None:
+                        if rollout_magnet is not None:
+                            with ac_ctx:
+                                mag_logits = rollout_magnet(v4_in)
+                            mag_lp_all = F.log_softmax(
+                                (mag_logits.float() * inv_explore_t).masked_fill(~legal, -1e9), dim=1
+                            )
+                            logp_mag = torch.where(
+                                is_lrn_dec,
+                                mag_lp_all.gather(1, a_lrn.unsqueeze(1)).squeeze(1),
+                                torch.zeros_like(lp_lrn),
+                            )
+                        else:
+                            logp_mag = torch.where(
+                                is_lrn_dec,
+                                anc_logp.gather(1, a_lrn.unsqueeze(1)).squeeze(1),
+                                torch.zeros_like(lp_lrn),
+                            )
+                    else:
+                        logp_mag = None
                 ev_s4 = _rec("learner_fwd", ev_s3)
 
                 # 2. Cohort 2: Frozen historical league checkpoints (static zero-copy view `league_sl`)
@@ -2222,9 +2525,23 @@ class OnlineZooRolloutEngine:
                         a_lg, _ = _sample_gumbel_cat(v10_pol_f[league_sl], legal[league_sl], temp=1.0, generator=generator)
                     act[league_sl] = torch.where(is_learner[league_sl], a_lrn[league_sl], a_lg)
 
-                # 3. Cohort 3: Diverse Human-Meta Opponent Zoo (static zero-copy view `human_sl`)
+                # 3. Cohort 3: Diverse Human-Clone Opponent Zoo (static zero-copy view `human_sl`)
                 if n_human > 0:
-                    if self.human_play_run is not None:
+                    if self.v13_human_zoo is not None:
+                        a_hm = self.v13_human_zoo.select_actions(
+                            step,
+                            human_view,
+                            dense_208[human_sl],
+                            sparse_106[human_sl],
+                            tactical_24[human_sl],
+                            legal[human_sl],
+                            actor[human_sl],
+                            v10_pol_f[human_sl],
+                            amp_dtype=amp_dtype,
+                            sparse_dtype=sparse_dtype,
+                            generator=generator,
+                        )
+                    elif self.human_play_run is not None:
                         sp_hp = (
                             sparse_106[human_sl]
                             if self.hp_rid == cfg.rules_id
@@ -2278,6 +2595,8 @@ class OnlineZooRolloutEngine:
             buf_actor[step] = actor
             buf_is_learner[step] = is_lrn_dec
             buf_logp_old[step] = logp_old
+            if buf_logp_mag is not None and logp_mag is not None:
+                buf_logp_mag[step] = logp_mag
             buf_anchor_logp[step] = anc_logp.half()
             buf_v10_pol[step] = v10_pol_f.half()
             buf_owner[step] = owner_lbl
@@ -2295,57 +2614,110 @@ class OnlineZooRolloutEngine:
 
         ev_g0 = _mark()
 
-        # 4. Exact terminal WTA match utility [B, 4] & GAE advantages over plies 0..47
+        # 4. Exact terminal WTA match utility [B, 4] & GAE / Multi-Step R-NaD + TD(λ)/MC targets over plies 0..47
         u_end = self.util_table.u01_hand_outcome(
             state.match_scores, state.hand_points, target_score=cfg.target_score, rules_id=cfg.rules_id
         )  # [B, 4]
 
         buf_v_base = torch.empty((P, B), device=dev, dtype=torch.float32)
+        buf_v_all4: torch.Tensor | None = None
         if oracle_critic is not None and buf_oracle_x is not None:
+            buf_v_all4 = torch.empty((P, B, 4), device=dev, dtype=torch.float32)
             oracle_raw = _unwrap_model(oracle_critic)
             oracle_raw.eval()
             for c0 in range(0, P, 12):
                 x_ch = buf_oracle_x[c0 : c0 + 12].reshape(-1, ORACLE_DIM)
                 with ac_ctx:
                     v_ch = oracle_raw(x_ch if amp_dtype is not None else x_ch.float()).float()
+                buf_v_all4[c0 : c0 + 12] = v_ch.view(-1, B, 4)
                 buf_v_base[c0 : c0 + 12] = v_ch[:, 0].view(-1, B)
         else:
             buf_v_base.fill_(0.25)
 
-        # Exact per-seat GAE backward over tricks 0..11 (bootstrap trick 12 from exact terminal u_end)
-        actors_12x4 = buf_actor.view(12, 4, B)
-        step_vals = torch.arange(P, device=dev, dtype=torch.long).view(12, 4, 1).expand(12, 4, B)
-        step_of_seat = torch.empty((12, 4, B), device=dev, dtype=torch.long)
-        step_of_seat.scatter_(1, actors_12x4, step_vals)
+        use_v13_targets = (
+            use_multistep_rnad
+            or (cfg.value_target_mode.lower().strip() != "mc")
+            or (cfg.w_aux_hand_pts > 0.0)
+            or (cfg.w_aux_moon_brier > 0.0)
+        )
+        if use_v13_targets:
+            v13_t = compute_multistep_rnad_targets(
+                u_end=u_end,
+                final_hearts_abs=state.hearts_taken,
+                final_queen_abs=state.queen_captor,
+                final_hand_pts_abs=state.hand_points,
+                buf_actor=buf_actor,
+                buf_v_base=buf_v_base,
+                buf_v_all4=buf_v_all4,
+                buf_logp_old=buf_logp_old,
+                buf_logp_mag=buf_logp_mag,
+                buf_is_learner=buf_is_learner,
+                is_self_game=self.seat_layout.is_self_game,
+                gae_lambda=cfg.gae_lambda,
+                mc_blend=cfg.value_mc_blend,
+                value_target_mode=cfg.value_target_mode,
+                rnad_eta=cfg.multistep_rnad_eta,
+                rnad_clip=cfg.rnad_log_ratio_clip,
+                zero_sum_center=True,
+            )
+            buf_adv = v13_t["adv"]
+            buf_target_u01 = v13_t["target_u01_v13"]
+            buf_target_u01_mc = v13_t["target_u01_mc"]
+            buf_hearts_rel = v13_t["hearts_rel"]
+            buf_queen_rel = v13_t["queen_rel"]
+            buf_raw_pts_rel: torch.Tensor | None = v13_t["raw_pts_rel"].half()
+            buf_eff_pts_rel: torch.Tensor | None = v13_t["eff_pts_rel"].half()
+            buf_moon_cls: torch.Tensor | None = v13_t["moon_cls"].to(torch.uint8)
+        else:
+            # Exact per-seat GAE backward over tricks 0..11 (bootstrap trick 12 from exact terminal u_end)
+            actors_12x4 = buf_actor.view(12, 4, B)
+            step_vals = torch.arange(P, device=dev, dtype=torch.long).view(12, 4, 1).expand(12, 4, B)
+            step_of_seat = torch.empty((12, 4, B), device=dev, dtype=torch.long)
+            step_of_seat.scatter_(1, actors_12x4, step_vals)
 
-        buf_adv = torch.zeros((P, B), device=dev, dtype=torch.float32)
-        b_grid = b_idx[None, :].expand(4, B)
-        gae = torch.zeros((4, B), device=dev, dtype=torch.float32)
-        next_v = u_end.t().contiguous()
-        lam = float(cfg.gae_lambda)
-        for k in range(11, -1, -1):
-            st_k = step_of_seat[k]
-            v_k = buf_v_base[st_k, b_grid]
-            delta = next_v - v_k
-            gae = delta + lam * gae
-            buf_adv[st_k, b_grid] = gae
-            next_v = v_k
+            buf_adv = torch.zeros((P, B), device=dev, dtype=torch.float32)
+            b_grid = b_idx[None, :].expand(4, B)
+            gae = torch.zeros((4, B), device=dev, dtype=torch.float32)
+            next_v = u_end.t().contiguous()
+            lam = float(cfg.gae_lambda)
+            for k in range(11, -1, -1):
+                st_k = step_of_seat[k]
+                v_k = buf_v_base[st_k, b_grid]
+                delta = next_v - v_k
+                gae = delta + lam * gae
+                buf_adv[st_k, b_grid] = gae
+                next_v = v_k
 
-        # Rotate terminal outcomes to each ply's acting seat relative frame
-        abs_of_rel_all = (buf_actor.unsqueeze(2) + tb.arange4.view(1, 1, 4)) & 3
-        u_end_exp = u_end.unsqueeze(0).expand(P, B, 4)
-        buf_target_u01 = u_end_exp.gather(2, abs_of_rel_all)
-        buf_hearts_rel = state.hearts_taken.to(torch.uint8).unsqueeze(0).expand(P, B, 4).gather(2, abs_of_rel_all)
-        buf_queen_rel = (state.queen_captor.clamp(0, 3).unsqueeze(0) - buf_actor) & 3
+            # Rotate terminal outcomes to each ply's acting seat relative frame
+            abs_of_rel_all = (buf_actor.unsqueeze(2) + tb.arange4.view(1, 1, 4)) & 3
+            u_end_exp = u_end.unsqueeze(0).expand(P, B, 4)
+            buf_target_u01 = u_end_exp.gather(2, abs_of_rel_all)
+            buf_target_u01_mc = buf_target_u01
+            buf_hearts_rel = state.hearts_taken.to(torch.uint8).unsqueeze(0).expand(P, B, 4).gather(2, abs_of_rel_all)
+            buf_queen_rel = (state.queen_captor.clamp(0, 3).unsqueeze(0) - buf_actor) & 3
+            buf_raw_pts_rel = None
+            buf_eff_pts_rel = None
+            buf_moon_cls = None
 
         _rec("gae_post", ev_g0)
         moon_rate_t = (state.hand_points == 26).any(dim=1).float().mean()
-        learner_u_zoo_t = u_end[n_self:, 0].mean() if n_self < B else u_end.mean()
+        zoo_mask = learner_seat_mask[n_self:] if n_self < B else learner_seat_mask
+        zoo_u_all = u_end[n_self:] if n_self < B else u_end
+        learner_u_zoo_t = (zoo_u_all * zoo_mask.float()).sum() / zoo_mask.float().sum().clamp_min(1.0)
+        league_u_t = u_end[league_sl, 0].mean() if n_league > 0 else torch.tensor(0.25, device=dev)
+        if n_human > 0:
+            hm_m = learner_seat_mask[human_sl].float()
+            human_u_t = (u_end[human_sl] * hm_m).sum() / hm_m.sum().clamp_min(1.0)
+        else:
+            human_u_t = torch.tensor(0.25, device=dev)
+
         if async_mode and dev.type == "cuda":
             # Defer host synchronization (.item / elapsed_time) until AsyncRolloutManager.take_ready()!
             rollout_sec = 0.0
             moon_rate = 0.0
             learner_u_zoo = 0.0
+            league_u = 0.25
+            human_u = 0.25
             prof_out: dict[str, float] | None = None
             pending_ev_pairs = ev_pairs if use_prof else None
         else:
@@ -2359,6 +2731,8 @@ class OnlineZooRolloutEngine:
             pending_ev_pairs = None
             moon_rate = float(moon_rate_t.item())
             learner_u_zoo = float(learner_u_zoo_t.item())
+            league_u = float(league_u_t.item())
+            human_u = float(human_u_t.item())
             rollout_sec = time.perf_counter() - t0
 
         return {
@@ -2368,8 +2742,12 @@ class OnlineZooRolloutEngine:
             "hands_per_sec": B / max(1e-6, rollout_sec) if rollout_sec > 0.0 else 0.0,
             "moon_rate": moon_rate,
             "learner_u_zoo": learner_u_zoo,
+            "league_u": league_u,
+            "human_u": human_u,
             "moon_rate_t": moon_rate_t,
             "learner_u_zoo_t": learner_u_zoo_t,
+            "league_u_t": league_u_t,
+            "human_u_t": human_u_t,
             "rollout_profile_ms": prof_out,
             "_pending_ev_pairs": pending_ev_pairs,
             "card_bin": buf_card_bin.reshape(-1, 52, 7),
@@ -2404,6 +2782,10 @@ class OnlineZooRolloutEngine:
             "hearts_rel": buf_hearts_rel.reshape(-1, 4),
             "queen_rel": buf_queen_rel.reshape(-1),
             "target_u01": buf_target_u01.reshape(-1, 4),
+            "target_u01_mc": buf_target_u01_mc.reshape(-1, 4),
+            "raw_pts_rel": buf_raw_pts_rel.reshape(-1, 4) if buf_raw_pts_rel is not None else None,
+            "eff_pts_rel": buf_eff_pts_rel.reshape(-1, 4) if buf_eff_pts_rel is not None else None,
+            "moon_cls": buf_moon_cls.reshape(-1) if buf_moon_cls is not None else None,
             "trick_idx": buf_trick_idx.reshape(-1),
         }
 
@@ -2413,8 +2795,8 @@ class AsyncRolloutManager:
 
     Hides `collector.collect()` behind the learner's 24 gradient steps by executing rollouts on a
     dedicated CUDA stream against a frozen 1-rollout-lagged weight snapshot (`snap_model` /
-    `snap_oracle`), which is exact for PPO clipping (`logp_old`) and R-NaD. Falls back to
-    identical synchronous snapshot execution on CPU for deterministic unit testing.
+    `snap_oracle` / optional `snap_magnet`), which is exact for PPO clipping (`logp_old`) and
+    multi-step R-NaD. Falls back to identical synchronous snapshot execution on CPU.
     """
 
     def __init__(
@@ -2426,6 +2808,7 @@ class AsyncRolloutManager:
         *,
         seed: int,
         template_model: nn.Module | None = None,
+        ema_magnet: nn.Module | None = None,
     ):
         self.collector = collector
         self.device = device
@@ -2437,17 +2820,25 @@ class AsyncRolloutManager:
         tmpl = _unwrap_model(template_model) if template_model is not None else src_raw
         self.snap_model = copy.deepcopy(tmpl).to(device).eval()
         self.snap_model.requires_grad_(False)
-        self._model_src_params = [p.detach() for p in src_raw.parameters()]
-        self._model_dst_params = list(self.snap_model.parameters())
+        self._model_dst_params, self._model_src_params = _match_params_by_name(self.snap_model, src_raw)
         self._model_src_bufs = list(src_raw.buffers())
         self._model_dst_bufs = list(self.snap_model.buffers())
+
+        if ema_magnet is not None and float(collector.cfg.multistep_rnad_eta) > 0.0:
+            mag_raw = _unwrap_model(ema_magnet)
+            self.snap_magnet: nn.Module | None = copy.deepcopy(mag_raw).to(device).eval()
+            self.snap_magnet.requires_grad_(False)
+            self._mag_dst_params, self._mag_src_params = _match_params_by_name(self.snap_magnet, mag_raw)
+        else:
+            self.snap_magnet = None
+            self._mag_dst_params = []
+            self._mag_src_params = []
 
         if oracle_critic is not None:
             orc_raw = _unwrap_model(oracle_critic)
             self.snap_oracle: nn.Module | None = copy.deepcopy(orc_raw).to(device).eval()
             self.snap_oracle.requires_grad_(False)
-            self._orc_src_params = [p.detach() for p in orc_raw.parameters()]
-            self._orc_dst_params = list(self.snap_oracle.parameters())
+            self._orc_dst_params, self._orc_src_params = _match_params_by_name(self.snap_oracle, orc_raw)
         else:
             self.snap_oracle = None
             self._orc_src_params = []
@@ -2463,14 +2854,13 @@ class AsyncRolloutManager:
 
     @torch.no_grad()
     def sync_snapshots(self) -> None:
-        """Fast in-place `_foreach_copy_` of latest learner & oracle weights onto frozen rollout snapshots."""
-        if self._model_dst_params:
-            torch._foreach_copy_(self._model_dst_params, self._model_src_params)
+        """Fast in-place `_foreach_copy_` of latest learner, magnet, & oracle weights onto frozen snapshots."""
+        _foreach_copy_safe(self._model_dst_params, self._model_src_params)
         for dst_b, src_b in zip(self._model_dst_bufs, self._model_src_bufs):
             if dst_b.shape == src_b.shape and dst_b.dtype == src_b.dtype:
                 dst_b.copy_(src_b)
-        if self._orc_dst_params:
-            torch._foreach_copy_(self._orc_dst_params, self._orc_src_params)
+        _foreach_copy_safe(self._mag_dst_params, self._mag_src_params)
+        _foreach_copy_safe(self._orc_dst_params, self._orc_src_params)
         if self._ev_snap_copied is not None:
             self._ev_snap_copied.record(torch.cuda.current_stream(self.device))
 
@@ -2508,6 +2898,7 @@ class AsyncRolloutManager:
                     generator=self.gen_rollout,
                     profile=profile,
                     async_mode=True,
+                    ema_magnet=self.snap_magnet,
                 )
                 ev_end.record(self.rollout_stream)
             self._pending = (buf, ev_start, ev_end)
@@ -2520,6 +2911,7 @@ class AsyncRolloutManager:
                 generator=self.gen_rollout,
                 profile=profile,
                 async_mode=False,
+                ema_magnet=self.snap_magnet,
             )
             self._pending = (buf, None, None)
 
@@ -2542,6 +2934,8 @@ class AsyncRolloutManager:
             buf["hands_per_sec"] = buf["B"] / rollout_sec
             buf["moon_rate"] = float(buf["moon_rate_t"].item())
             buf["learner_u_zoo"] = float(buf["learner_u_zoo_t"].item())
+            buf["league_u"] = float(buf["league_u_t"].item())
+            buf["human_u"] = float(buf["human_u_t"].item())
             ev_pairs = buf.pop("_pending_ev_pairs", None)
             if ev_pairs:
                 prof_ms: dict[str, float] = {}
@@ -2595,6 +2989,10 @@ def gather_rollout_minibatch(
         "hearts_rel": buf["hearts_rel"][idx],
         "queen_rel": buf["queen_rel"][idx],
         "target_u01": buf["target_u01"][idx],
+        "target_u01_mc": buf["target_u01_mc"][idx] if "target_u01_mc" in buf else buf["target_u01"][idx],
+        "raw_pts_rel": buf["raw_pts_rel"][idx].float() if buf.get("raw_pts_rel") is not None else None,
+        "eff_pts_rel": buf["eff_pts_rel"][idx].float() if buf.get("eff_pts_rel") is not None else None,
+        "moon_cls": buf["moon_cls"][idx].long() if buf.get("moon_cls") is not None else None,
         "trick_idx": buf["trick_idx"][idx],
     }
 
@@ -2963,16 +3361,23 @@ def run_v12_online_training(
     rank, world_size, local_rank, device = setup_distributed()
     is_main = rank == 0
 
+    sdpa_info: dict[str, Any] = {}
     if device.type == "cuda":
         torch.cuda.set_device(device)
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.set_float32_matmul_precision("high")
-        configure_h100_sdpa_for_short_seq()
+        sdpa_info = configure_sdpa_for_device(
+            device,
+            arch=cfg.arch,
+            minibatch_size=cfg.minibatch_size,
+            batch_games=cfg.batch_games,
+            is_main=is_main,
+        )
         _ = torch.empty(1, device=device)
         torch.cuda.reset_peak_memory_stats(device)
 
-    # Seed identically across all ranks for model, oracle_critic, and ema_magnet initialization
+    # Seed identically across all ranks for model, oracle_critic, aux_heads, and ema_magnet initialization
     # (prevents divergent random R-NaD targets across DDP ranks; per-rank rollout RNG diverges below!).
     base_seed = int(cfg.seed)
     torch.manual_seed(base_seed)
@@ -3006,7 +3411,7 @@ def run_v12_online_training(
         if (cfg.self_play_pass_ckpt and Path(cfg.self_play_pass_ckpt).is_file())
         else (mdir / "pass.ihbn")
     )
-    pass_v10 = frozen_ihbn(pass_path.read_bytes(), device)
+    pass_v10 = load_frozen_pass_ihbn(pass_path.read_bytes(), device)
     bel_v10 = frozen_ihbn((mdir / "belief.ihbn").read_bytes(), device)
 
     human_play = None
@@ -3020,16 +3425,21 @@ def run_v12_online_training(
     has_playok_val = int(playok_info.get("n_val_hands", 0)) > 0
     total_playok_val_hands = int(playok_info.get("n_val_hands", 0))
 
-    # 3. Build pluggable v12 model (+ optional training-only OracleCriticGPU)
+    # 3. Build pluggable v12/v13 model (+ optional training-only OracleCriticGPU & AuxHandValueHeads)
     arch_kw = dict(cfg.arch_kwargs)
     arch_kw.setdefault("dropout", float(cfg.dropout))
     model, arch_meta = build_v12_model(cfg.arch, **arch_kw)
     model = model.to(device)
     oracle_critic = OracleCriticGPU().to(device) if cfg.use_oracle_critic else None
+    aux_heads: AuxHandValueHeads | None = (
+        AuxHandValueHeads(hidden_dim=cfg.aux_hidden_dim).to(device)
+        if float(cfg.w_aux_hand_pts) > 0.0
+        else None
+    )
     value_loss_fn = ValueLossGPU().to(device)
     tb = _EnvTables.get(device)
 
-    # 4. Resume model/oracle weights BEFORE optional FP8 conversion, optimizer construction, & DDP wrap
+    # 4. Resume model/oracle/aux weights BEFORE optional FP8 conversion, optimizer construction, & DDP wrap
     start_step = 0
     best_score = float("inf")
     ckpt_to_load: Path | None = None
@@ -3044,6 +3454,8 @@ def run_v12_online_training(
         model.load_state_dict(ck["model"])
         if oracle_critic is not None and "oracle" in ck and ck["oracle"] is not None:
             oracle_critic.load_state_dict(ck["oracle"])
+        if aux_heads is not None and ck.get("aux_heads") is not None:
+            aux_heads.load_state_dict(ck["aux_heads"])
         start_step = int(ck.get("step", 0))
         best_score = float(ck.get("best_score", float("inf")))
         if is_main:
@@ -3051,7 +3463,7 @@ def run_v12_online_training(
 
     # Keep clean BF16/FP32 template for EMA Magnet, LeaguePool shadow, & AsyncRolloutManager BEFORE FP8 conversion
     ema_magnet: nn.Module | None = None
-    if cfg.w_rnad_kl > 0.0 and 0.0 < cfg.ema_magnet_decay < 1.0:
+    if (cfg.w_rnad_kl > 0.0 or cfg.multistep_rnad_eta > 0.0) and 0.0 < cfg.ema_magnet_decay < 1.0:
         ema_magnet = copy.deepcopy(model).to(device)
         if ck is not None and ck.get("ema_magnet") is not None:
             ema_magnet.load_state_dict(ck["ema_magnet"])
@@ -3074,7 +3486,8 @@ def run_v12_online_training(
     opt_kw: dict[str, Any] = {"lr": eff_lr, "weight_decay": cfg.weight_decay}
     if device.type == "cuda":
         opt_kw["fused"] = True
-    opt = torch.optim.AdamW(model.parameters(), **opt_kw)
+    opt_params = list(model.parameters()) + (list(aux_heads.parameters()) if aux_heads is not None else [])
+    opt = torch.optim.AdamW(opt_params, **opt_kw)
     opt_oracle = (
         torch.optim.AdamW(oracle_critic.parameters(), lr=cfg.lr_oracle, weight_decay=1e-4, fused=(device.type == "cuda"))
         if oracle_critic is not None
@@ -3090,40 +3503,11 @@ def run_v12_online_training(
         if opt_oracle is not None and "opt_oracle" in ck and ck["opt_oracle"] is not None:
             opt_oracle.load_state_dict(ck["opt_oracle"])
 
-    if is_main:
-        gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else str(device)
-        peak_s = (
-            f"peak_bf16={per_gpu_peak_bf16 / 1e12:.0f} TF / peak_fp8={per_gpu_peak_fp8 / 1e12:.0f} TF"
-            if fp8_active
-            else f"peak_bf16={per_gpu_peak_bf16 / 1e12:.0f} TF/GPU"
-        )
-        print(
-            f"[v12] GPU={gpu_name} ({peak_s}) "
-            f"world_size={world_size} arch={arch_meta['arch']} "
-            f"({arch_meta['class']}, {arch_meta['params']:,} params, {arch_meta['train_mflops']:.1f} MFLOPs/pos) "
-            f"bf16={cfg.bf16} fp8={fp8_active} compile={cfg.compile_train} async_rollout={cfg.async_rollout} "
-            f"dropout={arch_kw.get('dropout', 0.0):.3f} bel_l2={cfg.belief_logit_l2:.1e}",
-            flush=True,
-        )
-        if cfg.auto_scale_lr:
-            print(
-                f"[v12] Auto-scaled LR for global_MB={cfg.minibatch_size * world_size:,}: "
-                f"lr={cfg.lr:.2e}->{eff_lr:.2e} (x{lr_mult:.2f}), warmup={cfg.warmup_steps}->{eff_warmup}",
-                flush=True,
-            )
-        print(f"[v12] PlayOK split: {json.dumps(playok_info)}", flush=True)
-        print(
-            f"[v12] Zoo: self={cfg.frac_self:.2f} league={cfg.frac_league:.2f} "
-            f"human={cfg.frac_human:.2f} (human_play={'YES' if human_play else 'v10+temp'}, "
-            f"emp_pass={'YES' if human_pass else 'synth'}) heur={cfg.frac_heur:.2f} | "
-            f"self_pass={pass_path.name} real_frac={cfg.real_playok_frac:.3f}",
-            flush=True,
-        )
-
-    # Wrap model & oracle_critic in DDP (broadcasts rank-0 weights & buffers to all ranks),
+    # Wrap model, oracle_critic, & aux_heads in DDP (broadcasts rank-0 weights & buffers to all ranks),
     # with overlapped bucket sizing + BF16 gradient compression hook!
     train_model: nn.Module = model
     train_oracle: nn.Module | None = oracle_critic
+    train_aux_heads: nn.Module | None = aux_heads
     if world_size > 1:
         bucket_mb = 4 if int(arch_meta.get("params", 0)) <= 12_000_000 else 12
         ddp_model = nn.parallel.DistributedDataParallel(
@@ -3151,6 +3535,13 @@ def run_v12_online_training(
         if oracle_critic is not None:
             train_oracle = nn.parallel.DistributedDataParallel(
                 oracle_critic,
+                device_ids=[local_rank] if device.type == "cuda" else None,
+                find_unused_parameters=False,
+                gradient_as_bucket_view=True,
+            )
+        if aux_heads is not None:
+            train_aux_heads = nn.parallel.DistributedDataParallel(
+                aux_heads,
                 device_ids=[local_rank] if device.type == "cuda" else None,
                 find_unused_parameters=False,
                 gradient_as_bucket_view=True,
@@ -3208,9 +3599,11 @@ def run_v12_online_training(
             if is_main:
                 print(f"[v12] torch.compile(swap_cd_core) fallback to eager: {exc}", flush=True)
 
-    # Pre-cache parameter lists for zero-overhead _foreach_lerp_ EMA update
-    ema_src_params = [p.detach() for p in _unwrap_model(model).parameters()] if ema_magnet is not None else []
-    ema_dst_params = list(ema_magnet.parameters()) if ema_magnet is not None else []
+    # Pre-cache name-matched parameter lists for zero-overhead FP8-safe _foreach_lerp_ EMA update
+    if ema_magnet is not None:
+        ema_dst_params, ema_src_params = _match_params_by_name(ema_magnet, model)
+    else:
+        ema_dst_params, ema_src_params = [], []
 
     # Pre-allocate static blend padding tensors (zero per-step allocations!)
     n_real = (
@@ -3256,16 +3649,70 @@ def run_v12_online_training(
         has_playok_val=has_playok_val,
         total_playok_val_hands=total_playok_val_hands,
     )
-    if is_main:
-        print(f"[v12] v10 baselines: {json.dumps(v10_base)}", flush=True)
 
-    # 6. Online Zoo Collector, Historical League Pool (with resume persistence!), & optional AsyncRolloutManager
+    # 6. Online Zoo Collector, PFSP Historical League Pool (with resume persistence!), & optional AsyncRolloutManager
     collector = OnlineZooRolloutEngine(cfg, util_table, play_v10, pass_v10, human_play, human_pass, device)
-    league = LeaguePool(max_size=cfg.league_pool_size, store_bf16=cfg.bf16)
+    league = LeaguePool(max_size=cfg.league_pool_size, store_bf16=cfg.bf16, pfsp_beta=cfg.pfsp_beta)
     if ck is not None and ck.get("league"):
         n_lg_restored = league.load_state_dict(ck["league"])
+        if ck.get("league_pfsp") is not None:
+            league.pfsp.load_state_dict(ck["league_pfsp"])
         if is_main and n_lg_restored > 0:
             print(f"[v12] Restored {n_lg_restored} historical league snapshots from checkpoint", flush=True)
+
+    if is_main:
+        gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else str(device)
+        peak_s = (
+            f"peak_bf16={per_gpu_peak_bf16 / 1e12:.0f} TF / peak_fp8={per_gpu_peak_fp8 / 1e12:.0f} TF"
+            if fp8_active
+            else f"peak_bf16={per_gpu_peak_bf16 / 1e12:.0f} TF/GPU"
+        )
+        print(
+            f"[v12] GPU={gpu_name} ({peak_s}) "
+            f"world_size={world_size} arch={arch_meta['arch']} "
+            f"({arch_meta['class']}, {arch_meta['params']:,} params, {arch_meta['train_mflops']:.1f} MFLOPs/pos) "
+            f"bf16={cfg.bf16} fp8={fp8_active} compile={cfg.compile_train} async_rollout={cfg.async_rollout} "
+            f"dropout={arch_kw.get('dropout', 0.0):.3f} bel_l2={cfg.belief_logit_l2:.1e}",
+            flush=True,
+        )
+        if cfg.auto_scale_lr:
+            print(
+                f"[v12] Auto-scaled LR for global_MB={cfg.minibatch_size * world_size:,}: "
+                f"lr={cfg.lr:.2e}->{eff_lr:.2e} (x{lr_mult:.2f}), warmup={cfg.warmup_steps}->{eff_warmup}",
+                flush=True,
+            )
+        print(f"[v12] PlayOK split: {json.dumps(playok_info)}", flush=True)
+        fs, fl, fh, fe = collector.effective_fracs
+        sl_info = collector.seat_layout
+        zoo_tag = (
+            f"v13_human_zoo(clones={collector.v13_human_zoo.num_play_clones}, "
+            f"neural_pass={'YES' if collector.v13_human_zoo.has_neural_pass else 'NO'}, "
+            f"1v3={sl_info.n_human_1v3}, 2v2={sl_info.n_human_2v2})"
+            if collector.v13_human_zoo is not None
+            else f"legacy(human_play={'YES' if human_play else 'v10+temp'})"
+        )
+        print(
+            f"[v12] Zoo: self={fs:.2f} league={fl:.2f}(pfsp={cfg.pfsp_beta:.1f}) "
+            f"human={fh:.2f}[{zoo_tag}, emp_pass={'YES' if human_pass else 'synth'}] "
+            f"heur={fe:.2f} | self_pass={pass_path.name} real_frac={cfg.real_playok_frac:.3f} "
+            f"E[lrn]={sl_info.expected_learner_frac:.3f}",
+            flush=True,
+        )
+        if (
+            cfg.multistep_rnad_eta > 0.0
+            or cfg.value_target_mode != "mc"
+            or cfg.trick_stratified_adv
+            or cfg.w_aux_hand_pts > 0.0
+            or cfg.w_aux_moon_brier > 0.0
+        ):
+            print(
+                f"[v13] Multi-Step R-NaD & Value Engine: rnad_eta={cfg.multistep_rnad_eta:.3f} "
+                f"val_mode={cfg.value_target_mode}(mc={cfg.value_mc_blend:.2f}) "
+                f"trick_adv={cfg.trick_stratified_adv} "
+                f"w_aux_pts={cfg.w_aux_hand_pts:.2f} w_aux_moon_br={cfg.w_aux_moon_brier:.2f}",
+                flush=True,
+            )
+        print(f"[v12] v10 baselines: {json.dumps(v10_base)}", flush=True)
 
     shadow_template = clean_eval_template if clean_eval_template is not None else model
     async_mgr: AsyncRolloutManager | None = (
@@ -3276,6 +3723,7 @@ def run_v12_online_training(
             device,
             seed=rank_seed + 500003,
             template_model=clean_eval_template,
+            ema_magnet=ema_magnet,
         )
         if cfg.async_rollout
         else None
@@ -3312,6 +3760,8 @@ def run_v12_online_training(
     ss_rollout_wait_n = 0
     n_rollouts = 0
     nan_count = 0
+    last_human_u = 0.25
+    last_league_u = 0.25
 
     step = start_step
     rollout_buf: dict[str, Any] | None = None
@@ -3334,6 +3784,7 @@ def run_v12_online_training(
 
     metric_keys = (
         "loss", "bel_sk", "bel_dp", "qs_aux", "moon_aux",
+        "aux_pts", "aux_moon_br",
         "ppo", "rnad_kl", "distill", "val_nll", "util_mse", "ent",
     )
     metrics_gpu: dict[str, torch.Tensor] = {k: torch.zeros((), device=device, dtype=torch.float32) for k in metric_keys}
@@ -3344,13 +3795,20 @@ def run_v12_online_training(
     win_train_sec = 0.0
     win_train_pos = 0
 
-    # Precompute static branchless topk pack size for EMA magnet (only learner rows need R-NaD KL -> ~2x faster!)
+    # Precompute static branchless topk pack size for EMA magnet (adapts cleanly to 2v2 mixed seating!)
     est_mag_k = int(
-        n_synth * (cfg.frac_self + 0.25 * (1.0 - cfg.frac_self))
-        + 6.0 * math.sqrt(max(1, n_synth) * 0.25)
+        math.ceil(
+            n_synth * collector.seat_layout.expected_learner_frac
+            + 6.0 * math.sqrt(max(1, n_synth) * 0.25)
+        )
     )
     mag_k_cand = min(cfg.minibatch_size, ((est_mag_k + 63) // 64) * 64)
-    mag_k: int = mag_k_cand if (cfg.minibatch_size >= 256 and mag_k_cand <= int(cfg.minibatch_size * 0.85)) else cfg.minibatch_size
+    mag_k: int = mag_k_cand if (cfg.minibatch_size >= 256 and mag_k_cand <= int(cfg.minibatch_size * 0.88)) else cfg.minibatch_size
+
+    use_aux_v13 = (float(cfg.w_aux_hand_pts) > 0.0) or (float(cfg.w_aux_moon_brier) > 0.0)
+    clip_params = list(train_model.parameters()) + (
+        list(train_aux_heads.parameters()) if train_aux_heads is not None else []
+    )
 
     while step < cfg.total_steps:
         if cfg.max_wall_minutes > 0.0:
@@ -3379,7 +3837,7 @@ def run_v12_online_training(
                         )
                     break
 
-        # Refresh fresh on-GPU self-play + Human-Meta zoo rollout when needed
+        # Refresh fresh on-GPU self-play + PFSP League + Human-Clone Zoo rollout when needed
         if rollout_buf is None or rollout_steps_used >= cfg.steps_per_rollout or (rollout_cursor + n_synth > rollout_buf["N"]):
             if async_mgr is not None:
                 if rollout_buf is not None:
@@ -3390,6 +3848,10 @@ def run_v12_online_training(
                     )
                     async_mgr.launch_next(ls0, amp_dtype=amp_dtype, profile=False)
                 rollout_buf, wait_ms = async_mgr.take_ready()
+                last_human_u = float(rollout_buf.get("human_u", last_human_u))
+                last_league_u = float(rollout_buf.get("league_u", last_league_u))
+                if collector.n_league > 0 and len(league) > 0:
+                    league.record_outcome(last_league_u)
                 r_sec = float(rollout_buf["rollout_sec"])
                 r_hands = int(rollout_buf["B"]) * world_size
                 tot_rollout_sec += r_sec
@@ -3425,8 +3887,18 @@ def run_v12_online_training(
                 )
                 do_r_prof = bool(cfg.profile_steady and is_main and device.type == "cuda" and n_rollouts == 1)
                 rollout_buf = collector.collect(
-                    model, oracle_critic, league_shadow, amp_dtype=amp_dtype, generator=gen, profile=do_r_prof
+                    model,
+                    oracle_critic,
+                    league_shadow,
+                    amp_dtype=amp_dtype,
+                    generator=gen,
+                    profile=do_r_prof,
+                    ema_magnet=ema_magnet,
                 )
+                last_human_u = float(rollout_buf.get("human_u", last_human_u))
+                last_league_u = float(rollout_buf.get("league_u", last_league_u))
+                if collector.n_league > 0 and len(league) > 0:
+                    league.record_outcome(last_league_u)
                 r_sec = float(rollout_buf["rollout_sec"])
                 r_hands = int(rollout_buf["B"]) * world_size
                 tot_rollout_sec += r_sec
@@ -3512,6 +3984,17 @@ def run_v12_online_training(
             adv = torch.cat([mb["adv"], _zeros_real_f32], dim=0)
             anchor_logp = torch.cat([mb["anchor_logp"], _zeros_real_52], dim=0)
             v10_pol = torch.cat([mb["v10_pol"], _zeros_real_52], dim=0)
+            if use_aux_v13 and mb["raw_pts_rel"] is not None and mb["eff_pts_rel"] is not None:
+                q_rb_l = rb["queen_rel"].long().clamp(0, 3)
+                q_oh_rb = F.one_hot(q_rb_l, 4).float()
+                raw_rb = (rb["hearts_rel"].float() + 13.0 * q_oh_rb) / 26.0
+                is_m_rb = rb["hearts_rel"].gather(1, q_rb_l.unsqueeze(1)).squeeze(1) >= 13
+                eff_rb = torch.where(is_m_rb.unsqueeze(1), 1.0 - q_oh_rb, raw_rb)
+                raw_pts_rel: torch.Tensor | None = torch.cat([mb["raw_pts_rel"], raw_rb], dim=0)
+                eff_pts_rel: torch.Tensor | None = torch.cat([mb["eff_pts_rel"], eff_rb], dim=0)
+            else:
+                raw_pts_rel = None
+                eff_pts_rel = None
         else:
             inp = mb["inp"]
             owner = mb["owner"]
@@ -3532,6 +4015,8 @@ def run_v12_online_training(
             adv = mb["adv"]
             anchor_logp = mb["anchor_logp"]
             v10_pol = mb["v10_pol"]
+            raw_pts_rel = mb["raw_pts_rel"]
+            eff_pts_rel = mb["eff_pts_rel"]
 
         # Zero-cost post-trick-0 C<->D suit-symmetry augmentation (50% flip where trick_idx >= 1)
         if cfg.cd_symmetry_aug:
@@ -3544,6 +4029,8 @@ def run_v12_online_training(
 
         # Forward + multi-task losses
         train_model.train()
+        if train_aux_heads is not None:
+            train_aux_heads.train()
         opt.zero_grad(set_to_none=True)
         with ac_ctx:
             out = normalize_v4_output(train_model(inp, policy_only=False))
@@ -3587,7 +4074,7 @@ def run_v12_online_training(
             loss_bel_dp = bel_156.new_zeros(())
         ev_t4 = _trec("exact_dp", ev_t3)
 
-        # --- (B) 149-dim Factored Outcome NLL + 5-Class Moon-Threat Aux + Direct Match-Utility MSE ---
+        # --- (B) 149-dim Factored Outcome NLL + 5-Class Moon Aux + Direct Match-Utility MSE + v13 Aux Heads ---
         # Forensic PlayOK moon-defense upweighting: one opponent holds ALL >=4 taken points so far
         # (and nobody else has taken a point). Branchless, zero host sync!
         pts_done = ctx_h.to(torch.int32) + torch.where(
@@ -3616,6 +4103,30 @@ def run_v12_online_training(
         moon_w = torch.where(is_moon_h, 4.0, 1.0) * mt_w
         loss_moon_aux = (moon_ce_raw * moon_w).sum() / moon_w.sum().clamp_min(1.0)
         loss_util_mse = ((out.utility_pred.float() - target_u01.float()).square().mean(dim=1) * mt_w).sum() / mt_denom
+
+        if use_aux_v13:
+            if raw_pts_rel is None or eff_pts_rel is None:
+                q_oh_cur = F.one_hot(queen_rel.long().clamp(0, 3), 4).float()
+                raw_pts_rel = (hearts_rel.float() + 13.0 * q_oh_cur) / 26.0
+                eff_pts_rel = torch.where(is_moon_h.unsqueeze(1), 1.0 - q_oh_cur, raw_pts_rel)
+            u_res_f = (
+                out.utility_residual.float()
+                if out.utility_residual is not None
+                else out.utility_pred.float()
+            )
+            loss_aux_pts, loss_aux_moon_br = compute_v13_aux_value_losses(
+                train_aux_heads,
+                val_logits,
+                u_res_f,
+                inp.score_ctx,
+                raw_pts_rel,
+                eff_pts_rel,
+                moon_cls,
+                mt_w,
+            )
+        else:
+            loss_aux_pts = val_logits.new_zeros(())
+            loss_aux_moon_br = val_logits.new_zeros(())
         ev_t5 = _trec("val_util", ev_t4)
 
         # --- (C) Policy Loss: Compiled EMA Magnet + On-Policy PPO/GAE + Annealed v10 Distill ---
@@ -3656,10 +4167,13 @@ def run_v12_online_training(
         ev_t6 = _trec("ema_magnet", ev_t5)
 
         if step > cfg.oracle_warmup_steps:
-            adv_mean = (adv * lrn_f).sum() / n_lrn
-            adv_var = (((adv - adv_mean) ** 2) * lrn_f).sum() / n_lrn
-            adv_std = adv_var.clamp_min(1e-8).sqrt()
-            adv_norm = ((adv - adv_mean) / adv_std).clamp(-5.0, 5.0)
+            if cfg.trick_stratified_adv:
+                adv_norm = trick_stratified_normalize_adv(adv, is_learner, trick_idx, clip=5.0)
+            else:
+                adv_mean = (adv * lrn_f).sum() / n_lrn
+                adv_var = (((adv - adv_mean) ** 2) * lrn_f).sum() / n_lrn
+                adv_std = adv_var.clamp_min(1e-8).sqrt()
+                adv_norm = ((adv - adv_mean) / adv_std).clamp(-5.0, 5.0)
             logp_new = logp_all.gather(1, action.unsqueeze(1)).squeeze(1)
             ratio = torch.exp((logp_new - logp_old).clamp(-10.0, 10.0))
             surr1 = ratio * adv_norm
@@ -3688,6 +4202,8 @@ def run_v12_online_training(
             + cfg.w_moon_aux * loss_moon_aux
             + cfg.w_value_nll * loss_val_nll
             + cfg.w_utility_mse * loss_util_mse
+            + cfg.w_aux_hand_pts * loss_aux_pts
+            + cfg.w_aux_moon_brier * loss_aux_moon_br
             + cfg.w_ppo * loss_ppo
             + cfg.w_rnad_kl * loss_rnad_kl
             + w_distill * loss_distill
@@ -3695,24 +4211,23 @@ def run_v12_online_training(
         )
         ev_t7 = _trec("ppo_distill", ev_t6)
 
-        # Async NaN tracker + Backward + Fused AdamW + In-Place _foreach_lerp_ EMA Magnet
+        # Async NaN tracker + Backward + Fused AdamW + In-Place FP8-Safe EMA Magnet
         nan_gpu.add_((~torch.isfinite(total_loss.detach())).long())
         total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(train_model.parameters(), cfg.grad_clip)
+        torch.nn.utils.clip_grad_norm_(clip_params, cfg.grad_clip)
         opt.step()
         if ema_dst_params:
-            with torch.no_grad():
-                torch._foreach_lerp_(ema_dst_params, ema_src_params, 1.0 - float(cfg.ema_magnet_decay))
+            _foreach_lerp_safe(ema_dst_params, ema_src_params, 1.0 - float(cfg.ema_magnet_decay))
         ev_t8 = _trec("bwd_opt_ema", ev_t7)
 
-        # Update training-only PerfectDou Oracle Critic on synthetic transitions (DDP-synced when world_size > 1)
+        # Update training-only PerfectDou Oracle Critic on unbiased terminal MC WTA targets!
         if train_oracle is not None and opt_oracle is not None and mb["oracle_x"] is not None:
             train_oracle.train()
             opt_oracle.zero_grad(set_to_none=True)
             ox = mb["oracle_x"].to(amp_dtype if amp_dtype is not None else torch.float32)
             with ac_ctx:
                 v_orc = train_oracle(ox).float()
-            loss_orc = (v_orc - mb["target_u01"].float()).square().mean()
+            loss_orc = (v_orc - mb["target_u01_mc"].float()).square().mean()
             loss_orc.backward()
             torch.nn.utils.clip_grad_norm_(train_oracle.parameters(), 2.0)
             opt_oracle.step()
@@ -3762,6 +4277,8 @@ def run_v12_online_training(
             log_dp_in_win += 1
         metrics_gpu["qs_aux"].add_(loss_qs_aux.detach())
         metrics_gpu["moon_aux"].add_(loss_moon_aux.detach())
+        metrics_gpu["aux_pts"].add_(loss_aux_pts.detach())
+        metrics_gpu["aux_moon_br"].add_(loss_aux_moon_br.detach())
         metrics_gpu["ppo"].add_(loss_ppo.detach())
         metrics_gpu["rnad_kl"].add_(loss_rnad_kl.detach())
         metrics_gpu["distill"].add_(loss_distill.detach())
@@ -3795,12 +4312,17 @@ def run_v12_online_training(
             else:
                 mfu_s = f"{mfu_bf16_pct:.1f}%"
             dp_s = f"{m_avg['bel_dp']:.4f}" if log_dp_in_win > 0 else "n/a"
+            aux_s = (
+                f" pts={m_avg['aux_pts']:.4f} mbr={m_avg['aux_moon_br']:.4f} hu={last_human_u:.3f}"
+                if (use_aux_v13 or collector.use_v13_human_zoo)
+                else ""
+            )
             print(
                 f"step {step:5d}/{cfg.total_steps} | lr={lr_cur:.2e} | "
                 f"loss={m_avg['loss']:.4f} bel_sk={m_avg['bel_sk']:.4f} "
                 f"bel_dp={dp_s} qs={m_avg['qs_aux']:.4f} "
                 f"u_mse={m_avg['util_mse']:.5f} ppo={m_avg['ppo']:.4f} "
-                f"kl={m_avg['rnad_kl']:.4f} dist={m_avg['distill']:.4f} | "
+                f"kl={m_avg['rnad_kl']:.4f} dist={m_avg['distill']:.4f}{aux_s} | "
                 f"hands/s={hands_ps:,.0f} train_pos/s={train_pps:,.0f} MFU={mfu_s} VRAM={vram_gb:.2f}GB",
                 flush=True,
             )
@@ -3846,8 +4368,9 @@ def run_v12_online_training(
                             "arch": cfg.arch,
                             "arch_meta": arch_meta,
                             "cfg": asdict(cfg),
-                            "model": _unwrap_model(model).state_dict(),
-                            "oracle": _unwrap_model(oracle_critic).state_dict() if oracle_critic is not None else None,
+                            "model": _plain_state_dict(model),
+                            "oracle": _plain_state_dict(oracle_critic) if oracle_critic is not None else None,
+                            "aux_heads": _plain_state_dict(aux_heads) if aux_heads is not None else None,
                             "eval": ev,
                             "v10_baselines": v10_base,
                             "playok_info": playok_info,
@@ -3864,11 +4387,13 @@ def run_v12_online_training(
                     "arch": cfg.arch,
                     "arch_meta": arch_meta,
                     "cfg": asdict(cfg),
-                    "model": _unwrap_model(model).state_dict(),
-                    "ema_magnet": ema_magnet.state_dict() if ema_magnet is not None else None,
+                    "model": _plain_state_dict(model),
+                    "ema_magnet": _plain_state_dict(ema_magnet) if ema_magnet is not None else None,
                     "league": league.state_dict(),
+                    "league_pfsp": league.pfsp.state_dict(),
                     "opt": opt.state_dict(),
-                    "oracle": _unwrap_model(oracle_critic).state_dict() if oracle_critic is not None else None,
+                    "oracle": _plain_state_dict(oracle_critic) if oracle_critic is not None else None,
+                    "aux_heads": _plain_state_dict(aux_heads) if aux_heads is not None else None,
                     "opt_oracle": opt_oracle.state_dict() if opt_oracle is not None else None,
                     "eval_history": eval_history,
                     "v10_baselines": v10_base,
@@ -3908,7 +4433,26 @@ def run_v12_online_training(
         "effective_lr": eff_lr,
         "effective_warmup_steps": eff_warmup,
         "fp8": fp8_info,
+        "sdpa": sdpa_info,
         "async_rollout": bool(cfg.async_rollout),
+        "v13_league": {
+            "human_zoo_active": collector.use_v13_human_zoo,
+            "effective_fracs": [round(x, 4) for x in collector.effective_fracs],
+            "human_1v3_games": collector.seat_layout.n_human_1v3,
+            "human_2v2_games": collector.seat_layout.n_human_2v2,
+            "expected_learner_frac": round(collector.seat_layout.expected_learner_frac, 4),
+            "human_play_clones": collector.v13_human_zoo.num_play_clones if collector.v13_human_zoo is not None else 0,
+            "human_neural_pass": collector.v13_human_zoo.has_neural_pass if collector.v13_human_zoo is not None else False,
+            "pfsp_beta": cfg.pfsp_beta,
+            "multistep_rnad_eta": cfg.multistep_rnad_eta,
+            "value_target_mode": cfg.value_target_mode,
+            "value_mc_blend": cfg.value_mc_blend,
+            "trick_stratified_adv": cfg.trick_stratified_adv,
+            "w_aux_hand_pts": cfg.w_aux_hand_pts,
+            "w_aux_moon_brier": cfg.w_aux_moon_brier,
+            "last_human_u": round(last_human_u, 4),
+            "last_league_u": round(last_league_u, 4),
+        },
         "wall_sec": round(wall_sec, 2),
         "rollout_sec": round(tot_rollout_sec, 2),
         "train_sec": round(tot_train_sec, 2),
@@ -4052,7 +4596,7 @@ def run_parity_checks(device_str: str = "cpu") -> dict[str, Any]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="IronHeart v12 Online GPU Self-Play + Human-Meta Zoo Trainer")
+    ap = argparse.ArgumentParser(description="IronHeart v12/v13 Online GPU Self-Play + Human-Clone League Trainer")
     ap.add_argument("--arch", default="v4a", help="Architecture name (v4a, v4b, v4c, v4a_small, v4a_large, v4a_xl, v4a_512)")
     ap.add_argument("--d-model", type=int, default=0, help="Optional model width override (e.g. 384 for V4C D=384)")
     ap.add_argument("--n-heads", type=int, default=0, help="Optional attention head count override (e.g. 6 for D=384)")
@@ -4074,6 +4618,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--frac-league", type=float, default=0.15)
     ap.add_argument("--frac-human", type=float, default=0.45)
     ap.add_argument("--frac-heur", type=float, default=0.15)
+
+    # v13 GPU Human-Clone League + Multi-Step R-NaD / TD(λ) Value flags
+    ap.add_argument(
+        "--v13-league",
+        action="store_true",
+        help="Enable recommended v13 GPU League preset (human_zoo_frac=0.30, pfsp=1.5, rnad_eta=0.05, td_lambda_mc, trick_adv, aux heads)",
+    )
+    ap.add_argument("--human-zoo-frac", type=float, default=0.0, help="v13 GPU Human-Clone Zoo cohort fraction (e.g. 0.30)")
+    ap.add_argument("--human-zoo-mixed-frac", type=float, default=0.30, help="Fraction of human-zoo games with 2v2 learner+human seats")
+    ap.add_argument("--human-play-paths", default="", help="Comma-separated frozen HumanPlayNet .ihbn paths for multi-clone zoo")
+    ap.add_argument("--human-pass-paths", default="", help="Comma-separated frozen neural HumanPassNet .ihbn paths")
+    ap.add_argument("--human-neural-pass-frac", type=float, default=0.25)
+    ap.add_argument("--human-aggression-frac", type=float, default=0.25)
+    ap.add_argument("--human-aggression-scale", type=float, default=0.45)
+    ap.add_argument("--human-heur-frac", type=float, default=0.12)
+    ap.add_argument("--pfsp-beta", type=float, default=0.0, help="PFSP priority exponent over league snapshots (0=uniform, e.g. 1.5)")
+    ap.add_argument("--multistep-rnad-eta", type=float, default=0.0, help="Trajectory-level multi-step R-NaD eta (e.g. 0.05)")
+    ap.add_argument("--rnad-log-ratio-clip", type=float, default=4.0)
+    ap.add_argument("--value-target-mode", default="mc", choices=("mc", "td_lambda", "td_lambda_mc"))
+    ap.add_argument("--value-mc-blend", type=float, default=0.50)
+    ap.add_argument("--trick-stratified-adv", action="store_true", help="Normalize advantages per trick phase (0..3/4..7/8..11)")
+    ap.add_argument("--w-aux-hand-pts", type=float, default=0.0, help="AuxHandValueHeads exact raw & moon-adjusted hand points weight")
+    ap.add_argument("--w-aux-moon-brier", type=float, default=0.0, help="Calibrated 5-class moon probability Brier + focal CE weight")
+    ap.add_argument("--aux-hidden-dim", type=int, default=128)
+
     ap.add_argument("--dropout", type=float, default=0.08)
     ap.add_argument("--belief-logit-l2", type=float, default=1e-4)
     ap.add_argument("--w-ppo", type=float, default=0.50)
@@ -4135,6 +4704,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.n_heads > 0:
         arch_kw["n_heads"] = int(args.n_heads)
 
+    # Apply --v13-league preset defaults without overriding explicit user CLI flags
+    human_zoo_frac = args.human_zoo_frac if args.human_zoo_frac > 0.0 else (0.30 if args.v13_league else 0.0)
+    pfsp_beta = args.pfsp_beta if args.pfsp_beta > 0.0 else (1.5 if args.v13_league else 0.0)
+    multistep_rnad_eta = args.multistep_rnad_eta if args.multistep_rnad_eta > 0.0 else (0.05 if args.v13_league else 0.0)
+    value_target_mode = (
+        args.value_target_mode
+        if args.value_target_mode != "mc"
+        else ("td_lambda_mc" if args.v13_league else "mc")
+    )
+    trick_stratified_adv = bool(args.trick_stratified_adv or args.v13_league)
+    w_aux_hand_pts = args.w_aux_hand_pts if args.w_aux_hand_pts > 0.0 else (0.50 if args.v13_league else 0.0)
+    w_aux_moon_brier = args.w_aux_moon_brier if args.w_aux_moon_brier > 0.0 else (0.35 if args.v13_league else 0.0)
+
     cfg = V12Config(
         arch=args.arch,
         arch_kwargs=arch_kw,
@@ -4157,6 +4739,23 @@ def main(argv: list[str] | None = None) -> int:
         frac_league=args.frac_league,
         frac_human=args.frac_human,
         frac_heur=args.frac_heur,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=args.human_zoo_mixed_frac,
+        human_play_paths=args.human_play_paths,
+        human_pass_paths=args.human_pass_paths,
+        human_neural_pass_frac=args.human_neural_pass_frac,
+        human_aggression_frac=args.human_aggression_frac,
+        human_aggression_scale=args.human_aggression_scale,
+        human_heur_frac=args.human_heur_frac,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        rnad_log_ratio_clip=args.rnad_log_ratio_clip,
+        value_target_mode=value_target_mode,
+        value_mc_blend=args.value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
+        aux_hidden_dim=args.aux_hidden_dim,
         dropout=args.dropout,
         belief_logit_l2=args.belief_logit_l2,
         w_ppo=args.w_ppo,

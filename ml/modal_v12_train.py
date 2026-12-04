@@ -255,6 +255,7 @@ def _preflight_and_resolve_vol_assets(
     resolved_human_play = human_play_path
     if not resolved_human_play:
         for cand in (
+            "/vol/data/human_meta_play_gm1700.ihbn",
             "/vol/data/human_meta_play_v3.ihbn",
             "/vol/data/human_meta_play_v2.ihbn",
             "/vol/runs/v11_human_meta_r2/human_meta_play/human_meta_play.ihbn",
@@ -267,6 +268,7 @@ def _preflight_and_resolve_vol_assets(
     resolved_bundle = human_bundle_path
     if not resolved_bundle:
         for cand in (
+            "/vol/data/human_play_gm1700_bundle.pt",
             "/vol/data/human_play_v4_bundle.pt",
             "/vol/data/playok_human_meta.pt",
         ):
@@ -302,6 +304,41 @@ def _preflight_and_resolve_vol_assets(
     )
 
 
+def _resolve_v13_league_params(
+    *,
+    v13_league: bool,
+    human_zoo_frac: float,
+    human_zoo_mixed_frac: float,
+    human_play_paths: str,
+    human_pass_paths: str,
+    pfsp_beta: float,
+    multistep_rnad_eta: float,
+    value_target_mode: str,
+    value_mc_blend: float,
+    trick_stratified_adv: bool,
+    w_aux_hand_pts: float,
+    w_aux_moon_brier: float,
+) -> dict[str, Any]:
+    """Apply `--v13-league` preset defaults cleanly without overriding explicit flags."""
+    return {
+        "human_zoo_frac": human_zoo_frac if human_zoo_frac > 0.0 else (0.30 if v13_league else 0.0),
+        "human_zoo_mixed_frac": float(human_zoo_mixed_frac),
+        "human_play_paths": human_play_paths,
+        "human_pass_paths": human_pass_paths,
+        "pfsp_beta": pfsp_beta if pfsp_beta > 0.0 else (1.5 if v13_league else 0.0),
+        "multistep_rnad_eta": multistep_rnad_eta if multistep_rnad_eta > 0.0 else (0.05 if v13_league else 0.0),
+        "value_target_mode": (
+            value_target_mode
+            if value_target_mode != "mc"
+            else ("td_lambda_mc" if v13_league else "mc")
+        ),
+        "value_mc_blend": float(value_mc_blend),
+        "trick_stratified_adv": bool(trick_stratified_adv or v13_league),
+        "w_aux_hand_pts": w_aux_hand_pts if w_aux_hand_pts > 0.0 else (0.50 if v13_league else 0.0),
+        "w_aux_moon_brier": w_aux_moon_brier if w_aux_moon_brier > 0.0 else (0.35 if v13_league else 0.0),
+    }
+
+
 def _run_v12_single_impl(
     *,
     arch: str = "v4a",
@@ -321,6 +358,18 @@ def _run_v12_single_impl(
     frac_league: float = 0.15,
     frac_human: float = 0.45,
     frac_heur: float = 0.15,
+    v13_league: bool = False,
+    human_zoo_frac: float = 0.0,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 0.0,
+    multistep_rnad_eta: float = 0.0,
+    value_target_mode: str = "mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = False,
+    w_aux_hand_pts: float = 0.0,
+    w_aux_moon_brier: float = 0.0,
     dropout: float = 0.08,
     belief_logit_l2: float = 1e-4,
     real_playok_frac: float = 0.01,
@@ -382,6 +431,21 @@ def _run_v12_single_impl(
     if n_heads > 0:
         arch_kwargs["n_heads"] = int(n_heads)
 
+    v13_kw = _resolve_v13_league_params(
+        v13_league=v13_league,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=human_zoo_mixed_frac,
+        human_play_paths=human_play_paths,
+        human_pass_paths=human_pass_paths,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        value_target_mode=value_target_mode,
+        value_mc_blend=value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
+    )
+
     eff_wall_min = max_wall_minutes if max_wall_minutes > 0.0 else default_wall_minutes
     out_dir = f"/vol/runs/{run_name}"
     cfg = V12Config(
@@ -405,6 +469,17 @@ def _run_v12_single_impl(
         frac_league=frac_league,
         frac_human=frac_human,
         frac_heur=frac_heur,
+        human_zoo_frac=v13_kw["human_zoo_frac"],
+        human_zoo_mixed_frac=v13_kw["human_zoo_mixed_frac"],
+        human_play_paths=v13_kw["human_play_paths"],
+        human_pass_paths=v13_kw["human_pass_paths"],
+        pfsp_beta=v13_kw["pfsp_beta"],
+        multistep_rnad_eta=v13_kw["multistep_rnad_eta"],
+        value_target_mode=v13_kw["value_target_mode"],
+        value_mc_blend=v13_kw["value_mc_blend"],
+        trick_stratified_adv=v13_kw["trick_stratified_adv"],
+        w_aux_hand_pts=v13_kw["w_aux_hand_pts"],
+        w_aux_moon_brier=v13_kw["w_aux_moon_brier"],
         dropout=dropout,
         belief_logit_l2=belief_logit_l2,
         real_playok_frac=real_playok_frac,
@@ -487,6 +562,18 @@ def _build_ddp_torchrun_cmd(
     frac_league: float,
     frac_human: float,
     frac_heur: float,
+    v13_league: bool = False,
+    human_zoo_frac: float = 0.0,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 0.0,
+    multistep_rnad_eta: float = 0.0,
+    value_target_mode: str = "mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = False,
+    w_aux_hand_pts: float = 0.0,
+    w_aux_moon_brier: float = 0.0,
     dropout: float,
     belief_logit_l2: float,
     real_playok_frac: float,
@@ -518,6 +605,20 @@ def _build_ddp_torchrun_cmd(
     resolved_human_play: str,
     resolved_bundle: str,
 ) -> list[str]:
+    v13_kw = _resolve_v13_league_params(
+        v13_league=v13_league,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=human_zoo_mixed_frac,
+        human_play_paths=human_play_paths,
+        human_pass_paths=human_pass_paths,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        value_target_mode=value_target_mode,
+        value_mc_blend=value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
+    )
     cmd = [
         "torchrun",
         "--standalone",
@@ -566,6 +667,30 @@ def _build_ddp_torchrun_cmd(
         cmd += ["--fp8-linear", "--fp8-recipe", fp8_recipe]
     if async_rollout:
         cmd.append("--async-rollout")
+    if v13_kw["human_zoo_frac"] > 0.0:
+        cmd += [
+            "--human-zoo-frac", str(v13_kw["human_zoo_frac"]),
+            "--human-zoo-mixed-frac", str(v13_kw["human_zoo_mixed_frac"]),
+        ]
+    if v13_kw["human_play_paths"]:
+        cmd += ["--human-play-paths", v13_kw["human_play_paths"]]
+    if v13_kw["human_pass_paths"]:
+        cmd += ["--human-pass-paths", v13_kw["human_pass_paths"]]
+    if v13_kw["pfsp_beta"] > 0.0:
+        cmd += ["--pfsp-beta", str(v13_kw["pfsp_beta"])]
+    if v13_kw["multistep_rnad_eta"] > 0.0:
+        cmd += ["--multistep-rnad-eta", str(v13_kw["multistep_rnad_eta"])]
+    if v13_kw["value_target_mode"] != "mc":
+        cmd += [
+            "--value-target-mode", str(v13_kw["value_target_mode"]),
+            "--value-mc-blend", str(v13_kw["value_mc_blend"]),
+        ]
+    if v13_kw["trick_stratified_adv"]:
+        cmd.append("--trick-stratified-adv")
+    if v13_kw["w_aux_hand_pts"] > 0.0:
+        cmd += ["--w-aux-hand-pts", str(v13_kw["w_aux_hand_pts"])]
+    if v13_kw["w_aux_moon_brier"] > 0.0:
+        cmd += ["--w-aux-moon-brier", str(v13_kw["w_aux_moon_brier"])]
     if resolved_jsonl:
         cmd += ["--playok-jsonl", resolved_jsonl]
     if resolved_human_train:
@@ -609,6 +734,18 @@ def _run_v12_ddp_impl(
     frac_league: float = 0.15,
     frac_human: float = 0.45,
     frac_heur: float = 0.15,
+    v13_league: bool = False,
+    human_zoo_frac: float = 0.0,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 0.0,
+    multistep_rnad_eta: float = 0.0,
+    value_target_mode: str = "mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = False,
+    w_aux_hand_pts: float = 0.0,
+    w_aux_moon_brier: float = 0.0,
     dropout: float = 0.08,
     belief_logit_l2: float = 1e-4,
     real_playok_frac: float = 0.01,
@@ -682,6 +819,18 @@ def _run_v12_ddp_impl(
         frac_league=frac_league,
         frac_human=frac_human,
         frac_heur=frac_heur,
+        v13_league=v13_league,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=human_zoo_mixed_frac,
+        human_play_paths=human_play_paths,
+        human_pass_paths=human_pass_paths,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        value_target_mode=value_target_mode,
+        value_mc_blend=value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
         dropout=dropout,
         belief_logit_l2=belief_logit_l2,
         real_playok_frac=real_playok_frac,
@@ -790,6 +939,18 @@ def run_v12_single(
     frac_league: float = 0.15,
     frac_human: float = 0.45,
     frac_heur: float = 0.15,
+    v13_league: bool = False,
+    human_zoo_frac: float = 0.0,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 0.0,
+    multistep_rnad_eta: float = 0.0,
+    value_target_mode: str = "mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = False,
+    w_aux_hand_pts: float = 0.0,
+    w_aux_moon_brier: float = 0.0,
     dropout: float = 0.08,
     belief_logit_l2: float = 1e-4,
     real_playok_frac: float = 0.01,
@@ -840,6 +1001,18 @@ def run_v12_single(
         frac_league=frac_league,
         frac_human=frac_human,
         frac_heur=frac_heur,
+        v13_league=v13_league,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=human_zoo_mixed_frac,
+        human_play_paths=human_play_paths,
+        human_pass_paths=human_pass_paths,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        value_target_mode=value_target_mode,
+        value_mc_blend=value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
         dropout=dropout,
         belief_logit_l2=belief_logit_l2,
         real_playok_frac=real_playok_frac,
@@ -899,6 +1072,18 @@ def run_v12_single_b200(
     frac_league: float = 0.15,
     frac_human: float = 0.45,
     frac_heur: float = 0.15,
+    v13_league: bool = False,
+    human_zoo_frac: float = 0.0,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 0.0,
+    multistep_rnad_eta: float = 0.0,
+    value_target_mode: str = "mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = False,
+    w_aux_hand_pts: float = 0.0,
+    w_aux_moon_brier: float = 0.0,
     dropout: float = 0.08,
     belief_logit_l2: float = 1e-4,
     real_playok_frac: float = 0.01,
@@ -949,6 +1134,18 @@ def run_v12_single_b200(
         frac_league=frac_league,
         frac_human=frac_human,
         frac_heur=frac_heur,
+        v13_league=v13_league,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=human_zoo_mixed_frac,
+        human_play_paths=human_play_paths,
+        human_pass_paths=human_pass_paths,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        value_target_mode=value_target_mode,
+        value_mc_blend=value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
         dropout=dropout,
         belief_logit_l2=belief_logit_l2,
         real_playok_frac=real_playok_frac,
@@ -1009,6 +1206,18 @@ def run_v12_ddp(
     frac_league: float = 0.15,
     frac_human: float = 0.45,
     frac_heur: float = 0.15,
+    v13_league: bool = False,
+    human_zoo_frac: float = 0.0,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 0.0,
+    multistep_rnad_eta: float = 0.0,
+    value_target_mode: str = "mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = False,
+    w_aux_hand_pts: float = 0.0,
+    w_aux_moon_brier: float = 0.0,
     dropout: float = 0.08,
     belief_logit_l2: float = 1e-4,
     real_playok_frac: float = 0.01,
@@ -1060,6 +1269,18 @@ def run_v12_ddp(
         frac_league=frac_league,
         frac_human=frac_human,
         frac_heur=frac_heur,
+        v13_league=v13_league,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=human_zoo_mixed_frac,
+        human_play_paths=human_play_paths,
+        human_pass_paths=human_pass_paths,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        value_target_mode=value_target_mode,
+        value_mc_blend=value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
         dropout=dropout,
         belief_logit_l2=belief_logit_l2,
         real_playok_frac=real_playok_frac,
@@ -1120,6 +1341,18 @@ def run_v12_ddp_h200_8(
     frac_league: float = 0.15,
     frac_human: float = 0.45,
     frac_heur: float = 0.15,
+    v13_league: bool = False,
+    human_zoo_frac: float = 0.0,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 0.0,
+    multistep_rnad_eta: float = 0.0,
+    value_target_mode: str = "mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = False,
+    w_aux_hand_pts: float = 0.0,
+    w_aux_moon_brier: float = 0.0,
     dropout: float = 0.08,
     belief_logit_l2: float = 1e-4,
     real_playok_frac: float = 0.01,
@@ -1171,6 +1404,18 @@ def run_v12_ddp_h200_8(
         frac_league=frac_league,
         frac_human=frac_human,
         frac_heur=frac_heur,
+        v13_league=v13_league,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=human_zoo_mixed_frac,
+        human_play_paths=human_play_paths,
+        human_pass_paths=human_pass_paths,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        value_target_mode=value_target_mode,
+        value_mc_blend=value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
         dropout=dropout,
         belief_logit_l2=belief_logit_l2,
         real_playok_frac=real_playok_frac,
@@ -1231,6 +1476,18 @@ def run_v12_ddp_b200_8(
     frac_league: float = 0.15,
     frac_human: float = 0.45,
     frac_heur: float = 0.15,
+    v13_league: bool = False,
+    human_zoo_frac: float = 0.0,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 0.0,
+    multistep_rnad_eta: float = 0.0,
+    value_target_mode: str = "mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = False,
+    w_aux_hand_pts: float = 0.0,
+    w_aux_moon_brier: float = 0.0,
     dropout: float = 0.08,
     belief_logit_l2: float = 1e-4,
     real_playok_frac: float = 0.01,
@@ -1282,6 +1539,18 @@ def run_v12_ddp_b200_8(
         frac_league=frac_league,
         frac_human=frac_human,
         frac_heur=frac_heur,
+        v13_league=v13_league,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=human_zoo_mixed_frac,
+        human_play_paths=human_play_paths,
+        human_pass_paths=human_pass_paths,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        value_target_mode=value_target_mode,
+        value_mc_blend=value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
         dropout=dropout,
         belief_logit_l2=belief_logit_l2,
         real_playok_frac=real_playok_frac,
@@ -1365,6 +1634,429 @@ def run_v12_export(
     return summary
 
 
+@app.function(
+    image=image,
+    gpu="H100",
+    timeout=1800,
+    volumes={"/vol": vol},
+)
+def run_gm_clone_refresh(
+    run_name: str = "v13_gm_clones",
+    min_elo: int = 1700,
+    steps: int = 600,
+    batch_size: int = 512,
+    lr: float = 1e-4,
+    ema_decay: float = 0.99,
+    playok_jsonl: str = "",
+    spectated_jsonl: str = "",
+    locked_val_uids_json: str = "",
+    publish_to_vol_data: bool = True,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Zero-leakage GM human-clone refresh on Modal 1xH100 before 8xB200 v13 League training."""
+    import shutil
+
+    vol.reload()
+    sys.path.insert(0, "/app/ml")
+
+    resolved_jsonl, _, resolved_locked_val, _, _, resolved_bundle = _preflight_and_resolve_vol_assets(
+        playok_jsonl, "", locked_val_uids_json, "", "", ""
+    )
+
+    inputs: list[Path] = []
+    for cand in (
+        spectated_jsonl,
+        "/vol/data/playok_spectated_hands.jsonl",
+        resolved_jsonl,
+        "/vol/data/live_hands_all.jsonl",
+        "/vol/data/live_hands.jsonl",
+    ):
+        if cand and Path(cand).is_file():
+            p = Path(cand)
+            if p.resolve() not in {x.resolve() for x in inputs}:
+                inputs.append(p)
+    if not inputs:
+        raise FileNotFoundError("run_gm_clone_refresh: no PlayOK JSONL inputs found on /vol/data")
+
+    val_manifest = resolved_locked_val or "/vol/data/locked_playok_val_uids.json"
+    out_dir = Path("/vol/runs") / f"{run_name}_gm{min_elo}"
+
+    from human_meta import refresh_gm_human_clones
+
+    summary = refresh_gm_human_clones(
+        input_paths=inputs,
+        val_manifest_path=val_manifest,
+        val_source_path=resolved_jsonl or None,
+        init_play_path="/app/models/play.ihbn",
+        out_dir=out_dir,
+        min_elo=min_elo,
+        steps=steps,
+        batch_size=batch_size,
+        lr=lr,
+        ema_decay=ema_decay,
+        cd_symmetry_aug=True,
+        calibrate_temp=True,
+        fallback_pass_bundle_path=resolved_bundle or None,
+        device_str="cuda",
+        seed=seed,
+    )
+
+    if publish_to_vol_data:
+        tag = f"gm{int(min_elo)}" if int(min_elo) > 0 else "all"
+        pub_play = Path(f"/vol/data/human_meta_play_{tag}.ihbn")
+        pub_bundle = Path(f"/vol/data/human_play_{tag}_bundle.pt")
+        pub_play.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(summary["artifacts"]["human_play_ihbn"], pub_play)
+        shutil.copy2(summary["artifacts"]["human_bundle_pt"], pub_bundle)
+        summary["published"] = {
+            "human_play_ihbn": str(pub_play),
+            "human_bundle_pt": str(pub_bundle),
+        }
+        print(f"[modal_gm_refresh] published GM clones -> {pub_play} & {pub_bundle}", flush=True)
+
+    vol.commit()
+    return summary
+
+
+@app.function(
+    image=image_blackwell,
+    gpu="B200",
+    timeout=1800,
+    volumes={"/vol": vol},
+)
+def bench_b200_smoke(
+    steps_384: int = 72,
+    steps_512: int = 48,
+    steps_v13: int = 96,
+    batch_games: int = 4096,
+    minibatch_size: int = 4096,
+    steps_per_rollout: int = 24,
+    fp8_recipe: str = "rowwise",
+    run_prefix: str = "v13_b200_smoke",
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Single-container 1xB200 Blackwell smoke, roofline benchmark & v13 League e2e test (~4-5 min, ~$0.50).
+
+    Tests:
+      1. V4C D=384 BF16 sync (MB=4096, FlashAttention active)
+      2. V4C D=384 BF16 --async-rollout (MB=4096, FlashAttention active)
+      3. V4C D=384 FP8 (rowwise) --async-rollout (MB=4096, FlashAttention active)
+      4. V4C D=384 FP8 (tensorwise) --async-rollout (MB=4096, FlashAttention active)
+      5. V4C D=384 FP8 (rowwise) --async-rollout (MB=8192, Inductor math_sdp fallback probe)
+      6. V4C D=512 FP8 (rowwise) --async-rollout (flagship width probe, MB=4096)
+      7. V4C D=384 FP8 --async-rollout + FULL v13 GPU League (human zoo 1v3+2v2, PFSP, multi-step R-NaD,
+         TD(lambda)+MC value, trick-stratified adv, AuxHandValueHeads)
+    Also persists `/vol/.cache/{inductor,triton}_cu128` for fast future 8xB200 cold starts.
+    """
+    import gc
+    import traceback
+
+    vol.reload()
+    _ensure_compiler_cache_dirs()
+    import torch
+    sys.path.insert(0, "/app/ml")
+
+    try:
+        import torchao  # type: ignore[import-not-found]
+        torchao_ver = str(getattr(torchao, "__version__", "installed"))
+    except Exception as exc:
+        torchao_ver = f"unavailable:{exc}"
+
+    gpu_name = str(torch.cuda.get_device_name(0)) if torch.cuda.is_available() else "cpu"
+    cap = torch.cuda.get_device_capability(0) if torch.cuda.is_available() else (0, 0)
+    total_vram_gb = (
+        float(torch.cuda.get_device_properties(0).total_memory) / (1024 ** 3)
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    env_info = {
+        "gpu_name": gpu_name,
+        "sm": f"sm_{cap[0]}{cap[1]}",
+        "total_vram_gb": round(total_vram_gb, 1),
+        "torch": str(torch.__version__),
+        "cuda": str(torch.version.cuda),
+        "cudnn": int(torch.backends.cudnn.version() or 0),
+        "torchao": torchao_ver,
+    }
+    print(f"[b200_smoke] ENV: {json.dumps(env_info)}", flush=True)
+
+    (
+        resolved_jsonl,
+        resolved_human_train,
+        resolved_locked_val,
+        resolved_self_pass,
+        resolved_human_play,
+        resolved_bundle,
+    ) = _preflight_and_resolve_vol_assets("", "", "", "", "", "")
+
+    from v12_online_train import V12Config, run_v12_online_training
+
+    arms = [
+        ("v4c_d384_bf16_sync", 384, 6, steps_384, minibatch_size, False, fp8_recipe, False, False),
+        ("v4c_d384_bf16_async", 384, 6, steps_384, minibatch_size, False, fp8_recipe, True, False),
+        (f"v4c_d384_fp8_{fp8_recipe}_async", 384, 6, steps_384, minibatch_size, True, fp8_recipe, True, False),
+        ("v4c_d384_fp8_tensorwise_async", 384, 6, steps_384, minibatch_size, True, "tensorwise", True, False),
+        (f"v4c_d384_fp8_{fp8_recipe}_mb8192_math", 384, 6, steps_512, 8192, True, fp8_recipe, True, False),
+        (f"v4c_d512_fp8_{fp8_recipe}_async", 512, 8, steps_512, minibatch_size, True, fp8_recipe, True, False),
+        (f"v13_league_v4c_d384_fp8_{fp8_recipe}_async", 384, 6, steps_v13, minibatch_size, True, fp8_recipe, True, True),
+    ]
+    results: dict[str, Any] = {"env": env_info, "arms": {}}
+
+    for arm_name, d_m, n_h, n_steps, arm_mb, use_fp8, recipe, use_async, use_v13 in arms:
+        print(
+            f"\n[b200_smoke] === ARM: {arm_name} "
+            f"(D={d_m} H={n_h} MB={arm_mb} steps={n_steps} fp8={use_fp8}({recipe}) async={use_async} v13={use_v13}) ===",
+            flush=True,
+        )
+        gc.collect()
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
+            except Exception as exc:
+                print(f"[b200_smoke] ABORTING remaining arms (CUDA context poisoned): {exc}", flush=True)
+                results["arms"][arm_name] = {"ok": False, "error": f"cuda_context_poisoned: {exc}"}
+                break
+            try:
+                torch._dynamo.reset()
+            except Exception:
+                pass
+        v13_kw = _resolve_v13_league_params(
+            v13_league=use_v13,
+            human_zoo_frac=0.0,
+            human_zoo_mixed_frac=0.30,
+            human_play_paths="",
+            human_pass_paths="",
+            pfsp_beta=0.0,
+            multistep_rnad_eta=0.0,
+            value_target_mode="mc",
+            value_mc_blend=0.50,
+            trick_stratified_adv=False,
+            w_aux_hand_pts=0.0,
+            w_aux_moon_brier=0.0,
+        )
+        cfg = V12Config(
+            arch="v4c",
+            arch_kwargs={"d_model": d_m, "n_heads": n_h},
+            fp8_linear=use_fp8,
+            fp8_recipe=recipe,
+            async_rollout=use_async,
+            auto_scale_lr=True,
+            compile_train=True,
+            compile_env=True,
+            total_steps=n_steps,
+            batch_games=batch_games,
+            minibatch_size=arm_mb,
+            steps_per_rollout=steps_per_rollout,
+            human_zoo_frac=v13_kw["human_zoo_frac"],
+            human_zoo_mixed_frac=v13_kw["human_zoo_mixed_frac"],
+            pfsp_beta=v13_kw["pfsp_beta"],
+            multistep_rnad_eta=v13_kw["multistep_rnad_eta"],
+            value_target_mode=v13_kw["value_target_mode"],
+            value_mc_blend=v13_kw["value_mc_blend"],
+            trick_stratified_adv=v13_kw["trick_stratified_adv"],
+            w_aux_hand_pts=v13_kw["w_aux_hand_pts"],
+            w_aux_moon_brier=v13_kw["w_aux_moon_brier"],
+            exact_dp_every=32,
+            exact_dp_rows=16,
+            eval_every=n_steps,
+            ckpt_every=n_steps,
+            log_every=max(12, n_steps // 4),
+            league_snapshot_every=max(12, n_steps // 4) if use_v13 else max(12, n_steps // 2),
+            profile_steady=True,
+            resume="never",
+            max_wall_minutes=15.0,
+            models_dir="/app/models",
+            core_dir="/app/src/core",
+            playok_jsonl=resolved_jsonl,
+            human_train_jsonl=resolved_human_train,
+            locked_val_uids_json=resolved_locked_val,
+            self_play_pass_ckpt=resolved_self_pass,
+            human_play_path=resolved_human_play,
+            human_bundle_path=resolved_bundle,
+            out_dir=f"/vol/runs/{run_prefix}_{arm_name}",
+            seed=seed,
+        )
+        try:
+            summ = run_v12_online_training(cfg, commit_fn=None)
+            tp = summ["throughput"]
+            tflops_achieved = (tp["train_pos_per_sec"] * summ["arch_meta"]["train_mflops"]) / 1e6
+            results["arms"][arm_name] = {
+                "ok": True,
+                "minibatch_size": arm_mb,
+                "sdpa": summ.get("sdpa"),
+                "params": summ["arch_meta"]["params"],
+                "train_mflops": round(summ["arch_meta"]["train_mflops"], 1),
+                "fp8": summ["fp8"],
+                "v13_league": summ.get("v13_league"),
+                "wall_sec": summ["wall_sec"],
+                "hands_per_sec": tp["hands_per_sec"],
+                "train_pos_per_sec": tp["train_pos_per_sec"],
+                "achieved_tflops": round(tflops_achieved, 1),
+                "bf16_mfu_pct": tp["bf16_mfu_pct"],
+                "fp8_mfu_pct": tp["fp8_mfu_pct"],
+                "peak_vram_gb": tp["peak_vram_gb"],
+                "mean_rollout_wait_ms": tp["mean_rollout_wait_ms"],
+                "nan_steps": tp["nan_steps"],
+                "profile": summ["profile"],
+                "eval_last": summ["eval_history"][-1] if summ.get("eval_history") else None,
+            }
+            print(f"[b200_smoke] RESULT {arm_name}: {json.dumps(results['arms'][arm_name])}", flush=True)
+        except Exception as exc:
+            tb_s = traceback.format_exc()
+            print(f"[b200_smoke] FAILED {arm_name}: {exc}\n{tb_s}", flush=True)
+            results["arms"][arm_name] = {"ok": False, "error": str(exc), "traceback": tb_s[-2000:]}
+
+    clean_results = json.loads(json.dumps(results, default=str))
+    out_json = Path(f"/vol/runs/{run_prefix}_report.json")
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(clean_results, indent=2), encoding="utf-8")
+    vol.commit()
+    return clean_results
+
+
+@app.function(
+    image=image_blackwell,
+    gpu="B200",
+    timeout=300,
+    volumes={"/vol": vol},
+)
+def diag_b200(seed: int = 42) -> dict[str, Any]:
+    """15-second standalone V4C backward micro-bisector on 1xB200 across all SDPA backends."""
+    vol.reload()
+    _ensure_compiler_cache_dirs()
+
+    probe_code = """
+import json, os, sys, time, torch
+sys.path.insert(0, "/app/ml")
+from arch_v4_transformer import V4TeacherInputs
+from v12_online_train import build_v12_model
+
+mode = os.environ["PROBE_MODE"]
+B = int(os.environ.get("PROBE_B", "4096"))
+do_compile = bool(int(os.environ.get("PROBE_COMPILE", "0")))
+detect_anom = bool(int(os.environ.get("PROBE_ANOM", "0")))
+steps = int(os.environ.get("PROBE_STEPS", "5"))
+
+torch.backends.cuda.enable_cudnn_sdp(mode == "cudnn")
+torch.backends.cuda.enable_flash_sdp(mode in ("flash_mem", "flash_only"))
+torch.backends.cuda.enable_mem_efficient_sdp(mode in ("flash_mem", "mem_only"))
+torch.backends.cuda.enable_math_sdp(True)
+
+print(f"[probe] mode={mode} B={B} compile={do_compile} anom={detect_anom} "
+      f"cudnn={torch.backends.cuda.cudnn_sdp_enabled()} "
+      f"flash={torch.backends.cuda.flash_sdp_enabled()} "
+      f"mem={torch.backends.cuda.mem_efficient_sdp_enabled()} "
+      f"math={torch.backends.cuda.math_sdp_enabled()}", flush=True)
+
+torch.manual_seed(42)
+device = torch.device("cuda")
+model, _ = build_v12_model("v4c", d_model=384, n_heads=6, dropout=0.08)
+model = model.to(device).train()
+opt = torch.optim.AdamW(model.parameters(), lr=4e-4, fused=True)
+run_m = torch.compile(model, dynamic=False) if do_compile else model
+
+def make_inp(B):
+    return V4TeacherInputs(
+        card_bin=torch.randint(0, 2, (B, 52, 7), device=device, dtype=torch.float32),
+        domain_mask=torch.ones((B, 52, 3), device=device, dtype=torch.bool),
+        card_played_actor=torch.randint(0, 5, (B, 52), device=device, dtype=torch.long),
+        card_played_trick=torch.randint(0, 14, (B, 52), device=device, dtype=torch.long),
+        card_played_pos=torch.randint(0, 5, (B, 52), device=device, dtype=torch.long),
+        hist_card=torch.randint(0, 53, (B, 52), device=device, dtype=torch.long),
+        hist_actor=torch.randint(0, 5, (B, 52), device=device, dtype=torch.long),
+        hist_trick=torch.randint(0, 14, (B, 52), device=device, dtype=torch.long),
+        hist_pos=torch.randint(0, 5, (B, 52), device=device, dtype=torch.long),
+        hist_flags=torch.zeros((B, 52, 3), device=device, dtype=torch.float32),
+        hist_valid=torch.ones((B, 52), device=device, dtype=torch.bool),
+        global_feats=torch.randn((B, 66), device=device, dtype=torch.float32),
+        score_ctx=torch.randn((B, 14), device=device, dtype=torch.float32),
+        legal_mask=torch.ones((B, 52), device=device, dtype=torch.bool),
+        tactical_24=torch.randn((B, 52, 24), device=device, dtype=torch.float32),
+        base_u=torch.full((B, 4), 0.25, device=device, dtype=torch.float32),
+    )
+
+inp = make_inp(B)
+if detect_anom:
+    torch.autograd.set_detect_anomaly(True)
+
+t0 = time.perf_counter()
+for s in range(1, steps + 1):
+    opt.zero_grad(set_to_none=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out = run_m(inp, policy_only=False)
+    loss = (
+        out.policy_logits.float().square().mean()
+        + out.belief_logits.float().square().mean()
+        + out.value_logits.float().square().mean()
+        + out.utility_pred.float().square().mean()
+    )
+    loss.backward()
+    nan_grads = [n for n, p in model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+    gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
+    opt.step()
+    torch.cuda.synchronize()
+    print(f"[probe] step={s} loss={loss.item():.4f} gn={gn:.4f} nan_grads={len(nan_grads)} first={nan_grads[:3]}", flush=True)
+    if nan_grads or not torch.isfinite(loss):
+        break
+dt = time.perf_counter() - t0
+print("PROBE_JSON=" + json.dumps({"mode": mode, "B": B, "compile": do_compile, "ok": (len(nan_grads) == 0 and bool(torch.isfinite(loss))), "nan_grads": nan_grads[:5], "sec": round(dt, 2)}), flush=True)
+"""
+
+    def _run_probe(name: str, extra: dict[str, str], timeout_s: int = 90) -> dict[str, Any]:
+        env = dict(os.environ)
+        env["CUDA_LAUNCH_BLOCKING"] = "1"
+        env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        env.update(extra)
+        print(f"\n[diag_b200] === PROBE {name} {extra} ===", flush=True)
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", probe_code],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        lines: list[str] = []
+        assert proc.stdout is not None
+        for ln in proc.stdout:
+            print(f"[{name}] {ln}", end="", flush=True)
+            lines.append(ln)
+        rc = proc.wait(timeout=timeout_s)
+        parsed = None
+        for ln in lines:
+            if ln.startswith("PROBE_JSON="):
+                parsed = json.loads(ln.split("=", 1)[1])
+        return {"rc": rc, "parsed": parsed, "tail": "".join(lines)[-1000:]}
+
+    results: dict[str, Any] = {}
+    for name, extra in [
+        ("eager_flash_mem_anom", {"PROBE_MODE": "flash_mem", "PROBE_B": "4096", "PROBE_COMPILE": "0", "PROBE_ANOM": "1", "PROBE_STEPS": "2"}),
+        ("eager_flash_only", {"PROBE_MODE": "flash_only", "PROBE_B": "4096", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
+        ("eager_mem_only", {"PROBE_MODE": "mem_only", "PROBE_B": "4096", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
+        ("eager_math_only", {"PROBE_MODE": "math_only", "PROBE_B": "4096", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
+        ("eager_flash_mem_B2048", {"PROBE_MODE": "flash_mem", "PROBE_B": "2048", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
+    ]:
+        results[name] = _run_probe(name, extra)
+
+    # Test compiled mode with whichever SDPA mode succeeded cleanly in eager!
+    for win_name, win_mode, win_b in [
+        ("compiled_math_B4096", "math_only", "4096"),
+        ("compiled_flash_only_B4096", "flash_only", "4096"),
+        ("compiled_mem_only_B4096", "mem_only", "4096"),
+    ]:
+        eager_key = f"eager_{win_mode}"
+        if results.get(eager_key, {}).get("parsed", {}) and results[eager_key]["parsed"].get("ok"):
+            results[win_name] = _run_probe(
+                win_name,
+                {"PROBE_MODE": win_mode, "PROBE_B": win_b, "PROBE_COMPILE": "1", "PROBE_STEPS": "8", "CUDA_LAUNCH_BLOCKING": "0"},
+                timeout_s=150,
+            )
+
+    vol.commit()
+    return json.loads(json.dumps(results, default=str))
+
+
 @app.local_entrypoint()
 def main(
     arch: str = "v4c",
@@ -1384,6 +2076,18 @@ def main(
     frac_league: float = 0.15,
     frac_human: float = 0.45,
     frac_heur: float = 0.15,
+    v13_league: bool = False,
+    human_zoo_frac: float = 0.0,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 0.0,
+    multistep_rnad_eta: float = 0.0,
+    value_target_mode: str = "mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = False,
+    w_aux_hand_pts: float = 0.0,
+    w_aux_moon_brier: float = 0.0,
     dropout: float = 0.08,
     belief_logit_l2: float = 1e-4,
     real_playok_frac: float = 0.01,
@@ -1409,17 +2113,61 @@ def main(
     resume: str = "auto",
     max_wall_minutes: float = 0.0,
     playok_jsonl: str = "",
+    spectated_jsonl: str = "",
     human_train_jsonl: str = "",
     locked_val_uids_json: str = "",
     self_play_pass_ckpt: str = "",
     human_play_path: str = "",
     human_bundle_path: str = "",
+    refresh_gm_clones: bool = False,
+    refresh_only: bool = False,
+    gm_min_elo: int = 1700,
+    gm_steps: int = 600,
     export_mode: str = "none",
     export_steps: int = 0,
     export_only: bool = False,
+    bench_b200: bool = False,
+    diag_b200_flag: bool = False,
     teacher_ckpt: str = "",
     seed: int = 42,
 ):
+    if diag_b200_flag:
+        res = diag_b200.remote(seed=seed)
+        print(json.dumps(res, indent=2, default=str))
+        return
+
+    if bench_b200:
+        res = bench_b200_smoke.remote(
+            batch_games=batch_games if batch_games >= 4096 else 4096,
+            minibatch_size=minibatch_size,
+            steps_per_rollout=steps_per_rollout,
+            fp8_recipe=fp8_recipe,
+            run_prefix=run_name if run_name != "v12_online_v4c" else "v13_b200_smoke",
+            seed=seed,
+        )
+        print(json.dumps(res, indent=2, default=str))
+        return
+
+    if refresh_gm_clones:
+        gm_res = run_gm_clone_refresh.remote(
+            run_name=run_name,
+            min_elo=gm_min_elo,
+            steps=gm_steps,
+            playok_jsonl=playok_jsonl,
+            spectated_jsonl=spectated_jsonl,
+            locked_val_uids_json=locked_val_uids_json,
+            publish_to_vol_data=True,
+            seed=seed,
+        )
+        print(json.dumps(gm_res, indent=2, default=str))
+        if refresh_only:
+            return
+        pub = gm_res.get("published") or gm_res.get("artifacts") or {}
+        if not human_play_path and pub.get("human_play_ihbn"):
+            human_play_path = str(pub["human_play_ihbn"])
+        if not human_bundle_path and pub.get("human_bundle_pt"):
+            human_bundle_path = str(pub["human_bundle_pt"])
+
     effective_gpu = _normalize_gpu_spec(gpu_spec or gpu)
     if export_only:
         ckpt = teacher_ckpt or f"/vol/runs/{run_name}/best_v12.pt"
@@ -1461,7 +2209,7 @@ def main(
     print(
         f"[modal_v12] dispatch | gpu={norm_gpu} nproc={nproc} image={'blackwell_cu128' if is_bw else 'hopper_cu124'} "
         f"fn={target_name} wall_min={eff_wall_min:.1f} fp8={fp8_linear}({fp8_recipe}) async_rollout={async_rollout} "
-        f"auto_scale_lr={auto_scale_lr}",
+        f"v13_league={v13_league} auto_scale_lr={auto_scale_lr}",
         flush=True,
     )
 
@@ -1485,6 +2233,18 @@ def main(
             frac_league=frac_league,
             frac_human=frac_human,
             frac_heur=frac_heur,
+            v13_league=v13_league,
+            human_zoo_frac=human_zoo_frac,
+            human_zoo_mixed_frac=human_zoo_mixed_frac,
+            human_play_paths=human_play_paths,
+            human_pass_paths=human_pass_paths,
+            pfsp_beta=pfsp_beta,
+            multistep_rnad_eta=multistep_rnad_eta,
+            value_target_mode=value_target_mode,
+            value_mc_blend=value_mc_blend,
+            trick_stratified_adv=trick_stratified_adv,
+            w_aux_hand_pts=w_aux_hand_pts,
+            w_aux_moon_brier=w_aux_moon_brier,
             dropout=dropout,
             belief_logit_l2=belief_logit_l2,
             real_playok_frac=real_playok_frac,
@@ -1550,6 +2310,18 @@ def main(
             frac_league=frac_league,
             frac_human=frac_human,
             frac_heur=frac_heur,
+            v13_league=v13_league,
+            human_zoo_frac=human_zoo_frac,
+            human_zoo_mixed_frac=human_zoo_mixed_frac,
+            human_play_paths=human_play_paths,
+            human_pass_paths=human_pass_paths,
+            pfsp_beta=pfsp_beta,
+            multistep_rnad_eta=multistep_rnad_eta,
+            value_target_mode=value_target_mode,
+            value_mc_blend=value_mc_blend,
+            trick_stratified_adv=trick_stratified_adv,
+            w_aux_hand_pts=w_aux_hand_pts,
+            w_aux_moon_brier=w_aux_moon_brier,
             dropout=dropout,
             belief_logit_l2=belief_logit_l2,
             real_playok_frac=real_playok_frac,
