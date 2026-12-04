@@ -57,7 +57,7 @@ pub struct WtaArgs {
     #[arg(long)]
     leaf_diagnostics: bool,
     /// Compare two independent baseline executions.
-    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","root_transformer","root_transformer_prior","root_transformer_belief_temp","use_play_v4_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards","alpha_mu","belief_mix","alpha_mu_v2","belief_mix_adaptive","belief_mix_linear","full_neural_opp_pass","pass_prior_blend","moon_safe_def","topk_pass","legacy_pass_control","topk_pass_k","topk_pass_worlds","topk_pass_prior_w0","topk_pass_tf_worlds","topk_pass_tf_equiv","topk_pass_tf_trick","topk_pass_skip_margin","topk_pass_opp_neural_pct","topk_pass_t0_val","topk_pass_anchors","topk_pass_flat","topk_pass_tf_all","topk_pass_tf_finalists"])]
+    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","root_transformer","root_transformer_prior","root_transformer_belief_temp","use_play_v4_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards","alpha_mu","belief_mix","alpha_mu_v2","belief_mix_adaptive","belief_mix_linear","full_neural_opp_pass","pass_prior_blend","moon_safe_def","topk_pass","legacy_pass_control","topk_pass_k","topk_pass_worlds","topk_pass_prior_w0","topk_pass_tf_worlds","topk_pass_tf_equiv","topk_pass_tf_trick","topk_pass_skip_margin","topk_pass_opp_neural_pct","topk_pass_t0_val","topk_pass_anchors","topk_pass_flat","topk_pass_tf_all","topk_pass_tf_finalists","control_v12"])]
     aa: bool,
     /// Symmetric opponent mode: pit the focal bot against a diverse 3-seat Human-Zoo table
     /// (temperature-perturbed neural club human, noisy Gen6 tactical heuristic, and casual Gen2/greedy human)
@@ -137,6 +137,10 @@ pub struct WtaArgs {
     /// Optional candidate belief model (.ihbn) to benchmark against --models under identical production GM settings.
     #[arg(long)]
     candidate_belief: Option<PathBuf>,
+    /// Load a `V4TransformerNet` (.ihbn) into ALL arms (control, defenders, and candidate unless
+    /// `--root-transformer` overrides candidate). Use `models/teacher_v4.ihbn` to benchmark true shipped v12.
+    #[arg(long)]
+    baseline_root_transformer: Option<PathBuf>,
     /// Candidate-only opt-in (v12): attach a `V4TransformerNet` (.ihbn) at the search root
     /// (unified Sinkhorn+DP belief logits + calibrated legal_policy_probs root prior + moon-threat escalation).
     #[arg(long)]
@@ -151,10 +155,6 @@ pub struct WtaArgs {
     /// belief head on `--candidate-play`) over legacy `belief.ihbn`.
     #[arg(long)]
     use_play_v4_belief: bool,
-    /// Attach a `V4TransformerNet` (.ihbn) to BOTH control, defender, and candidate (apples-to-apples
-    /// v12 4-model production baseline when testing pass/search upgrades).
-    #[arg(long)]
-    baseline_root_transformer: Option<PathBuf>,
     /// Candidate-only opt-in (v13): enable Neon Top-K RootTF+PIMC Pass Search.
     #[arg(long)]
     topk_pass: bool,
@@ -200,6 +200,11 @@ pub struct WtaArgs {
     /// Candidate-only opt-in: defer RootTF to close Stage-3 finalists only.
     #[arg(long)]
     topk_pass_tf_finalists: bool,
+    /// Pin control and defenders to shipped v12 search settings (`root_transformer_prior_blend = 0.85`,
+    /// `root_transformer_prior_non_diluting = false`) to benchmark promoted v13 candidate defaults
+    /// head-to-head against shipped v12.
+    #[arg(long)]
+    control_v12: bool,
 }
 
 #[derive(Default)]
@@ -241,6 +246,13 @@ impl Stats {
             v.sort_unstable();
             json!([50usize, 95, 99].map(|p| v[(p * v.len()).div_ceil(100) - 1] as f64 / 1e6))
         }
+        fn ms_max(v: &[u64]) -> Value {
+            v.iter()
+                .copied()
+                .max()
+                .map(|m| json!(m as f64 / 1e6))
+                .unwrap_or(Value::Null)
+        }
         let scale = 100. / self.hands as f64;
         let p_first = if matches > 0 {
             self.wins / matches as f64
@@ -256,6 +268,10 @@ impl Stats {
         } else {
             extended_number(400.0 * ((3.0 * p_first) / (1.0 - p_first)).log10())
         };
+        let play_pcts = ms(&mut self.play);
+        let play_max = ms_max(&self.play);
+        let pass_pcts = ms(&mut self.pass);
+        let pass_max = ms_max(&self.pass);
         json!({
             "wins": self.wins,
             "matches": matches,
@@ -267,8 +283,10 @@ impl Stats {
             "conceded_moons_per_100": self.conceded as f64 * scale,
             "qs_takes_per_100": self.queens as f64 * scale,
             "own_moons_per_100": self.moons as f64 * scale,
-            "play_ms_p50_p95_p99": ms(&mut self.play),
-            "pass_ms_p50_p95_p99": ms(&mut self.pass),
+            "play_ms_p50_p95_p99": play_pcts,
+            "play_ms_max": play_max,
+            "pass_ms_p50_p95_p99": pass_pcts,
+            "pass_ms_max": pass_max,
             "deep_dd_ms_p50_p95_p99": ms(&mut self.deep_dd),
             "dd_six_ms_p50_p95_p99": ms(&mut self.deep_by_tricks[0]),
             "dd_seven_ms_p50_p95_p99": ms(&mut self.deep_by_tricks[1]),
@@ -1063,41 +1081,49 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     let belief_crc = load_path(&args.models.join("belief.ihbn"), load_belief_model)?;
     let pass_crc = load_path(&args.models.join("pass.ihbn"), load_pass_model)?;
     let play_crc = load_path(&args.models.join("play.ihbn"), load_play_model)?;
-    let (base_root_tf, base_root_tf_crc) = match &args.baseline_root_transformer {
-        Some(p) => {
-            let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let crc = format!("{:08x}", crate::ml::ihbn::crc32_ieee(&bytes));
-            let net = crate::ml::V4TransformerNet::from_ihbn_bytes(&bytes)
-                .map_err(|e| format!("{}: {e}", p.display()))?;
-            (Some(Arc::new(net)), Some(crc))
-        }
-        None => (None, None),
-    };
     let mut checkpoints = json!({
         "belief": belief_crc,
         "pass": pass_crc,
         "play": play_crc,
     });
-    if let Some(crc) = &base_root_tf_crc {
-        checkpoints["root_transformer"] = json!(crc);
-    }
+    let load_root_tf = |p: &std::path::Path| -> Result<(Arc<crate::ml::V4TransformerNet>, String), String> {
+        let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let crc = format!("{:08x}", crate::ml::ihbn::crc32_ieee(&bytes));
+        let net = crate::ml::V4TransformerNet::from_ihbn_bytes(&bytes)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        Ok((Arc::new(net), crc))
+    };
+    let (base_root_tf, base_root_tf_crc) = match &args.baseline_root_transformer {
+        Some(p) => {
+            let (tf, crc) = load_root_tf(p)?;
+            checkpoints["root_transformer"] = json!(crc);
+            (Some(tf), Some(crc))
+        }
+        None => (None, None),
+    };
     let baseline = || {
-        let mut engine = production_gm(&args.tier, WTA, true, true);
-        if let Some(tf) = &base_root_tf {
-            engine.set_root_transformer(Some(tf.clone()));
-        }
-        Arm {
-            engine,
+        let mut arm = Arm {
+            engine: production_gm(&args.tier, WTA, true, true),
             moon: choose_moon_option,
+        };
+        if let Some(ref tf) = base_root_tf {
+            arm.engine.set_root_transformer(Some(Arc::clone(tf)));
         }
+        arm
+    };
+    let pin_v12 = |arm: &mut Arm| {
+        arm.engine.cfg.root_transformer_prior_blend = 0.85;
+        arm.engine.cfg.root_transformer_prior_non_diluting = false;
     };
     let mut control = baseline();
-    if args.legacy_pass_control {
-        control.engine.cfg.pass_search.enabled = false;
-    }
     let mut defender = baseline();
     if args.legacy_pass_control {
+        control.engine.cfg.pass_search.enabled = false;
         defender.engine.cfg.pass_search.enabled = false;
+    }
+    if args.control_v12 {
+        pin_v12(&mut control);
+        pin_v12(&mut defender);
     }
     let zoo_table = args.opp_zoo.then(|| {
         ZooOpponent::human_zoo_table(
@@ -1119,11 +1145,8 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     };
     let (cand_root_tf, cand_root_tf_crc) = match &args.root_transformer {
         Some(p) => {
-            let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let crc = format!("{:08x}", crate::ml::ihbn::crc32_ieee(&bytes));
-            let net = crate::ml::V4TransformerNet::from_ihbn_bytes(&bytes)
-                .map_err(|e| format!("{}: {e}", p.display()))?;
-            (Some(Arc::new(net)), Some(crc))
+            let (tf, crc) = load_root_tf(p)?;
+            (Some(tf), Some(crc))
         }
         None => (None, base_root_tf_crc.clone()),
     };
@@ -1182,6 +1205,7 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
             "moon_safe_def": arm.engine.cfg.moon_safe_def,
             "root_transformer": arm.engine.root_transformer.is_some(),
             "root_transformer_prior_blend": arm.engine.cfg.root_transformer_prior_blend,
+            "root_transformer_prior_non_diluting": arm.engine.cfg.root_transformer_prior_non_diluting,
             "root_transformer_belief_temp": arm.engine.cfg.root_transformer_belief_temp,
             "use_play_v4_belief": arm.engine.cfg.use_play_v4_belief,
             "pass_search": {

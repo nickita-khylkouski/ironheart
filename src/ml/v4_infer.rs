@@ -4960,21 +4960,16 @@ impl V4TransformerNet {
         }
     }
 
-    /// Shared readout heads for both `V4A` and `V4C`:
-    /// pooled state -> policy (+ optional tactical modulation), 149-dim value, direct utility residual, belief [52×3].
-    fn run_readout_heads(
+    /// Pool `[global_tok (mean of 0..n_g), hist_cls, hand_mean, unseen_mean]` into `scratch.pooled`.
+    fn pool_state_into_scratch(
         &self,
         obs: &CanonicalObs,
-        cache: Option<&UtilityExpectationCache>,
-        my_seat: usize,
         heads: &ReadoutHeadDescs,
         scratch: &mut V4TransformerScratch,
-    ) -> V4TransformerOutput {
+    ) {
         let d = self.cfg.d_model;
         let n_g = self.cfg.n_global_tokens();
-        let s_c = self.cfg.card_seq_len();
 
-        // Pooled state readout: [global_tok (mean of 0..n_g), hist_cls, hand_mean, unseen_mean]
         if n_g == 1 {
             scratch.pool_in[0..d].copy_from_slice(&scratch.card_seq[0..d]);
         } else {
@@ -5024,41 +5019,19 @@ impl V4TransformerNet {
         );
         self.rmsnorm_inplace(heads.state_pool_1, &mut scratch.pooled);
         Self::silu_inplace_fast(&mut scratch.pooled);
+    }
 
-        // Head 1: Policy (per-card readout + optional tactical modulation)
-        let card_toks = &scratch.card_seq[n_g * d..s_c * d];
-        self.linear_i8_batched::<false>(
-            heads.policy_card_0,
-            card_toks,
-            52,
-            &mut scratch.q_act,
-            &mut scratch.s_act,
-            &mut scratch.card_mid,
-        );
-        Self::silu_inplace_fast(&mut scratch.card_mid);
-        let mut policy_logits = [0.0f32; 52];
-        self.linear_i8_batched::<false>(
-            heads.policy_card_2,
-            &scratch.card_mid,
-            52,
-            &mut scratch.q_act,
-            &mut scratch.s_act,
-            &mut policy_logits,
-        );
-        let legal_mask = obs.legal_mask();
-        if let Some(tac_desc) = heads.policy_tactical {
-            let mut g_tac = [0.0f32; NUM_PLAY_TACTICAL_FEATURES];
-            self.linear_i8_batched::<false>(
-                tac_desc,
-                &scratch.pooled,
-                1,
-                &mut scratch.q_act,
-                &mut scratch.s_act,
-                &mut g_tac,
-            );
-            add_tactical_dots_into(obs, &g_tac, legal_mask, &mut policy_logits);
-        }
-        let (policy_probs, best_card) = masked_softmax_52(&policy_logits, legal_mask);
+    /// Evaluate Head 2 (149-dim factored value) and Head 3 (direct match-utility residual)
+    /// from `scratch.pooled`. Bit-exact between `forward_with_scratch` and `eval_value_with_scratch`.
+    fn eval_value_heads(
+        &self,
+        obs: &CanonicalObs,
+        cache: Option<&UtilityExpectationCache>,
+        my_seat: usize,
+        heads: &ReadoutHeadDescs,
+        scratch: &mut V4TransformerScratch,
+    ) -> ([f32; NUM_VALUE_LOGITS], [f32; 4], [f32; 4], [f32; 4]) {
+        let d = self.cfg.d_model;
 
         // Head 2: 149-dim Factored Value Head
         let mut value_logits = [0.0f32; NUM_VALUE_LOGITS];
@@ -5116,8 +5089,66 @@ impl V4TransformerNet {
                 (residual, composed)
             }
         };
+        (value_logits, base_u_rel, utility_residual, value_rel)
+    }
+
+    /// Shared readout heads for both `V4A` and `V4C`:
+    /// pooled state -> policy (+ optional tactical modulation), 149-dim value, direct utility residual, belief [52×3].
+    fn run_readout_heads(
+        &self,
+        obs: &CanonicalObs,
+        cache: Option<&UtilityExpectationCache>,
+        my_seat: usize,
+        heads: &ReadoutHeadDescs,
+        scratch: &mut V4TransformerScratch,
+    ) -> V4TransformerOutput {
+        let d = self.cfg.d_model;
+        let n_g = self.cfg.n_global_tokens();
+        let s_c = self.cfg.card_seq_len();
+
+        self.pool_state_into_scratch(obs, heads, scratch);
+
+        // Head 1: Policy (per-card readout + optional tactical modulation)
+        let card_toks = &scratch.card_seq[n_g * d..s_c * d];
+        self.linear_i8_batched::<false>(
+            heads.policy_card_0,
+            card_toks,
+            52,
+            &mut scratch.q_act,
+            &mut scratch.s_act,
+            &mut scratch.card_mid,
+        );
+        Self::silu_inplace_fast(&mut scratch.card_mid);
+        let mut policy_logits = [0.0f32; 52];
+        self.linear_i8_batched::<false>(
+            heads.policy_card_2,
+            &scratch.card_mid,
+            52,
+            &mut scratch.q_act,
+            &mut scratch.s_act,
+            &mut policy_logits,
+        );
+        let legal_mask = obs.legal_mask();
+        if let Some(tac_desc) = heads.policy_tactical {
+            let mut g_tac = [0.0f32; NUM_PLAY_TACTICAL_FEATURES];
+            self.linear_i8_batched::<false>(
+                tac_desc,
+                &scratch.pooled,
+                1,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut g_tac,
+            );
+            add_tactical_dots_into(obs, &g_tac, legal_mask, &mut policy_logits);
+        }
+        let (policy_probs, best_card) = masked_softmax_52(&policy_logits, legal_mask);
+
+        // Head 2 + Head 3: Factored Value + Direct Match-Utility Residual
+        let (value_logits, base_u_rel, utility_residual, value_rel) =
+            self.eval_value_heads(obs, cache, my_seat, heads, scratch);
 
         // Head 4: Unified Per-Card Opponent Belief Head [52, 3]
+        let card_toks = &scratch.card_seq[n_g * d..s_c * d];
         let belief_logits = if let (Some(b0), Some(b2)) = (heads.belief_card_0, heads.belief_card_2)
         {
             self.linear_i8_batched::<false>(
@@ -5155,14 +5186,12 @@ impl V4TransformerNet {
         }
     }
 
-    fn forward_v4a_with_scratch(
+    fn encode_backbone_v4a(
         &self,
         obs: &CanonicalObs,
-        cache: Option<&UtilityExpectationCache>,
-        my_seat: usize,
         layout: &TransformerLayout,
         scratch: &mut V4TransformerScratch,
-    ) -> V4TransformerOutput {
+    ) {
         let d = self.cfg.d_model;
         let s_c = self.cfg.card_seq_len();
 
@@ -5266,17 +5295,14 @@ impl V4TransformerNet {
                 &mut scratch.card_seq[t * d..(t + 1) * d],
             );
         }
-        self.run_readout_heads(obs, cache, my_seat, &layout.heads, scratch)
     }
 
-    fn forward_v4c_with_scratch(
+    fn encode_backbone_v4c(
         &self,
         obs: &CanonicalObs,
-        cache: Option<&UtilityExpectationCache>,
-        my_seat: usize,
         layout: &V4cAxialLayout,
         scratch: &mut V4TransformerScratch,
-    ) -> V4TransformerOutput {
+    ) {
         let d = self.cfg.d_model;
         let n_g = self.cfg.n_global_tokens();
         let s_c = self.cfg.card_seq_len();
@@ -5389,7 +5415,6 @@ impl V4TransformerNet {
                 &mut scratch.card_seq[t * d..(t + 1) * d],
             );
         }
-        self.run_readout_heads(obs, cache, my_seat, &layout.heads, scratch)
     }
 
     /// Full zero-allocation forward pass at the search root (`V4A` or native `V4C`):
@@ -5408,10 +5433,39 @@ impl V4TransformerNet {
         );
         match &self.layout {
             TransformerLayoutKind::V4A(layout) => {
-                self.forward_v4a_with_scratch(obs, cache, my_seat, layout, scratch)
+                self.encode_backbone_v4a(obs, layout, scratch);
+                self.run_readout_heads(obs, cache, my_seat, &layout.heads, scratch)
             }
             TransformerLayoutKind::V4C(layout) => {
-                self.forward_v4c_with_scratch(obs, cache, my_seat, layout, scratch)
+                self.encode_backbone_v4c(obs, layout, scratch);
+                self.run_readout_heads(obs, cache, my_seat, &layout.heads, scratch)
+            }
+        }
+    }
+
+    /// Value-only zero-allocation forward pass (`V4A` or native `V4C`; skips both 52-token policy & belief heads).
+    /// Bit-exact with `forward_with_scratch(...).value_rel`.
+    pub fn eval_value_with_scratch(
+        &self,
+        obs: &CanonicalObs,
+        cache: Option<&UtilityExpectationCache>,
+        my_seat: usize,
+        scratch: &mut V4TransformerScratch,
+    ) -> [f32; 4] {
+        debug_assert!(
+            scratch.matches_net(self),
+            "V4TransformerScratch must match net architecture & config (use net.make_scratch())"
+        );
+        match &self.layout {
+            TransformerLayoutKind::V4A(layout) => {
+                self.encode_backbone_v4a(obs, layout, scratch);
+                self.pool_state_into_scratch(obs, &layout.heads, scratch);
+                self.eval_value_heads(obs, cache, my_seat, &layout.heads, scratch).3
+            }
+            TransformerLayoutKind::V4C(layout) => {
+                self.encode_backbone_v4c(obs, layout, scratch);
+                self.pool_state_into_scratch(obs, &layout.heads, scratch);
+                self.eval_value_heads(obs, cache, my_seat, &layout.heads, scratch).3
             }
         }
     }
@@ -5445,6 +5499,25 @@ impl V4TransformerNet {
             }
             let scratch = slot.as_mut().expect("thread-local scratch initialized");
             self.forward_with_scratch(obs, cache, my_seat, scratch)
+        })
+    }
+
+    /// Zero-allocation, lock-free thread-local value-only evaluation for 1-cycle lookahead
+    /// (skips 52-token policy & belief heads; bit-exact with `eval_root_tl(...).value_rel`).
+    pub fn eval_value_tl(
+        &self,
+        obs: &CanonicalObs,
+        cache: Option<&UtilityExpectationCache>,
+        my_seat: usize,
+    ) -> [f32; 4] {
+        V4_TRANSFORMER_TL_SCRATCH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let needs_alloc = slot.as_ref().is_none_or(|s| !s.matches_net(self));
+            if needs_alloc {
+                *slot = Some(self.make_scratch());
+            }
+            let scratch = slot.as_mut().expect("thread-local scratch initialized");
+            self.eval_value_with_scratch(obs, cache, my_seat, scratch)
         })
     }
 }
@@ -6223,6 +6296,14 @@ pub(crate) mod tests {
 
         let tl_back = net_small.eval_root_tl(&obs_a, Some(&cache), 0);
         assert_eq!(ref_a.policy_logits, tl_back.policy_logits);
+
+        // Lock-free value-only forward pass must be bit-exact with full forward value_rel.
+        assert_eq!(net_small.eval_value_tl(&obs_a, Some(&cache), 0), ref_a.value_rel);
+        assert_eq!(net_med.eval_value_tl(&obs_b, Some(&cache), 0), ref_med.value_rel);
+        assert_eq!(
+            net_small.eval_value_tl(&obs_a, None, 0),
+            net_small.forward(&obs_a, None, 0).value_rel
+        );
 
         // Belief card probabilities: 3-way softmax per card (sums to 1.0), uniform if no head
         let bel_probs = tl_a1.belief_card_probs();

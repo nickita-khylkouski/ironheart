@@ -185,9 +185,13 @@ pub struct PimcConfig {
     /// (keep realistic mixed co-defender rollouts instead of forcing 100% `opp-sharp-def`, and
     /// blend endgame DD 0.65/0.35 with realistic rollouts during `StopMoon`/`WatchMoon`).
     pub moon_safe_def: bool,
-    /// v12 opt-in: calibrated log-prob prior blend weight when `root_transformer` is attached
+    /// v12/v13 calibrated log-prob prior blend weight when `root_transformer` is attached
     /// (replaces `play_net` root prior at 0 extra cost; ignored when `root_transformer.is_none()`).
     pub root_transformer_prior_blend: f64,
+    /// v13 opt-in: cap the `1 / sqrt(eff_worlds_used)` prior denominator at `sqrt(144)` when
+    /// `root_transformer` is attached, preventing larger PIMC world budgets (`gm-ultra`) from
+    /// diluting the `V4TransformerNet` root policy prior.
+    pub root_transformer_prior_non_diluting: bool,
     /// v12 opt-in: temperature applied to `V4TransformerNet` raw belief logits before Exact-DP
     /// (`1.0` = natively calibrated Sinkhorn+DP logits).
     pub root_transformer_belief_temp: f32,
@@ -244,13 +248,14 @@ impl PimcConfig {
             pass_prior_blend: 0.0,
             moon_safe_def: false,
             root_transformer_prior_blend: 0.85,
+            root_transformer_prior_non_diluting: false,
             root_transformer_belief_temp: 1.0,
             use_play_v4_belief: false,
             pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
         }
     }
 
-    /// Standard Grandmaster strength (v12 promoted stack: v12 V4C Root Transformer + 8-desc PassV4 + 5-trick DD20 + 0.08 linear belief mix).
+    /// Standard Grandmaster strength (v12/v13 verified stack: V4C Root Transformer + 8-desc PassV4 + 5-trick DD20 + 0.08 linear belief mix).
     pub fn standard() -> Self {
         Self {
             play_worlds: 96,
@@ -283,13 +288,14 @@ impl PimcConfig {
             pass_prior_blend: 0.0,
             moon_safe_def: false,
             root_transformer_prior_blend: 0.85,
+            root_transformer_prior_non_diluting: false,
             root_transformer_belief_temp: 1.0,
             use_play_v4_belief: false,
             pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
         }
     }
 
-    /// Deep Advisor / Tournament-Killer mode (multi-core parallel worlds + v12 5-trick exact DD endgame).
+    /// Deep Advisor / Tournament-Killer mode (multi-core parallel worlds + v12/v13 5-trick exact DD endgame).
     pub fn deep() -> Self {
         Self {
             play_worlds: 112,
@@ -322,6 +328,7 @@ impl PimcConfig {
             pass_prior_blend: 0.0,
             moon_safe_def: false,
             root_transformer_prior_blend: 0.85,
+            root_transformer_prior_non_diluting: false,
             root_transformer_belief_temp: 1.0,
             use_play_v4_belief: false,
             pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
@@ -363,6 +370,7 @@ impl PimcConfig {
                 pass_prior_blend: 0.0,
                 moon_safe_def: false,
                 root_transformer_prior_blend: 0.85,
+                root_transformer_prior_non_diluting: false,
                 root_transformer_belief_temp: 1.0,
                 use_play_v4_belief: false,
                 pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
@@ -401,6 +409,7 @@ impl PimcConfig {
                 pass_prior_blend: 0.0,
                 moon_safe_def: false,
                 root_transformer_prior_blend: 0.85,
+                root_transformer_prior_non_diluting: false,
                 root_transformer_belief_temp: 1.0,
                 use_play_v4_belief: false,
                 pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
@@ -453,6 +462,7 @@ pub struct GrandmasterBot {
     pass_rules: (MatchObjective, bool),
     pub(crate) dd_lut: bool,
     pub(crate) dd_budget_ms: Option<u64>,
+    pub(crate) play_budget_ms: Option<u64>,
     seed_counter: AtomicU64,
     /// Optional neural belief model (`.ihbn` belief). When `Some`, play /
     /// endgame worlds are drawn from the exact-DP neural sampler
@@ -524,6 +534,7 @@ impl GrandmasterBot {
             pass_rules: (MatchObjective::WinnerTakeAll, false),
             dd_lut: false,
             dd_budget_ms: None,
+            play_budget_ms: None,
             seed_counter: AtomicU64::new(0x517CC1B727220A95),
             belief_net: None,
             play_net: None,
@@ -531,6 +542,44 @@ impl GrandmasterBot {
             root_transformer: None,
             leaf_first_queries: None,
             leaf_proof_matches: None,
+        }
+    }
+
+    /// Set an optional per-play soft wall-clock ceiling (in milliseconds) for PIMC racing & αμ.
+    /// When `None` (default), PIMC racing is 100% deterministic and clock-independent.
+    pub fn set_play_budget_ms(&mut self, ms: Option<u64>) {
+        self.play_budget_ms = ms;
+    }
+
+    /// Smoothly throttle search budgets based on remaining match clock (e.g. PlayOK 7-minute timer)
+    /// so live matches never flag on time while keeping full Grandmaster strength when >= 120s remain.
+    pub fn apply_clock_guardrails(&mut self, time_remaining_ms: u64) {
+        let cap_opt = |slot: &mut Option<u64>, cap: u64| {
+            *slot = Some(slot.map_or(cap, |cur| cur.min(cap)));
+        };
+        if time_remaining_ms >= 120_000 {
+            cap_opt(&mut self.play_budget_ms, 600);
+        } else if time_remaining_ms >= 60_000 {
+            cap_opt(&mut self.play_budget_ms, 250);
+            cap_opt(&mut self.dd_budget_ms, 108);
+            self.cfg.play_worlds = self.cfg.play_worlds.min(144);
+        } else if time_remaining_ms >= 25_000 {
+            self.cfg.alpha_mu = false;
+            self.cfg.alpha_mu_v2 = false;
+            self.cfg.play_worlds = self.cfg.play_worlds.min(96);
+            self.cfg.endgame_worlds = self.cfg.endgame_worlds.min(48);
+            self.cfg.pass_worlds = self.cfg.pass_worlds.min(90);
+            cap_opt(&mut self.play_budget_ms, 100);
+            cap_opt(&mut self.dd_budget_ms, 60);
+        } else {
+            self.cfg.alpha_mu = false;
+            self.cfg.alpha_mu_v2 = false;
+            self.cfg.play_worlds = self.cfg.play_worlds.min(32);
+            self.cfg.endgame_worlds = self.cfg.endgame_worlds.min(24);
+            self.cfg.pass_worlds = self.cfg.pass_worlds.min(42);
+            self.cfg.pass_top_k = self.cfg.pass_top_k.min(6);
+            cap_opt(&mut self.play_budget_ms, 40);
+            cap_opt(&mut self.dd_budget_ms, 30);
         }
     }
 
@@ -1747,6 +1796,16 @@ impl GrandmasterBot {
             }
         } else {
             // 3-Stage CRN Paired Racing (Successive Halving) PIMC
+            #[cfg(not(target_arch = "wasm32"))]
+            let play_deadline: Option<std::time::Instant> = self
+                .play_budget_ms
+                .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+            #[cfg(not(target_arch = "wasm32"))]
+            let play_expired =
+                || play_deadline.is_some_and(|t| std::time::Instant::now() >= t);
+            #[cfg(target_arch = "wasm32")]
+            let play_expired = || false;
+
             let effective_mode = match (mode, neural_opp_moon_seat) {
                 (PlayMode::Normal, Some(seat)) => PlayMode::WatchMoon(seat),
                 _ => mode,
@@ -1798,7 +1857,7 @@ impl GrandmasterBot {
             } else {
                 1.0
             };
-            let mut done = n1 <= 1 || n1 >= adaptive_worlds || active.len() <= 1;
+            let mut done = n1 <= 1 || n1 >= adaptive_worlds || active.len() <= 1 || play_expired();
             if !done && total_worlds_used >= 8 {
                 let l = active[0];
                 let r = active[1];
@@ -1831,7 +1890,7 @@ impl GrandmasterBot {
             }
 
             // --- Round 2: Fresh CRN worlds on surviving contenders ---
-            if !done {
+            if !done && !play_expired() {
                 let rem_budget = total_rollout_budget.saturating_sub(spent_rollouts);
                 let w2_cap = (rem_budget / active.len().max(1)).max(8);
                 let w2 = (adaptive_worlds / 2).max(12).min(w2_cap);
@@ -1885,7 +1944,7 @@ impl GrandmasterBot {
 
             // --- Round 3 (Finals): Focus remaining rollout budget on the 2-3 finalists ---
             let mut amu_worlds: Option<Vec<SampledWorld>> = None;
-            if !done {
+            if !done && !play_expired() {
                 let rem_budget = total_rollout_budget.saturating_sub(spent_rollouts);
                 let w3 = (rem_budget / active.len().max(1)).max(8).min(adaptive_worlds.saturating_mul(2));
                 let worlds3 = self.sample_worlds_with_prepared(prepared_belief.as_ref(), view, w3, &mut rng);
@@ -1938,22 +1997,44 @@ impl GrandmasterBot {
             method_tag = format!("PIMC-Race ({}w)", total_worlds_used);
 
             // Optional v11/v11.5 αμ / shared-followup root refinement on close early tricks (0..=5)
-            if (self.cfg.alpha_mu || self.cfg.alpha_mu_v2) && active.len() >= 2 && view.trick_idx <= 5 {
-                let amu_cfg = if self.cfg.alpha_mu_v2 {
+            if (self.cfg.alpha_mu || self.cfg.alpha_mu_v2)
+                && active.len() >= 2
+                && view.trick_idx <= 5
+                && !play_expired()
+            {
+                let mut amu_cfg = if self.cfg.alpha_mu_v2 {
                     crate::search::is_search::AlphaMuConfig::v2_simd()
                 } else {
                     crate::search::is_search::AlphaMuConfig::default()
                 };
+                #[cfg(not(target_arch = "wasm32"))]
+                let amu_budget_ok = if let Some(deadline) = play_deadline {
+                    let rem_ms = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as u64;
+                    if rem_ms < 2 {
+                        false
+                    } else {
+                        amu_cfg.budget_ms = amu_cfg.budget_ms.min(rem_ms);
+                        true
+                    }
+                } else {
+                    true
+                };
+                #[cfg(target_arch = "wasm32")]
+                let amu_budget_ok = true;
                 let l_idx = active[0];
                 let r_idx = active[1];
-                if crate::search::is_search::should_trigger_alpha_mu(
-                    view.trick_idx,
-                    &world_scores[l_idx],
-                    &world_scores[r_idx],
-                    &world_weights,
-                    view.objective,
-                    &amu_cfg,
-                ) {
+                if amu_budget_ok
+                    && crate::search::is_search::should_trigger_alpha_mu(
+                        view.trick_idx,
+                        &world_scores[l_idx],
+                        &world_scores[r_idx],
+                        &world_weights,
+                        view.objective,
+                        &amu_cfg,
+                    )
+                {
                     let cand_cards: Vec<Card> = if self.cfg.alpha_mu_v2 {
                         let mut cands = vec![moves[l_idx], moves[r_idx]];
                         if active.len() >= 3 && amu_cfg.max_root_candidates >= 3 {
@@ -2048,10 +2129,15 @@ impl GrandmasterBot {
         } else {
             self.cfg.neural_prior_blend
         };
+        let neural_prior_denom = if root_v4.is_some() && self.cfg.root_transformer_prior_non_diluting {
+            eff_worlds_used.min(144.0).sqrt()
+        } else {
+            eff_worlds_used.sqrt()
+        };
         let neural_prior_scale = if is_pure_exact_dd || effective_neural_prior_blend <= 0.0 {
             0.0
         } else {
-            (effective_neural_prior_blend * obj_ev_scale) / eff_worlds_used.sqrt()
+            (effective_neural_prior_blend * obj_ev_scale) / neural_prior_denom
         };
         let neural_prior: Option<([f32; 52], f64)> = if neural_prior_scale > 0.0 {
             if let Some(ref o) = root_v4 {
@@ -3731,5 +3817,75 @@ mod pass_tests {
             "expected discard when dd_partial_and_shrink=false, got: {}",
             fb[0].reason
         );
+    }
+
+    #[test]
+    fn v13_defaults_and_clock_guardrails_tiers() {
+        // Verified defaults preserve v12's 0.85 Root Transformer prior (4.0 rejected by 128-fam 4xGM gate).
+        for cfg in [
+            PimcConfig::fast(),
+            PimcConfig::standard(),
+            PimcConfig::deep(),
+            PimcConfig::ultra(),
+        ] {
+            assert_eq!(cfg.root_transformer_prior_blend, 0.85);
+            assert!(!cfg.root_transformer_prior_non_diluting);
+        }
+
+        // Tier 1 (>= 120s): keeps full GM search depth, sets 600ms soft play ceiling.
+        let mut t1 = GrandmasterBot::new("t1", HeuristicWeights::default(), PimcConfig::ultra());
+        t1.apply_clock_guardrails(180_000);
+        assert_eq!(t1.play_budget_ms, Some(600));
+        assert_eq!(t1.cfg.play_worlds, 240);
+        assert!(t1.cfg.alpha_mu);
+
+        // Tier 2 (60..120s): caps play_worlds <= 144, play_budget_ms <= 250, dd_budget_ms <= 108.
+        let mut t2 = GrandmasterBot::new("t2", HeuristicWeights::default(), PimcConfig::ultra());
+        t2.apply_clock_guardrails(90_000);
+        assert_eq!(t2.play_budget_ms, Some(250));
+        assert_eq!(t2.dd_budget_ms, Some(108));
+        assert_eq!(t2.cfg.play_worlds, 144);
+        assert!(t2.cfg.alpha_mu);
+
+        // Tier 3 (25..60s): disables alpha_mu, caps play/endgame/pass worlds & budgets.
+        let mut t3 = GrandmasterBot::new("t3", HeuristicWeights::default(), PimcConfig::ultra());
+        t3.apply_clock_guardrails(40_000);
+        assert!(!t3.cfg.alpha_mu && !t3.cfg.alpha_mu_v2);
+        assert_eq!(t3.cfg.play_worlds, 96);
+        assert_eq!(t3.cfg.endgame_worlds, 48);
+        assert_eq!(t3.cfg.pass_worlds, 90);
+        assert_eq!(t3.play_budget_ms, Some(100));
+        assert_eq!(t3.dd_budget_ms, Some(60));
+
+        // Tier 4 (< 25s): emergency fast clock mode so live matches never flag on time.
+        let mut t4 = GrandmasterBot::new("t4", HeuristicWeights::default(), PimcConfig::ultra());
+        t4.apply_clock_guardrails(10_000);
+        assert!(!t4.cfg.alpha_mu && !t4.cfg.alpha_mu_v2);
+        assert_eq!(t4.cfg.play_worlds, 32);
+        assert_eq!(t4.cfg.endgame_worlds, 24);
+        assert_eq!(t4.cfg.pass_worlds, 42);
+        assert_eq!(t4.cfg.pass_top_k, 6);
+        assert_eq!(t4.play_budget_ms, Some(40));
+        assert_eq!(t4.dd_budget_ms, Some(30));
+
+        // Monotonic tightening: already-stricter budget is never relaxed.
+        let mut tight = GrandmasterBot::new("tight", HeuristicWeights::default(), PimcConfig::standard());
+        tight.set_play_budget_ms(Some(50));
+        tight.apply_clock_guardrails(180_000);
+        assert_eq!(tight.play_budget_ms, Some(50));
+
+        // Offline determinism: play_budget_ms == None yields identical results across calls.
+        let mut rng = SmallRng::seed_from_u64(0x1313);
+        let st = HandState::new(Deal::random(&mut rng), PassDirection::Hold, [0; 4], 75);
+        let v = st.view_for(st.current_player());
+        let bot = GrandmasterBot::new("det", HeuristicWeights::default(), PimcConfig::fast());
+        assert_eq!(bot.play_budget_ms, None);
+        let e1 = bot.explain_play(&v);
+        let e2 = bot.explain_play(&v);
+        assert_eq!(e1.len(), e2.len());
+        for (a, b) in e1.iter().zip(e2.iter()) {
+            assert_eq!(a.card, b.card);
+            assert_eq!(a.score.to_bits(), b.score.to_bits());
+        }
     }
 }
