@@ -1006,5 +1006,74 @@ const playState = {
   assert.equal(hand.decisions[0].engine_build, "native-test");
   console.log("PASS Test 20: superseded and completed evals join to the exact hand record");
 }
-console.log("\nALL 20 PLAYOK EXTENSION SIMULATION TESTS PASSED!");
-
+{
+  const h = createHarness();
+  seat(h.serverSend, 42);
+  const prompt = frame(42, [...rack([encodeCardRaw(2,2), encodeCardRaw(3,2)]), ...turn]);
+  h.serverSend(frame(42, [14,1978]));
+  h.serverSend(prompt);
+  assert.equal(h.latestState.phase, "play", "a fresh legal prompt supersedes the trick sweep");
+  const command = {type:"PLAY_CARD", card:"2C", actionKey:h.latestState.actionKey};
+  h.hudSend(command);
+  h.advance(1500);
+  h.serverSend(prompt);
+  h.hudSend(command);
+  assert.equal(h.sentPackets.filter(p => p.i[0] === 92).length, 1, "echo without state advance cannot authorize a second card");
+  h.serverSend(frame(42, [], 1));
+  h.serverSend(frame(42, [], 0));
+  assert.equal(h.latestState.phase, "waiting", "return of active seat alone cannot reuse prior rules");
+}
+{
+  const h = createHarness();
+  seat(h.serverSend, 47);
+  const two = encodeCardRaw(2,2), three = encodeCardRaw(3,2);
+  h.serverSend(frame(47, [...rack([two,three]), ...turn]));
+  h.hudSend({type:"PLAY_CARD", card:"2C", actionKey:h.latestState.actionKey});
+  assert.equal(h.postedEvents.filter(e => e.event === "submitted_card_seen").length, 0);
+  h.serverSend(frame(47, [11,1,two], 1));
+  assert.equal(h.postedEvents.filter(e => e.event === "submitted_card_seen").length, 1);
+  h.serverSend(frame(47, turn));
+  h.serverSend(frame(47, rack([three])));
+  assert.equal(h.latestState.phase, "play", "next turn prompt may precede the smaller rack");
+  h.hudSend({type:"PLAY_CARD", card:"3C", actionKey:h.latestState.actionKey});
+  assert.equal(h.sentPackets.at(-1).i[4], three);
+  h.hudSend({type:"SET_AUTO_JOIN", enabled:true});
+  h.socket.emit("close", {});
+  h.advance(60000);
+  assert.equal(h.reloadCount, 0);
+  assert.equal(h.hrefAssigned, null);
+}
+{
+  const h = createHarness();
+  seat(h.serverSend, 48);
+  const two = encodeCardRaw(2,2), three = encodeCardRaw(3,2);
+  h.serverSend(frame(48, [...rack([two,three]), ...turn]));
+  h.hudSend({type:"PLAY_CARD", card:"2C", actionKey:h.latestState.actionKey});
+  h.serverSend(frame(48, [11,1,two]));
+  h.serverSend(frame(48, turn));
+  h.serverSend(frame(48, rack([three])));
+  assert.equal(h.latestState.phase, "play", "same-seat fresh prompt survives delayed rack");
+  h.hudSend({type:"PLAY_CARD", card:"3C", actionKey:h.latestState.actionKey});
+  assert.equal(h.sentPackets.filter(p => p.i[0] === 92).length, 2);
+}
+{
+  for (const [subtype, command] of [[2,{type:"CONFIRM_OK"}],[1,{type:"MOON_CHOICE",choice:-1}]]) {
+    const h = createHarness();
+    seat(h.serverSend, 49);
+    const prompt = frame(49, [14,subtype,0,0]);
+    h.serverSend(prompt);
+    const oldKey = h.latestState.actionKey;
+    h.hudSend({...command, actionKey:oldKey});
+    h.serverSend(prompt);
+    h.hudSend({...command, actionKey:h.latestState.actionKey});
+    assert.equal(h.sentPackets.filter(p => p.i[0] === 92).length, 1, "duplicate prompt remains suppressed");
+    h.serverSend(frame(49, [14,1978]));
+    h.serverSend(prompt);
+    assert.notEqual(h.latestState.actionKey, oldKey, "new turn has a new command identity");
+    h.hudSend({...command, actionKey:oldKey});
+    assert.equal(h.sentPackets.filter(p => p.i[0] === 92).length, 1, "old-turn command is stale");
+    h.hudSend({...command, actionKey:h.latestState.actionKey});
+    assert.equal(h.sentPackets.filter(p => p.i[0] === 92).length, 2, "distinct turn can submit");
+  }
+}
+console.log("All 24 PlayOK simulation tests passed");

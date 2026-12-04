@@ -46,6 +46,7 @@
   // Evaluate PlayOK's W legal-move rule structure (mirrors hr.js Kc/Nc) for single-card play
   function parseWRules(W, mySeat) {
     let reqCount = 0;
+    let unrestrictedPass = false;
     const singleRules = [];
     let c = 0;
     while (c + 1 < W.length) {
@@ -60,6 +61,7 @@
         const ruleType = Math.floor(header / 128);
         const data = W.slice(c + 2, c + 2 + ruleLen);
         if (seat === mySeat || seat === -1) {
+          if (count === 3 && ruleType === 0 && ruleLen === 0) unrestrictedPass = true;
           if (reqCount === 0) reqCount = count;
           if (count === 1) {
             singleRules.push({ ruleType, data });
@@ -69,7 +71,7 @@
         c += 2 + ruleLen;
       }
     }
-    return { reqCount, singleRules };
+    return { reqCount, singleRules, unrestrictedPass };
   }
 
   function cardMatchesSingleRule(cardRaw, rule) {
@@ -90,8 +92,8 @@
   }
 
   function computeLegalCodesFromW(handRaw, W, mySeat) {
-    const { reqCount, singleRules } = parseWRules(W, mySeat);
-    if (reqCount !== 1) return { reqCount, legalCodes: [] };
+    const { reqCount, singleRules, unrestrictedPass } = parseWRules(W, mySeat);
+    if (reqCount !== 1) return { reqCount, unrestrictedPass, legalCodes: [] };
     const legalCodes = [];
     for (const raw of handRaw) {
       const clean = raw & -5;
@@ -202,13 +204,21 @@
     return h;
   }
 
+  const recentTurnEvents = [];
   function emitBridgeEvent(event, detail = {}) {
+    const payload = { ts: Date.now(), event, ...detail };
+    recentTurnEvents.push(payload);
+    if (recentTurnEvents.length > 64) recentTurnEvents.shift();
+    // Preserve the last unfinished turn even when the hand recorder cannot flush.
+    try {
+      window.sessionStorage.setItem("ironheart.playok.turn-trace.v1", JSON.stringify(recentTurnEvents));
+    } catch {}
     try {
       window.postMessage(
         {
           source: "IRONHEART_PAGE",
           type: "EVENT",
-          payload: { ts: Date.now(), event, ...detail },
+          payload,
         },
         "*"
       );
@@ -695,7 +705,9 @@
         pc: 0,
         W: [],
         turnStartMs: now,
-        trickSweepUntil: 0,
+        promptEpoch: 0,
+        submittedAction: null,
+        sentActionKeys: new Set(),
         busyUntil: 0,
         epoch: now,
         joinedAt: now,
@@ -721,7 +733,9 @@
     t.W = [];
     t.pc = 0;
     t.busyUntil = 0;
-    t.trickSweepUntil = 0;
+    t.promptEpoch = 0;
+    t.submittedAction = null;
+    t.sentActionKeys.clear();
     t.passDir = "hold";
     t.prePassHand = null;
     t.passedOut = [];
@@ -1195,18 +1209,22 @@
       let obCards = null;
       let myHandUpdate = null;
       const tag14Events = [];
+      const timingFields = [];
 
       while (idx < end) {
         const tag = b[idx];
         if (tag === 1 || tag === 2) {
           const step = tag === 2 ? 4 : 3;
           if (idx + step > end) break;
+          timingFields.push(b.slice(idx, idx + step));
           idx += step;
         } else if (tag === 3 || tag === 5) {
           if (idx + 2 > end) break;
+          timingFields.push(b.slice(idx, idx + 2));
           idx += 2;
         } else if (tag === 10) {
           if (idx + 3 > end) break;
+          timingFields.push(b.slice(idx, idx + 3));
           idx += 3;
         } else if (tag === 11) {
           if (idx + 2 > end) break;
@@ -1301,6 +1319,10 @@
       }
 
       const numAttrs = b[3 + b[2]];
+      if (t.mySeat >= 0 && (timingFields.length || numAttrs > 0)) {
+        emitBridgeEvent("table_fields", { tableId, activeSeat: b[3], fields: timingFields,
+          attributes: b.slice(3 + b[2]) });
+      }
       if (numAttrs > 0) {
         const attrIdsStart = b[2] + 4;
         let rowStart = attrIdsStart + numAttrs;
@@ -1319,7 +1341,14 @@
         }
       }
 
-      if (b[2] > 0) t.activeSeat = b[3];
+      if (b[2] > 0 && t.activeSeat !== b[3]) {
+        if (t.submittedAction) t.submittedAction.turnEnded = true;
+        t.promptEpoch++;
+        t.sentActionKeys.clear();
+        t.activeSeat = b[3];
+        t.fb = -1;
+        t.W = [];
+      }
       if (b[2] > 1) {
         t.gameOutcome = b[4];
         if (t.gameOutcome !== 8 && t.matchEndedAt === 0 && t.wasInGame) {
@@ -1356,6 +1385,11 @@
           t.seenPlayedCodes.size > 0 ||
           (t.prevHandLen > 0 && t.prevHandLen < 13));
 
+      if (obCards && t.submittedAction?.packet[3] === 0 && t.submittedAction.packet.length === 6 &&
+          obCards.some(raw => (raw & -5) === t.submittedAction.packet[4])) {
+        if (!t.submittedAction.observed) emitBridgeEvent("submitted_card_seen", { actionKey: t.submittedAction.actionKey });
+        t.submittedAction.observed = true;
+      }
       if (isNewDeal) {
         forgetHand(t);
         if (obCards && obCards.length > 0) {
@@ -1388,6 +1422,13 @@
 
       let sawHand13 = false;
       if (myHandUpdate !== null) {
+        if (myHandUpdate.codes.length < t.myHandCodes.length && t.submittedAction?.packet.length === 6) {
+          if (!t.submittedAction.turnEnded && !t.submittedAction.freshPromptAfterEcho) {
+            t.fb = -1;
+            t.W = [];
+          }
+          t.submittedAction = null;
+        }
         t.prevHandLen = myHandUpdate.codes.length;
         t.myHandRaw = myHandUpdate.rawCards;
         t.myHandCodes = myHandUpdate.codes;
@@ -1395,8 +1436,12 @@
       }
 
       for (const ev14 of tag14Events) {
+        emitBridgeEvent("turn_prompt", { tableId, epoch: t.epoch, handSerial: t.handSerial,
+          mySeat: t.mySeat, activeSeat: t.activeSeat, subtype: ev14.subType, rules: ev14.W });
         t.pc = 0;
         if (ev14.subType === 0) {
+          // A next-turn prompt can precede the rack update, even when the leader stays the same.
+          if (t.submittedAction?.observed) t.submittedAction.freshPromptAfterEcho = true;
           t.fb = 0;
           t.pc = ev14.pc;
           t.W = ev14.W;
@@ -1429,9 +1474,11 @@
           t.turnStartMs = Date.now();
           t.busyUntil = 0;
         } else if (ev14.subType === 1978) {
+          t.promptEpoch++;
+          t.sentActionKeys.clear();
+          if (t.submittedAction) t.submittedAction.turnEnded = true;
           t.fb = -1;
           t.W = [];
-          t.trickSweepUntil = Date.now() + 650;
         }
       }
 
@@ -1464,11 +1511,6 @@
       else {
         recoverHand(t);
         checkpointHand(t);
-      }
-
-      if (t.trickSweepUntil > Date.now()) {
-        const wait = t.trickSweepUntil - Date.now() + 40;
-        setTimeout(() => publishState(false), wait);
       }
 
       publishState(false);
@@ -1677,7 +1719,7 @@
     setTimeout(() => {
       if (!autoJoinConfig.enabled) return;
       if (reason === "ws_disconnected" && activeWs?.readyState === WebSocket.OPEN) return;
-      if (reason !== "ws_disconnected" && (selectActiveTable()?.ja & 1)) return;
+      if (selectActiveTable()?.ja & 1) return;
       try {
         const cleanUrl = `${window.location.origin}${window.location.pathname}`;
         if (window.location.hash) {
@@ -1828,7 +1870,7 @@
         t.startClickedAt = now;
         lastJoinActionAt = now;
         autoJoinStatus = `Starting #${t.tableId}…`;
-        sendWsInts([85, t.tableId]);
+        emitBridgeEvent("ready_send", { tableId: t.tableId, sent: sendWsInts([85, t.tableId]) });
         publishState(false);
         return;
       }
@@ -2068,8 +2110,7 @@
     const canClickStart =
       isSeated && (t.ja & 8) !== 0 && (t.Ka & 8) === 0 && (t.ja & 16) === 0;
 
-    const now = Date.now();
-    const sweeping = now < t.trickSweepUntil;
+
 
     let phase = "waiting";
     let legalMoves = [];
@@ -2078,20 +2119,20 @@
       phase = canClickStart ? "deal" : "waiting_table";
     } else if (canClickStart) {
       phase = "hand_over";
-    } else if (isMyTurn && !sweeping) {
+    } else if (isMyTurn) {
       if (t.fb === 1) {
         phase = "moon_choice";
       } else if (t.fb === 2) {
         phase = "confirm_ok";
       } else if (t.fb === 0) {
-        const { reqCount, legalCodes } = computeLegalCodesFromW(t.myHandRaw, t.W, t.mySeat);
-        if (reqCount === 3 && t.myHandCodes.length === 13) {
+        const { reqCount, legalCodes, unrestrictedPass } = computeLegalCodesFromW(t.myHandRaw, t.W, t.mySeat);
+        if (reqCount === 3 && unrestrictedPass && t.myHandCodes.length === 13) {
           phase = "pass";
           resolvePassDirForPassPhase(t, true);
           if (!t.prePassHand) {
             t.prePassHand = t.myHandCodes.slice();
           }
-        } else if (reqCount === 1 && legalCodes.length > 0) {
+        } else if (reqCount === 1 && legalCodes.length > 0 && !t.submittedAction?.observed) {
           phase = "play";
           legalMoves = legalCodes;
           if (
@@ -2157,7 +2198,7 @@
       site: "playok",
       tableId: t.tableId,
       tableEpoch: t.epoch,
-      actionKey: JSON.stringify([t.tableId, t.epoch, t.handSerial, phase, t.myHandCodes, t.completedTricks.length, currentTrick, legalMoves, matchScores]),
+      actionKey: JSON.stringify([t.tableId, t.epoch, t.handSerial, t.mySeat, t.promptEpoch, phase, t.myHandCodes, t.completedTricks.length, currentTrick, legalMoves, matchScores]),
       history_complete: !t.recovery && !t.historyLost && t.myHandCodes.length + t.completedTricks.length === 13 &&
         (!firstCard || firstCard === "2C") && ourTurnInHistory,
       mySeat: t.mySeat,
@@ -2195,9 +2236,22 @@
     return Math.max(2, Math.min(250, dt));
   }
 
+  function submitAction(t, snap, packet) {
+    // Suppress duplicate frames within a turn; explicit turn ends retire its keys.
+    const key = JSON.stringify([t.epoch, t.handSerial, t.mySeat, t.promptEpoch, snap.phase,
+      ["play", "confirm_ok"].includes(snap.phase) ? t.myHandCodes.length : null]);
+    if (t.sentActionKeys.has(key)) return;
+    const sent = sendWsInts(packet);
+    if (sent) {
+      t.sentActionKeys.add(key);
+      t.submittedAction = { actionKey: snap.actionKey, packet };
+    }
+    emitBridgeEvent("action_send", { actionKey: snap.actionKey, sent, packet });
+  }
+
   function executePlay(cardCode) {
     const t = selectActiveTable();
-    if (!t || t.mySeat < 0 || Date.now() < t.busyUntil) return;
+    if (!t || t.mySeat < 0) return;
     const snap = snapshotState();
     if (snap.phase !== "play") return;
 
@@ -2225,13 +2279,12 @@
 
     t.busyUntil = Date.now() + 250;
     const wireVal = rawFound + 128 * t.mySeat;
-    sendWsInts([92, t.tableId, 8, 0, wireVal, elapsedTenths(t)]);
+    submitAction(t, snap, [92, t.tableId, 8, 0, wireVal, elapsedTenths(t)]);
   }
 
   function executePass(cards) {
     const t = selectActiveTable();
     if (!t || t.mySeat < 0 || !Array.isArray(cards) || cards.length !== 3) return;
-    if (Date.now() < t.busyUntil) return;
     const snap = snapshotState();
     if (snap.phase !== "pass") return;
 
@@ -2251,27 +2304,27 @@
     if (wireVals.length !== 3) return;
 
     t.busyUntil = Date.now() + 350;
-    sendWsInts([92, t.tableId, 8, 0, wireVals[0], wireVals[1], wireVals[2], elapsedTenths(t)]);
+    submitAction(t, snap, [92, t.tableId, 8, 0, wireVals[0], wireVals[1], wireVals[2], elapsedTenths(t)]);
   }
 
   function executeConfirmOk() {
     const t = selectActiveTable();
-    if (!t || t.mySeat < 0 || Date.now() < t.busyUntil) return;
+    if (!t || t.mySeat < 0) return;
     const snap = snapshotState();
     if (snap.phase !== "confirm_ok") return;
     t.busyUntil = Date.now() + 250;
-    sendWsInts([92, t.tableId, 8, 2, elapsedTenths(t)]);
+    submitAction(t, snap, [92, t.tableId, 8, 2, elapsedTenths(t)]);
   }
 
   function executeMoonChoice(choice) {
     const t = selectActiveTable();
-    if (!t || t.mySeat < 0 || Date.now() < t.busyUntil) return;
+    if (!t || t.mySeat < 0) return;
     const snap = snapshotState();
     if (snap.phase !== "moon_choice") return;
     if (choice !== -1 && choice !== 1) return;
     const val = choice;
     t.busyUntil = Date.now() + 300;
-    sendWsInts([92, t.tableId, 8, 1, val, elapsedTenths(t)]);
+    submitAction(t, snap, [92, t.tableId, 8, 1, val, elapsedTenths(t)]);
   }
 
   function executeDealOrNext() {
@@ -2281,13 +2334,15 @@
     if (snap.phase !== "deal" && snap.phase !== "hand_over") return;
     t.busyUntil = Date.now() + 400;
     t.startClickedAt = Date.now();
-    sendWsInts([85, t.tableId]);
+    emitBridgeEvent("ready_send", { tableId: t.tableId, sent: sendWsInts([85, t.tableId]) });
   }
 
   function publishState(force = false) {
     const snap = snapshotState();
     const sig = JSON.stringify({
       tid: snap.tableId,
+      seat: snap.mySeat,
+      actionKey: snap.actionKey,
       epoch: snap.tableEpoch,
       history: snap.history_complete,
       p: snap.phase,

@@ -206,3 +206,11 @@ Azure DeepSeek Flash implemented a public forced-sweep proof and candidate-only 
 The [experiment report](../ml/opt_reviews/exact_sweep_leaf_experiment.md) contains the public-information proof, negative tests, cross-objective DD checks, command and limits. Release tests passed 162 with five ignored. Rebuilt WASM package checks passed.
 
 A GM-ultra mechanism smoke completed family 1048192, four matches per arm. The proof fired 11,458 times in 155,167 candidate leaf queries and 13,529 in 178,847 control queries. These highly related simulated-query counts establish path coverage in that smoke, not general production frequency or strength. The one-family match outcome is not a strength gate. Keep the correction opt-in, keep production unchanged, and preserve final data for a locked candidate.
+
+## 23. Investigate a live timeout report and repair reproduced extension stalls
+
+The user reported being kicked from a PlayOK game, possibly after a missed move. The laptop's last saved hand ended normally and does not expose the reported failure. Native recommendations and a HUD request do not prove server acceptance. The [incident report](../ml/opt_reviews/playok_timeout_incident_20261203.md) records the evidence, unresolved cause and deployment boundary.
+
+Astra reproduced a fresh legal prompt being withheld by a trick-sweep timer and duplicate submission on repeated prompts. Review then found that a delayed smaller rack could erase a fresh same-seat prompt, and hand-scoped duplicate keys could block a later confirm/moon turn. Parent fixes preserve the fresh prompt after public-card acknowledgement, retire duplicate keys on explicit turn ends and give each turn its own command identity. PlayOK autoplay requests a legal fallback after the first failed evaluation cycle. New telemetry distinguishes HUD requests, browser socket sends and matching public card observations; it retains the last unfinished turn in tab session storage.
+
+All 24 deterministic extension scenarios pass, including the two review regressions. JavaScript syntax and whitespace checks pass. These checks establish the reproduced fixes, not the cause of the laptop kick or behavior in a suspended tab. Live extension path, idle reload and a complete match-to-ready transition still require verification; no engine or checkpoint promotion is part of this patch.

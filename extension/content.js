@@ -757,13 +757,13 @@
     }
   }
 
-  function markExecutedAction(mode, value) {
+  function markRequestedAction(mode, value) {
     if (!activeHandLog || activeHandLog.flushed || !Array.isArray(activeHandLog.decisions)) return;
     for (let i = activeHandLog.decisions.length - 1; i >= 0; i--) {
       const d = activeHandLog.decisions[i];
       if (d.mode === mode) {
-        if (mode === "play") d.actual_card_executed = value;
-        else if (mode === "pass") d.actual_pass_executed = Array.isArray(value) ? value.slice() : value;
+        if (mode === "play") d.requested_card = value;
+        else if (mode === "pass") d.requested_pass = Array.isArray(value) ? value.slice() : value;
         return;
       }
     }
@@ -824,12 +824,12 @@
     }
     if (!latestEval || !latestEval.ok) return;
     if (latestState.phase === "pass" && latestEval.mode === "pass" && latestEval.best_pass) {
-      markExecutedAction("pass", latestEval.best_pass);
+      markRequestedAction("pass", latestEval.best_pass);
       sendToPage("PASS_CARDS", { cards: latestEval.best_pass });
     } else if (latestState.phase === "play" && latestEval.mode === "play") {
       const card = pickLegalBestCard(latestEval, latestState);
       if (card) {
-        markExecutedAction("play", card);
+        markRequestedAction("play", card);
         sendToPage("PLAY_CARD", { card });
       }
     }
@@ -957,7 +957,7 @@
           <span class="ih-cand-ev">EV ${p.score.toFixed(2)}</span>
         `;
         row.addEventListener("click", () => {
-          markExecutedAction("pass", p.cards);
+          markRequestedAction("pass", p.cards);
           sendToPage("PASS_CARDS", { cards: p.cards });
         });
         candsEl.appendChild(row);
@@ -985,7 +985,7 @@
           <span class="ih-cand-ev">EV ${m.score.toFixed(2)}</span>
         `;
         row.addEventListener("click", () => {
-          markExecutedAction("play", m.card);
+          markRequestedAction("play", m.card);
           sendToPage("PLAY_CARD", { card: m.card });
         });
         candsEl.appendChild(row);
@@ -1320,8 +1320,8 @@
           : [],
       best_card: resp.best_card || null,
       best_pass: resp.best_pass || null,
-      actual_card_executed: resp.actual_card_executed || null,
-      actual_pass_executed: resp.actual_pass_executed || null,
+      requested_card: resp.requested_card || null,
+      requested_pass: resp.requested_pass || null,
       move_candidates: moveCands,
       pass_candidates: passCands,
       top_ev:
@@ -1389,7 +1389,7 @@
       state
     );
 
-    if (evalFailureCount <= EVAL_MAX_RETRIES) {
+    if (!(state.site === "playok" && settings.autoPlay) && evalFailureCount <= EVAL_MAX_RETRIES) {
       const backoffMs = EVAL_RETRY_BACKOFF_MS * evalFailureCount;
       renderEval({
         ok: false,
@@ -1416,7 +1416,7 @@
             bot: "fallback",
             backend: "fallback",
             best_card: fbCard,
-            actual_card_executed: fbCard,
+            requested_card: fbCard,
             move_candidates: [
               { card: fbCard, score: 0, reason: `Emergency legal fallback (${errKind}: ${errMsg})` },
             ],
@@ -1430,8 +1430,8 @@
             error: errMsg,
           };
           latestEval = fbResp;
-          recordEvalError("fallback_play", `Played safe fallback ${fbCard} after ${errKind}: ${errMsg}`, payload, latestState, elapsedMs, {
-            actual_card_executed: fbCard,
+          recordEvalError("fallback_play", `Requested legal fallback ${fbCard} after ${errKind}: ${errMsg}`, payload, latestState, elapsedMs, {
+            requested_card: fbCard,
           });
           recordEvalDecision(payload, fbResp, latestState);
           renderEval(fbResp);
@@ -1448,7 +1448,7 @@
             bot: "fallback",
             backend: "fallback",
             best_pass: fbPass,
-            actual_pass_executed: fbPass,
+            requested_pass: fbPass,
             pass_candidates: [
               { cards: fbPass, score: 0, reason: `Emergency high-card pass fallback (${errKind}: ${errMsg})` },
             ],
@@ -1458,8 +1458,8 @@
             error: errMsg,
           };
           latestEval = fbResp;
-          recordEvalError("fallback_pass", `Passed safe fallback ${fbPass.join(" ")} after ${errKind}: ${errMsg}`, payload, latestState, elapsedMs, {
-            actual_pass_executed: fbPass,
+          recordEvalError("fallback_pass", `Requested fallback pass ${fbPass.join(" ")} after ${errKind}: ${errMsg}`, payload, latestState, elapsedMs, {
+            requested_pass: fbPass,
           });
           recordEvalDecision(payload, fbResp, latestState);
           renderEval(fbResp);
@@ -1475,6 +1475,7 @@
 
   function handleState(state) {
     if (state.phase !== "pass" && state.phase !== "play") ++evalSeq;
+    const sameScheduledAction = state.actionKey && latestState?.actionKey === state.actionKey && (autoTimer || retryTimer);
     latestState = state;
     updateHandRecorder(state);
     updateBackendFooter();
@@ -1547,7 +1548,7 @@
             : "Next Hand";
         playBtn.disabled = false;
       }
-      maybeAutoAct();
+      if (!sameScheduledAction) maybeAutoAct();
       return;
     }
 
@@ -1568,7 +1569,7 @@
         playBtn.textContent = "Confirm OK";
         playBtn.disabled = false;
       }
-      maybeAutoAct();
+      if (!sameScheduledAction) maybeAutoAct();
       return;
     }
 
@@ -1605,7 +1606,7 @@
         playBtn.textContent = opt === 1 ? "Choose +26 to Opponents" : "Choose -26 from Self";
         playBtn.disabled = false;
       }
-      maybeAutoAct();
+      if (!sameScheduledAction) maybeAutoAct();
       return;
     }
 
@@ -1630,6 +1631,7 @@
     const evalKey = JSON.stringify({
       m: state.phase,
       hid: makeHandId(state),
+      seat: state.mySeat,
       legal: state.legal_moves,
       history: state.history_complete,
       received: state.received,
