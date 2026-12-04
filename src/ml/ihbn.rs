@@ -20,12 +20,14 @@ pub const ARCH_ID_PLAY_V2: u32 = 0x0001_0003;
 pub const ARCH_ID_PLAY_V3: u32 = 0x0001_0004;
 pub const ARCH_ID_PLAY_V4: u32 = 0x0001_0005;
 pub const ARCH_ID_PLAY_V4_TRANSFORMER: u32 = 0x0001_0006;
+pub const ARCH_ID_PLAY_V4C_AXIAL: u32 = 0x0001_0007;
 pub const ARCH_ID_PASS_V3: u32 = 0x0001_0003;
 pub const ARCH_ID_PASS_V4: u32 = 0x0001_0013;
 pub const OP_EMBED_BAG: u8 = 1;
 pub const OP_AFFINE: u8 = 2;
 pub const OP_RMSNORM: u8 = 3;
 pub const OP_META_U32: u8 = 4;
+pub const OP_F32_TENSOR: u8 = 5;
 pub const HEADER_LEN: usize = 32;
 pub const DESCRIPTOR_LEN: usize = 32;
 
@@ -2390,7 +2392,8 @@ impl IhbnModel {
                     || (arch_id == ARCH_ID_PASS_V4 && (desc_count == 5 || desc_count == 8))
             }
             MODEL_KIND_PLAY_TRANSFORMER => {
-                arch_id == ARCH_ID_PLAY_V4_TRANSFORMER && desc_count >= 17
+                (arch_id == ARCH_ID_PLAY_V4_TRANSFORMER && desc_count >= 17)
+                    || (arch_id == ARCH_ID_PLAY_V4C_AXIAL && desc_count >= 20)
             }
             _ => arch_id == 0x0001_0000u32 + model_kind as u32,
         };
@@ -2567,6 +2570,45 @@ impl IhbnModel {
                     intervals.push((q_offset, end));
                     (0, 0)
                 }
+                OP_F32_TENSOR => {
+                    let count = rows
+                        .checked_mul(cols)
+                        .ok_or_else(|| IhbnError("shape overflow".into()))?;
+                    if count == 0 || count > 1_000_000 {
+                        return err(format!(
+                            "descriptor {i} OP_F32_TENSOR invalid shape {rows}x{cols}"
+                        ));
+                    }
+                    if q_offset != 0 || q_len != 0 || scale_offset != 0 {
+                        return err(format!(
+                            "descriptor {i} OP_F32_TENSOR must have q_offset=0, q_len=0, scale_offset=0"
+                        ));
+                    }
+                    let expect_bias = count
+                        .checked_mul(4)
+                        .ok_or_else(|| IhbnError("shape overflow".into()))?;
+                    if bias_offset % 16 != 0 {
+                        return err(format!(
+                            "descriptor {i} f32_tensor bias_offset {bias_offset} not 16-byte aligned"
+                        ));
+                    }
+                    let end = bias_offset
+                        .checked_add(expect_bias)
+                        .ok_or_else(|| IhbnError("payload overflow".into()))?;
+                    if end > bytes.len() {
+                        return err(format!("descriptor {i} f32_tensor payload overruns file"));
+                    }
+                    for k in 0..count {
+                        let v = rf32(bytes, bias_offset + k * 4);
+                        if !v.is_finite() {
+                            return err(format!(
+                                "descriptor {i} f32_tensor[{k}]={v} not finite"
+                            ));
+                        }
+                    }
+                    intervals.push((bias_offset, end));
+                    (0, expect_bias)
+                }
                 _ => return err(format!("unsupported op {op}")),
             };
             descriptors.push(Descriptor {
@@ -2641,6 +2683,17 @@ impl IhbnModel {
         }
         Ok((0..d.cols)
             .map(|k| ru32(&self.data, d.q_offset + k * 4))
+            .collect())
+    }
+    /// Read little-endian row-major `f32` tensor payload from an `OP_F32_TENSOR` descriptor.
+    pub fn f32_tensor(&self, desc_id: usize) -> IhbnResult<Vec<f32>> {
+        let d = self.descriptor(desc_id)?;
+        if d.op != OP_F32_TENSOR {
+            return err("descriptor is not OP_F32_TENSOR");
+        }
+        let count = d.rows * d.cols;
+        Ok((0..count)
+            .map(|k| rf32(&self.data, d.bias_offset + k * 4))
             .collect())
     }
     /// Zero-allocation RMSNorm using an `OP_RMSNORM` descriptor:
@@ -3207,10 +3260,15 @@ pub enum IhbnWriteDesc {
     MetaU32 {
         values: Vec<u32>,
     },
+    F32Tensor {
+        rows: usize,
+        cols: usize,
+        values: Vec<f32>,
+    },
 }
 
 /// Serialize descriptors into a canonical 16-byte-aligned `.ihbn` container with IEEE CRC-32.
-/// Supports `OP_EMBED_BAG` (1), `OP_AFFINE` (2), `OP_RMSNORM` (3), and `OP_META_U32` (4).
+/// Supports `OP_EMBED_BAG` (1), `OP_AFFINE` (2), `OP_RMSNORM` (3), `OP_META_U32` (4), and `OP_F32_TENSOR` (5).
 pub fn write_ihbn_bytes(
     model_kind: u8,
     rules_id: u32,
@@ -3345,6 +3403,25 @@ pub fn write_ihbn_bytes(
                     s_off: 0,
                     b_off: 0,
                     q_len,
+                });
+            }
+            IhbnWriteDesc::F32Tensor { rows, cols, values } => {
+                if *rows == 0 || *cols == 0 || values.len() != rows * cols {
+                    return err(format!("desc {i}: f32_tensor shape mismatch"));
+                }
+                let bb: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                cursor = align16(cursor);
+                let b_off = cursor;
+                cursor += bb.len();
+                chunks.push((b_off, bb));
+                metas.push(DescMeta {
+                    op: OP_F32_TENSOR,
+                    rows: *rows,
+                    cols: *cols,
+                    q_off: 0,
+                    s_off: 0,
+                    b_off,
+                    q_len: 0,
                 });
             }
         }

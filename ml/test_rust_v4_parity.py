@@ -1020,6 +1020,210 @@ def generate_v4c_flagship_suite(
     )
 
 
+def generate_native_v4c_parity_suite(
+    out_dir: Path,
+    real_v4c_ckpt: Path | None,
+    shipped_v4a_ihbn: Path | None,
+    seed: int,
+) -> None:
+    """Generate native V4C Layout C (0x0001_0007) Python->Rust parity fixtures:
+      - `v4c_synth_d384.ihbn` (synthetic V4C D=384, H=6, dh=64, F=960, S=3, A=1, Lh=1, Lc=3)
+      - `v4c_synth_d512.ihbn` (synthetic V4C D=512, H=8, dh=64, F=1280, S=3, A=1, Lh=1, Lc=3)
+      - `v4c_real_d384.ihbn`  (native export of trained `best_v12.pt`, zero distillation!)
+      - `native_v4c_parity.json` (19 states: 16 diverse incl. C<->D twins + ply 0/26/48 bench states)
+    """
+    from arch_v4_variants import SuitEquivariantAxialHybrid, V4CConfig
+    from eval_playok_wild_v4 import load_v4_transformer_from_ihbn, load_v4c_axial_from_ihbn
+    from export_v4_ihbn import (
+        ARCH_ID_PLAY_V4C_AXIAL,
+        export_v4c_axial_ihbn,
+        load_v4_teacher_checkpoint,
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    dev = torch.device("cpu")
+    gen = torch.Generator(device=dev).manual_seed(seed)
+
+    def _dump_out(o) -> dict[str, list[float]]:
+        return {
+            "policy_logits": o.policy_logits[0].float().cpu().numpy().tolist(),
+            "value_logits": o.value_logits[0].float().cpu().numpy().tolist(),
+            "utility_residual": o.utility_residual[0].float().cpu().numpy().tolist(),
+            "utility_pred": o.utility_pred[0].float().cpu().numpy().tolist(),
+            "belief_logits": o.belief_logits[0].float().reshape(-1).cpu().numpy().tolist(),
+        }
+
+    def _make_synth_v4c(d_model: int, n_heads: int, d_ff: int) -> tuple[SuitEquivariantAxialHybrid, bytes, dict[str, Any]]:
+        cfg = V4CConfig(
+            d_model=d_model,
+            n_heads=n_heads,
+            d_ff=d_ff,
+            n_stem_blocks=3,
+            n_axial_layers=1,
+            n_hist_layers=1,
+            n_card_layers=3,
+            max_history_len=52,
+            qk_norm=True,
+            strict_cd_equivariance=True,
+            utility_hidden=128,
+            utility_mode="simplex",
+            use_tactical_modulation=True,
+            with_pass_head=False,
+            pad_seq_multiple=8,
+        )
+        m = SuitEquivariantAxialHybrid(cfg).eval()
+        with torch.no_grad():
+            # Activate zero-init parameters (FiLM, rel biases, utility residual) for non-trivial parity!
+            for sblk in m.stem_blocks:
+                nn.init.normal_(sblk.film.weight, std=0.05)
+                nn.init.normal_(sblk.film.bias, std=0.02)
+            nn.init.normal_(m.hist_rel_suit_bias, std=0.25)
+            nn.init.normal_(m.cross_rel_suit_bias, std=0.25)
+            nn.init.normal_(m.utility_res_net[3].weight, std=0.18)
+            nn.init.normal_(m.utility_res_net[3].bias, std=0.08)
+            if m.card_reg_tokens is not None:
+                nn.init.normal_(m.card_reg_tokens, std=0.15)
+        raw, man = export_v4c_axial_ihbn(m, rules_id=3, include_belief_head=True)
+        return m, raw, man
+
+    synth384, raw_s384, man_s384 = _make_synth_v4c(384, 6, 960)
+    (out_dir / "v4c_synth_d384.ihbn").write_bytes(raw_s384)
+    synth384_deq, _ = load_v4c_axial_from_ihbn(raw_s384, dev)
+
+    synth512, raw_s512, man_s512 = _make_synth_v4c(512, 8, 1280)
+    (out_dir / "v4c_synth_d512.ihbn").write_bytes(raw_s512)
+    synth512_deq, _ = load_v4c_axial_from_ihbn(raw_s512, dev)
+
+    real_net = None
+    real_deq = None
+    real_meta = None
+    if real_v4c_ckpt is not None and real_v4c_ckpt.is_file():
+        real_net, ck_meta = load_v4_teacher_checkpoint(real_v4c_ckpt, dev)
+        assert isinstance(real_net, SuitEquivariantAxialHybrid), f"Expected V4C checkpoint, got {type(real_net)}"
+        raw_real, man_real = export_v4c_axial_ihbn(real_net, rules_id=3, include_belief_head=True)
+        (out_dir / "v4c_real_d384.ihbn").write_bytes(raw_real)
+        real_deq, _ = load_v4c_axial_from_ihbn(raw_real, dev)
+        real_meta = {
+            "filename": "v4c_real_d384.ihbn",
+            "bytes": len(raw_real),
+            "crc32": f"0x{struct.unpack_from('<I', raw_real, 28)[0]:08x}",
+            "arch_id": int(ARCH_ID_PLAY_V4C_AXIAL),
+            "num_descriptors": man_real["num_descriptors"],
+            "params": man_real["params"],
+            "ckpt_path": str(real_v4c_ckpt),
+            "d_model": int(real_net.cfg.d_model),
+            "n_heads": int(real_net.cfg.n_heads),
+            "d_ff": int(real_net.cfg.d_ff),
+            "n_stem_blocks": int(real_net.cfg.n_stem_blocks),
+            "n_axial_layers": int(real_net.cfg.n_axial_layers),
+            "n_hist_layers": int(real_net.cfg.n_hist_layers),
+            "n_card_layers": int(real_net.cfg.n_card_layers),
+            "n_reg_tokens": int(man_real["n_reg_tokens"]),
+            "strict_cd_equivariance": bool(real_net.cfg.strict_cd_equivariance),
+        }
+
+    shipped_v4a = None
+    shipped_v4a_meta = None
+    if shipped_v4a_ihbn is not None and shipped_v4a_ihbn.is_file():
+        raw_v4a = shipped_v4a_ihbn.read_bytes()
+        shipped_v4a, rid_v4a = load_v4_transformer_from_ihbn(raw_v4a, dev)
+        parsed_v4a = read_ihbn_v4(raw_v4a)
+        shipped_v4a_meta = {
+            "path": str(shipped_v4a_ihbn),
+            "bytes": len(raw_v4a),
+            "crc32": f"0x{struct.unpack_from('<I', raw_v4a, 28)[0]:08x}",
+            "arch_id": int(parsed_v4a["arch_id"]),
+            "rules_id": int(rid_v4a),
+            "num_descriptors": len(parsed_v4a["descriptors"]),
+        }
+
+    # Collect 16 diverse states (incl. C<->D swapped twins at indices 14, 15) + exact ply 0 / 26 / 48 states
+    play_states = collect_play_states(dev, gen)
+    pre, pdir, mscores = deal_hands_gpu(1, dev, rules_id=3, target_score=75, generator=gen)
+    mscores[0] = torch.tensor([18, 42, 55, 61], dtype=mscores.dtype, device=dev)
+    passes = heuristic_pass_gpu(pre, pdir)
+    st_bench = apply_passes_gpu(pre, pdir, passes, mscores, rules_id=3, target_score=75)
+    for ply in range(49):
+        leg = legal_mask_gpu(st_bench)
+        if ply in (0, 26, 48):
+            d208, s106, tac24, g54 = encode_play_obs_gpu(
+                st_bench, seat=None, legal_mask=leg, out_known=True, in_known=True
+            )
+            t_in, tr_sp = extract_v4_teacher_inputs_from_state(
+                st_bench, legal_mask=leg, tactical_24=tac24, out_known=True, in_known=True, base_u=None
+            )
+            cards, globals54 = extract_canonical_obs_from_state(
+                st_bench, 0, leg[0], g54[0], t_in.domain_mask[0]
+            )
+            play_states.append(
+                {
+                    "tag": f"bench_ply_{ply}",
+                    "rules_id": 3,
+                    "target_score": 75,
+                    "cards": cards,
+                    "globals": globals54,
+                    "teacher_in": t_in,
+                }
+            )
+        if ply < 48:
+            act = heuristic_play_gpu(st_bench, leg)
+            step_gpu(st_bench, act)
+
+    cases_json = []
+    with torch.no_grad():
+        for st in play_states:
+            tin = st["teacher_in"]
+            played_cnt = sum(1 for row in st["cards"] if row[3] > 0)
+            entry: dict[str, Any] = {
+                "tag": st["tag"],
+                "rules_id": st["rules_id"],
+                "played_count": played_cnt,
+                "cards": st["cards"],
+                "globals": st["globals"],
+                "synth384_fp32": _dump_out(synth384(tin, policy_only=False)),
+                "synth384_deq": _dump_out(synth384_deq(tin, policy_only=False)),
+                "synth512_fp32": _dump_out(synth512(tin, policy_only=False)),
+                "synth512_deq": _dump_out(synth512_deq(tin, policy_only=False)),
+                "real384_fp32": _dump_out(real_net(tin, policy_only=False)) if real_net is not None else None,
+                "real384_deq": _dump_out(real_deq(tin, policy_only=False)) if real_deq is not None else None,
+                "shipped_v4a_deq": _dump_out(shipped_v4a(tin, policy_only=False)) if shipped_v4a is not None else None,
+            }
+            cases_json.append(entry)
+
+    payload = {
+        "seed": seed,
+        "synth384_meta": {
+            "filename": "v4c_synth_d384.ihbn",
+            "bytes": len(raw_s384),
+            "crc32": f"0x{struct.unpack_from('<I', raw_s384, 28)[0]:08x}",
+            "num_descriptors": man_s384["num_descriptors"],
+            "params": man_s384["params"],
+        },
+        "synth512_meta": {
+            "filename": "v4c_synth_d512.ihbn",
+            "bytes": len(raw_s512),
+            "crc32": f"0x{struct.unpack_from('<I', raw_s512, 28)[0]:08x}",
+            "num_descriptors": man_s512["num_descriptors"],
+            "params": man_s512["params"],
+        },
+        "real384_meta": real_meta,
+        "shipped_v4a_meta": shipped_v4a_meta,
+        "cases": cases_json,
+    }
+    out_json = out_dir / "native_v4c_parity.json"
+    out_json.write_text(json.dumps(payload))
+    print(f"Generated native V4C parity suite in {out_dir} ({len(cases_json)} states):")
+    print(f"  v4c_synth_d384.ihbn : {len(raw_s384):,} B ({man_s384['num_descriptors']} descs, {man_s384['params']:,} params)")
+    print(f"  v4c_synth_d512.ihbn : {len(raw_s512):,} B ({man_s512['num_descriptors']} descs, {man_s512['params']:,} params)")
+    if real_meta is not None:
+        print(f"  v4c_real_d384.ihbn  : {real_meta['bytes']:,} B ({real_meta['num_descriptors']} descs, {real_meta['params']:,} params, crc={real_meta['crc32']})")
+    if shipped_v4a_meta is not None:
+        print(f"  shipped teacher_v4  : {shipped_v4a_meta['bytes']:,} B ({shipped_v4a_meta['num_descriptors']} descs, arch=0x{shipped_v4a_meta['arch_id']:08x})")
+    print(f"  native_v4c_parity.json : {out_json.stat().st_size:,} B")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate Python->Rust V4 cross-language parity fixtures.")
     parser.add_argument(
@@ -1044,7 +1248,14 @@ def main() -> None:
     parser.add_argument("--real-out", type=Path, default=None, help="Output JSON path for real Run-1 suite")
     parser.add_argument("--v4c-flagship-dir", type=Path, default=None, help="Directory containing v4c_d384 teacher_v4.ihbn, belief.ihbn, play.ihbn")
     parser.add_argument("--v4c-out", type=Path, default=None, help="Output JSON path for v4c_d384 flagship suite")
+    parser.add_argument("--native-v4c-suite", action="store_true", help="Generate native V4C Layout C (D=384, D=512, real ckpt + V4A compat) parity suite")
+    parser.add_argument("--native-v4c-ckpt", type=Path, default=None, help="Path to trained V4C checkpoint (.pt) for native Layout C parity")
+    parser.add_argument("--shipped-v4a-ihbn", type=Path, default=None, help="Path to shipped V4A teacher_v4.ihbn for backward-compat check")
     args = parser.parse_args()
+
+    if args.native_v4c_suite:
+        generate_native_v4c_parity_suite(args.out_dir, args.native_v4c_ckpt, args.shipped_v4a_ihbn, args.seed)
+        return
 
     if args.v4c_flagship_dir is not None:
         v4c_out = args.v4c_out or (args.out_dir / "flagship_suite.json")

@@ -52,6 +52,7 @@ from arch_v4_transformer import (  # noqa: E402
     extract_trick_rel_sparse_from_history,
     extract_v4_teacher_inputs_from_state,
 )
+from arch_v4_variants import SuitEquivariantAxialHybrid, V4CConfig  # noqa: E402
 from gpu_belief_dp import exact_dp_belief_loss_gpu, sinkhorn_belief_loss_gpu  # noqa: E402
 from gpu_env import (  # noqa: E402
     PLAY_BAG_ROWS,
@@ -85,14 +86,17 @@ from v12_online_train import (  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # 1. IHBN v4 Binary Container Writer, Reader, & Integer-Reference Forward
-#    Layout A: PlayNetV4Student          (model_kind=2, arch_id=0x0001_0005, 10 or 11 descs)
-#    Layout B: PlayBeliefTransformerV4   (model_kind=4, arch_id=0x0001_0006, >= 17 descs)
+#    Layout A: PlayNetV4Student           (model_kind=2, arch_id=0x0001_0005, 10 or 11 descs)
+#    Layout B: PlayBeliefTransformerV4    (model_kind=4, arch_id=0x0001_0006, >= 17 descs)
+#    Layout C: SuitEquivariantAxialHybrid (model_kind=4, arch_id=0x0001_0007, >= 22 descs)
 # ---------------------------------------------------------------------------
 
 MODEL_KIND_PLAY_TRANSFORMER = 4
 ARCH_ID_PLAY_V4_TRANSFORMER = 0x0001_0006
+ARCH_ID_PLAY_V4C_AXIAL = 0x0001_0007
 OP_RMSNORM = 3
 OP_META_U32 = 4
+OP_F32_TENSOR = 5
 
 
 def _align16(x: int) -> int:
@@ -106,8 +110,9 @@ def write_ihbn_v4(
     model_kind: int = ihbn_mod.MODEL_KIND_PLAY,
     arch_id: int = ARCH_ID_PLAY_V4,
 ) -> bytes:
-    """Serialize IHBN v4 Layout A (`PlayNetV4Student`) or Layout B (`PlayBeliefTransformerV4`)
-    into 16B-aligned `.ihbn` bytes matching `src/ml/ihbn.rs` & `src/ml/v4_infer.rs` byte-for-byte.
+    """Serialize IHBN v4 Layout A (`PlayNetV4Student`), Layout B (`PlayBeliefTransformerV4`),
+    or Layout C (`SuitEquivariantAxialHybrid`) into 16B-aligned `.ihbn` bytes matching
+    `src/ml/ihbn.rs` & `src/ml/v4_infer.rs` byte-for-byte.
     """
     n = len(descriptors)
     if arch_id == ARCH_ID_PLAY_V4:
@@ -120,6 +125,12 @@ def write_ihbn_v4(
         if model_kind != MODEL_KIND_PLAY_TRANSFORMER or n < 17:
             raise ValueError(
                 f"IHBN v4 Layout B expects kind={MODEL_KIND_PLAY_TRANSFORMER}, arch={ARCH_ID_PLAY_V4_TRANSFORMER:#x}, n>=17; "
+                f"got kind={model_kind}, arch={arch_id:#x}, n={n}"
+            )
+    elif arch_id == ARCH_ID_PLAY_V4C_AXIAL:
+        if model_kind != MODEL_KIND_PLAY_TRANSFORMER or n < 22:
+            raise ValueError(
+                f"IHBN v4 Layout C expects kind={MODEL_KIND_PLAY_TRANSFORMER}, arch={ARCH_ID_PLAY_V4C_AXIAL:#x}, n>=22; "
                 f"got kind={model_kind}, arch={arch_id:#x}, n={n}"
             )
     else:
@@ -189,6 +200,24 @@ def write_ihbn_v4(
             payloads.append((qo, q_bytes))
             cursor += len(q_bytes)
             infos.append((rows, cols, qo, 0, 0, len(q_bytes)))
+        elif op == OP_F32_TENSOR:
+            vals = np.asarray(d["values"], dtype=np.float32)
+            if vals.ndim == 2:
+                rows, cols = int(vals.shape[0]), int(vals.shape[1])
+            elif vals.ndim == 1:
+                rows, cols = int(d.get("rows", 1)), int(d.get("cols", vals.size))
+            else:
+                raise ValueError(f"descriptor {i}: OP_F32_TENSOR must be 1D or 2D, got ndim={vals.ndim}")
+            if rows <= 0 or cols <= 0 or rows * cols != vals.size or vals.size > 1_000_000:
+                raise ValueError(f"descriptor {i}: OP_F32_TENSOR invalid shape {rows}x{cols}")
+            if not np.all(np.isfinite(vals)):
+                raise ValueError(f"descriptor {i}: OP_F32_TENSOR contains non-finite values")
+            b_bytes = np.ascontiguousarray(vals, dtype="<f4").tobytes()
+            cursor = _align16(cursor)
+            bo = cursor
+            payloads.append((bo, b_bytes))
+            cursor += len(b_bytes)
+            infos.append((rows, cols, 0, 0, bo, 0))
         else:
             raise ValueError(f"descriptor {i}: unsupported op={op}")
 
@@ -227,7 +256,7 @@ def write_ihbn_v4(
 
 
 def read_ihbn_v4(data: bytes) -> dict[str, Any]:
-    """Parse & strictly validate an IHBN v4 Layout A or Layout B container (CRC-32, 16B align, zero pad)."""
+    """Parse & strictly validate an IHBN v4 Layout A, B, or C container (CRC-32, 16B align, zero pad)."""
     if len(data) < ihbn_mod.HEADER_LEN:
         raise ValueError("short header")
     if data[0:4] != b"IHBN":
@@ -247,6 +276,9 @@ def read_ihbn_v4(data: bytes) -> dict[str, Any]:
     elif arch_id == ARCH_ID_PLAY_V4_TRANSFORMER:
         if model_kind != MODEL_KIND_PLAY_TRANSFORMER or count < 17:
             raise ValueError(f"bad Layout B header: kind={model_kind} arch={arch_id:#x} count={count}")
+    elif arch_id == ARCH_ID_PLAY_V4C_AXIAL:
+        if model_kind != MODEL_KIND_PLAY_TRANSFORMER or count < 22:
+            raise ValueError(f"bad Layout C header: kind={model_kind} arch={arch_id:#x} count={count}")
     else:
         raise ValueError(f"not IHBN v4: arch={arch_id:#x} count={count}")
     if file_len != len(data):
@@ -301,6 +333,20 @@ def read_ihbn_v4(data: bytes) -> dict[str, Any]:
             words = np.frombuffer(data, dtype="<u4", count=cols, offset=qo).copy()
             descriptors.append(
                 {"id": did, "op": op, "rows": rows, "cols": cols, "words": words}
+            )
+        elif op == OP_F32_TENSOR:
+            cnt = rows * cols
+            if cnt == 0 or cnt > 1_000_000 or qo != 0 or qlen != 0 or so != 0:
+                raise ValueError("OP_F32_TENSOR invalid header")
+            blen = cnt * 4
+            if bo % 16 or bo + blen > len(data):
+                raise ValueError("OP_F32_TENSOR bounds/alignment")
+            intervals.append((bo, bo + blen))
+            values = np.frombuffer(data, dtype="<f4", count=cnt, offset=bo).astype(np.float32, copy=True).reshape(rows, cols)
+            if not np.all(np.isfinite(values)):
+                raise ValueError("OP_F32_TENSOR non-finite value")
+            descriptors.append(
+                {"id": did, "op": op, "rows": rows, "cols": cols, "values": values}
             )
         else:
             raise ValueError(f"unsupported op {op}")
@@ -389,14 +435,18 @@ def export_v4_student_ihbn(student: PlayNetV4Student, rules_id: int = 3) -> tupl
 
 
 def export_v4_transformer_ihbn(
-    teacher: PlayBeliefTransformerV4,
+    teacher: PlayBeliefTransformerV4 | SuitEquivariantAxialHybrid,
     rules_id: int = 3,
     *,
     include_belief_head: bool = True,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Quantize & serialize `PlayBeliefTransformerV4` into Layout B IHBN v4 bytes
-    (`model_kind = 4`, `arch_id = 0x0001_0006`), matching `src/ml/v4_infer.rs` byte-for-byte!
+    """Quantize & serialize `PlayBeliefTransformerV4` (Layout B, `0x0001_0006`) or
+    `SuitEquivariantAxialHybrid` (Layout C, `0x0001_0007`) into IHBN v4 bytes
+    matching `src/ml/v4_infer.rs` byte-for-byte!
     """
+    if isinstance(teacher, SuitEquivariantAxialHybrid):
+        return export_v4c_axial_ihbn(teacher, rules_id=rules_id, include_belief_head=include_belief_head)
+
     cfg = teacher.cfg
     D = int(cfg.d_model)
     H = int(cfg.n_heads)
@@ -542,6 +592,209 @@ def export_v4_transformer_ihbn(
         "params": count_parameters(teacher),
         "pad_seq_multiple": int(cfg.pad_seq_multiple),
         "n_reg_tokens": n_reg,
+        "exact_rust_root_parity": True,
+        "meta_u32": [int(x) for x in meta_words.tolist()],
+        "parsed_descriptors": len(parsed["descriptors"]),
+    }
+    return raw, manifest
+
+
+def export_v4c_axial_ihbn(
+    teacher: SuitEquivariantAxialHybrid,
+    rules_id: int = 3,
+    *,
+    include_belief_head: bool = True,
+) -> tuple[bytes, dict[str, Any]]:
+    """Quantize & serialize native `SuitEquivariantAxialHybrid` (`V4C`) into Layout C IHBN v4 bytes
+    (`model_kind = 4`, `arch_id = 0x0001_0007`), matching `src/ml/v4_infer.rs::load_v4c` byte-for-byte!
+    """
+    cfg = teacher.cfg
+    D = int(cfg.d_model)
+    H = int(cfg.n_heads)
+    F_dim = int(cfg.d_ff)
+    L_max = int(cfg.max_history_len)
+    u_mode = 0 if cfg.utility_mode == "simplex" else 1
+    use_tac = 1 if (cfg.use_tactical_modulation and teacher.policy_tactical_head is not None) else 0
+    has_bel = 1 if (include_belief_head and getattr(teacher, "belief_card_head", None) is not None) else 0
+
+    def _emb_desc(weight_t: torch.Tensor) -> dict[str, Any]:
+        w = weight_t.detach().cpu().float().numpy()
+        q, scales = ihbn_mod.quantize_weights(w, per="col")
+        biases = np.zeros(w.shape[1], dtype=np.float32)
+        return {"op": ihbn_mod.OP_EMBED_BAG, "q": q, "scales": scales, "biases": biases}
+
+    def _lin_desc(lin: nn.Linear) -> dict[str, Any]:
+        w = lin.weight.detach().cpu().float().numpy()
+        q, scales = ihbn_mod.quantize_weights(w, per="row")
+        if lin.bias is not None:
+            biases = lin.bias.detach().cpu().float().numpy().astype(np.float32)
+        else:
+            biases = np.zeros(w.shape[0], dtype=np.float32)
+        return {"op": ihbn_mod.OP_AFFINE, "q": q, "scales": scales, "biases": biases}
+
+    def _rms_desc(norm_mod: nn.Module) -> dict[str, Any]:
+        w = norm_mod.weight.detach().cpu().float().numpy().astype(np.float32)
+        eps = float(getattr(norm_mod, "eps", 1e-6))
+        return {"op": OP_RMSNORM, "eps": eps, "weight": w}
+
+    def _f32_desc(tensor: torch.Tensor) -> dict[str, Any]:
+        vals = tensor.detach().cpu().float().numpy().astype(np.float32, copy=False)
+        return {"op": OP_F32_TENSOR, "values": vals}
+
+    n_reg = int(getattr(teacher, "_n_reg_tokens", 0))
+    if n_reg > 0 and getattr(teacher, "card_reg_tokens", None) is None:
+        n_reg = 0
+
+    meta_words = np.array(
+        [
+            1,                                      # [0]  format_rev = 1
+            D,                                      # [1]  d_model
+            H,                                      # [2]  n_heads
+            F_dim,                                  # [3]  d_ff
+            int(cfg.n_stem_blocks),                 # [4]  n_stem_blocks
+            int(cfg.n_axial_layers),                # [5]  n_axial_layers
+            int(cfg.n_hist_layers),                 # [6]  n_hist_layers
+            int(cfg.n_card_layers),                 # [7]  n_card_layers
+            L_max,                                  # [8]  max_history_len
+            1 if cfg.qk_norm else 0,                # [9]  qk_norm
+            1 if cfg.strict_cd_equivariance else 0, # [10] strict_cd_equivariance
+            int(cfg.utility_hidden),                # [11] utility_hidden
+            u_mode,                                 # [12] utility_mode (0=simplex, 1=logit)
+            use_tac,                                # [13] use_tactical_modulation
+            has_bel,                                # [14] has_belief_head
+            n_reg,                                  # [15] n_reg_tokens
+            0, 0, 0, 0,                             # [16..20] reserved
+        ],
+        dtype="<u4",
+    )
+
+    # Inputs
+    descs: list[dict[str, Any]] = [
+        {"op": OP_META_U32, "words": meta_words},
+        _emb_desc(teacher.suit_role_emb.weight),
+        _emb_desc(teacher.rank_emb.weight),
+        _emb_desc(teacher.card_actor_emb.weight),
+        _emb_desc(teacher.card_trick_emb.weight),
+        _emb_desc(teacher.card_pos_emb.weight),
+        _lin_desc(teacher.grid_in_proj),
+        _lin_desc(teacher.global_inv_encoder[0]),
+        _rms_desc(teacher.global_inv_encoder[1]),
+        _lin_desc(teacher.global_inv_encoder[3]),
+    ]
+    if n_reg > 0:
+        descs.append(_emb_desc(teacher.card_reg_tokens.reshape(n_reg, D)))
+
+    # Stage 1: Suit-equivariant 4×13 ResNet stem
+    for blk in teacher.stem_blocks:
+        descs.append(_rms_desc(blk.norm1))
+        descs.append(_lin_desc(blk.film))
+        descs.append(_lin_desc(blk.conv_rank))
+        descs.append(_lin_desc(blk.proj_local))
+        descs.append(_lin_desc(blk.proj_suit_mean))
+        descs.append(_lin_desc(blk.proj_rank_mean))
+        descs.append(_rms_desc(blk.norm2))
+        descs.append(_lin_desc(blk.out_proj))
+
+    # Stage 2: 4×13 Axial-Attention blocks
+    for blk in teacher.axial_blocks:
+        descs.append(_emb_desc(blk.suit_reg_tokens.reshape(3, D)))
+        descs.append(_rms_desc(blk.norm_rank))
+        descs.append(_lin_desc(blk.rank_attn.qkv_proj))
+        if cfg.qk_norm:
+            descs.append(_rms_desc(blk.rank_attn.q_norm))
+            descs.append(_rms_desc(blk.rank_attn.k_norm))
+        descs.append(_lin_desc(blk.rank_attn.out_proj))
+        descs.append(_rms_desc(blk.norm_suit))
+        descs.append(_lin_desc(blk.suit_attn.qkv_proj))
+        if cfg.qk_norm:
+            descs.append(_rms_desc(blk.suit_attn.q_norm))
+            descs.append(_rms_desc(blk.suit_attn.k_norm))
+        descs.append(_lin_desc(blk.suit_attn.out_proj))
+        descs.append(_rms_desc(blk.norm_ffn))
+        descs.append(_lin_desc(blk.ffn.w_gate_up))
+        descs.append(_lin_desc(blk.ffn.w_down))
+
+    # Stage 3: Suit-equivariant chronological history encoder + relative suit biases
+    descs.extend(
+        [
+            _emb_desc(teacher.hist_cls_token.reshape(1, D)),
+            _emb_desc(teacher.hist_lead_role_emb.weight),
+            _emb_desc(teacher.hist_role_emb.weight),
+            _emb_desc(teacher.hist_actor_emb.weight),
+            _emb_desc(teacher.hist_trick_emb.weight),
+            _emb_desc(teacher.hist_pos_emb.weight),
+            _emb_desc(teacher.hist_ord_emb.weight),
+            _lin_desc(teacher.hist_flag_proj),
+            _f32_desc(teacher.hist_rel_suit_bias),
+            _f32_desc(teacher.cross_rel_suit_bias),
+        ]
+    )
+    for blk in teacher.hist_blocks:
+        descs.append(_rms_desc(blk.norm1))
+        descs.append(_lin_desc(blk.attn.qkv_proj))
+        if cfg.qk_norm:
+            descs.append(_rms_desc(blk.attn.q_norm))
+            descs.append(_rms_desc(blk.attn.k_norm))
+        descs.append(_lin_desc(blk.attn.out_proj))
+        descs.append(_rms_desc(blk.norm2))
+        descs.append(_lin_desc(blk.ffn.w_gate_up))
+        descs.append(_lin_desc(blk.ffn.w_down))
+    descs.append(_rms_desc(teacher.hist_norm_out))
+
+    # Stage 4: Global Card self-attention + History cross-attention blocks
+    for blk in teacher.card_blocks:
+        descs.append(_rms_desc(blk.norm_self))
+        descs.append(_lin_desc(blk.self_attn.qkv_proj))
+        if cfg.qk_norm:
+            descs.append(_rms_desc(blk.self_attn.q_norm))
+            descs.append(_rms_desc(blk.self_attn.k_norm))
+        descs.append(_lin_desc(blk.self_attn.out_proj))
+        descs.append(_rms_desc(blk.norm_cross_q))
+        descs.append(_rms_desc(blk.norm_cross_kv))
+        descs.append(_lin_desc(blk.cross_attn.q_proj))
+        descs.append(_lin_desc(blk.cross_attn.kv_proj))
+        if cfg.qk_norm:
+            descs.append(_rms_desc(blk.cross_attn.q_norm))
+            descs.append(_rms_desc(blk.cross_attn.k_norm))
+        descs.append(_lin_desc(blk.cross_attn.out_proj))
+        descs.append(_rms_desc(blk.norm_ffn))
+        descs.append(_lin_desc(blk.ffn.w_gate_up))
+        descs.append(_lin_desc(blk.ffn.w_down))
+    descs.append(_rms_desc(teacher.card_norm_out))
+
+    # Readout heads
+    descs.append(_lin_desc(teacher.state_pool_proj[0]))
+    descs.append(_rms_desc(teacher.state_pool_proj[1]))
+    descs.append(_lin_desc(teacher.policy_card_head[0]))
+    descs.append(_lin_desc(teacher.policy_card_head[2]))
+    if use_tac:
+        descs.append(_lin_desc(teacher.policy_tactical_head))
+    descs.append(_lin_desc(teacher.value_factored_head))
+    descs.append(_lin_desc(teacher.utility_res_net[0]))
+    descs.append(_rms_desc(teacher.utility_res_net[1]))
+    descs.append(_lin_desc(teacher.utility_res_net[3]))
+    if has_bel:
+        descs.append(_lin_desc(teacher.belief_card_head[0]))
+        descs.append(_lin_desc(teacher.belief_card_head[2]))
+
+    raw = write_ihbn_v4(
+        descs,
+        rules_id=rules_id,
+        model_kind=MODEL_KIND_PLAY_TRANSFORMER,
+        arch_id=ARCH_ID_PLAY_V4C_AXIAL,
+    )
+    parsed = read_ihbn_v4(raw)
+    manifest = {
+        "layout": "C_SuitEquivariantAxialHybrid",
+        "model_kind": MODEL_KIND_PLAY_TRANSFORMER,
+        "arch_id": f"0x{ARCH_ID_PLAY_V4C_AXIAL:08x}",
+        "rules_id": int(rules_id),
+        "num_descriptors": len(descs),
+        "file_bytes": len(raw),
+        "params": count_parameters(teacher),
+        "pad_seq_multiple": int(cfg.pad_seq_multiple),
+        "n_reg_tokens": n_reg,
+        "strict_cd_equivariance": bool(cfg.strict_cd_equivariance),
         "exact_rust_root_parity": True,
         "meta_u32": [int(x) for x in meta_words.tolist()],
         "parsed_descriptors": len(parsed["descriptors"]),
@@ -749,6 +1002,34 @@ def distill_and_export(
     mdir = Path(models_dir)
 
     teacher, teacher_meta = load_v4_teacher_checkpoint(teacher_ckpt, device, arch_override=arch_override)
+
+    # Fast direct teacher-only export (V4A Layout B or native V4C Layout C) — zero distillation overhead!
+    if mode == "teacher":
+        if not isinstance(teacher, (PlayBeliefTransformerV4, SuitEquivariantAxialHybrid)):
+            raise TypeError(
+                f"--mode teacher supports PlayBeliefTransformerV4 (V4A) and SuitEquivariantAxialHybrid (V4C), "
+                f"got {type(teacher).__name__}"
+            )
+        t_raw, t_manifest = export_v4_transformer_ihbn(teacher, rules_id=rules_id)
+        t_p = out_p / "teacher_v4.ihbn"
+        t_p.write_bytes(t_raw)
+        (out_p / "teacher_v4_manifest.json").write_text(json.dumps(t_manifest, indent=2), encoding="utf-8")
+        summary: dict[str, Any] = {
+            "teacher_ckpt": str(teacher_ckpt),
+            "teacher_meta": teacher_meta,
+            "mode": mode,
+            "steps": 0,
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "exports": {
+                "v4_transformer": {
+                    "teacher_v4_ihbn": str(t_p),
+                    "manifest": t_manifest,
+                }
+            },
+        }
+        (out_p / "export_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        return summary
+
     util_table = GPUUtilityTable(core_dir).to(device)
     play_v10 = frozen_ihbn((mdir / "play.ihbn").read_bytes(), device)
     pass_v10 = frozen_ihbn((mdir / "pass.ihbn").read_bytes(), device)
@@ -969,8 +1250,10 @@ def distill_and_export(
             "int8_parity": parity,
         }
 
-    # Layout B direct INT8 export for Rust search-root `V4TransformerNet` (`model_kind=4`, `arch_id=0x0001_0006`)
-    if mode in ("v4", "both", "teacher") and isinstance(teacher, PlayBeliefTransformerV4):
+    # Layout B / Layout C direct INT8 export for Rust search-root `V4TransformerNet`
+    if mode in ("v4", "both", "teacher") and isinstance(
+        teacher, (PlayBeliefTransformerV4, SuitEquivariantAxialHybrid)
+    ):
         t_raw, t_manifest = export_v4_transformer_ihbn(teacher, rules_id=rules_id)
         t_p = out_p / "teacher_v4.ihbn"
         t_p.write_bytes(t_raw)
@@ -1033,7 +1316,7 @@ def verify_v4_student_int8_parity(student: PlayNetV4Student, raw_ihbn_v4: bytes)
 
 
 def run_self_test() -> dict[str, Any]:
-    """Fast CPU self-test for IHBN v4 Layout A (Student) & Layout B (Transformer) (<2s)."""
+    """Fast CPU self-test for IHBN v4 Layout A (Student), Layout B (V4A), & Layout C (V4C) (<3s)."""
     torch.manual_seed(0)
     stu = PlayNetV4Student(V4StudentConfig())
     raw_a, man_a = export_v4_student_ihbn(stu, rules_id=3)
@@ -1047,6 +1330,19 @@ def run_self_test() -> dict[str, Any]:
     assert parsed_b["arch_id"] == ARCH_ID_PLAY_V4_TRANSFORMER
     assert len(parsed_b["descriptors"]) == man_b["num_descriptors"]
     assert int(parsed_b["descriptors"][0]["words"][12]) == 3
+
+    c_cfg = V4CConfig(
+        d_model=384, n_heads=6, d_ff=960,
+        n_stem_blocks=3, n_axial_layers=1, n_hist_layers=1, n_card_layers=3,
+        pad_seq_multiple=8, strict_cd_equivariance=True,
+    )
+    teacher_c = SuitEquivariantAxialHybrid(c_cfg)
+    raw_c, man_c = export_v4_transformer_ihbn(teacher_c, rules_id=3)
+    parsed_c = read_ihbn_v4(raw_c)
+    assert parsed_c["model_kind"] == MODEL_KIND_PLAY_TRANSFORMER
+    assert parsed_c["arch_id"] == ARCH_ID_PLAY_V4C_AXIAL
+    assert len(parsed_c["descriptors"]) == man_c["num_descriptors"]
+    assert int(parsed_c["descriptors"][0]["words"][15]) == 3
     return {
         "layout_a_student": {
             "bytes": man_a["file_bytes"],
@@ -1059,6 +1355,15 @@ def run_self_test() -> dict[str, Any]:
             "n_reg_tokens": man_b["n_reg_tokens"],
             "params": man_b["params"],
             "exact_rust_root_parity": man_b["exact_rust_root_parity"],
+            "ok": True,
+        },
+        "layout_c_v4c_axial": {
+            "bytes": man_c["file_bytes"],
+            "descriptors": man_c["num_descriptors"],
+            "n_reg_tokens": man_c["n_reg_tokens"],
+            "params": man_c["params"],
+            "strict_cd_equivariance": man_c["strict_cd_equivariance"],
+            "exact_rust_root_parity": man_c["exact_rust_root_parity"],
             "ok": True,
         },
     }

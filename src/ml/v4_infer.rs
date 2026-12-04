@@ -12,7 +12,8 @@
 //!   - `[12..16]` rules_id (`1` = CardGamesIo100, `2` = PlayOk75Pairwise, `3` = PlayOk75Wta)
 //!   - `[16..20]` arch_id:
 //!     - `0x0001_0005` (`ARCH_ID_PLAY_V4`): `PlayNetV4Student` (`desc_count` = 10 or 11)
-//!     - `0x0001_0006` (`ARCH_ID_PLAY_V4_TRANSFORMER`): `PlayBeliefTransformerV4` (`desc_count` >= 17)
+//!     - `0x0001_0006` (`ARCH_ID_PLAY_V4_TRANSFORMER`): `PlayBeliefTransformerV4` (`V4A`, `desc_count` >= 17)
+//!     - `0x0001_0007` (`ARCH_ID_PLAY_V4C_AXIAL`): `SuitEquivariantAxialHybrid` (`V4C`, `desc_count` >= 20)
 //!   - `[20..24]` desc_count (`u32`)
 //!   - `[24..28]` file_len (`u32`, exact total byte length)
 //!   - `[28..32]` crc32 (`u32`, IEEE CRC-32 over `[32..EOF)`)
@@ -26,6 +27,7 @@
 //!   - `OP_AFFINE = 2`: `q: i8[rows, cols]` (`q_len = rows*cols`), `scales: f32[rows]` (>0), `biases: f32[rows]`
 //!   - `OP_RMSNORM = 3`: `rows = 1`, `cols = dim`, `q_offset = 0`, `q_len = 0`, `scales: f32[1] = [eps]` (>0), `biases: f32[dim]` (weights)
 //!   - `OP_META_U32 = 4`: `rows = 1`, `cols = n_words`, `q: u32[n_words]` (`q_len = n_words*4`), `scale_offset = 0`, `bias_offset = 0`
+//!   - `OP_F32_TENSOR = 5`: `rows × cols` exact finite `f32` tensor in `bias_offset`, `q_offset = 0`, `q_len = 0`, `scale_offset = 0`
 //! - Every non-empty payload is **16-byte aligned**, non-overlapping, with **strict zero padding** in all gaps.
 //!
 //! ## Layout A: `PlayNetV4Student` (`model_kind = 2`, `arch_id = 0x0001_0005`)
@@ -62,16 +64,37 @@
 //!   `policy_card_head.0(D/2×D)`, `policy_card_head.2(1×D/2)`, `[policy_tactical_head(24×D)]`,
 //!   `value_factored_head(149×D)`, `utility_res_net.0(Uh×(D+16))`, `utility_res_net.1(RMSNorm Uh)`,
 //!   `utility_res_net.3(4×Uh)`, `[belief_card_head.0(D/2×D), belief_card_head.2(3×D/2)]`.
+//!
+//! ## Layout C: `SuitEquivariantAxialHybrid` (`V4C`, `model_kind = 4`, `arch_id = 0x0001_0007`)
+//! - Desc 0 (`OP_META_U32`, `1×20` u32s):
+//!   `[format_rev=1, d_model, n_heads, d_ff, n_stem_blocks, n_axial_layers, n_hist_layers,
+//!     n_card_layers, max_history_len, qk_norm, strict_cd_equivariance, utility_hidden,
+//!     utility_mode (0=simplex,1=logit), use_tactical, has_belief_head, n_reg_tokens, 0, 0, 0, 0]`
+//! - Grid & Global Input: `suit_role_emb(n_sr×D)`, `rank_emb(14×D)`, `card_actor_emb(5×D)`,
+//!   `card_trick_emb(14×D)`, `card_pos_emb(5×D)`, `grid_in_proj(D×19)`, `global_inv_encoder.0(D×46)`,
+//!   `global_inv_encoder.1(RMSNorm D)`, `global_inv_encoder.3(D×D)`, `[card_reg_tokens(n_reg×D)]`.
+//! - Stage 1 (`n_stem_blocks` blocks): `norm1(D)`, `film(2D×D)`, `conv_rank(D×3D)`,
+//!   `proj_local(D×D)`, `proj_suit_mean(D×D)`, `proj_rank_mean(D×D)`, `norm2(D)`, `out_proj(D×D)`.
+//! - Stage 2 (`n_axial_layers` blocks): `suit_reg_tokens(3×D)`, `norm_rank(D)`, `rank_qkv(3D×D)`,
+//!   `[rank_q_norm(Dh), rank_k_norm(Dh)]`, `rank_out(D×D)`, `norm_suit(D)`, `suit_qkv(3D×D)`,
+//!   `[suit_q_norm(Dh), suit_k_norm(Dh)]`, `suit_out(D×D)`, `norm_ffn(D)`, `w_gate_up(2F×D)`, `w_down(D×F)`.
+//! - Stage 3 (Suit-Equivariant History): `hist_cls_token(1×D)`, `hist_lead_role_emb(n_sr×D)`,
+//!   `hist_role_emb(7×D)`, `hist_actor_emb(5×D)`, `hist_trick_emb(14×D)`, `hist_pos_emb(5×D)`,
+//!   `hist_ord_emb(L×D)`, `hist_flag_proj(D×4)`, `hist_rel_suit_bias(F32 H×3)`,
+//!   `cross_rel_suit_bias(F32 H×2)`, `n_hist_layers` history blocks, `hist_norm_out(D)`.
+//! - Stage 4 (`n_card_layers` blocks): identical to Layout B Stage B + `card_norm_out(D)`.
+//! - Readout heads: identical to Layout B.
 
 use crate::bots::nnue::{
     NUM_PLAY_TACTICAL_FEATURES, NUM_VALUE_LOGITS, UtilityExpectationCache, add_tactical_dots_into,
     compose_value, outcome_context_from_obs,
 };
 use crate::ml::ihbn::{
-    ARCH_ID_PLAY_V4_TRANSFORMER, Descriptor, IhbnModel, MODEL_KIND_PLAY_TRANSFORMER, OP_AFFINE,
-    OP_EMBED_BAG, OP_RMSNORM, dot_i8_signed_rhs127, dot4_i8_signed_rhs127,
-    dot4x2_i8_signed_rhs127, dot4x4_i8_signed_rhs127, dot8x8_i8_signed_rhs127,
-    has_fast_dot4x4_i8, has_fast_dot8x8_i8, round_ties_even,
+    ARCH_ID_PLAY_V4_TRANSFORMER, ARCH_ID_PLAY_V4C_AXIAL, Descriptor, IhbnModel,
+    MODEL_KIND_PLAY_TRANSFORMER, OP_AFFINE, OP_EMBED_BAG, OP_F32_TENSOR, OP_RMSNORM,
+    dot_i8_signed_rhs127, dot4_i8_signed_rhs127, dot4x2_i8_signed_rhs127,
+    dot4x4_i8_signed_rhs127, dot8x8_i8_signed_rhs127, has_fast_dot4x4_i8, has_fast_dot8x8_i8,
+    round_ties_even,
 };
 use crate::ml::obs::{
     CanonicalObs, ModelRules, NUM_STUDENT_SCORE_CTX, NUM_TEACHER_GLOBAL_FEATURES,
@@ -167,6 +190,15 @@ fn silu(x: f32) -> f32 {
 // PlayBeliefTransformerV4: Zero-Alloc INT8 SIMD Engine
 // ===========================================================================
 
+/// Architecture family loaded into [`V4TransformerNet`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum V4TransformerArch {
+    /// Layout B (`0x0001_0006`): `PlayBeliefTransformerV4` (`V4A`).
+    V4A,
+    /// Layout C (`0x0001_0007`): `SuitEquivariantAxialHybrid` (`V4C`).
+    V4C,
+}
+
 /// Validated hyperparameters parsed from Desc 0 (`OP_META_U32`) of a V4 Transformer `.ihbn`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct V4TransformerConfig {
@@ -195,6 +227,35 @@ impl V4TransformerConfig {
     #[inline]
     pub const fn card_seq_len(&self) -> usize {
         52 + self.n_global_tokens()
+    }
+}
+
+/// Additional `V4C` (`SuitEquivariantAxialHybrid`) hyperparameters parsed from Layout C Desc 0.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct V4cAxialConfig {
+    pub n_stem_blocks: usize,
+    pub n_axial_layers: usize,
+    pub strict_cd_equivariance: bool,
+}
+
+impl V4cAxialConfig {
+    #[inline]
+    pub const fn n_suit_roles(&self) -> usize {
+        if self.strict_cd_equivariance { 4 } else { 5 }
+    }
+
+    #[inline]
+    pub const fn suit_role(&self, suit: usize) -> usize {
+        if self.strict_cd_equivariance {
+            match suit {
+                0 | 1 => 0, // Clubs & Diamonds share minor-suit role 0
+                2 => 1,     // Spades
+                3 => 2,     // Hearts
+                _ => 3,     // Pad
+            }
+        } else {
+            if suit < 4 { suit } else { 4 }
+        }
     }
 }
 
@@ -229,6 +290,51 @@ struct CardBlockDescs {
     w_down: usize,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct StemBlockDescs {
+    norm1: usize,
+    film: usize,
+    conv_rank: usize,
+    proj_local: usize,
+    proj_suit_mean: usize,
+    proj_rank_mean: usize,
+    norm2: usize,
+    out_proj: usize,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct AxialBlockDescs {
+    suit_reg_tokens: usize,
+    norm_rank: usize,
+    rank_qkv: usize,
+    rank_q_norm: Option<usize>,
+    rank_k_norm: Option<usize>,
+    rank_out: usize,
+    norm_suit: usize,
+    suit_qkv: usize,
+    suit_q_norm: Option<usize>,
+    suit_k_norm: Option<usize>,
+    suit_out: usize,
+    norm_ffn: usize,
+    w_gate_up: usize,
+    w_down: usize,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ReadoutHeadDescs {
+    state_pool_0: usize,
+    state_pool_1: usize,
+    policy_card_0: usize,
+    policy_card_2: usize,
+    policy_tactical: Option<usize>,
+    value_factored: usize,
+    util_res_0: usize,
+    util_res_1: usize,
+    util_res_3: usize,
+    belief_card_0: Option<usize>,
+    belief_card_2: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 struct TransformerLayout {
     suit_emb: usize,
@@ -252,23 +358,53 @@ struct TransformerLayout {
     hist_norm_out: usize,
     card_blocks: Vec<CardBlockDescs>,
     card_norm_out: usize,
-    state_pool_0: usize,
-    state_pool_1: usize,
-    policy_card_0: usize,
-    policy_card_2: usize,
-    policy_tactical: Option<usize>,
-    value_factored: usize,
-    util_res_0: usize,
-    util_res_1: usize,
-    util_res_3: usize,
-    belief_card_0: Option<usize>,
-    belief_card_2: Option<usize>,
+    heads: ReadoutHeadDescs,
 }
+
+#[derive(Clone, Debug)]
+struct V4cAxialLayout {
+    suit_role_emb: usize,
+    rank_emb: usize,
+    card_actor_emb: usize,
+    card_trick_emb: usize,
+    card_pos_emb: usize,
+    grid_in_proj: usize,
+    global_inv_enc_0: usize,
+    global_inv_enc_1: usize,
+    global_inv_enc_3: usize,
+    card_reg_tokens: Option<usize>,
+    stem_blocks: Vec<StemBlockDescs>,
+    axial_blocks: Vec<AxialBlockDescs>,
+    hist_cls_token: usize,
+    hist_lead_role_emb: usize,
+    hist_role_emb: usize,
+    hist_actor_emb: usize,
+    hist_trick_emb: usize,
+    hist_pos_emb: usize,
+    hist_ord_emb: usize,
+    hist_flag_proj: usize,
+    hist_rel_suit_bias: Vec<f32>,
+    cross_rel_suit_bias: Vec<f32>,
+    hist_blocks: Vec<HistBlockDescs>,
+    hist_norm_out: usize,
+    card_blocks: Vec<CardBlockDescs>,
+    card_norm_out: usize,
+    heads: ReadoutHeadDescs,
+}
+
+#[derive(Clone, Debug)]
+enum TransformerLayoutKind {
+    V4A(TransformerLayout),
+    V4C(V4cAxialLayout),
+}
+
+const V4C_NUM_GLOBAL_INV: usize = 46;
 
 /// Reusable zero-allocation workspace for [`V4TransformerNet`].
 /// Allocate once per thread/bot and pass `&mut scratch` to every root evaluation!
 #[derive(Clone, Debug)]
 pub struct V4TransformerScratch {
+    arch: V4TransformerArch,
     d_model: usize,
     head_dim: usize,
     d_ff: usize,
@@ -295,22 +431,44 @@ pub struct V4TransformerScratch {
     util_in: Vec<f32>,
     util_h: Vec<f32>,
     util_h_norm: Vec<f32>,
+    // V4C-only reusable workspaces (empty for V4A -> zero extra memory overhead on V4A)
+    v4c_film: Vec<f32>,
+    v4c_win: Vec<f32>,
+    v4c_h_act: Vec<f32>,
+    v4c_suit_mean: Vec<f32>,
+    v4c_suit_proj: Vec<f32>,
+    v4c_rank_mean: Vec<f32>,
+    v4c_rank_proj: Vec<f32>,
+    v4c_axial_in: Vec<f32>,
+    v4c_axial_out: Vec<f32>,
+    v4c_hist_suit: [u8; 53],
+    v4c_hist_lead: [u8; 53],
 }
 
 impl V4TransformerScratch {
     pub fn new(cfg: &V4TransformerConfig) -> Self {
+        Self::new_for_arch(cfg, V4TransformerArch::V4A)
+    }
+
+    pub fn new_for_arch(cfg: &V4TransformerConfig, arch: V4TransformerArch) -> Self {
         let d = cfg.d_model;
         let dh = cfg.head_dim;
         let f = cfg.d_ff;
         let max_hist_seq = 1 + cfg.max_history_len;
         let card_seq_len = cfg.card_seq_len();
-        let max_seq = max_hist_seq.max(card_seq_len);
+        let max_seq = match arch {
+            V4TransformerArch::V4A => max_hist_seq.max(card_seq_len),
+            // Stage 2 axial rank-attention batches 4 suits × 16 tokens = 64 tokens.
+            V4TransformerArch::V4C => max_hist_seq.max(card_seq_len).max(64),
+        };
         let max_k = (4 * d)
             .max(f)
             .max(d + NUM_STUDENT_SCORE_CTX)
             .max(NUM_TEACHER_GLOBAL_FEATURES)
             .max(cfg.utility_hidden);
+        let is_v4c = arch == V4TransformerArch::V4C;
         Self {
+            arch,
             d_model: d,
             head_dim: dh,
             d_ff: f,
@@ -337,10 +495,21 @@ impl V4TransformerScratch {
             util_in: vec![0.0; d + NUM_STUDENT_SCORE_CTX],
             util_h: vec![0.0; cfg.utility_hidden],
             util_h_norm: vec![0.0; cfg.utility_hidden],
+            v4c_film: if is_v4c { vec![0.0; 2 * d] } else { Vec::new() },
+            v4c_win: if is_v4c { vec![0.0; 52 * 3 * d] } else { Vec::new() },
+            v4c_h_act: if is_v4c { vec![0.0; 52 * d] } else { Vec::new() },
+            v4c_suit_mean: if is_v4c { vec![0.0; 13 * d] } else { Vec::new() },
+            v4c_suit_proj: if is_v4c { vec![0.0; 13 * d] } else { Vec::new() },
+            v4c_rank_mean: if is_v4c { vec![0.0; 4 * d] } else { Vec::new() },
+            v4c_rank_proj: if is_v4c { vec![0.0; 4 * d] } else { Vec::new() },
+            v4c_axial_in: if is_v4c { vec![0.0; 64 * d] } else { Vec::new() },
+            v4c_axial_out: if is_v4c { vec![0.0; 64 * d] } else { Vec::new() },
+            v4c_hist_suit: [4u8; 53],
+            v4c_hist_lead: [4u8; 53],
         }
     }
 
-    /// Returns `true` iff this workspace matches `cfg` with zero reallocation needed.
+    /// Returns `true` iff this workspace matches `cfg` with zero reallocation needed (for V4A).
     #[inline]
     pub fn matches_cfg(&self, cfg: &V4TransformerConfig) -> bool {
         self.d_model == cfg.d_model
@@ -349,6 +518,12 @@ impl V4TransformerScratch {
             && self.max_history_len == cfg.max_history_len
             && self.card_seq_len == cfg.card_seq_len()
             && self.utility_hidden == cfg.utility_hidden
+    }
+
+    /// Returns `true` iff this workspace matches both architecture and shape of `net`.
+    #[inline]
+    pub fn matches_net(&self, net: &V4TransformerNet) -> bool {
+        self.arch == net.arch && self.matches_cfg(&net.cfg)
     }
 
     /// Total workspace memory footprint in bytes.
@@ -371,7 +546,16 @@ impl V4TransformerScratch {
             + self.pooled.capacity()
             + self.util_in.capacity()
             + self.util_h.capacity()
-            + self.util_h_norm.capacity())
+            + self.util_h_norm.capacity()
+            + self.v4c_film.capacity()
+            + self.v4c_win.capacity()
+            + self.v4c_h_act.capacity()
+            + self.v4c_suit_mean.capacity()
+            + self.v4c_suit_proj.capacity()
+            + self.v4c_rank_mean.capacity()
+            + self.v4c_rank_proj.capacity()
+            + self.v4c_axial_in.capacity()
+            + self.v4c_axial_out.capacity())
             * std::mem::size_of::<f32>()
             + self.q_act.capacity()
     }
@@ -441,26 +625,420 @@ impl V4TransformerOutput {
     }
 }
 
-/// Quantized INT8 SIMD `PlayBeliefTransformerV4` engine for direct search-root inference.
+/// Quantized INT8 SIMD V4 Root Transformer engine (`V4A` Layout B and native `V4C` Layout C).
 #[derive(Clone, Debug)]
 pub struct V4TransformerNet {
     pub model: IhbnModel,
     pub rules: ModelRules,
+    pub arch: V4TransformerArch,
     pub cfg: V4TransformerConfig,
-    layout: TransformerLayout,
+    pub v4c_cfg: Option<V4cAxialConfig>,
+    layout: TransformerLayoutKind,
 }
 
 impl V4TransformerNet {
     pub fn from_ihbn_bytes(bytes: &[u8]) -> Result<Self, String> {
         let model = IhbnModel::load(bytes).map_err(|e| e.0)?;
-        if model.model_kind != MODEL_KIND_PLAY_TRANSFORMER
-            || model.arch_id != ARCH_ID_PLAY_V4_TRANSFORMER
-        {
+        if model.model_kind != MODEL_KIND_PLAY_TRANSFORMER {
             return Err(format!(
-                "v4_transformer: expected kind={MODEL_KIND_PLAY_TRANSFORMER} arch={ARCH_ID_PLAY_V4_TRANSFORMER:#x}, got kind={} arch={:#x}",
+                "v4_transformer: expected kind={MODEL_KIND_PLAY_TRANSFORMER}, got kind={} arch={:#x}",
                 model.model_kind, model.arch_id
             ));
         }
+        match model.arch_id {
+            ARCH_ID_PLAY_V4_TRANSFORMER => Self::load_v4a(model),
+            ARCH_ID_PLAY_V4C_AXIAL => Self::load_v4c(model),
+            other => Err(format!(
+                "v4_transformer: unsupported arch_id {other:#x} (expected {ARCH_ID_PLAY_V4_TRANSFORMER:#x} or {ARCH_ID_PLAY_V4C_AXIAL:#x})"
+            )),
+        }
+    }
+
+    fn validate_common_dims(
+        d_model: usize,
+        n_heads: usize,
+        d_ff: usize,
+        n_hist_layers: usize,
+        n_card_layers: usize,
+        max_history_len: usize,
+        utility_hidden: usize,
+        n_reg_tokens: usize,
+    ) -> Result<usize, String> {
+        if d_model < 16
+            || d_model > 1024
+            || d_model % 2 != 0
+            || n_heads == 0
+            || d_model % n_heads != 0
+        {
+            return Err(format!(
+                "v4_transformer: invalid d_model={d_model} / n_heads={n_heads}"
+            ));
+        }
+        let head_dim = d_model / n_heads;
+        if head_dim > 128 {
+            return Err(format!(
+                "v4_transformer: head_dim={head_dim} exceeds max (128)"
+            ));
+        }
+        if d_ff < 16 || d_ff > 4096 {
+            return Err(format!("v4_transformer: invalid d_ff={d_ff}"));
+        }
+        if n_hist_layers > 16 || n_card_layers > 16 {
+            return Err("v4_transformer: layer count exceeds max (16)".into());
+        }
+        if max_history_len == 0 || max_history_len > 52 {
+            return Err(format!(
+                "v4_transformer: invalid max_history_len={max_history_len}"
+            ));
+        }
+        if utility_hidden < 8 || utility_hidden > 1024 {
+            return Err(format!(
+                "v4_transformer: invalid utility_hidden={utility_hidden}"
+            ));
+        }
+        if n_reg_tokens > 12 {
+            return Err(format!(
+                "v4_transformer: n_reg_tokens={n_reg_tokens} exceeds max (12)"
+            ));
+        }
+        Ok(head_dim)
+    }
+
+    fn take_desc(
+        model: &IhbnModel,
+        cursor: &mut usize,
+        op: u8,
+        rows: usize,
+        cols: usize,
+        name: &str,
+    ) -> Result<usize, String> {
+        let id = *cursor;
+        *cursor += 1;
+        let d = model
+            .descriptor(id)
+            .map_err(|e| format!("v4_transformer: missing {name} (desc {id}): {e}"))?;
+        if d.op != op || d.rows != rows || d.cols != cols {
+            return Err(format!(
+                "v4_transformer: {name} (desc {id}) got op={} {}x{}, expected op={op} {rows}x{cols}",
+                d.op, d.rows, d.cols
+            ));
+        }
+        Ok(id)
+    }
+
+    fn parse_hist_blocks(
+        model: &IhbnModel,
+        cursor: &mut usize,
+        cfg: &V4TransformerConfig,
+    ) -> Result<Vec<HistBlockDescs>, String> {
+        let d = cfg.d_model;
+        let f = cfg.d_ff;
+        let dh = cfg.head_dim;
+        let mut hist_blocks = Vec::with_capacity(cfg.n_hist_layers);
+        for l in 0..cfg.n_hist_layers {
+            let norm1 = Self::take_desc(model, cursor, OP_RMSNORM, 1, d, &format!("hist[{l}].norm1"))?;
+            let qkv_proj = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                3 * d,
+                d,
+                &format!("hist[{l}].attn.qkv_proj"),
+            )?;
+            let (q_norm, k_norm) = if cfg.qk_norm {
+                (
+                    Some(Self::take_desc(
+                        model,
+                        cursor,
+                        OP_RMSNORM,
+                        1,
+                        dh,
+                        &format!("hist[{l}].attn.q_norm"),
+                    )?),
+                    Some(Self::take_desc(
+                        model,
+                        cursor,
+                        OP_RMSNORM,
+                        1,
+                        dh,
+                        &format!("hist[{l}].attn.k_norm"),
+                    )?),
+                )
+            } else {
+                (None, None)
+            };
+            let out_proj = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                d,
+                d,
+                &format!("hist[{l}].attn.out_proj"),
+            )?;
+            let norm2 = Self::take_desc(model, cursor, OP_RMSNORM, 1, d, &format!("hist[{l}].norm2"))?;
+            let w_gate_up = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                2 * f,
+                d,
+                &format!("hist[{l}].ffn.w_gate_up"),
+            )?;
+            let w_down = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                d,
+                f,
+                &format!("hist[{l}].ffn.w_down"),
+            )?;
+            hist_blocks.push(HistBlockDescs {
+                norm1,
+                qkv_proj,
+                q_norm,
+                k_norm,
+                out_proj,
+                norm2,
+                w_gate_up,
+                w_down,
+            });
+        }
+        Ok(hist_blocks)
+    }
+
+    fn parse_card_blocks(
+        model: &IhbnModel,
+        cursor: &mut usize,
+        cfg: &V4TransformerConfig,
+    ) -> Result<Vec<CardBlockDescs>, String> {
+        let d = cfg.d_model;
+        let f = cfg.d_ff;
+        let dh = cfg.head_dim;
+        let mut card_blocks = Vec::with_capacity(cfg.n_card_layers);
+        for l in 0..cfg.n_card_layers {
+            let norm_self =
+                Self::take_desc(model, cursor, OP_RMSNORM, 1, d, &format!("card[{l}].norm_self"))?;
+            let self_qkv = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                3 * d,
+                d,
+                &format!("card[{l}].self_attn.qkv_proj"),
+            )?;
+            let (self_q_norm, self_k_norm) = if cfg.qk_norm {
+                (
+                    Some(Self::take_desc(
+                        model,
+                        cursor,
+                        OP_RMSNORM,
+                        1,
+                        dh,
+                        &format!("card[{l}].self_attn.q_norm"),
+                    )?),
+                    Some(Self::take_desc(
+                        model,
+                        cursor,
+                        OP_RMSNORM,
+                        1,
+                        dh,
+                        &format!("card[{l}].self_attn.k_norm"),
+                    )?),
+                )
+            } else {
+                (None, None)
+            };
+            let self_out = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                d,
+                d,
+                &format!("card[{l}].self_attn.out_proj"),
+            )?;
+            let norm_cross_q = Self::take_desc(
+                model,
+                cursor,
+                OP_RMSNORM,
+                1,
+                d,
+                &format!("card[{l}].norm_cross_q"),
+            )?;
+            let norm_cross_kv = Self::take_desc(
+                model,
+                cursor,
+                OP_RMSNORM,
+                1,
+                d,
+                &format!("card[{l}].norm_cross_kv"),
+            )?;
+            let cross_q = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                d,
+                d,
+                &format!("card[{l}].cross_attn.q_proj"),
+            )?;
+            let cross_kv = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                2 * d,
+                d,
+                &format!("card[{l}].cross_attn.kv_proj"),
+            )?;
+            let (cross_q_norm, cross_k_norm) = if cfg.qk_norm {
+                (
+                    Some(Self::take_desc(
+                        model,
+                        cursor,
+                        OP_RMSNORM,
+                        1,
+                        dh,
+                        &format!("card[{l}].cross_attn.q_norm"),
+                    )?),
+                    Some(Self::take_desc(
+                        model,
+                        cursor,
+                        OP_RMSNORM,
+                        1,
+                        dh,
+                        &format!("card[{l}].cross_attn.k_norm"),
+                    )?),
+                )
+            } else {
+                (None, None)
+            };
+            let cross_out = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                d,
+                d,
+                &format!("card[{l}].cross_attn.out_proj"),
+            )?;
+            let norm_ffn =
+                Self::take_desc(model, cursor, OP_RMSNORM, 1, d, &format!("card[{l}].norm_ffn"))?;
+            let w_gate_up = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                2 * f,
+                d,
+                &format!("card[{l}].ffn.w_gate_up"),
+            )?;
+            let w_down = Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                d,
+                f,
+                &format!("card[{l}].ffn.w_down"),
+            )?;
+            card_blocks.push(CardBlockDescs {
+                norm_self,
+                self_qkv,
+                self_q_norm,
+                self_k_norm,
+                self_out,
+                norm_cross_q,
+                norm_cross_kv,
+                cross_q,
+                cross_kv,
+                cross_q_norm,
+                cross_k_norm,
+                cross_out,
+                norm_ffn,
+                w_gate_up,
+                w_down,
+            });
+        }
+        Ok(card_blocks)
+    }
+
+    fn parse_readout_heads(
+        model: &IhbnModel,
+        cursor: &mut usize,
+        cfg: &V4TransformerConfig,
+    ) -> Result<ReadoutHeadDescs, String> {
+        let d = cfg.d_model;
+        let state_pool_0 = Self::take_desc(model, cursor, OP_AFFINE, d, 4 * d, "state_pool_proj.0")?;
+        let state_pool_1 = Self::take_desc(model, cursor, OP_RMSNORM, 1, d, "state_pool_proj.1")?;
+        let policy_card_0 =
+            Self::take_desc(model, cursor, OP_AFFINE, d / 2, d, "policy_card_head.0")?;
+        let policy_card_2 =
+            Self::take_desc(model, cursor, OP_AFFINE, 1, d / 2, "policy_card_head.2")?;
+        let policy_tactical = if cfg.use_tactical_modulation {
+            Some(Self::take_desc(
+                model,
+                cursor,
+                OP_AFFINE,
+                NUM_PLAY_TACTICAL_FEATURES,
+                d,
+                "policy_tactical_head",
+            )?)
+        } else {
+            None
+        };
+        let value_factored = Self::take_desc(
+            model,
+            cursor,
+            OP_AFFINE,
+            NUM_VALUE_LOGITS,
+            d,
+            "value_factored_head",
+        )?;
+        let util_res_0 = Self::take_desc(
+            model,
+            cursor,
+            OP_AFFINE,
+            cfg.utility_hidden,
+            d + NUM_STUDENT_SCORE_CTX,
+            "utility_res_net.0",
+        )?;
+        let util_res_1 =
+            Self::take_desc(model, cursor, OP_RMSNORM, 1, cfg.utility_hidden, "utility_res_net.1")?;
+        let util_res_3 =
+            Self::take_desc(model, cursor, OP_AFFINE, 4, cfg.utility_hidden, "utility_res_net.3")?;
+        let (belief_card_0, belief_card_2) = if cfg.has_belief_head {
+            (
+                Some(Self::take_desc(
+                    model,
+                    cursor,
+                    OP_AFFINE,
+                    d / 2,
+                    d,
+                    "belief_card_head.0",
+                )?),
+                Some(Self::take_desc(
+                    model,
+                    cursor,
+                    OP_AFFINE,
+                    3,
+                    d / 2,
+                    "belief_card_head.2",
+                )?),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(ReadoutHeadDescs {
+            state_pool_0,
+            state_pool_1,
+            policy_card_0,
+            policy_card_2,
+            policy_tactical,
+            value_factored,
+            util_res_0,
+            util_res_1,
+            util_res_3,
+            belief_card_0,
+            belief_card_2,
+        })
+    }
+
+    fn load_v4a(model: IhbnModel) -> Result<Self, String> {
         let rules = ModelRules::from_u32(model.rules_id)
             .ok_or_else(|| format!("v4_transformer: unknown rules_id {}", model.rules_id))?;
         let meta = model.meta_u32(0).map_err(|e| e.0)?;
@@ -501,34 +1079,16 @@ impl V4TransformerNet {
             v => return Err(format!("v4_transformer: invalid has_belief_head flag {v}")),
         };
         let n_reg_tokens = meta[12] as usize;
-
-        if d_model < 16 || d_model > 1024 || d_model % 2 != 0 || n_heads == 0 || d_model % n_heads != 0 {
-            return Err(format!(
-                "v4_transformer: invalid d_model={d_model} / n_heads={n_heads}"
-            ));
-        }
-        let head_dim = d_model / n_heads;
-        if d_ff < 16 || d_ff > 4096 {
-            return Err(format!("v4_transformer: invalid d_ff={d_ff}"));
-        }
-        if n_hist_layers > 16 || n_card_layers > 16 {
-            return Err("v4_transformer: layer count exceeds max (16)".into());
-        }
-        if max_history_len == 0 || max_history_len > 52 {
-            return Err(format!(
-                "v4_transformer: invalid max_history_len={max_history_len}"
-            ));
-        }
-        if utility_hidden < 8 || utility_hidden > 1024 {
-            return Err(format!(
-                "v4_transformer: invalid utility_hidden={utility_hidden}"
-            ));
-        }
-        if n_reg_tokens > 12 {
-            return Err(format!(
-                "v4_transformer: n_reg_tokens={n_reg_tokens} exceeds max (12)"
-            ));
-        }
+        let head_dim = Self::validate_common_dims(
+            d_model,
+            n_heads,
+            d_ff,
+            n_hist_layers,
+            n_card_layers,
+            max_history_len,
+            utility_hidden,
+            n_reg_tokens,
+        )?;
 
         let cfg = V4TransformerConfig {
             d_model,
@@ -546,157 +1106,68 @@ impl V4TransformerNet {
             n_reg_tokens,
         };
 
-        // Cursor-walk and validate every descriptor shape & opcode in exact canonical order.
         let mut cursor = 1usize;
-        let mut take = |op: u8, rows: usize, cols: usize, name: &str| -> Result<usize, String> {
-            let id = cursor;
-            cursor += 1;
-            let d = model
-                .descriptor(id)
-                .map_err(|e| format!("v4_transformer: missing {name} (desc {id}): {e}"))?;
-            if d.op != op || d.rows != rows || d.cols != cols {
-                return Err(format!(
-                    "v4_transformer: {name} (desc {id}) got op={} {}x{}, expected op={op} {rows}x{cols}",
-                    d.op, d.rows, d.cols
-                ));
-            }
-            Ok(id)
-        };
-
         let d = d_model;
-        let f = d_ff;
-        let dh = head_dim;
-
-        let suit_emb = take(OP_EMBED_BAG, 5, d, "suit_emb")?;
-        let rank_emb = take(OP_EMBED_BAG, 14, d, "rank_emb")?;
-        let card_emb = take(OP_EMBED_BAG, 53, d, "card_emb")?;
-        let card_actor_emb = take(OP_EMBED_BAG, 5, d, "card_actor_emb")?;
-        let card_trick_emb = take(OP_EMBED_BAG, 14, d, "card_trick_emb")?;
-        let card_pos_emb = take(OP_EMBED_BAG, 5, d, "card_pos_emb")?;
-        let card_feat_proj = take(OP_AFFINE, d, 10, "card_feat_proj")?;
+        let suit_emb = Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 5, d, "suit_emb")?;
+        let rank_emb = Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 14, d, "rank_emb")?;
+        let card_emb = Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 53, d, "card_emb")?;
+        let card_actor_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 5, d, "card_actor_emb")?;
+        let card_trick_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 14, d, "card_trick_emb")?;
+        let card_pos_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 5, d, "card_pos_emb")?;
+        let card_feat_proj =
+            Self::take_desc(&model, &mut cursor, OP_AFFINE, d, 10, "card_feat_proj")?;
         let card_reg_tokens = if n_reg_tokens > 0 {
-            Some(take(OP_EMBED_BAG, n_reg_tokens, d, "card_reg_tokens")?)
-        } else {
-            None
-        };
-        let hist_cls_token = take(OP_EMBED_BAG, 1, d, "hist_cls_token")?;
-        let hist_actor_emb = take(OP_EMBED_BAG, 5, d, "hist_actor_emb")?;
-        let hist_trick_emb = take(OP_EMBED_BAG, 14, d, "hist_trick_emb")?;
-        let hist_pos_emb = take(OP_EMBED_BAG, 5, d, "hist_pos_emb")?;
-        let hist_ord_emb = take(OP_EMBED_BAG, max_history_len, d, "hist_ord_emb")?;
-        let hist_flag_proj = take(OP_AFFINE, d, 4, "hist_flag_proj")?;
-        let global_enc_0 = take(OP_AFFINE, d, NUM_TEACHER_GLOBAL_FEATURES, "global_enc.0")?;
-        let global_enc_1 = take(OP_RMSNORM, 1, d, "global_enc.1")?;
-        let global_enc_3 = take(OP_AFFINE, d, d, "global_enc.3")?;
-
-        let mut hist_blocks = Vec::with_capacity(n_hist_layers);
-        for l in 0..n_hist_layers {
-            let norm1 = take(OP_RMSNORM, 1, d, &format!("hist[{l}].norm1"))?;
-            let qkv_proj = take(OP_AFFINE, 3 * d, d, &format!("hist[{l}].attn.qkv_proj"))?;
-            let (q_norm, k_norm) = if qk_norm {
-                (
-                    Some(take(OP_RMSNORM, 1, dh, &format!("hist[{l}].attn.q_norm"))?),
-                    Some(take(OP_RMSNORM, 1, dh, &format!("hist[{l}].attn.k_norm"))?),
-                )
-            } else {
-                (None, None)
-            };
-            let out_proj = take(OP_AFFINE, d, d, &format!("hist[{l}].attn.out_proj"))?;
-            let norm2 = take(OP_RMSNORM, 1, d, &format!("hist[{l}].norm2"))?;
-            let w_gate_up = take(OP_AFFINE, 2 * f, d, &format!("hist[{l}].ffn.w_gate_up"))?;
-            let w_down = take(OP_AFFINE, d, f, &format!("hist[{l}].ffn.w_down"))?;
-            hist_blocks.push(HistBlockDescs {
-                norm1,
-                qkv_proj,
-                q_norm,
-                k_norm,
-                out_proj,
-                norm2,
-                w_gate_up,
-                w_down,
-            });
-        }
-        let hist_norm_out = take(OP_RMSNORM, 1, d, "hist_norm_out")?;
-
-        let mut card_blocks = Vec::with_capacity(n_card_layers);
-        for l in 0..n_card_layers {
-            let norm_self = take(OP_RMSNORM, 1, d, &format!("card[{l}].norm_self"))?;
-            let self_qkv = take(OP_AFFINE, 3 * d, d, &format!("card[{l}].self_attn.qkv_proj"))?;
-            let (self_q_norm, self_k_norm) = if qk_norm {
-                (
-                    Some(take(OP_RMSNORM, 1, dh, &format!("card[{l}].self_attn.q_norm"))?),
-                    Some(take(OP_RMSNORM, 1, dh, &format!("card[{l}].self_attn.k_norm"))?),
-                )
-            } else {
-                (None, None)
-            };
-            let self_out = take(OP_AFFINE, d, d, &format!("card[{l}].self_attn.out_proj"))?;
-            let norm_cross_q = take(OP_RMSNORM, 1, d, &format!("card[{l}].norm_cross_q"))?;
-            let norm_cross_kv = take(OP_RMSNORM, 1, d, &format!("card[{l}].norm_cross_kv"))?;
-            let cross_q = take(OP_AFFINE, d, d, &format!("card[{l}].cross_attn.q_proj"))?;
-            let cross_kv = take(OP_AFFINE, 2 * d, d, &format!("card[{l}].cross_attn.kv_proj"))?;
-            let (cross_q_norm, cross_k_norm) = if qk_norm {
-                (
-                    Some(take(OP_RMSNORM, 1, dh, &format!("card[{l}].cross_attn.q_norm"))?),
-                    Some(take(OP_RMSNORM, 1, dh, &format!("card[{l}].cross_attn.k_norm"))?),
-                )
-            } else {
-                (None, None)
-            };
-            let cross_out = take(OP_AFFINE, d, d, &format!("card[{l}].cross_attn.out_proj"))?;
-            let norm_ffn = take(OP_RMSNORM, 1, d, &format!("card[{l}].norm_ffn"))?;
-            let w_gate_up = take(OP_AFFINE, 2 * f, d, &format!("card[{l}].ffn.w_gate_up"))?;
-            let w_down = take(OP_AFFINE, d, f, &format!("card[{l}].ffn.w_down"))?;
-            card_blocks.push(CardBlockDescs {
-                norm_self,
-                self_qkv,
-                self_q_norm,
-                self_k_norm,
-                self_out,
-                norm_cross_q,
-                norm_cross_kv,
-                cross_q,
-                cross_kv,
-                cross_q_norm,
-                cross_k_norm,
-                cross_out,
-                norm_ffn,
-                w_gate_up,
-                w_down,
-            });
-        }
-        let card_norm_out = take(OP_RMSNORM, 1, d, "card_norm_out")?;
-        let state_pool_0 = take(OP_AFFINE, d, 4 * d, "state_pool_proj.0")?;
-        let state_pool_1 = take(OP_RMSNORM, 1, d, "state_pool_proj.1")?;
-        let policy_card_0 = take(OP_AFFINE, d / 2, d, "policy_card_head.0")?;
-        let policy_card_2 = take(OP_AFFINE, 1, d / 2, "policy_card_head.2")?;
-        let policy_tactical = if use_tactical_modulation {
-            Some(take(
-                OP_AFFINE,
-                NUM_PLAY_TACTICAL_FEATURES,
+            Some(Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_EMBED_BAG,
+                n_reg_tokens,
                 d,
-                "policy_tactical_head",
+                "card_reg_tokens",
             )?)
         } else {
             None
         };
-        let value_factored = take(OP_AFFINE, NUM_VALUE_LOGITS, d, "value_factored_head")?;
-        let util_res_0 = take(
-            OP_AFFINE,
-            utility_hidden,
-            d + NUM_STUDENT_SCORE_CTX,
-            "utility_res_net.0",
+        let hist_cls_token =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 1, d, "hist_cls_token")?;
+        let hist_actor_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 5, d, "hist_actor_emb")?;
+        let hist_trick_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 14, d, "hist_trick_emb")?;
+        let hist_pos_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 5, d, "hist_pos_emb")?;
+        let hist_ord_emb = Self::take_desc(
+            &model,
+            &mut cursor,
+            OP_EMBED_BAG,
+            max_history_len,
+            d,
+            "hist_ord_emb",
         )?;
-        let util_res_1 = take(OP_RMSNORM, 1, utility_hidden, "utility_res_net.1")?;
-        let util_res_3 = take(OP_AFFINE, 4, utility_hidden, "utility_res_net.3")?;
-        let (belief_card_0, belief_card_2) = if has_belief_head {
-            (
-                Some(take(OP_AFFINE, d / 2, d, "belief_card_head.0")?),
-                Some(take(OP_AFFINE, 3, d / 2, "belief_card_head.2")?),
-            )
-        } else {
-            (None, None)
-        };
+        let hist_flag_proj =
+            Self::take_desc(&model, &mut cursor, OP_AFFINE, d, 4, "hist_flag_proj")?;
+        let global_enc_0 = Self::take_desc(
+            &model,
+            &mut cursor,
+            OP_AFFINE,
+            d,
+            NUM_TEACHER_GLOBAL_FEATURES,
+            "global_enc.0",
+        )?;
+        let global_enc_1 =
+            Self::take_desc(&model, &mut cursor, OP_RMSNORM, 1, d, "global_enc.1")?;
+        let global_enc_3 = Self::take_desc(&model, &mut cursor, OP_AFFINE, d, d, "global_enc.3")?;
+
+        let hist_blocks = Self::parse_hist_blocks(&model, &mut cursor, &cfg)?;
+        let hist_norm_out =
+            Self::take_desc(&model, &mut cursor, OP_RMSNORM, 1, d, "hist_norm_out")?;
+        let card_blocks = Self::parse_card_blocks(&model, &mut cursor, &cfg)?;
+        let card_norm_out =
+            Self::take_desc(&model, &mut cursor, OP_RMSNORM, 1, d, "card_norm_out")?;
+        let heads = Self::parse_readout_heads(&model, &mut cursor, &cfg)?;
 
         if cursor != model.descriptors().len() {
             return Err(format!(
@@ -708,8 +1179,10 @@ impl V4TransformerNet {
         Ok(Self {
             model,
             rules,
+            arch: V4TransformerArch::V4A,
             cfg,
-            layout: TransformerLayout {
+            v4c_cfg: None,
+            layout: TransformerLayoutKind::V4A(TransformerLayout {
                 suit_emb,
                 rank_emb,
                 card_emb,
@@ -731,23 +1204,442 @@ impl V4TransformerNet {
                 hist_norm_out,
                 card_blocks,
                 card_norm_out,
-                state_pool_0,
-                state_pool_1,
-                policy_card_0,
-                policy_card_2,
-                policy_tactical,
-                value_factored,
-                util_res_0,
-                util_res_1,
-                util_res_3,
-                belief_card_0,
-                belief_card_2,
-            },
+                heads,
+            }),
+        })
+    }
+
+    fn load_v4c(model: IhbnModel) -> Result<Self, String> {
+        let rules = ModelRules::from_u32(model.rules_id)
+            .ok_or_else(|| format!("v4c_axial: unknown rules_id {}", model.rules_id))?;
+        let meta = model.meta_u32(0).map_err(|e| e.0)?;
+        if meta.len() < 20 {
+            return Err(format!(
+                "v4c_axial: desc 0 OP_META_U32 must have 20 u32 words, got {}",
+                meta.len()
+            ));
+        }
+        if meta[0] != 1 {
+            return Err(format!("v4c_axial: unsupported format_rev {}", meta[0]));
+        }
+        if meta[16..20].iter().any(|&v| v != 0) {
+            return Err("v4c_axial: reserved meta words [16..20] must be zero".into());
+        }
+        let d_model = meta[1] as usize;
+        let n_heads = meta[2] as usize;
+        let d_ff = meta[3] as usize;
+        let n_stem_blocks = meta[4] as usize;
+        let n_axial_layers = meta[5] as usize;
+        let n_hist_layers = meta[6] as usize;
+        let n_card_layers = meta[7] as usize;
+        let max_history_len = meta[8] as usize;
+        let qk_norm = match meta[9] {
+            0 => false,
+            1 => true,
+            v => return Err(format!("v4c_axial: invalid qk_norm flag {v}")),
+        };
+        let strict_cd_equivariance = match meta[10] {
+            0 => false,
+            1 => true,
+            v => return Err(format!("v4c_axial: invalid strict_cd_equivariance flag {v}")),
+        };
+        let utility_hidden = meta[11] as usize;
+        let utility_mode = UtilityComposeMode::from_u32(meta[12])
+            .ok_or_else(|| format!("v4c_axial: invalid utility_mode {}", meta[12]))?;
+        let use_tactical_modulation = match meta[13] {
+            0 => false,
+            1 => true,
+            v => return Err(format!("v4c_axial: invalid use_tactical flag {v}")),
+        };
+        let has_belief_head = match meta[14] {
+            0 => false,
+            1 => true,
+            v => return Err(format!("v4c_axial: invalid has_belief_head flag {v}")),
+        };
+        let n_reg_tokens = meta[15] as usize;
+
+        if n_stem_blocks > 16 || n_axial_layers > 16 {
+            return Err("v4c_axial: stem/axial layer count exceeds max (16)".into());
+        }
+        let head_dim = Self::validate_common_dims(
+            d_model,
+            n_heads,
+            d_ff,
+            n_hist_layers,
+            n_card_layers,
+            max_history_len,
+            utility_hidden,
+            n_reg_tokens,
+        )?;
+
+        let cfg = V4TransformerConfig {
+            d_model,
+            n_heads,
+            head_dim,
+            d_ff,
+            n_hist_layers,
+            n_card_layers,
+            max_history_len,
+            qk_norm,
+            utility_hidden,
+            utility_mode,
+            use_tactical_modulation,
+            has_belief_head,
+            n_reg_tokens,
+        };
+        let v4c_cfg = V4cAxialConfig {
+            n_stem_blocks,
+            n_axial_layers,
+            strict_cd_equivariance,
+        };
+
+        let mut cursor = 1usize;
+        let d = d_model;
+        let f = d_ff;
+        let dh = head_dim;
+        let h = n_heads;
+        let n_sr = v4c_cfg.n_suit_roles();
+
+        // Grid & global inputs
+        let suit_role_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, n_sr, d, "suit_role_emb")?;
+        let rank_emb = Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 14, d, "rank_emb")?;
+        let card_actor_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 5, d, "card_actor_emb")?;
+        let card_trick_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 14, d, "card_trick_emb")?;
+        let card_pos_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 5, d, "card_pos_emb")?;
+        let grid_in_proj =
+            Self::take_desc(&model, &mut cursor, OP_AFFINE, d, 19, "grid_in_proj")?;
+        let global_inv_enc_0 = Self::take_desc(
+            &model,
+            &mut cursor,
+            OP_AFFINE,
+            d,
+            V4C_NUM_GLOBAL_INV,
+            "global_inv_encoder.0",
+        )?;
+        let global_inv_enc_1 =
+            Self::take_desc(&model, &mut cursor, OP_RMSNORM, 1, d, "global_inv_encoder.1")?;
+        let global_inv_enc_3 =
+            Self::take_desc(&model, &mut cursor, OP_AFFINE, d, d, "global_inv_encoder.3")?;
+        let card_reg_tokens = if n_reg_tokens > 0 {
+            Some(Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_EMBED_BAG,
+                n_reg_tokens,
+                d,
+                "card_reg_tokens",
+            )?)
+        } else {
+            None
+        };
+
+        // Stage 1: Suit-equivariant 4x13 ResNet stem
+        let mut stem_blocks = Vec::with_capacity(n_stem_blocks);
+        for l in 0..n_stem_blocks {
+            let norm1 =
+                Self::take_desc(&model, &mut cursor, OP_RMSNORM, 1, d, &format!("stem[{l}].norm1"))?;
+            let film = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                2 * d,
+                d,
+                &format!("stem[{l}].film"),
+            )?;
+            let conv_rank = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                d,
+                3 * d,
+                &format!("stem[{l}].conv_rank"),
+            )?;
+            let proj_local = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                d,
+                d,
+                &format!("stem[{l}].proj_local"),
+            )?;
+            let proj_suit_mean = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                d,
+                d,
+                &format!("stem[{l}].proj_suit_mean"),
+            )?;
+            let proj_rank_mean = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                d,
+                d,
+                &format!("stem[{l}].proj_rank_mean"),
+            )?;
+            let norm2 =
+                Self::take_desc(&model, &mut cursor, OP_RMSNORM, 1, d, &format!("stem[{l}].norm2"))?;
+            let out_proj = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                d,
+                d,
+                &format!("stem[{l}].out_proj"),
+            )?;
+            stem_blocks.push(StemBlockDescs {
+                norm1,
+                film,
+                conv_rank,
+                proj_local,
+                proj_suit_mean,
+                proj_rank_mean,
+                norm2,
+                out_proj,
+            });
+        }
+
+        // Stage 2: 4x13 Axial-Attention blocks
+        let mut axial_blocks = Vec::with_capacity(n_axial_layers);
+        for l in 0..n_axial_layers {
+            let suit_reg_tokens = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_EMBED_BAG,
+                3,
+                d,
+                &format!("axial[{l}].suit_reg_tokens"),
+            )?;
+            let norm_rank = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_RMSNORM,
+                1,
+                d,
+                &format!("axial[{l}].norm_rank"),
+            )?;
+            let rank_qkv = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                3 * d,
+                d,
+                &format!("axial[{l}].rank_attn.qkv_proj"),
+            )?;
+            let (rank_q_norm, rank_k_norm) = if qk_norm {
+                (
+                    Some(Self::take_desc(
+                        &model,
+                        &mut cursor,
+                        OP_RMSNORM,
+                        1,
+                        dh,
+                        &format!("axial[{l}].rank_attn.q_norm"),
+                    )?),
+                    Some(Self::take_desc(
+                        &model,
+                        &mut cursor,
+                        OP_RMSNORM,
+                        1,
+                        dh,
+                        &format!("axial[{l}].rank_attn.k_norm"),
+                    )?),
+                )
+            } else {
+                (None, None)
+            };
+            let rank_out = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                d,
+                d,
+                &format!("axial[{l}].rank_attn.out_proj"),
+            )?;
+            let norm_suit = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_RMSNORM,
+                1,
+                d,
+                &format!("axial[{l}].norm_suit"),
+            )?;
+            let suit_qkv = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                3 * d,
+                d,
+                &format!("axial[{l}].suit_attn.qkv_proj"),
+            )?;
+            let (suit_q_norm, suit_k_norm) = if qk_norm {
+                (
+                    Some(Self::take_desc(
+                        &model,
+                        &mut cursor,
+                        OP_RMSNORM,
+                        1,
+                        dh,
+                        &format!("axial[{l}].suit_attn.q_norm"),
+                    )?),
+                    Some(Self::take_desc(
+                        &model,
+                        &mut cursor,
+                        OP_RMSNORM,
+                        1,
+                        dh,
+                        &format!("axial[{l}].suit_attn.k_norm"),
+                    )?),
+                )
+            } else {
+                (None, None)
+            };
+            let suit_out = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                d,
+                d,
+                &format!("axial[{l}].suit_attn.out_proj"),
+            )?;
+            let norm_ffn = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_RMSNORM,
+                1,
+                d,
+                &format!("axial[{l}].norm_ffn"),
+            )?;
+            let w_gate_up = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                2 * f,
+                d,
+                &format!("axial[{l}].ffn.w_gate_up"),
+            )?;
+            let w_down = Self::take_desc(
+                &model,
+                &mut cursor,
+                OP_AFFINE,
+                d,
+                f,
+                &format!("axial[{l}].ffn.w_down"),
+            )?;
+            axial_blocks.push(AxialBlockDescs {
+                suit_reg_tokens,
+                norm_rank,
+                rank_qkv,
+                rank_q_norm,
+                rank_k_norm,
+                rank_out,
+                norm_suit,
+                suit_qkv,
+                suit_q_norm,
+                suit_k_norm,
+                suit_out,
+                norm_ffn,
+                w_gate_up,
+                w_down,
+            });
+        }
+
+        // Stage 3: Suit-equivariant history encoder + relative suit biases
+        let hist_cls_token =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 1, d, "hist_cls_token")?;
+        let hist_lead_role_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, n_sr, d, "hist_lead_role_emb")?;
+        let hist_role_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 7, d, "hist_role_emb")?;
+        let hist_actor_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 5, d, "hist_actor_emb")?;
+        let hist_trick_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 14, d, "hist_trick_emb")?;
+        let hist_pos_emb =
+            Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 5, d, "hist_pos_emb")?;
+        let hist_ord_emb = Self::take_desc(
+            &model,
+            &mut cursor,
+            OP_EMBED_BAG,
+            max_history_len,
+            d,
+            "hist_ord_emb",
+        )?;
+        let hist_flag_proj =
+            Self::take_desc(&model, &mut cursor, OP_AFFINE, d, 4, "hist_flag_proj")?;
+        let hist_rel_suit_bias_id =
+            Self::take_desc(&model, &mut cursor, OP_F32_TENSOR, h, 3, "hist_rel_suit_bias")?;
+        let cross_rel_suit_bias_id =
+            Self::take_desc(&model, &mut cursor, OP_F32_TENSOR, h, 2, "cross_rel_suit_bias")?;
+        let hist_rel_suit_bias = model
+            .f32_tensor(hist_rel_suit_bias_id)
+            .map_err(|e| format!("v4c_axial: hist_rel_suit_bias: {e}"))?;
+        let cross_rel_suit_bias = model
+            .f32_tensor(cross_rel_suit_bias_id)
+            .map_err(|e| format!("v4c_axial: cross_rel_suit_bias: {e}"))?;
+
+        let hist_blocks = Self::parse_hist_blocks(&model, &mut cursor, &cfg)?;
+        let hist_norm_out =
+            Self::take_desc(&model, &mut cursor, OP_RMSNORM, 1, d, "hist_norm_out")?;
+
+        // Stage 4: Global card self-attention + suit-equivariant history cross-attention
+        let card_blocks = Self::parse_card_blocks(&model, &mut cursor, &cfg)?;
+        let card_norm_out =
+            Self::take_desc(&model, &mut cursor, OP_RMSNORM, 1, d, "card_norm_out")?;
+        let heads = Self::parse_readout_heads(&model, &mut cursor, &cfg)?;
+
+        if cursor != model.descriptors().len() {
+            return Err(format!(
+                "v4c_axial: descriptor count mismatch: expected {cursor}, got {}",
+                model.descriptors().len()
+            ));
+        }
+
+        Ok(Self {
+            model,
+            rules,
+            arch: V4TransformerArch::V4C,
+            cfg,
+            v4c_cfg: Some(v4c_cfg),
+            layout: TransformerLayoutKind::V4C(V4cAxialLayout {
+                suit_role_emb,
+                rank_emb,
+                card_actor_emb,
+                card_trick_emb,
+                card_pos_emb,
+                grid_in_proj,
+                global_inv_enc_0,
+                global_inv_enc_1,
+                global_inv_enc_3,
+                card_reg_tokens,
+                stem_blocks,
+                axial_blocks,
+                hist_cls_token,
+                hist_lead_role_emb,
+                hist_role_emb,
+                hist_actor_emb,
+                hist_trick_emb,
+                hist_pos_emb,
+                hist_ord_emb,
+                hist_flag_proj,
+                hist_rel_suit_bias,
+                cross_rel_suit_bias,
+                hist_blocks,
+                hist_norm_out,
+                card_blocks,
+                card_norm_out,
+                heads,
+            }),
         })
     }
 
     pub fn make_scratch(&self) -> V4TransformerScratch {
-        V4TransformerScratch::new(&self.cfg)
+        V4TransformerScratch::new_for_arch(&self.cfg, self.arch)
     }
 
     /// Quantize `n_tokens` contiguous `f32` vectors of length `k` into `q_act[0..n_tokens*k]`
@@ -1586,7 +2478,7 @@ impl V4TransformerNet {
         let eps = self.model.scale(desc, 0);
         let inv_d = 1.0 / (d as f32);
         // Load RMSNorm weights once onto the stack (zero heap alloc, avoids repeated byte decoding).
-        let mut w_stack = [0.0f32; 512];
+        let mut w_stack = [0.0f32; 1024];
         let w = &mut w_stack[..d];
         for c in 0..d {
             w[c] = self.model.bias(desc, c);
@@ -1605,7 +2497,7 @@ impl V4TransformerNet {
         let desc = self.model.descriptor(desc_id).expect("rmsnorm desc");
         let n = desc.cols;
         let eps = self.model.scale(desc, 0);
-        let mut w_stack = [0.0f32; 512];
+        let mut w_stack = [0.0f32; 1024];
         if n <= w_stack.len() {
             let w = &mut w_stack[..n];
             for c in 0..n {
@@ -1933,8 +2825,8 @@ impl V4TransformerNet {
     }
 
     /// Register-blocked `scores[j] = dot(q, k_packed[j]) * scale` returning `max_j scores[j]`.
-    /// Specialized for `dh == 32` (Teacher-Full / Root-Small / Root-Med) and `dh == 16` (Nano):
-    /// loads `q` ONCE into SIMD registers and processes 4 contiguous keys per iteration.
+    /// Specialized for `dh == 64` (V4C D=384/D=512), `dh == 32` (Teacher-Full / Root-Small / Root-Med),
+    /// and `dh == 16` (Nano): loads `q` ONCE into SIMD registers and processes 4 contiguous keys per iteration.
     #[inline(always)]
     fn sdpa_scores_row(
         q: &[f32],
@@ -1945,7 +2837,100 @@ impl V4TransformerNet {
         scores: &mut [f32],
     ) -> f32 {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-        if dh == 32 {
+        if dh == 64 {
+            unsafe {
+                use std::arch::x86_64::*;
+                let qp = q.as_ptr();
+                let q0 = _mm256_loadu_ps(qp);
+                let q1 = _mm256_loadu_ps(qp.add(8));
+                let q2 = _mm256_loadu_ps(qp.add(16));
+                let q3 = _mm256_loadu_ps(qp.add(24));
+                let q4 = _mm256_loadu_ps(qp.add(32));
+                let q5 = _mm256_loadu_ps(qp.add(40));
+                let q6 = _mm256_loadu_ps(qp.add(48));
+                let q7 = _mm256_loadu_ps(qp.add(56));
+                let kp = k_packed.as_ptr();
+                let sp = scores.as_mut_ptr();
+                let vscale4 = _mm_set1_ps(scale);
+                let mut vmax4 = _mm_set1_ps(f32::NEG_INFINITY);
+                let mut j = 0usize;
+                while j + 4 <= s_k {
+                    let p0 = kp.add(j * 64);
+                    let mut c0 = _mm256_mul_ps(q0, _mm256_loadu_ps(p0));
+                    c0 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(p0.add(8)), c0);
+                    c0 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(p0.add(16)), c0);
+                    c0 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(p0.add(24)), c0);
+                    c0 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(p0.add(32)), c0);
+                    c0 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(p0.add(40)), c0);
+                    c0 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(p0.add(48)), c0);
+                    c0 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(p0.add(56)), c0);
+
+                    let p1 = p0.add(64);
+                    let mut c1 = _mm256_mul_ps(q0, _mm256_loadu_ps(p1));
+                    c1 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(p1.add(8)), c1);
+                    c1 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(p1.add(16)), c1);
+                    c1 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(p1.add(24)), c1);
+                    c1 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(p1.add(32)), c1);
+                    c1 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(p1.add(40)), c1);
+                    c1 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(p1.add(48)), c1);
+                    c1 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(p1.add(56)), c1);
+
+                    let p2 = p0.add(128);
+                    let mut c2 = _mm256_mul_ps(q0, _mm256_loadu_ps(p2));
+                    c2 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(p2.add(8)), c2);
+                    c2 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(p2.add(16)), c2);
+                    c2 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(p2.add(24)), c2);
+                    c2 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(p2.add(32)), c2);
+                    c2 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(p2.add(40)), c2);
+                    c2 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(p2.add(48)), c2);
+                    c2 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(p2.add(56)), c2);
+
+                    let p3 = p0.add(192);
+                    let mut c3 = _mm256_mul_ps(q0, _mm256_loadu_ps(p3));
+                    c3 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(p3.add(8)), c3);
+                    c3 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(p3.add(16)), c3);
+                    c3 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(p3.add(24)), c3);
+                    c3 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(p3.add(32)), c3);
+                    c3 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(p3.add(40)), c3);
+                    c3 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(p3.add(48)), c3);
+                    c3 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(p3.add(56)), c3);
+
+                    let h01 = _mm256_hadd_ps(c0, c1);
+                    let h23 = _mm256_hadd_ps(c2, c3);
+                    let h0123 = _mm256_hadd_ps(h01, h23);
+                    let dots4 = _mm_mul_ps(
+                        _mm_add_ps(_mm256_castps256_ps128(h0123), _mm256_extractf128_ps(h0123, 1)),
+                        vscale4,
+                    );
+                    _mm_storeu_ps(sp.add(j), dots4);
+                    vmax4 = _mm_max_ps(vmax4, dots4);
+                    j += 4;
+                }
+                let m2 = _mm_max_ps(vmax4, _mm_movehdup_ps(vmax4));
+                let mut max_s = _mm_cvtss_f32(_mm_max_ss(m2, _mm_movehl_ps(m2, m2)));
+                while j < s_k {
+                    let p0 = kp.add(j * 64);
+                    let mut c0 = _mm256_mul_ps(q0, _mm256_loadu_ps(p0));
+                    c0 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(p0.add(8)), c0);
+                    c0 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(p0.add(16)), c0);
+                    c0 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(p0.add(24)), c0);
+                    c0 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(p0.add(32)), c0);
+                    c0 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(p0.add(40)), c0);
+                    c0 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(p0.add(48)), c0);
+                    c0 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(p0.add(56)), c0);
+                    let s4 = _mm_add_ps(_mm256_castps256_ps128(c0), _mm256_extractf128_ps(c0, 1));
+                    let shuf = _mm_movehdup_ps(s4);
+                    let s2 = _mm_add_ps(s4, shuf);
+                    let s = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(shuf, s2))) * scale;
+                    *sp.add(j) = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                    j += 1;
+                }
+                return max_s;
+            }
+        } else if dh == 32 {
             unsafe {
                 use std::arch::x86_64::*;
                 let qp = q.as_ptr();
@@ -2059,7 +3044,139 @@ impl V4TransformerNet {
             }
         }
         #[cfg(target_arch = "aarch64")]
-        if dh == 32 {
+        if dh == 64 {
+            unsafe {
+                use std::arch::aarch64::*;
+                let qp = q.as_ptr();
+                let q0 = vld1q_f32(qp);
+                let q1 = vld1q_f32(qp.add(4));
+                let q2 = vld1q_f32(qp.add(8));
+                let q3 = vld1q_f32(qp.add(12));
+                let q4 = vld1q_f32(qp.add(16));
+                let q5 = vld1q_f32(qp.add(20));
+                let q6 = vld1q_f32(qp.add(24));
+                let q7 = vld1q_f32(qp.add(28));
+                let q8 = vld1q_f32(qp.add(32));
+                let q9 = vld1q_f32(qp.add(36));
+                let q10 = vld1q_f32(qp.add(40));
+                let q11 = vld1q_f32(qp.add(44));
+                let q12 = vld1q_f32(qp.add(48));
+                let q13 = vld1q_f32(qp.add(52));
+                let q14 = vld1q_f32(qp.add(56));
+                let q15 = vld1q_f32(qp.add(60));
+                let kp = k_packed.as_ptr();
+                let sp = scores.as_mut_ptr();
+                let vscale = vdupq_n_f32(scale);
+                let mut vmax4 = vdupq_n_f32(f32::NEG_INFINITY);
+                let mut j = 0usize;
+                while j + 4 <= s_k {
+                    let p0 = kp.add(j * 64);
+                    let mut c0 = vmulq_f32(q0, vld1q_f32(p0));
+                    c0 = vfmaq_f32(c0, q1, vld1q_f32(p0.add(4)));
+                    c0 = vfmaq_f32(c0, q2, vld1q_f32(p0.add(8)));
+                    c0 = vfmaq_f32(c0, q3, vld1q_f32(p0.add(12)));
+                    c0 = vfmaq_f32(c0, q4, vld1q_f32(p0.add(16)));
+                    c0 = vfmaq_f32(c0, q5, vld1q_f32(p0.add(20)));
+                    c0 = vfmaq_f32(c0, q6, vld1q_f32(p0.add(24)));
+                    c0 = vfmaq_f32(c0, q7, vld1q_f32(p0.add(28)));
+                    c0 = vfmaq_f32(c0, q8, vld1q_f32(p0.add(32)));
+                    c0 = vfmaq_f32(c0, q9, vld1q_f32(p0.add(36)));
+                    c0 = vfmaq_f32(c0, q10, vld1q_f32(p0.add(40)));
+                    c0 = vfmaq_f32(c0, q11, vld1q_f32(p0.add(44)));
+                    c0 = vfmaq_f32(c0, q12, vld1q_f32(p0.add(48)));
+                    c0 = vfmaq_f32(c0, q13, vld1q_f32(p0.add(52)));
+                    c0 = vfmaq_f32(c0, q14, vld1q_f32(p0.add(56)));
+                    c0 = vfmaq_f32(c0, q15, vld1q_f32(p0.add(60)));
+
+                    let p1 = p0.add(64);
+                    let mut c1 = vmulq_f32(q0, vld1q_f32(p1));
+                    c1 = vfmaq_f32(c1, q1, vld1q_f32(p1.add(4)));
+                    c1 = vfmaq_f32(c1, q2, vld1q_f32(p1.add(8)));
+                    c1 = vfmaq_f32(c1, q3, vld1q_f32(p1.add(12)));
+                    c1 = vfmaq_f32(c1, q4, vld1q_f32(p1.add(16)));
+                    c1 = vfmaq_f32(c1, q5, vld1q_f32(p1.add(20)));
+                    c1 = vfmaq_f32(c1, q6, vld1q_f32(p1.add(24)));
+                    c1 = vfmaq_f32(c1, q7, vld1q_f32(p1.add(28)));
+                    c1 = vfmaq_f32(c1, q8, vld1q_f32(p1.add(32)));
+                    c1 = vfmaq_f32(c1, q9, vld1q_f32(p1.add(36)));
+                    c1 = vfmaq_f32(c1, q10, vld1q_f32(p1.add(40)));
+                    c1 = vfmaq_f32(c1, q11, vld1q_f32(p1.add(44)));
+                    c1 = vfmaq_f32(c1, q12, vld1q_f32(p1.add(48)));
+                    c1 = vfmaq_f32(c1, q13, vld1q_f32(p1.add(52)));
+                    c1 = vfmaq_f32(c1, q14, vld1q_f32(p1.add(56)));
+                    c1 = vfmaq_f32(c1, q15, vld1q_f32(p1.add(60)));
+
+                    let p2 = p0.add(128);
+                    let mut c2 = vmulq_f32(q0, vld1q_f32(p2));
+                    c2 = vfmaq_f32(c2, q1, vld1q_f32(p2.add(4)));
+                    c2 = vfmaq_f32(c2, q2, vld1q_f32(p2.add(8)));
+                    c2 = vfmaq_f32(c2, q3, vld1q_f32(p2.add(12)));
+                    c2 = vfmaq_f32(c2, q4, vld1q_f32(p2.add(16)));
+                    c2 = vfmaq_f32(c2, q5, vld1q_f32(p2.add(20)));
+                    c2 = vfmaq_f32(c2, q6, vld1q_f32(p2.add(24)));
+                    c2 = vfmaq_f32(c2, q7, vld1q_f32(p2.add(28)));
+                    c2 = vfmaq_f32(c2, q8, vld1q_f32(p2.add(32)));
+                    c2 = vfmaq_f32(c2, q9, vld1q_f32(p2.add(36)));
+                    c2 = vfmaq_f32(c2, q10, vld1q_f32(p2.add(40)));
+                    c2 = vfmaq_f32(c2, q11, vld1q_f32(p2.add(44)));
+                    c2 = vfmaq_f32(c2, q12, vld1q_f32(p2.add(48)));
+                    c2 = vfmaq_f32(c2, q13, vld1q_f32(p2.add(52)));
+                    c2 = vfmaq_f32(c2, q14, vld1q_f32(p2.add(56)));
+                    c2 = vfmaq_f32(c2, q15, vld1q_f32(p2.add(60)));
+
+                    let p3 = p0.add(192);
+                    let mut c3 = vmulq_f32(q0, vld1q_f32(p3));
+                    c3 = vfmaq_f32(c3, q1, vld1q_f32(p3.add(4)));
+                    c3 = vfmaq_f32(c3, q2, vld1q_f32(p3.add(8)));
+                    c3 = vfmaq_f32(c3, q3, vld1q_f32(p3.add(12)));
+                    c3 = vfmaq_f32(c3, q4, vld1q_f32(p3.add(16)));
+                    c3 = vfmaq_f32(c3, q5, vld1q_f32(p3.add(20)));
+                    c3 = vfmaq_f32(c3, q6, vld1q_f32(p3.add(24)));
+                    c3 = vfmaq_f32(c3, q7, vld1q_f32(p3.add(28)));
+                    c3 = vfmaq_f32(c3, q8, vld1q_f32(p3.add(32)));
+                    c3 = vfmaq_f32(c3, q9, vld1q_f32(p3.add(36)));
+                    c3 = vfmaq_f32(c3, q10, vld1q_f32(p3.add(40)));
+                    c3 = vfmaq_f32(c3, q11, vld1q_f32(p3.add(44)));
+                    c3 = vfmaq_f32(c3, q12, vld1q_f32(p3.add(48)));
+                    c3 = vfmaq_f32(c3, q13, vld1q_f32(p3.add(52)));
+                    c3 = vfmaq_f32(c3, q14, vld1q_f32(p3.add(56)));
+                    c3 = vfmaq_f32(c3, q15, vld1q_f32(p3.add(60)));
+
+                    let dots4 =
+                        vmulq_f32(vpaddq_f32(vpaddq_f32(c0, c1), vpaddq_f32(c2, c3)), vscale);
+                    vst1q_f32(sp.add(j), dots4);
+                    vmax4 = vmaxq_f32(vmax4, dots4);
+                    j += 4;
+                }
+                let mut max_s = vmaxvq_f32(vmax4);
+                while j < s_k {
+                    let p0 = kp.add(j * 64);
+                    let mut c0 = vmulq_f32(q0, vld1q_f32(p0));
+                    c0 = vfmaq_f32(c0, q1, vld1q_f32(p0.add(4)));
+                    c0 = vfmaq_f32(c0, q2, vld1q_f32(p0.add(8)));
+                    c0 = vfmaq_f32(c0, q3, vld1q_f32(p0.add(12)));
+                    c0 = vfmaq_f32(c0, q4, vld1q_f32(p0.add(16)));
+                    c0 = vfmaq_f32(c0, q5, vld1q_f32(p0.add(20)));
+                    c0 = vfmaq_f32(c0, q6, vld1q_f32(p0.add(24)));
+                    c0 = vfmaq_f32(c0, q7, vld1q_f32(p0.add(28)));
+                    c0 = vfmaq_f32(c0, q8, vld1q_f32(p0.add(32)));
+                    c0 = vfmaq_f32(c0, q9, vld1q_f32(p0.add(36)));
+                    c0 = vfmaq_f32(c0, q10, vld1q_f32(p0.add(40)));
+                    c0 = vfmaq_f32(c0, q11, vld1q_f32(p0.add(44)));
+                    c0 = vfmaq_f32(c0, q12, vld1q_f32(p0.add(48)));
+                    c0 = vfmaq_f32(c0, q13, vld1q_f32(p0.add(52)));
+                    c0 = vfmaq_f32(c0, q14, vld1q_f32(p0.add(56)));
+                    c0 = vfmaq_f32(c0, q15, vld1q_f32(p0.add(60)));
+                    let s = vaddvq_f32(c0) * scale;
+                    *sp.add(j) = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                    j += 1;
+                }
+                return max_s;
+            }
+        } else if dh == 32 {
             unsafe {
                 use std::arch::aarch64::*;
                 let qp = q.as_ptr();
@@ -2217,11 +3334,46 @@ impl V4TransformerNet {
     }
 
     /// Register-resident `out[c] = sum_j probs[j] * v_packed[j, c]` with ZERO intermediate memory
-    /// roundtrips for `dh == 32` and `dh == 16`, and contiguous SIMD fallback for arbitrary `dh`.
+    /// roundtrips for `dh == 64`, `dh == 32`, and `dh == 16`, and contiguous SIMD fallback for arbitrary `dh`.
     #[inline(always)]
     fn sdpa_pv_row(probs: &[f32], v_packed: &[f32], s_k: usize, dh: usize, out: &mut [f32]) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-        if dh == 32 {
+        if dh == 64 {
+            unsafe {
+                use std::arch::x86_64::*;
+                let vp = v_packed.as_ptr();
+                let mut a0 = _mm256_setzero_ps();
+                let mut a1 = _mm256_setzero_ps();
+                let mut a2 = _mm256_setzero_ps();
+                let mut a3 = _mm256_setzero_ps();
+                let mut a4 = _mm256_setzero_ps();
+                let mut a5 = _mm256_setzero_ps();
+                let mut a6 = _mm256_setzero_ps();
+                let mut a7 = _mm256_setzero_ps();
+                for j in 0..s_k {
+                    let wa = _mm256_set1_ps(*probs.get_unchecked(j));
+                    let pa = vp.add(j * 64);
+                    a0 = _mm256_fmadd_ps(wa, _mm256_loadu_ps(pa), a0);
+                    a1 = _mm256_fmadd_ps(wa, _mm256_loadu_ps(pa.add(8)), a1);
+                    a2 = _mm256_fmadd_ps(wa, _mm256_loadu_ps(pa.add(16)), a2);
+                    a3 = _mm256_fmadd_ps(wa, _mm256_loadu_ps(pa.add(24)), a3);
+                    a4 = _mm256_fmadd_ps(wa, _mm256_loadu_ps(pa.add(32)), a4);
+                    a5 = _mm256_fmadd_ps(wa, _mm256_loadu_ps(pa.add(40)), a5);
+                    a6 = _mm256_fmadd_ps(wa, _mm256_loadu_ps(pa.add(48)), a6);
+                    a7 = _mm256_fmadd_ps(wa, _mm256_loadu_ps(pa.add(56)), a7);
+                }
+                let op = out.as_mut_ptr();
+                _mm256_storeu_ps(op, a0);
+                _mm256_storeu_ps(op.add(8), a1);
+                _mm256_storeu_ps(op.add(16), a2);
+                _mm256_storeu_ps(op.add(24), a3);
+                _mm256_storeu_ps(op.add(32), a4);
+                _mm256_storeu_ps(op.add(40), a5);
+                _mm256_storeu_ps(op.add(48), a6);
+                _mm256_storeu_ps(op.add(56), a7);
+                return;
+            }
+        } else if dh == 32 {
             unsafe {
                 use std::arch::x86_64::*;
                 let vp = v_packed.as_ptr();
@@ -2303,7 +3455,66 @@ impl V4TransformerNet {
             }
         }
         #[cfg(target_arch = "aarch64")]
-        if dh == 32 {
+        if dh == 64 {
+            unsafe {
+                use std::arch::aarch64::*;
+                let vp = v_packed.as_ptr();
+                let mut a0 = vdupq_n_f32(0.0);
+                let mut a1 = vdupq_n_f32(0.0);
+                let mut a2 = vdupq_n_f32(0.0);
+                let mut a3 = vdupq_n_f32(0.0);
+                let mut a4 = vdupq_n_f32(0.0);
+                let mut a5 = vdupq_n_f32(0.0);
+                let mut a6 = vdupq_n_f32(0.0);
+                let mut a7 = vdupq_n_f32(0.0);
+                let mut a8 = vdupq_n_f32(0.0);
+                let mut a9 = vdupq_n_f32(0.0);
+                let mut a10 = vdupq_n_f32(0.0);
+                let mut a11 = vdupq_n_f32(0.0);
+                let mut a12 = vdupq_n_f32(0.0);
+                let mut a13 = vdupq_n_f32(0.0);
+                let mut a14 = vdupq_n_f32(0.0);
+                let mut a15 = vdupq_n_f32(0.0);
+                for j in 0..s_k {
+                    let wa = vdupq_n_f32(*probs.get_unchecked(j));
+                    let pa = vp.add(j * 64);
+                    a0 = vfmaq_f32(a0, wa, vld1q_f32(pa));
+                    a1 = vfmaq_f32(a1, wa, vld1q_f32(pa.add(4)));
+                    a2 = vfmaq_f32(a2, wa, vld1q_f32(pa.add(8)));
+                    a3 = vfmaq_f32(a3, wa, vld1q_f32(pa.add(12)));
+                    a4 = vfmaq_f32(a4, wa, vld1q_f32(pa.add(16)));
+                    a5 = vfmaq_f32(a5, wa, vld1q_f32(pa.add(20)));
+                    a6 = vfmaq_f32(a6, wa, vld1q_f32(pa.add(24)));
+                    a7 = vfmaq_f32(a7, wa, vld1q_f32(pa.add(28)));
+                    a8 = vfmaq_f32(a8, wa, vld1q_f32(pa.add(32)));
+                    a9 = vfmaq_f32(a9, wa, vld1q_f32(pa.add(36)));
+                    a10 = vfmaq_f32(a10, wa, vld1q_f32(pa.add(40)));
+                    a11 = vfmaq_f32(a11, wa, vld1q_f32(pa.add(44)));
+                    a12 = vfmaq_f32(a12, wa, vld1q_f32(pa.add(48)));
+                    a13 = vfmaq_f32(a13, wa, vld1q_f32(pa.add(52)));
+                    a14 = vfmaq_f32(a14, wa, vld1q_f32(pa.add(56)));
+                    a15 = vfmaq_f32(a15, wa, vld1q_f32(pa.add(60)));
+                }
+                let op = out.as_mut_ptr();
+                vst1q_f32(op, a0);
+                vst1q_f32(op.add(4), a1);
+                vst1q_f32(op.add(8), a2);
+                vst1q_f32(op.add(12), a3);
+                vst1q_f32(op.add(16), a4);
+                vst1q_f32(op.add(20), a5);
+                vst1q_f32(op.add(24), a6);
+                vst1q_f32(op.add(28), a7);
+                vst1q_f32(op.add(32), a8);
+                vst1q_f32(op.add(36), a9);
+                vst1q_f32(op.add(40), a10);
+                vst1q_f32(op.add(44), a11);
+                vst1q_f32(op.add(48), a12);
+                vst1q_f32(op.add(52), a13);
+                vst1q_f32(op.add(56), a14);
+                vst1q_f32(op.add(60), a15);
+                return;
+            }
+        } else if dh == 32 {
             unsafe {
                 use std::arch::aarch64::*;
                 let vp = v_packed.as_ptr();
@@ -2585,6 +3796,223 @@ impl V4TransformerNet {
         }
     }
 
+    /// Multi-head history self-attention SDPA with `C <-> D`-invariant relative suit-match bias.
+    /// `rel_bias` has shape `[n_heads, 3]` (`[same_play_suit, same_lead_suit, play_eq_lead]`).
+    #[allow(clippy::too_many_arguments)]
+    fn self_attention_sdpa_biased(
+        &self,
+        qkv: &mut [f32],
+        n_tokens: usize,
+        q_norm: Option<usize>,
+        k_norm: Option<usize>,
+        rel_bias: &[f32],
+        h_suit: &[u8],
+        h_lead: &[u8],
+        sdpa_k: &mut [f32],
+        sdpa_v: &mut [f32],
+        attn_scores: &mut [f32],
+        attn_out: &mut [f32],
+    ) {
+        let d = self.cfg.d_model;
+        let n_heads = self.cfg.n_heads;
+        let dh = self.cfg.head_dim;
+        let stride = 3 * d;
+        let scale = (dh as f32).sqrt().recip();
+
+        if let (Some(qn), Some(kn)) = (q_norm, k_norm) {
+            let qd = self.model.descriptor(qn).expect("q_norm");
+            let kd = self.model.descriptor(kn).expect("k_norm");
+            let q_eps = self.model.scale(qd, 0);
+            let k_eps = self.model.scale(kd, 0);
+            let mut qw = [0.0f32; 128];
+            let mut kw = [0.0f32; 128];
+            for c in 0..dh {
+                qw[c] = self.model.bias(qd, c);
+                kw[c] = self.model.bias(kd, c);
+            }
+            for t in 0..n_tokens {
+                let base = t * stride;
+                for h in 0..n_heads {
+                    let q_off = base + h * dh;
+                    Self::rmsnorm_inplace_with_weights(
+                        &mut qkv[q_off..q_off + dh],
+                        &qw[..dh],
+                        q_eps,
+                    );
+                    let k_off = base + d + h * dh;
+                    Self::rmsnorm_inplace_with_weights(
+                        &mut qkv[k_off..k_off + dh],
+                        &kw[..dh],
+                        k_eps,
+                    );
+                }
+            }
+        }
+
+        let k_pack = &mut sdpa_k[..n_tokens * dh];
+        let v_pack = &mut sdpa_v[..n_tokens * dh];
+        let scores = &mut attn_scores[..n_tokens];
+
+        for h in 0..n_heads {
+            let h_off = h * dh;
+            let w_sp = rel_bias[h * 3];
+            let w_sl = rel_bias[h * 3 + 1];
+            let w_pl = rel_bias[h * 3 + 2];
+            for j in 0..n_tokens {
+                let dst = j * dh;
+                let base = j * stride;
+                k_pack[dst..dst + dh]
+                    .copy_from_slice(&qkv[base + d + h_off..base + d + h_off + dh]);
+                v_pack[dst..dst + dh]
+                    .copy_from_slice(&qkv[base + 2 * d + h_off..base + 2 * d + h_off + dh]);
+            }
+            for i in 0..n_tokens {
+                let q_slice = &qkv[i * stride + h_off..i * stride + h_off + dh];
+                let mut max_s = Self::sdpa_scores_row(q_slice, k_pack, n_tokens, dh, scale, scores);
+                let si = h_suit[i];
+                if si < 4 {
+                    let li = h_lead[i];
+                    max_s = scores[0];
+                    for j in 1..n_tokens {
+                        let sj = h_suit[j];
+                        if sj < 4 {
+                            let lj = h_lead[j];
+                            let mut b = 0.0f32;
+                            if si == sj {
+                                b += w_sp;
+                            }
+                            if li == lj {
+                                b += w_sl;
+                            }
+                            if si == lj {
+                                b += w_pl;
+                            }
+                            scores[j] += b;
+                        }
+                        if scores[j] > max_s {
+                            max_s = scores[j];
+                        }
+                    }
+                }
+                Self::softmax_inplace_fast(scores, max_s);
+                let out_slice = &mut attn_out[i * d + h_off..i * d + h_off + dh];
+                Self::sdpa_pv_row(scores, v_pack, n_tokens, dh, out_slice);
+            }
+        }
+    }
+
+    /// Multi-head Card <- History cross-attention SDPA with `C <-> D`-invariant relative suit-match bias.
+    /// `rel_bias` has shape `[n_heads, 2]` (`[card_eq_hist_play, card_eq_hist_lead]`).
+    /// Tokens `0..n_g` (global/register) receive zero bias; tokens `n_g..n_g+52` have suit `(i - n_g) / 13`.
+    #[allow(clippy::too_many_arguments)]
+    fn cross_attention_sdpa_biased(
+        &self,
+        q_buf: &mut [f32],
+        kv_buf: &mut [f32],
+        s_q: usize,
+        s_k: usize,
+        n_g: usize,
+        q_norm: Option<usize>,
+        k_norm: Option<usize>,
+        rel_bias: &[f32],
+        h_suit: &[u8],
+        h_lead: &[u8],
+        sdpa_k: &mut [f32],
+        sdpa_v: &mut [f32],
+        attn_scores: &mut [f32],
+        attn_out: &mut [f32],
+    ) {
+        let d = self.cfg.d_model;
+        let n_heads = self.cfg.n_heads;
+        let dh = self.cfg.head_dim;
+        let kv_stride = 2 * d;
+        let scale = (dh as f32).sqrt().recip();
+
+        if let (Some(qn), Some(kn)) = (q_norm, k_norm) {
+            let qd = self.model.descriptor(qn).expect("q_norm");
+            let kd = self.model.descriptor(kn).expect("k_norm");
+            let q_eps = self.model.scale(qd, 0);
+            let k_eps = self.model.scale(kd, 0);
+            let mut qw = [0.0f32; 128];
+            let mut kw = [0.0f32; 128];
+            for c in 0..dh {
+                qw[c] = self.model.bias(qd, c);
+                kw[c] = self.model.bias(kd, c);
+            }
+            for i in 0..s_q {
+                let base = i * d;
+                for h in 0..n_heads {
+                    Self::rmsnorm_inplace_with_weights(
+                        &mut q_buf[base + h * dh..base + (h + 1) * dh],
+                        &qw[..dh],
+                        q_eps,
+                    );
+                }
+            }
+            for j in 0..s_k {
+                let base = j * kv_stride;
+                for h in 0..n_heads {
+                    Self::rmsnorm_inplace_with_weights(
+                        &mut kv_buf[base + h * dh..base + (h + 1) * dh],
+                        &kw[..dh],
+                        k_eps,
+                    );
+                }
+            }
+        }
+
+        let k_pack = &mut sdpa_k[..s_k * dh];
+        let v_pack = &mut sdpa_v[..s_k * dh];
+        let scores = &mut attn_scores[..s_k];
+
+        for h in 0..n_heads {
+            let h_off = h * dh;
+            let w_cp = rel_bias[h * 2];
+            let w_cl = rel_bias[h * 2 + 1];
+            let mut suit_bias = [[0.0f32; 53]; 4];
+            for s in 0..4u8 {
+                for j in 0..s_k {
+                    if h_suit[j] < 4 {
+                        let mut b = 0.0f32;
+                        if s == h_suit[j] {
+                            b += w_cp;
+                        }
+                        if s == h_lead[j] {
+                            b += w_cl;
+                        }
+                        suit_bias[s as usize][j] = b;
+                    }
+                }
+            }
+
+            for j in 0..s_k {
+                let dst = j * dh;
+                let base = j * kv_stride;
+                k_pack[dst..dst + dh].copy_from_slice(&kv_buf[base + h_off..base + h_off + dh]);
+                v_pack[dst..dst + dh]
+                    .copy_from_slice(&kv_buf[base + d + h_off..base + d + h_off + dh]);
+            }
+            for i in 0..s_q {
+                let q_slice = &q_buf[i * d + h_off..i * d + h_off + dh];
+                let mut max_s = Self::sdpa_scores_row(q_slice, k_pack, s_k, dh, scale, scores);
+                if i >= n_g {
+                    let sb = &suit_bias[(i - n_g) / 13][..s_k];
+                    max_s = f32::NEG_INFINITY;
+                    for j in 0..s_k {
+                        let v = scores[j] + sb[j];
+                        scores[j] = v;
+                        if v > max_s {
+                            max_s = v;
+                        }
+                    }
+                }
+                Self::softmax_inplace_fast(scores, max_s);
+                let out_slice = &mut attn_out[i * d + h_off..i * d + h_off + dh];
+                Self::sdpa_pv_row(scores, v_pack, s_k, dh, out_slice);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_swiglu_residual(
         &self,
@@ -2610,8 +4038,13 @@ impl V4TransformerNet {
         self.linear_i8_batched::<true>(w_down_desc, ffn_act, n_tokens, q_act, s_act, seq);
     }
 
-    /// Encode chronological play history into `scratch.hist_seq[0..s_h * D]` and return `s_h = 1 + n_played`.
-    fn encode_history(&self, obs: &CanonicalObs, scratch: &mut V4TransformerScratch) -> usize {
+    /// Encode chronological play history for `V4A` into `scratch.hist_seq[0..s_h * D]` and return `s_h = 1 + n_played`.
+    fn encode_history(
+        &self,
+        obs: &CanonicalObs,
+        layout: &TransformerLayout,
+        scratch: &mut V4TransformerScratch,
+    ) -> usize {
         let d = self.cfg.d_model;
         let max_l = self.cfg.max_history_len;
 
@@ -2632,7 +4065,7 @@ impl V4TransformerNet {
         }
 
         // Token 0 = [CLS_HIST]
-        let cls_desc = *self.model.descriptor(self.layout.hist_cls_token).unwrap();
+        let cls_desc = *self.model.descriptor(layout.hist_cls_token).unwrap();
         scratch.hist_seq[..d].fill(0.0);
         self.model
             .embedding_row_add_scaled(&cls_desc, 0, &mut scratch.hist_seq[..d]);
@@ -2695,7 +4128,7 @@ impl V4TransformerNet {
         if n_active > 0 {
             // Project hist_flag_proj(flags) directly into hist_seq[1..1+n_active]
             self.linear_i8_batched::<false>(
-                self.layout.hist_flag_proj,
+                layout.hist_flag_proj,
                 &flags_buf[..n_active * 4],
                 n_active,
                 &mut scratch.q_act,
@@ -2703,13 +4136,13 @@ impl V4TransformerNet {
                 &mut scratch.hist_seq[d..(1 + n_active) * d],
             );
 
-            let card_emb = *self.model.descriptor(self.layout.card_emb).unwrap();
-            let suit_emb = *self.model.descriptor(self.layout.suit_emb).unwrap();
-            let rank_emb = *self.model.descriptor(self.layout.rank_emb).unwrap();
-            let actor_emb = *self.model.descriptor(self.layout.hist_actor_emb).unwrap();
-            let trick_emb = *self.model.descriptor(self.layout.hist_trick_emb).unwrap();
-            let pos_emb = *self.model.descriptor(self.layout.hist_pos_emb).unwrap();
-            let ord_emb = *self.model.descriptor(self.layout.hist_ord_emb).unwrap();
+            let card_emb = *self.model.descriptor(layout.card_emb).unwrap();
+            let suit_emb = *self.model.descriptor(layout.suit_emb).unwrap();
+            let rank_emb = *self.model.descriptor(layout.rank_emb).unwrap();
+            let actor_emb = *self.model.descriptor(layout.hist_actor_emb).unwrap();
+            let trick_emb = *self.model.descriptor(layout.hist_trick_emb).unwrap();
+            let pos_emb = *self.model.descriptor(layout.hist_pos_emb).unwrap();
+            let ord_emb = *self.model.descriptor(layout.hist_ord_emb).unwrap();
 
             for i in 0..n_active {
                 let slot = active_slots[i];
@@ -2730,7 +4163,7 @@ impl V4TransformerNet {
 
         let s_h = 1 + n_active;
         // Stage A: History Encoder blocks
-        for blk in &self.layout.hist_blocks {
+        for blk in &layout.hist_blocks {
             self.rmsnorm_seq(blk.norm1, &scratch.hist_seq, s_h, &mut scratch.norm_buf);
             self.linear_i8_batched::<false>(
                 blk.qkv_proj,
@@ -2774,15 +4207,20 @@ impl V4TransformerNet {
         // Final history norm
         for t in 0..s_h {
             self.rmsnorm_inplace(
-                self.layout.hist_norm_out,
+                layout.hist_norm_out,
                 &mut scratch.hist_seq[t * d..(t + 1) * d],
             );
         }
         s_h
     }
 
-    /// Encode `[GLOBAL]` + optional register tokens + 52 card tokens into `scratch.card_seq[0..s_c * D]`.
-    fn encode_cards(&self, obs: &CanonicalObs, scratch: &mut V4TransformerScratch) {
+    /// Encode `[GLOBAL]` + optional register tokens + 52 card tokens for `V4A` into `scratch.card_seq[0..s_c * D]`.
+    fn encode_cards(
+        &self,
+        obs: &CanonicalObs,
+        layout: &TransformerLayout,
+        scratch: &mut V4TransformerScratch,
+    ) {
         let d = self.cfg.d_model;
         let n_g = self.cfg.n_global_tokens();
         let s_c = self.cfg.card_seq_len();
@@ -2790,17 +4228,17 @@ impl V4TransformerNet {
         // Token 0: [GLOBAL] = global_enc.3(silu(rmsnorm(global_enc.0(global_feats_66))))
         let gfeats = build_v4_teacher_global_feats(obs);
         self.linear_i8_batched::<false>(
-            self.layout.global_enc_0,
+            layout.global_enc_0,
             &gfeats,
             1,
             &mut scratch.q_act,
             &mut scratch.s_act,
             &mut scratch.norm_buf[..d],
         );
-        self.rmsnorm_inplace(self.layout.global_enc_1, &mut scratch.norm_buf[..d]);
+        self.rmsnorm_inplace(layout.global_enc_1, &mut scratch.norm_buf[..d]);
         Self::silu_inplace_fast(&mut scratch.norm_buf[..d]);
         self.linear_i8_batched::<false>(
-            self.layout.global_enc_3,
+            layout.global_enc_3,
             &scratch.norm_buf[..d],
             1,
             &mut scratch.q_act,
@@ -2809,7 +4247,7 @@ impl V4TransformerNet {
         );
 
         // Tokens 1..n_g: optional learned global register tokens (`card_reg_tokens`)
-        if let Some(reg_desc_id) = self.layout.card_reg_tokens {
+        if let Some(reg_desc_id) = layout.card_reg_tokens {
             let reg_desc = *self.model.descriptor(reg_desc_id).unwrap();
             for r in 0..self.cfg.n_reg_tokens {
                 let dst = &mut scratch.card_seq[(1 + r) * d..(2 + r) * d];
@@ -2847,7 +4285,7 @@ impl V4TransformerNet {
         }
 
         self.linear_i8_batched::<false>(
-            self.layout.card_feat_proj,
+            layout.card_feat_proj,
             &card_feats,
             52,
             &mut scratch.q_act,
@@ -2855,12 +4293,12 @@ impl V4TransformerNet {
             &mut scratch.card_seq[n_g * d..s_c * d],
         );
 
-        let card_emb = *self.model.descriptor(self.layout.card_emb).unwrap();
-        let suit_emb = *self.model.descriptor(self.layout.suit_emb).unwrap();
-        let rank_emb = *self.model.descriptor(self.layout.rank_emb).unwrap();
-        let actor_emb = *self.model.descriptor(self.layout.card_actor_emb).unwrap();
-        let trick_emb = *self.model.descriptor(self.layout.card_trick_emb).unwrap();
-        let pos_emb = *self.model.descriptor(self.layout.card_pos_emb).unwrap();
+        let card_emb = *self.model.descriptor(layout.card_emb).unwrap();
+        let suit_emb = *self.model.descriptor(layout.suit_emb).unwrap();
+        let rank_emb = *self.model.descriptor(layout.rank_emb).unwrap();
+        let actor_emb = *self.model.descriptor(layout.card_actor_emb).unwrap();
+        let trick_emb = *self.model.descriptor(layout.card_trick_emb).unwrap();
+        let pos_emb = *self.model.descriptor(layout.card_pos_emb).unwrap();
 
         for c in 0..52usize {
             let ord = obs.cards[c][3];
@@ -2884,28 +4322,856 @@ impl V4TransformerNet {
         }
     }
 
-    /// Full zero-allocation forward pass at the search root:
-    /// produces policy logits/probs, 149-dim factored value, composed direct utility residual,
-    /// and unified `[52×3]` opponent belief logits in ONE pass!
-    pub fn forward_with_scratch(
+    /// Stage 3 of `V4C`: Suit-equivariant chronological history encoder + relative suit-match attention bias.
+    /// Populates `scratch.hist_seq[0..s_h * D]`, `scratch.v4c_hist_suit[0..s_h]`, and `scratch.v4c_hist_lead[0..s_h]`.
+    fn encode_history_v4c(
+        &self,
+        obs: &CanonicalObs,
+        layout: &V4cAxialLayout,
+        v4c_cfg: V4cAxialConfig,
+        scratch: &mut V4TransformerScratch,
+    ) -> usize {
+        let d = self.cfg.d_model;
+        let max_l = self.cfg.max_history_len;
+
+        let mut slot_card = [52u8; 52];
+        let mut slot_actor = [4u8; 52];
+        let mut max_slot_plus1 = 0usize;
+        for c in 0..52usize {
+            let ord = obs.cards[c][3];
+            if ord > 0 && (ord as usize) <= max_l {
+                let slot = (ord as usize) - 1;
+                slot_card[slot] = c as u8;
+                slot_actor[slot] = obs.cards[c][4].saturating_sub(1) & 3;
+                if slot + 1 > max_slot_plus1 {
+                    max_slot_plus1 = slot + 1;
+                }
+            }
+        }
+
+        // Token 0 = [CLS_HIST] with suit/lead sentinel 4 (never matches valid suits 0..3)
+        let cls_desc = *self.model.descriptor(layout.hist_cls_token).unwrap();
+        scratch.hist_seq[..d].fill(0.0);
+        self.model
+            .embedding_row_add_scaled(&cls_desc, 0, &mut scratch.hist_seq[..d]);
+        scratch.v4c_hist_suit[0] = 4;
+        scratch.v4c_hist_lead[0] = 4;
+
+        let mut active_slots = [0usize; 52];
+        let mut active_roles = [6u8; 52];
+        let mut flags_buf = [0.0f32; 52 * 4];
+        let mut n_active = 0usize;
+        let cur_trick = max_slot_plus1 / 4;
+
+        let card_pts = |c: usize| -> f32 {
+            if c == 36 {
+                13.0
+            } else if c >= 39 {
+                1.0
+            } else {
+                0.0
+            }
+        };
+
+        for trick in 0..13usize {
+            let base = trick * 4;
+            if base >= max_slot_plus1 {
+                break;
+            }
+            let lead_card = slot_card[base] as usize;
+            let lead_suit = if lead_card < 52 { lead_card / 13 } else { 4 };
+            let mut max_rank: i32 = -2;
+            let mut cum_pts = 0.0f32;
+            for pos in 0..4usize {
+                let slot = base + pos;
+                if slot >= max_l {
+                    break;
+                }
+                let c = slot_card[slot] as usize;
+                if c >= 52 {
+                    continue;
+                }
+                let suit = c / 13;
+                let rank = (c % 13) as i32;
+                let followed = suit == lead_suit;
+                let took_lead = if followed && rank > max_rank {
+                    max_rank = rank;
+                    true
+                } else {
+                    false
+                };
+                cum_pts += card_pts(c);
+                let is_cur = trick == cur_trick;
+                let foff = n_active * 4;
+                flags_buf[foff] = if followed { 1.0 } else { 0.0 };
+                flags_buf[foff + 1] = if took_lead { 1.0 } else { 0.0 };
+                flags_buf[foff + 2] = cum_pts / 16.0;
+                flags_buf[foff + 3] = if is_cur { 1.0 } else { 0.0 };
+
+                // 6-way tactical play role (mirrors `_derive_action_stream_tokens`):
+                //   0: lead, 1: follow+took_lead, 2: follow+duck,
+                //   3: slough penalty (H or Q♠), 4: slough high (J/Q/K/A), 5: slough low
+                let role: u8 = if pos == 0 {
+                    0
+                } else if followed {
+                    if took_lead { 1 } else { 2 }
+                } else if suit == 3 || c == 36 {
+                    3
+                } else if rank >= 9 {
+                    4
+                } else {
+                    5
+                };
+
+                active_slots[n_active] = slot;
+                active_roles[n_active] = role;
+                scratch.v4c_hist_suit[1 + n_active] = suit as u8;
+                scratch.v4c_hist_lead[1 + n_active] = lead_suit as u8;
+                n_active += 1;
+            }
+        }
+
+        if n_active > 0 {
+            self.linear_i8_batched::<false>(
+                layout.hist_flag_proj,
+                &flags_buf[..n_active * 4],
+                n_active,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.hist_seq[d..(1 + n_active) * d],
+            );
+
+            let suit_role_emb = *self.model.descriptor(layout.suit_role_emb).unwrap();
+            let rank_emb = *self.model.descriptor(layout.rank_emb).unwrap();
+            let lead_role_emb = *self.model.descriptor(layout.hist_lead_role_emb).unwrap();
+            let role_emb = *self.model.descriptor(layout.hist_role_emb).unwrap();
+            let actor_emb = *self.model.descriptor(layout.hist_actor_emb).unwrap();
+            let trick_emb = *self.model.descriptor(layout.hist_trick_emb).unwrap();
+            let pos_emb = *self.model.descriptor(layout.hist_pos_emb).unwrap();
+            let ord_emb = *self.model.descriptor(layout.hist_ord_emb).unwrap();
+
+            for i in 0..n_active {
+                let slot = active_slots[i];
+                let c = slot_card[slot] as usize;
+                let suit = c / 13;
+                let lead_suit = scratch.v4c_hist_lead[1 + i] as usize;
+                let actor = slot_actor[slot] as usize;
+                let trick = slot / 4;
+                let pos = slot % 4;
+                let dst = &mut scratch.hist_seq[(1 + i) * d..(2 + i) * d];
+                self.model
+                    .embedding_row_add_scaled(&suit_role_emb, v4c_cfg.suit_role(suit), dst);
+                self.model.embedding_row_add_scaled(&rank_emb, c % 13, dst);
+                self.model
+                    .embedding_row_add_scaled(&lead_role_emb, v4c_cfg.suit_role(lead_suit), dst);
+                self.model
+                    .embedding_row_add_scaled(&role_emb, active_roles[i] as usize, dst);
+                self.model.embedding_row_add_scaled(&actor_emb, actor, dst);
+                self.model.embedding_row_add_scaled(&trick_emb, trick, dst);
+                self.model.embedding_row_add_scaled(&pos_emb, pos, dst);
+                self.model.embedding_row_add_scaled(&ord_emb, slot, dst);
+            }
+        }
+
+        let s_h = 1 + n_active;
+
+        for blk in &layout.hist_blocks {
+            self.rmsnorm_seq(blk.norm1, &scratch.hist_seq, s_h, &mut scratch.norm_buf);
+            self.linear_i8_batched::<false>(
+                blk.qkv_proj,
+                &scratch.norm_buf,
+                s_h,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.qkv_buf,
+            );
+            self.self_attention_sdpa_biased(
+                &mut scratch.qkv_buf,
+                s_h,
+                blk.q_norm,
+                blk.k_norm,
+                &layout.hist_rel_suit_bias,
+                &scratch.v4c_hist_suit[..s_h],
+                &scratch.v4c_hist_lead[..s_h],
+                &mut scratch.sdpa_k,
+                &mut scratch.sdpa_v,
+                &mut scratch.attn_scores,
+                &mut scratch.attn_out,
+            );
+            self.linear_i8_batched::<true>(
+                blk.out_proj,
+                &scratch.attn_out,
+                s_h,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.hist_seq,
+            );
+            self.run_swiglu_residual(
+                blk.norm2,
+                blk.w_gate_up,
+                blk.w_down,
+                &mut scratch.hist_seq,
+                s_h,
+                &mut scratch.norm_buf,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.ffn_gate_up,
+                &mut scratch.ffn_act,
+            );
+        }
+        for t in 0..s_h {
+            self.rmsnorm_inplace(
+                layout.hist_norm_out,
+                &mut scratch.hist_seq[t * d..(t + 1) * d],
+            );
+        }
+        s_h
+    }
+
+    /// Encode V4C suit-invariant global token (`card_seq[0..D]`), optional register tokens (`card_seq[D..n_g*D]`),
+    /// and initial `4×13` card grid (`card_seq[n_g*D..s_c*D]`).
+    fn encode_v4c_grid_and_global(
+        &self,
+        obs: &CanonicalObs,
+        layout: &V4cAxialLayout,
+        v4c_cfg: V4cAxialConfig,
+        scratch: &mut V4TransformerScratch,
+    ) {
+        let d = self.cfg.d_model;
+        let n_g = self.cfg.n_global_tokens();
+        let s_c = self.cfg.card_seq_len();
+
+        // Split 66-dim global_feats -> 46-dim suit-invariant global + [4, 5] per-suit features
+        let gfeats = build_v4_teacher_global_feats(obs);
+        let mut g_inv = [0.0f32; V4C_NUM_GLOBAL_INV];
+        g_inv[0..13].copy_from_slice(&gfeats[0..13]);
+        g_inv[13..25].copy_from_slice(&gfeats[29..41]);
+        g_inv[25..46].copy_from_slice(&gfeats[45..66]);
+
+        let mut suit_feats = [[0.0f32; 5]; 4];
+        for s in 0..4usize {
+            suit_feats[s][0] = gfeats[13 + s];
+            suit_feats[s][1] = gfeats[13 + 4 + s];
+            suit_feats[s][2] = gfeats[13 + 8 + s];
+            suit_feats[s][3] = gfeats[13 + 12 + s];
+            suit_feats[s][4] = gfeats[41 + s];
+        }
+
+        // Token 0: global_tok = global_inv_encoder(g_inv)
+        self.linear_i8_batched::<false>(
+            layout.global_inv_enc_0,
+            &g_inv,
+            1,
+            &mut scratch.q_act,
+            &mut scratch.s_act,
+            &mut scratch.norm_buf[..d],
+        );
+        self.rmsnorm_inplace(layout.global_inv_enc_1, &mut scratch.norm_buf[..d]);
+        Self::silu_inplace_fast(&mut scratch.norm_buf[..d]);
+        self.linear_i8_batched::<false>(
+            layout.global_inv_enc_3,
+            &scratch.norm_buf[..d],
+            1,
+            &mut scratch.q_act,
+            &mut scratch.s_act,
+            &mut scratch.card_seq[..d],
+        );
+
+        // Tokens 1..n_g: optional learned global register tokens (`card_reg_tokens`)
+        if let Some(reg_desc_id) = layout.card_reg_tokens {
+            let reg_desc = *self.model.descriptor(reg_desc_id).unwrap();
+            for r in 0..self.cfg.n_reg_tokens {
+                let dst = &mut scratch.card_seq[(1 + r) * d..(2 + r) * d];
+                dst.fill(0.0);
+                self.model.embedding_row_add_scaled(&reg_desc, r, dst);
+            }
+        }
+
+        // 19-dim per-cell grid features: card_bin(7) + domain_mask(3) + suit_feats(5) + grid_static(4)
+        let trick_idx = obs.globals[45];
+        let trick_len = obs.globals[46].min(3);
+        let start_ord = trick_idx.saturating_mul(4).saturating_add(1);
+        let end_ord = trick_idx.saturating_mul(4).saturating_add(trick_len);
+        let cur_win_rel = obs.globals[52];
+
+        let mut grid_in = [0.0f32; 52 * 19];
+        for c in 0..52usize {
+            let s = c / 13;
+            let r = c % 13;
+            let row = &obs.cards[c];
+            let ord = row[3];
+            let is_played = ord > 0;
+            let in_cur = trick_len > 0 && ord >= start_ord && ord <= end_ord;
+            let is_win = in_cur && cur_win_rel < 4 && row[4].saturating_sub(1) == cur_win_rel;
+            let dom = row[6];
+            let off = c * 19;
+            grid_in[off] = f32::from(row[0] != 0);
+            grid_in[off + 1] = f32::from(row[1] != 0);
+            grid_in[off + 2] = f32::from(row[2] != 0);
+            grid_in[off + 3] = f32::from(row[5] != 0);
+            grid_in[off + 4] = f32::from(is_played);
+            grid_in[off + 5] = f32::from(in_cur);
+            grid_in[off + 6] = f32::from(is_win);
+            grid_in[off + 7] = f32::from((dom & 1) != 0);
+            grid_in[off + 8] = f32::from((dom & 2) != 0);
+            grid_in[off + 9] = f32::from((dom & 4) != 0);
+            grid_in[off + 10..off + 15].copy_from_slice(&suit_feats[s]);
+            grid_in[off + 15] = if c == 36 { 1.0 } else { 0.0 };
+            grid_in[off + 16] = if s == 2 { 1.0 } else { 0.0 };
+            grid_in[off + 17] = if s == 3 { 1.0 } else { 0.0 };
+            grid_in[off + 18] = (r as f32) / 12.0;
+        }
+
+        self.linear_i8_batched::<false>(
+            layout.grid_in_proj,
+            &grid_in,
+            52,
+            &mut scratch.q_act,
+            &mut scratch.s_act,
+            &mut scratch.card_seq[n_g * d..s_c * d],
+        );
+
+        let suit_role_emb = *self.model.descriptor(layout.suit_role_emb).unwrap();
+        let rank_emb = *self.model.descriptor(layout.rank_emb).unwrap();
+        let actor_emb = *self.model.descriptor(layout.card_actor_emb).unwrap();
+        let trick_emb = *self.model.descriptor(layout.card_trick_emb).unwrap();
+        let pos_emb = *self.model.descriptor(layout.card_pos_emb).unwrap();
+
+        for c in 0..52usize {
+            let ord = obs.cards[c][3];
+            let (actor_idx, trick_emb_idx, pos_idx) = if ord > 0 {
+                let s = (ord as usize) - 1;
+                (
+                    (obs.cards[c][4] as usize).min(4),
+                    ((s / 4) + 1).min(13),
+                    ((s % 4) + 1).min(4),
+                )
+            } else {
+                (0, 0, 0)
+            };
+            let dst = &mut scratch.card_seq[(n_g + c) * d..(n_g + 1 + c) * d];
+            self.model
+                .embedding_row_add_scaled(&suit_role_emb, v4c_cfg.suit_role(c / 13), dst);
+            self.model.embedding_row_add_scaled(&rank_emb, c % 13, dst);
+            self.model.embedding_row_add_scaled(&actor_emb, actor_idx, dst);
+            self.model.embedding_row_add_scaled(&trick_emb, trick_emb_idx, dst);
+            self.model.embedding_row_add_scaled(&pos_emb, pos_idx, dst);
+        }
+    }
+
+    /// Stage 1 & Stage 2 of `V4C`: 4×13 Suit-Equivariant ResNet Stem + Axial-Attention blocks.
+    /// Reads `global_tok` from `card_seq[0..D]` and updates `grid` in-place at `card_seq[n_g*D..s_c*D]`.
+    fn run_v4c_stem_and_axial(
+        &self,
+        layout: &V4cAxialLayout,
+        scratch: &mut V4TransformerScratch,
+    ) {
+        let d = self.cfg.d_model;
+        let n_g = self.cfg.n_global_tokens();
+        let grid_off = n_g * d;
+        let grid_end = grid_off + 52 * d;
+
+        // Stage 1: Suit-Equivariant 4×13 ResNet Stem
+        for blk in &layout.stem_blocks {
+            // 1a. h = norm1(grid) * (1 + scale) + shift
+            self.rmsnorm_seq(
+                blk.norm1,
+                &scratch.card_seq[grid_off..grid_end],
+                52,
+                &mut scratch.norm_buf,
+            );
+            self.linear_i8_batched::<false>(
+                blk.film,
+                &scratch.card_seq[0..d],
+                1,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.v4c_film,
+            );
+            {
+                let (scale, shift) = scratch.v4c_film.split_at(d);
+                for t in 0..52usize {
+                    let row = &mut scratch.norm_buf[t * d..(t + 1) * d];
+                    for k in 0..d {
+                        row[k] = row[k] * (1.0 + scale[k]) + shift[k];
+                    }
+                }
+            }
+
+            // 1b. Zero-padded (1, 3) rank window -> [52, 3*D]
+            for s in 0..4usize {
+                for r in 0..13usize {
+                    let cell = s * 13 + r;
+                    let wbase = cell * 3 * d;
+                    if r == 0 {
+                        scratch.v4c_win[wbase..wbase + d].fill(0.0);
+                    } else {
+                        let prev = (cell - 1) * d;
+                        scratch.v4c_win[wbase..wbase + d]
+                            .copy_from_slice(&scratch.norm_buf[prev..prev + d]);
+                    }
+                    let cur = cell * d;
+                    scratch.v4c_win[wbase + d..wbase + 2 * d]
+                        .copy_from_slice(&scratch.norm_buf[cur..cur + d]);
+                    if r == 12 {
+                        scratch.v4c_win[wbase + 2 * d..wbase + 3 * d].fill(0.0);
+                    } else {
+                        let next = (cell + 1) * d;
+                        scratch.v4c_win[wbase + 2 * d..wbase + 3 * d]
+                            .copy_from_slice(&scratch.norm_buf[next..next + d]);
+                    }
+                }
+            }
+
+            // 1c. h_act = silu(conv_rank(h_win))
+            self.linear_i8_batched::<false>(
+                blk.conv_rank,
+                &scratch.v4c_win,
+                52,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.v4c_h_act,
+            );
+            Self::silu_inplace_fast(&mut scratch.v4c_h_act);
+
+            // 1d. Equivariant cross-suit (dim=1) & cross-rank (dim=2) means
+            // Paired `(C+D)+(S+H)` summation preserves bit-exact `C <-> D` equivariance!
+            for r in 0..13usize {
+                let c0 = r * d;
+                let c1 = (13 + r) * d;
+                let c2 = (26 + r) * d;
+                let c3 = (39 + r) * d;
+                let dst = &mut scratch.v4c_suit_mean[r * d..(r + 1) * d];
+                for k in 0..d {
+                    let cd = scratch.v4c_h_act[c0 + k] + scratch.v4c_h_act[c1 + k];
+                    let sh = scratch.v4c_h_act[c2 + k] + scratch.v4c_h_act[c3 + k];
+                    dst[k] = 0.25 * (cd + sh);
+                }
+            }
+            let inv_13 = 1.0f32 / 13.0;
+            for s in 0..4usize {
+                let dst = &mut scratch.v4c_rank_mean[s * d..(s + 1) * d];
+                dst.fill(0.0);
+                for r in 0..13usize {
+                    let src = &scratch.v4c_h_act[(s * 13 + r) * d..(s * 13 + r + 1) * d];
+                    for k in 0..d {
+                        dst[k] += src[k];
+                    }
+                }
+                for k in 0..d {
+                    dst[k] *= inv_13;
+                }
+            }
+
+            // 1e. mixed = proj_local(h_act) + proj_suit_mean(suit_mean) + proj_rank_mean(rank_mean)
+            self.linear_i8_batched::<false>(
+                blk.proj_local,
+                &scratch.v4c_h_act,
+                52,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.attn_out[..52 * d],
+            );
+            self.linear_i8_batched::<false>(
+                blk.proj_suit_mean,
+                &scratch.v4c_suit_mean,
+                13,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.v4c_suit_proj,
+            );
+            self.linear_i8_batched::<false>(
+                blk.proj_rank_mean,
+                &scratch.v4c_rank_mean,
+                4,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.v4c_rank_proj,
+            );
+            for s in 0..4usize {
+                let rp = &scratch.v4c_rank_proj[s * d..(s + 1) * d];
+                for r in 0..13usize {
+                    let sp = &scratch.v4c_suit_proj[r * d..(r + 1) * d];
+                    let dst = &mut scratch.attn_out[(s * 13 + r) * d..(s * 13 + r + 1) * d];
+                    for k in 0..d {
+                        dst[k] += sp[k] + rp[k];
+                    }
+                }
+            }
+
+            // 1f. grid += out_proj(silu(norm2(mixed)))
+            self.rmsnorm_seq(blk.norm2, &scratch.attn_out, 52, &mut scratch.norm_buf);
+            Self::silu_inplace_fast(&mut scratch.norm_buf[..52 * d]);
+            self.linear_i8_batched::<true>(
+                blk.out_proj,
+                &scratch.norm_buf,
+                52,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.card_seq[grid_off..grid_end],
+            );
+        }
+
+        // Stage 2: 4×13 Axial-Attention Blocks (Intra-Suit Rank + Cross-Suit + SwiGLU)
+        for blk in &layout.axial_blocks {
+            // 2a. Intra-suit Rank-Axis Self-Attention: [4, 16, D] (batched 64-token GEMMs)
+            self.rmsnorm_seq(
+                blk.norm_rank,
+                &scratch.card_seq[grid_off..grid_end],
+                52,
+                &mut scratch.norm_buf,
+            );
+            let suit_reg_desc = *self.model.descriptor(blk.suit_reg_tokens).unwrap();
+            // Decode 3 suit_reg_tokens once into suit 0 prefix, then reuse for suits 1..4
+            scratch.v4c_axial_in[..3 * d].fill(0.0);
+            for reg_idx in 0..3usize {
+                self.model.embedding_row_add_scaled(
+                    &suit_reg_desc,
+                    reg_idx,
+                    &mut scratch.v4c_axial_in[reg_idx * d..(reg_idx + 1) * d],
+                );
+            }
+            for s in 0..4usize {
+                let dst_suit = s * 16 * d;
+                if s > 0 {
+                    scratch
+                        .v4c_axial_in
+                        .copy_within(0..3 * d, dst_suit);
+                }
+                scratch.v4c_axial_in[dst_suit + 3 * d..dst_suit + 16 * d]
+                    .copy_from_slice(&scratch.norm_buf[s * 13 * d..(s + 1) * 13 * d]);
+            }
+
+            self.linear_i8_batched::<false>(
+                blk.rank_qkv,
+                &scratch.v4c_axial_in,
+                64,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.qkv_buf,
+            );
+            for s in 0..4usize {
+                self.self_attention_sdpa(
+                    &mut scratch.qkv_buf[s * 16 * 3 * d..(s + 1) * 16 * 3 * d],
+                    16,
+                    blk.rank_q_norm,
+                    blk.rank_k_norm,
+                    &mut scratch.sdpa_k,
+                    &mut scratch.sdpa_v,
+                    &mut scratch.attn_scores,
+                    &mut scratch.attn_out[s * 16 * d..(s + 1) * 16 * d],
+                );
+            }
+            self.linear_i8_batched::<false>(
+                blk.rank_out,
+                &scratch.attn_out,
+                64,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.v4c_axial_out,
+            );
+            let inv_3 = 1.0f32 / 3.0;
+            for s in 0..4usize {
+                let sbase = s * 16 * d;
+                let reg_sum = &mut scratch.norm_buf[..d];
+                for k in 0..d {
+                    reg_sum[k] = (scratch.v4c_axial_out[sbase + k]
+                        + scratch.v4c_axial_out[sbase + d + k]
+                        + scratch.v4c_axial_out[sbase + 2 * d + k])
+                        * inv_3;
+                }
+                for r in 0..13usize {
+                    let src = &scratch.v4c_axial_out[sbase + (3 + r) * d..sbase + (4 + r) * d];
+                    let dst =
+                        &mut scratch.card_seq[grid_off + (s * 13 + r) * d..grid_off + (s * 13 + r + 1) * d];
+                    for k in 0..d {
+                        dst[k] += src[k] + reg_sum[k];
+                    }
+                }
+            }
+
+            // 2b. Cross-Suit Self-Attention at each rank: [13, 4, D] (batched 52-token GEMMs)
+            self.rmsnorm_seq(
+                blk.norm_suit,
+                &scratch.card_seq[grid_off..grid_end],
+                52,
+                &mut scratch.norm_buf,
+            );
+            for r in 0..13usize {
+                for s in 0..4usize {
+                    let dst = (r * 4 + s) * d;
+                    let src = (s * 13 + r) * d;
+                    scratch.v4c_axial_in[dst..dst + d]
+                        .copy_from_slice(&scratch.norm_buf[src..src + d]);
+                }
+            }
+            self.linear_i8_batched::<false>(
+                blk.suit_qkv,
+                &scratch.v4c_axial_in,
+                52,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.qkv_buf,
+            );
+            for r in 0..13usize {
+                self.self_attention_sdpa(
+                    &mut scratch.qkv_buf[r * 4 * 3 * d..(r + 1) * 4 * 3 * d],
+                    4,
+                    blk.suit_q_norm,
+                    blk.suit_k_norm,
+                    &mut scratch.sdpa_k,
+                    &mut scratch.sdpa_v,
+                    &mut scratch.attn_scores,
+                    &mut scratch.attn_out[r * 4 * d..(r + 1) * 4 * d],
+                );
+            }
+            self.linear_i8_batched::<false>(
+                blk.suit_out,
+                &scratch.attn_out,
+                52,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.v4c_axial_out,
+            );
+            for r in 0..13usize {
+                for s in 0..4usize {
+                    let src = &scratch.v4c_axial_out[(r * 4 + s) * d..(r * 4 + s + 1) * d];
+                    let dst =
+                        &mut scratch.card_seq[grid_off + (s * 13 + r) * d..grid_off + (s * 13 + r + 1) * d];
+                    for k in 0..d {
+                        dst[k] += src[k];
+                    }
+                }
+            }
+
+            // 2c. SwiGLU FFN on 52 grid cells
+            self.run_swiglu_residual(
+                blk.norm_ffn,
+                blk.w_gate_up,
+                blk.w_down,
+                &mut scratch.card_seq[grid_off..grid_end],
+                52,
+                &mut scratch.norm_buf,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.ffn_gate_up,
+                &mut scratch.ffn_act,
+            );
+        }
+    }
+
+    /// Shared readout heads for both `V4A` and `V4C`:
+    /// pooled state -> policy (+ optional tactical modulation), 149-dim value, direct utility residual, belief [52×3].
+    fn run_readout_heads(
         &self,
         obs: &CanonicalObs,
         cache: Option<&UtilityExpectationCache>,
         my_seat: usize,
+        heads: &ReadoutHeadDescs,
         scratch: &mut V4TransformerScratch,
     ) -> V4TransformerOutput {
         let d = self.cfg.d_model;
         let n_g = self.cfg.n_global_tokens();
         let s_c = self.cfg.card_seq_len();
-        debug_assert_eq!(scratch.d_model, d);
-        debug_assert_eq!(scratch.d_ff, self.cfg.d_ff);
+
+        // Pooled state readout: [global_tok (mean of 0..n_g), hist_cls, hand_mean, unseen_mean]
+        if n_g == 1 {
+            scratch.pool_in[0..d].copy_from_slice(&scratch.card_seq[0..d]);
+        } else {
+            scratch.pool_in[0..d].fill(0.0);
+            for g in 0..n_g {
+                let tok = &scratch.card_seq[g * d..(g + 1) * d];
+                for k in 0..d {
+                    scratch.pool_in[k] += tok[k];
+                }
+            }
+            let inv_g = 1.0 / (n_g as f32);
+            for k in 0..d {
+                scratch.pool_in[k] *= inv_g;
+            }
+        }
+        scratch.pool_in[d..2 * d].copy_from_slice(&scratch.hist_seq[0..d]);
+        scratch.pool_in[2 * d..4 * d].fill(0.0);
+        let mut n_hand = 0u32;
+        let mut n_unseen = 0u32;
+        for c in 0..52usize {
+            let tok = &scratch.card_seq[(n_g + c) * d..(n_g + 1 + c) * d];
+            if obs.cards[c][0] != 0 {
+                n_hand += 1;
+                for k in 0..d {
+                    scratch.pool_in[2 * d + k] += tok[k];
+                }
+            } else if obs.cards[c][3] == 0 {
+                n_unseen += 1;
+                for k in 0..d {
+                    scratch.pool_in[3 * d + k] += tok[k];
+                }
+            }
+        }
+        let inv_hand = 1.0 / (n_hand.max(1) as f32);
+        let inv_unseen = 1.0 / (n_unseen.max(1) as f32);
+        for k in 0..d {
+            scratch.pool_in[2 * d + k] *= inv_hand;
+            scratch.pool_in[3 * d + k] *= inv_unseen;
+        }
+        self.linear_i8_batched::<false>(
+            heads.state_pool_0,
+            &scratch.pool_in,
+            1,
+            &mut scratch.q_act,
+            &mut scratch.s_act,
+            &mut scratch.pooled,
+        );
+        self.rmsnorm_inplace(heads.state_pool_1, &mut scratch.pooled);
+        Self::silu_inplace_fast(&mut scratch.pooled);
+
+        // Head 1: Policy (per-card readout + optional tactical modulation)
+        let card_toks = &scratch.card_seq[n_g * d..s_c * d];
+        self.linear_i8_batched::<false>(
+            heads.policy_card_0,
+            card_toks,
+            52,
+            &mut scratch.q_act,
+            &mut scratch.s_act,
+            &mut scratch.card_mid,
+        );
+        Self::silu_inplace_fast(&mut scratch.card_mid);
+        let mut policy_logits = [0.0f32; 52];
+        self.linear_i8_batched::<false>(
+            heads.policy_card_2,
+            &scratch.card_mid,
+            52,
+            &mut scratch.q_act,
+            &mut scratch.s_act,
+            &mut policy_logits,
+        );
+        let legal_mask = obs.legal_mask();
+        if let Some(tac_desc) = heads.policy_tactical {
+            let mut g_tac = [0.0f32; NUM_PLAY_TACTICAL_FEATURES];
+            self.linear_i8_batched::<false>(
+                tac_desc,
+                &scratch.pooled,
+                1,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut g_tac,
+            );
+            add_tactical_dots_into(obs, &g_tac, legal_mask, &mut policy_logits);
+        }
+        let (policy_probs, best_card) = masked_softmax_52(&policy_logits, legal_mask);
+
+        // Head 2: 149-dim Factored Value Head
+        let mut value_logits = [0.0f32; NUM_VALUE_LOGITS];
+        self.linear_i8_batched::<false>(
+            heads.value_factored,
+            &scratch.pooled,
+            1,
+            &mut scratch.q_act,
+            &mut scratch.s_act,
+            &mut value_logits,
+        );
+        let base_u_rel = if let Some(c) = cache {
+            let mut class = [0.0f32; 5];
+            class.copy_from_slice(&value_logits[..5]);
+            let mut comp = [0.0f32; 144];
+            comp.copy_from_slice(&value_logits[5..]);
+            let ctx = outcome_context_from_obs(obs);
+            compose_value(&class, &comp, &ctx, c, my_seat)
+        } else {
+            [0.25; 4]
+        };
+
+        // Head 3: Direct Match-Utility Residual Head
+        let (utility_residual, value_rel) = match cache {
+            Some(c) if c.objective() != self.rules.objective() => ([0.0f32; 4], base_u_rel),
+            _ => {
+                let score_ctx = build_student_score_ctx(obs, cache.map(|_| base_u_rel));
+                scratch.util_in[..d].copy_from_slice(&scratch.pooled);
+                scratch.util_in[d..d + NUM_STUDENT_SCORE_CTX].copy_from_slice(&score_ctx);
+                self.linear_i8_batched::<false>(
+                    heads.util_res_0,
+                    &scratch.util_in,
+                    1,
+                    &mut scratch.q_act,
+                    &mut scratch.s_act,
+                    &mut scratch.util_h,
+                );
+                self.model
+                    .rmsnorm_into(heads.util_res_1, &scratch.util_h, &mut scratch.util_h_norm)
+                    .expect("util_res rmsnorm");
+                Self::silu_inplace_fast(&mut scratch.util_h_norm);
+                let mut residual = [0.0f32; 4];
+                self.linear_i8_batched::<false>(
+                    heads.util_res_3,
+                    &scratch.util_h_norm,
+                    1,
+                    &mut scratch.q_act,
+                    &mut scratch.s_act,
+                    &mut residual,
+                );
+                let mode = cache
+                    .map(|c| UtilityComposeMode::for_objective(c.objective()))
+                    .unwrap_or(self.cfg.utility_mode);
+                let composed = compose_utility_residual(residual, base_u_rel, mode);
+                (residual, composed)
+            }
+        };
+
+        // Head 4: Unified Per-Card Opponent Belief Head [52, 3]
+        let belief_logits = if let (Some(b0), Some(b2)) = (heads.belief_card_0, heads.belief_card_2)
+        {
+            self.linear_i8_batched::<false>(
+                b0,
+                card_toks,
+                52,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.card_mid,
+            );
+            Self::silu_inplace_fast(&mut scratch.card_mid);
+            let mut bel = [0.0f32; 156];
+            self.linear_i8_batched::<false>(
+                b2,
+                &scratch.card_mid,
+                52,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut bel,
+            );
+            Some(bel)
+        } else {
+            None
+        };
+
+        V4TransformerOutput {
+            policy_logits,
+            policy_probs,
+            best_card,
+            value_logits,
+            base_u_rel,
+            utility_residual,
+            value_rel,
+            belief_logits,
+        }
+    }
+
+    fn forward_v4a_with_scratch(
+        &self,
+        obs: &CanonicalObs,
+        cache: Option<&UtilityExpectationCache>,
+        my_seat: usize,
+        layout: &TransformerLayout,
+        scratch: &mut V4TransformerScratch,
+    ) -> V4TransformerOutput {
+        let d = self.cfg.d_model;
+        let s_c = self.cfg.card_seq_len();
 
         // Stage A: Chronological Play-Sequence Encoder
-        let s_h = self.encode_history(obs, scratch);
+        let s_h = self.encode_history(obs, layout, scratch);
 
         // Stage B: (n_g + 52)-token Card-Attention + History Cross-Attention Transformer
-        self.encode_cards(obs, scratch);
-        for blk in &self.layout.card_blocks {
+        self.encode_cards(obs, layout, scratch);
+        for blk in &layout.card_blocks {
             // 1. Card Self-Attention
             self.rmsnorm_seq(blk.norm_self, &scratch.card_seq, s_c, &mut scratch.norm_buf);
             self.linear_i8_batched::<false>(
@@ -2996,193 +5262,157 @@ impl V4TransformerNet {
         }
         for t in 0..s_c {
             self.rmsnorm_inplace(
-                self.layout.card_norm_out,
+                layout.card_norm_out,
                 &mut scratch.card_seq[t * d..(t + 1) * d],
             );
         }
+        self.run_readout_heads(obs, cache, my_seat, &layout.heads, scratch)
+    }
 
-        // Pooled state readout: [global_tok (mean of 0..n_g), hist_cls, hand_mean, unseen_mean]
-        if n_g == 1 {
-            scratch.pool_in[0..d].copy_from_slice(&scratch.card_seq[0..d]);
-        } else {
-            scratch.pool_in[0..d].fill(0.0);
-            for g in 0..n_g {
-                let tok = &scratch.card_seq[g * d..(g + 1) * d];
-                for k in 0..d {
-                    scratch.pool_in[k] += tok[k];
-                }
-            }
-            let inv_g = 1.0 / (n_g as f32);
-            for k in 0..d {
-                scratch.pool_in[k] *= inv_g;
-            }
-        }
-        scratch.pool_in[d..2 * d].copy_from_slice(&scratch.hist_seq[0..d]);
-        scratch.pool_in[2 * d..4 * d].fill(0.0);
-        let mut n_hand = 0u32;
-        let mut n_unseen = 0u32;
-        for c in 0..52usize {
-            let tok = &scratch.card_seq[(n_g + c) * d..(n_g + 1 + c) * d];
-            if obs.cards[c][0] != 0 {
-                n_hand += 1;
-                for k in 0..d {
-                    scratch.pool_in[2 * d + k] += tok[k];
-                }
-            } else if obs.cards[c][3] == 0 {
-                n_unseen += 1;
-                for k in 0..d {
-                    scratch.pool_in[3 * d + k] += tok[k];
-                }
-            }
-        }
-        let inv_hand = 1.0 / (n_hand.max(1) as f32);
-        let inv_unseen = 1.0 / (n_unseen.max(1) as f32);
-        for k in 0..d {
-            scratch.pool_in[2 * d + k] *= inv_hand;
-            scratch.pool_in[3 * d + k] *= inv_unseen;
-        }
-        self.linear_i8_batched::<false>(
-            self.layout.state_pool_0,
-            &scratch.pool_in,
-            1,
-            &mut scratch.q_act,
-            &mut scratch.s_act,
-            &mut scratch.pooled,
-        );
-        self.rmsnorm_inplace(self.layout.state_pool_1, &mut scratch.pooled);
-        Self::silu_inplace_fast(&mut scratch.pooled);
+    fn forward_v4c_with_scratch(
+        &self,
+        obs: &CanonicalObs,
+        cache: Option<&UtilityExpectationCache>,
+        my_seat: usize,
+        layout: &V4cAxialLayout,
+        scratch: &mut V4TransformerScratch,
+    ) -> V4TransformerOutput {
+        let d = self.cfg.d_model;
+        let n_g = self.cfg.n_global_tokens();
+        let s_c = self.cfg.card_seq_len();
+        let v4c_cfg = self.v4c_cfg.expect("v4c_cfg present for V4C layout");
 
-        // Head 1: Policy (per-card readout + optional tactical modulation)
-        let card_toks = &scratch.card_seq[n_g * d..s_c * d];
-        self.linear_i8_batched::<false>(
-            self.layout.policy_card_0,
-            card_toks,
-            52,
-            &mut scratch.q_act,
-            &mut scratch.s_act,
-            &mut scratch.card_mid,
-        );
-        Self::silu_inplace_fast(&mut scratch.card_mid);
-        let mut policy_logits = [0.0f32; 52];
-        self.linear_i8_batched::<false>(
-            self.layout.policy_card_2,
-            &scratch.card_mid,
-            52,
-            &mut scratch.q_act,
-            &mut scratch.s_act,
-            &mut policy_logits,
-        );
-        let legal_mask = obs.legal_mask();
-        if let Some(tac_desc) = self.layout.policy_tactical {
-            let mut g_tac = [0.0f32; NUM_PLAY_TACTICAL_FEATURES];
+        // Inputs + Stage 1 (4×13 ResNet Stem) + Stage 2 (4×13 Axial-Attention)
+        self.encode_v4c_grid_and_global(obs, layout, v4c_cfg, scratch);
+        self.run_v4c_stem_and_axial(layout, scratch);
+
+        // Stage 3: Suit-Equivariant History Encoder
+        let s_h = self.encode_history_v4c(obs, layout, v4c_cfg, scratch);
+
+        // Stage 4: Global Card Self-Attention + Biased History Cross-Attention + SwiGLU
+        for blk in &layout.card_blocks {
+            // 1. Global Card Self-Attention
+            self.rmsnorm_seq(blk.norm_self, &scratch.card_seq, s_c, &mut scratch.norm_buf);
             self.linear_i8_batched::<false>(
-                tac_desc,
-                &scratch.pooled,
-                1,
+                blk.self_qkv,
+                &scratch.norm_buf,
+                s_c,
                 &mut scratch.q_act,
                 &mut scratch.s_act,
-                &mut g_tac,
+                &mut scratch.qkv_buf,
             );
-            add_tactical_dots_into(obs, &g_tac, legal_mask, &mut policy_logits);
+            self.self_attention_sdpa(
+                &mut scratch.qkv_buf,
+                s_c,
+                blk.self_q_norm,
+                blk.self_k_norm,
+                &mut scratch.sdpa_k,
+                &mut scratch.sdpa_v,
+                &mut scratch.attn_scores,
+                &mut scratch.attn_out,
+            );
+            self.linear_i8_batched::<true>(
+                blk.self_out,
+                &scratch.attn_out,
+                s_c,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.card_seq,
+            );
+
+            // 2. Card -> History Cross-Attention with C<->D-invariant suit-match bias
+            self.rmsnorm_seq(blk.norm_cross_q, &scratch.card_seq, s_c, &mut scratch.norm_buf);
+            self.rmsnorm_seq(
+                blk.norm_cross_kv,
+                &scratch.hist_seq,
+                s_h,
+                &mut scratch.kv_norm_buf,
+            );
+            self.linear_i8_batched::<false>(
+                blk.cross_q,
+                &scratch.norm_buf,
+                s_c,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.qkv_buf[..s_c * d],
+            );
+            self.linear_i8_batched::<false>(
+                blk.cross_kv,
+                &scratch.kv_norm_buf,
+                s_h,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.kv_buf[..s_h * 2 * d],
+            );
+            self.cross_attention_sdpa_biased(
+                &mut scratch.qkv_buf[..s_c * d],
+                &mut scratch.kv_buf[..s_h * 2 * d],
+                s_c,
+                s_h,
+                n_g,
+                blk.cross_q_norm,
+                blk.cross_k_norm,
+                &layout.cross_rel_suit_bias,
+                &scratch.v4c_hist_suit[..s_h],
+                &scratch.v4c_hist_lead[..s_h],
+                &mut scratch.sdpa_k,
+                &mut scratch.sdpa_v,
+                &mut scratch.attn_scores,
+                &mut scratch.attn_out,
+            );
+            self.linear_i8_batched::<true>(
+                blk.cross_out,
+                &scratch.attn_out,
+                s_c,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.card_seq,
+            );
+
+            // 3. SwiGLU FFN
+            self.run_swiglu_residual(
+                blk.norm_ffn,
+                blk.w_gate_up,
+                blk.w_down,
+                &mut scratch.card_seq,
+                s_c,
+                &mut scratch.norm_buf,
+                &mut scratch.q_act,
+                &mut scratch.s_act,
+                &mut scratch.ffn_gate_up,
+                &mut scratch.ffn_act,
+            );
         }
-        let (policy_probs, best_card) = masked_softmax_52(&policy_logits, legal_mask);
+        for t in 0..s_c {
+            self.rmsnorm_inplace(
+                layout.card_norm_out,
+                &mut scratch.card_seq[t * d..(t + 1) * d],
+            );
+        }
+        self.run_readout_heads(obs, cache, my_seat, &layout.heads, scratch)
+    }
 
-        // Head 2: 149-dim Factored Value Head
-        let mut value_logits = [0.0f32; NUM_VALUE_LOGITS];
-        self.linear_i8_batched::<false>(
-            self.layout.value_factored,
-            &scratch.pooled,
-            1,
-            &mut scratch.q_act,
-            &mut scratch.s_act,
-            &mut value_logits,
+    /// Full zero-allocation forward pass at the search root (`V4A` or native `V4C`):
+    /// produces policy logits/probs, 149-dim factored value, composed direct utility residual,
+    /// and unified `[52×3]` opponent belief logits in ONE pass!
+    pub fn forward_with_scratch(
+        &self,
+        obs: &CanonicalObs,
+        cache: Option<&UtilityExpectationCache>,
+        my_seat: usize,
+        scratch: &mut V4TransformerScratch,
+    ) -> V4TransformerOutput {
+        debug_assert!(
+            scratch.matches_net(self),
+            "V4TransformerScratch must match net architecture & config (use net.make_scratch())"
         );
-        let base_u_rel = if let Some(c) = cache {
-            let mut class = [0.0f32; 5];
-            class.copy_from_slice(&value_logits[..5]);
-            let mut comp = [0.0f32; 144];
-            comp.copy_from_slice(&value_logits[5..]);
-            let ctx = outcome_context_from_obs(obs);
-            compose_value(&class, &comp, &ctx, c, my_seat)
-        } else {
-            [0.25; 4]
-        };
-
-        // Head 3: Direct Match-Utility Residual Head
-        // Guard against objective mismatch (e.g., Simplex PlayOk75Wta/CardGamesIo100 model
-        // evaluated under a PlayOk75Pairwise cache where sum(base_u) == 2.0): applying Simplex
-        // softmax to pairwise utilities would halve every seat's utility even at delta == 0.
-        let (utility_residual, value_rel) = match cache {
-            Some(c) if c.objective() != self.rules.objective() => ([0.0f32; 4], base_u_rel),
-            _ => {
-                let score_ctx = build_student_score_ctx(obs, cache.map(|_| base_u_rel));
-                scratch.util_in[..d].copy_from_slice(&scratch.pooled);
-                scratch.util_in[d..d + NUM_STUDENT_SCORE_CTX].copy_from_slice(&score_ctx);
-                self.linear_i8_batched::<false>(
-                    self.layout.util_res_0,
-                    &scratch.util_in,
-                    1,
-                    &mut scratch.q_act,
-                    &mut scratch.s_act,
-                    &mut scratch.util_h,
-                );
-                self.model
-                    .rmsnorm_into(self.layout.util_res_1, &scratch.util_h, &mut scratch.util_h_norm)
-                    .expect("util_res rmsnorm");
-                Self::silu_inplace_fast(&mut scratch.util_h_norm);
-                let mut residual = [0.0f32; 4];
-                self.linear_i8_batched::<false>(
-                    self.layout.util_res_3,
-                    &scratch.util_h_norm,
-                    1,
-                    &mut scratch.q_act,
-                    &mut scratch.s_act,
-                    &mut residual,
-                );
-                let mode = cache
-                    .map(|c| UtilityComposeMode::for_objective(c.objective()))
-                    .unwrap_or(self.cfg.utility_mode);
-                let composed = compose_utility_residual(residual, base_u_rel, mode);
-                (residual, composed)
+        match &self.layout {
+            TransformerLayoutKind::V4A(layout) => {
+                self.forward_v4a_with_scratch(obs, cache, my_seat, layout, scratch)
             }
-        };
-
-        // Head 4: Unified Per-Card Opponent Belief Head [52, 3]
-        let belief_logits = if let (Some(b0), Some(b2)) =
-            (self.layout.belief_card_0, self.layout.belief_card_2)
-        {
-            self.linear_i8_batched::<false>(
-                b0,
-                card_toks,
-                52,
-                &mut scratch.q_act,
-                &mut scratch.s_act,
-                &mut scratch.card_mid,
-            );
-            Self::silu_inplace_fast(&mut scratch.card_mid);
-            let mut bel = [0.0f32; 156];
-            self.linear_i8_batched::<false>(
-                b2,
-                &scratch.card_mid,
-                52,
-                &mut scratch.q_act,
-                &mut scratch.s_act,
-                &mut bel,
-            );
-            Some(bel)
-        } else {
-            None
-        };
-
-        V4TransformerOutput {
-            policy_logits,
-            policy_probs,
-            best_card,
-            value_logits,
-            base_u_rel,
-            utility_residual,
-            value_rel,
-            belief_logits,
+            TransformerLayoutKind::V4C(layout) => {
+                self.forward_v4c_with_scratch(obs, cache, my_seat, layout, scratch)
+            }
         }
     }
 
@@ -3199,8 +5429,8 @@ impl V4TransformerNet {
 
     /// Zero-allocation, lock-free thread-local root evaluation.
     /// Reuses a per-thread [`V4TransformerScratch`] across moves and Rayon workers,
-    /// re-allocating only if `d_model`, `d_ff`, `max_history_len`, `card_seq_len`, or
-    /// `utility_hidden` changes.
+    /// re-allocating only if architecture or shape (`d_model`, `d_ff`, `max_history_len`,
+    /// `card_seq_len`, or `utility_hidden`) changes.
     pub fn eval_root_tl(
         &self,
         obs: &CanonicalObs,
@@ -3209,7 +5439,7 @@ impl V4TransformerNet {
     ) -> V4TransformerOutput {
         V4_TRANSFORMER_TL_SCRATCH.with(|cell| {
             let mut slot = cell.borrow_mut();
-            let needs_alloc = slot.as_ref().is_none_or(|s| !s.matches_cfg(&self.cfg));
+            let needs_alloc = slot.as_ref().is_none_or(|s| !s.matches_net(self));
             if needs_alloc {
                 *slot = Some(self.make_scratch());
             }
@@ -3504,7 +5734,10 @@ pub(crate) mod tests {
         let mut scratch = net.make_scratch();
 
         // Test non-multiple-of-4 and 4x4-aligned token counts (1, 2, 3, 5, 13, 53, 56) against scalar dot_i8_scalar
-        let desc_id = net.layout.hist_blocks[0].qkv_proj; // [192, 64]
+        let desc_id = match net.layout {
+            TransformerLayoutKind::V4A(ref l) => l.hist_blocks[0].qkv_proj, // [192, 64]
+            TransformerLayoutKind::V4C(_) => unreachable!(),
+        };
         let d = *net.model.descriptor(desc_id).unwrap();
         for n_tok in [1usize, 2, 3, 5, 13, 53, 56] {
             let x: Vec<f32> = (0..n_tok * d.cols)
@@ -3795,19 +6028,24 @@ pub(crate) mod tests {
         let mut us_swiglu = 0.0;
         let mut us_sdpa_exp_only = 0.0;
 
+        let v4a_layout = match net.layout {
+            TransformerLayoutKind::V4A(ref l) => l,
+            TransformerLayoutKind::V4C(_) => unreachable!(),
+        };
+
         for _ in 0..iters {
             let t0 = Instant::now();
-            net.encode_cards(&obs, &mut scratch);
+            net.encode_cards(&obs, v4a_layout, &mut scratch);
             us_emb_cards += t0.elapsed().as_secs_f64() * 1e6;
 
             // History blocks (2 layers, s_h=27)
             let t0 = Instant::now();
-            let actual_sh = net.encode_history(&obs, &mut scratch);
+            let actual_sh = net.encode_history(&obs, v4a_layout, &mut scratch);
             us_emb_hist += t0.elapsed().as_secs_f64() * 1e6;
             assert_eq!(actual_sh, s_h);
 
             // Card blocks (4 layers, s_c=56, s_h=27)
-            for blk in &net.layout.card_blocks {
+            for blk in &v4a_layout.card_blocks {
                 let t0 = Instant::now();
                 net.rmsnorm_seq(blk.norm_self, &scratch.card_seq, s_c, &mut scratch.norm_buf);
                 us_rmsnorm += t0.elapsed().as_secs_f64() * 1e6;
@@ -4234,6 +6472,599 @@ pub(crate) mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Build a valid synthetic native `V4C` (`SuitEquivariantAxialHybrid`, Layout C, `0x0001_0007`) `.ihbn` binary.
+    pub(crate) fn build_synthetic_v4c_axial(
+        cfg: &V4TransformerConfig,
+        v4c: &V4cAxialConfig,
+        rules: ModelRules,
+        zero_util_out: bool,
+        seed: u64,
+    ) -> Vec<u8> {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let d = cfg.d_model;
+        let f = cfg.d_ff;
+        let dh = cfg.head_dim;
+        let h = cfg.n_heads;
+        let n_sr = v4c.n_suit_roles();
+
+        let mk_emb = |rng: &mut SmallRng, rows: usize, cols: usize| -> IhbnWriteDesc {
+            let q: Vec<i8> = (0..rows * cols)
+                .map(|_| ((rng.next_u32() % 121) as i32 - 60) as i8)
+                .collect();
+            IhbnWriteDesc::EmbedBag {
+                rows,
+                cols,
+                q,
+                scales: vec![0.004; cols],
+                biases: vec![0.0; cols],
+            }
+        };
+        let mk_aff = |rng: &mut SmallRng,
+                      rows: usize,
+                      cols: usize,
+                      with_bias: bool,
+                      zero_all: bool|
+         -> IhbnWriteDesc {
+            let q: Vec<i8> = if zero_all {
+                vec![0i8; rows * cols]
+            } else {
+                (0..rows * cols)
+                    .map(|_| ((rng.next_u32() % 121) as i32 - 60) as i8)
+                    .collect()
+            };
+            let biases: Vec<f32> = if with_bias && !zero_all {
+                (0..rows)
+                    .map(|_| ((rng.next_u32() % 200) as f32 - 100.0) * 0.001)
+                    .collect()
+            } else {
+                vec![0.0; rows]
+            };
+            IhbnWriteDesc::Affine {
+                rows,
+                cols,
+                q,
+                scales: vec![if zero_all { 1.0 } else { 0.003 }; rows],
+                biases,
+            }
+        };
+        let mk_rms = |rng: &mut SmallRng, dim: usize| -> IhbnWriteDesc {
+            let weights: Vec<f32> = (0..dim)
+                .map(|_| 0.8 + ((rng.next_u32() % 40) as f32) * 0.01)
+                .collect();
+            IhbnWriteDesc::RmsNorm {
+                dim,
+                eps: 1e-6,
+                weights,
+            }
+        };
+        let mk_f32 = |rng: &mut SmallRng, rows: usize, cols: usize| -> IhbnWriteDesc {
+            let values: Vec<f32> = (0..rows * cols)
+                .map(|_| ((rng.next_u32() % 200) as f32 - 100.0) * 0.005)
+                .collect();
+            IhbnWriteDesc::F32Tensor { rows, cols, values }
+        };
+
+        let mut descs = Vec::new();
+        descs.push(IhbnWriteDesc::MetaU32 {
+            values: vec![
+                1,
+                d as u32,
+                h as u32,
+                f as u32,
+                v4c.n_stem_blocks as u32,
+                v4c.n_axial_layers as u32,
+                cfg.n_hist_layers as u32,
+                cfg.n_card_layers as u32,
+                cfg.max_history_len as u32,
+                u32::from(cfg.qk_norm),
+                u32::from(v4c.strict_cd_equivariance),
+                cfg.utility_hidden as u32,
+                cfg.utility_mode as u32,
+                u32::from(cfg.use_tactical_modulation),
+                u32::from(cfg.has_belief_head),
+                cfg.n_reg_tokens as u32,
+                0,
+                0,
+                0,
+                0,
+            ],
+        });
+
+        // Inputs
+        descs.push(mk_emb(&mut rng, n_sr, d)); // suit_role_emb
+        descs.push(mk_emb(&mut rng, 14, d));   // rank_emb
+        descs.push(mk_emb(&mut rng, 5, d));    // card_actor_emb
+        descs.push(mk_emb(&mut rng, 14, d));   // card_trick_emb
+        descs.push(mk_emb(&mut rng, 5, d));    // card_pos_emb
+        descs.push(mk_aff(&mut rng, d, 19, true, false));                  // grid_in_proj
+        descs.push(mk_aff(&mut rng, d, V4C_NUM_GLOBAL_INV, true, false));  // global_inv_enc_0
+        descs.push(mk_rms(&mut rng, d));                                   // global_inv_enc_1
+        descs.push(mk_aff(&mut rng, d, d, true, false));                   // global_inv_enc_3
+        if cfg.n_reg_tokens > 0 {
+            descs.push(mk_emb(&mut rng, cfg.n_reg_tokens, d));             // card_reg_tokens
+        }
+
+        // Stage 1: Stem blocks
+        for _ in 0..v4c.n_stem_blocks {
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_aff(&mut rng, 2 * d, d, true, false));
+            descs.push(mk_aff(&mut rng, d, 3 * d, false, false));
+            descs.push(mk_aff(&mut rng, d, d, false, false));
+            descs.push(mk_aff(&mut rng, d, d, false, false));
+            descs.push(mk_aff(&mut rng, d, d, false, false));
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_aff(&mut rng, d, d, false, false));
+        }
+
+        // Stage 2: Axial blocks
+        for _ in 0..v4c.n_axial_layers {
+            descs.push(mk_emb(&mut rng, 3, d));
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_aff(&mut rng, 3 * d, d, false, false));
+            if cfg.qk_norm {
+                descs.push(mk_rms(&mut rng, dh));
+                descs.push(mk_rms(&mut rng, dh));
+            }
+            descs.push(mk_aff(&mut rng, d, d, false, false));
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_aff(&mut rng, 3 * d, d, false, false));
+            if cfg.qk_norm {
+                descs.push(mk_rms(&mut rng, dh));
+                descs.push(mk_rms(&mut rng, dh));
+            }
+            descs.push(mk_aff(&mut rng, d, d, false, false));
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_aff(&mut rng, 2 * f, d, false, false));
+            descs.push(mk_aff(&mut rng, d, f, false, false));
+        }
+
+        // Stage 3: History encoder
+        descs.push(mk_emb(&mut rng, 1, d));                     // hist_cls_token
+        descs.push(mk_emb(&mut rng, n_sr, d));                  // hist_lead_role_emb
+        descs.push(mk_emb(&mut rng, 7, d));                     // hist_role_emb
+        descs.push(mk_emb(&mut rng, 5, d));                     // hist_actor_emb
+        descs.push(mk_emb(&mut rng, 14, d));                    // hist_trick_emb
+        descs.push(mk_emb(&mut rng, 5, d));                     // hist_pos_emb
+        descs.push(mk_emb(&mut rng, cfg.max_history_len, d));   // hist_ord_emb
+        descs.push(mk_aff(&mut rng, d, 4, true, false));        // hist_flag_proj
+        descs.push(mk_f32(&mut rng, h, 3));                     // hist_rel_suit_bias
+        descs.push(mk_f32(&mut rng, h, 2));                     // cross_rel_suit_bias
+        for _ in 0..cfg.n_hist_layers {
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_aff(&mut rng, 3 * d, d, false, false));
+            if cfg.qk_norm {
+                descs.push(mk_rms(&mut rng, dh));
+                descs.push(mk_rms(&mut rng, dh));
+            }
+            descs.push(mk_aff(&mut rng, d, d, false, false));
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_aff(&mut rng, 2 * f, d, false, false));
+            descs.push(mk_aff(&mut rng, d, f, false, false));
+        }
+        descs.push(mk_rms(&mut rng, d)); // hist_norm_out
+
+        // Stage 4: Card blocks
+        for _ in 0..cfg.n_card_layers {
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_aff(&mut rng, 3 * d, d, false, false));
+            if cfg.qk_norm {
+                descs.push(mk_rms(&mut rng, dh));
+                descs.push(mk_rms(&mut rng, dh));
+            }
+            descs.push(mk_aff(&mut rng, d, d, false, false));
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_aff(&mut rng, d, d, false, false));
+            descs.push(mk_aff(&mut rng, 2 * d, d, false, false));
+            if cfg.qk_norm {
+                descs.push(mk_rms(&mut rng, dh));
+                descs.push(mk_rms(&mut rng, dh));
+            }
+            descs.push(mk_aff(&mut rng, d, d, false, false));
+            descs.push(mk_rms(&mut rng, d));
+            descs.push(mk_aff(&mut rng, 2 * f, d, false, false));
+            descs.push(mk_aff(&mut rng, d, f, false, false));
+        }
+        descs.push(mk_rms(&mut rng, d)); // card_norm_out
+
+        // Readout heads
+        descs.push(mk_aff(&mut rng, d, 4 * d, true, false));
+        descs.push(mk_rms(&mut rng, d));
+        descs.push(mk_aff(&mut rng, d / 2, d, true, false));
+        descs.push(mk_aff(&mut rng, 1, d / 2, true, false));
+        if cfg.use_tactical_modulation {
+            descs.push(mk_aff(&mut rng, NUM_PLAY_TACTICAL_FEATURES, d, true, false));
+        }
+        descs.push(mk_aff(&mut rng, NUM_VALUE_LOGITS, d, true, false));
+        descs.push(mk_aff(
+            &mut rng,
+            cfg.utility_hidden,
+            d + NUM_STUDENT_SCORE_CTX,
+            true,
+            false,
+        ));
+        descs.push(mk_rms(&mut rng, cfg.utility_hidden));
+        descs.push(mk_aff(&mut rng, 4, cfg.utility_hidden, true, zero_util_out));
+        if cfg.has_belief_head {
+            descs.push(mk_aff(&mut rng, d / 2, d, true, false));
+            descs.push(mk_aff(&mut rng, 3, d / 2, true, false));
+        }
+
+        write_ihbn_bytes(
+            MODEL_KIND_PLAY_TRANSFORMER,
+            rules.as_u32(),
+            ARCH_ID_PLAY_V4C_AXIAL,
+            &descs,
+        )
+        .expect("synthetic v4c axial bytes")
+    }
+
+    fn swap_cd_card_idx(c: usize) -> usize {
+        if c < 13 {
+            c + 13
+        } else if c < 26 {
+            c - 13
+        } else {
+            c
+        }
+    }
+
+    fn swap_cd_obs(obs: &CanonicalObs) -> CanonicalObs {
+        let mut out = *obs;
+        for r in 0..13usize {
+            out.cards.swap(r, 13 + r);
+        }
+        for seat in 0..4usize {
+            let base = 10 + seat * 4;
+            out.globals.swap(base, base + 1);
+        }
+        out.globals.swap(38, 39);
+        out
+    }
+
+    #[test]
+    fn v4c_axial_forward_zero_alloc_equivariance_and_tl_switch() {
+        let cache_wta =
+            UtilityExpectationCache::new([25, 42, 68, 55], 75, ModelRules::PlayOk75Wta);
+        let cache_pw =
+            UtilityExpectationCache::new([25, 42, 68, 55], 75, ModelRules::PlayOk75Pairwise);
+
+        for n_reg_tokens in [0usize, 3] {
+            let cfg = V4TransformerConfig {
+                d_model: 64,
+                n_heads: 4,
+                head_dim: 16,
+                d_ff: 160,
+                n_hist_layers: 1,
+                n_card_layers: 2,
+                max_history_len: 52,
+                qk_norm: true,
+                utility_hidden: 64,
+                utility_mode: UtilityComposeMode::Simplex,
+                use_tactical_modulation: true,
+                has_belief_head: true,
+                n_reg_tokens,
+            };
+            let v4c_cfg = V4cAxialConfig {
+                n_stem_blocks: 2,
+                n_axial_layers: 1,
+                strict_cd_equivariance: true,
+            };
+            let bytes = build_synthetic_v4c_axial(&cfg, &v4c_cfg, ModelRules::PlayOk75Wta, true, 1337);
+            let net = V4TransformerNet::from_ihbn_bytes(&bytes).unwrap();
+            assert_eq!(net.arch, V4TransformerArch::V4C);
+            assert_eq!(net.v4c_cfg, Some(v4c_cfg));
+            assert_eq!(net.cfg.card_seq_len(), 53 + n_reg_tokens);
+
+            let mut scratch = net.make_scratch();
+            let cap_before = scratch.bytes_allocated();
+
+            for ply in [0usize, 5, 26, 47] {
+                let obs = sample_obs_at_ply(ply);
+                let out1 = net.forward_with_scratch(&obs, Some(&cache_wta), 0, &mut scratch);
+                let out2 = net.forward(&obs, Some(&cache_wta), 0);
+                let out_tl = net.eval_root_tl(&obs, Some(&cache_wta), 0);
+
+                // Zero-alloc scratch reuse + exact determinism across forward / forward_with_scratch / eval_root_tl
+                assert_eq!(scratch.bytes_allocated(), cap_before);
+                assert_eq!(out1.policy_logits, out2.policy_logits);
+                assert_eq!(out1.policy_logits, out_tl.policy_logits);
+                assert_eq!(out1.value_logits, out2.value_logits);
+                assert_eq!(out1.value_rel, out2.value_rel);
+                assert_eq!(out1.belief_logits, out2.belief_logits);
+
+                // Zero-init utility residual => exact simplex identity
+                let expected_u =
+                    compose_utility_residual([0.0; 4], out1.base_u_rel, cfg.utility_mode);
+                for s in 0..4 {
+                    assert!(out1.utility_residual[s].abs() < 1e-7);
+                    assert!((out1.value_rel[s] - expected_u[s]).abs() < 1e-6);
+                }
+                let sum_p: f32 = out1.policy_probs.iter().sum();
+                assert!((sum_p - 1.0).abs() < 1e-5);
+                assert!(out1.best_card.is_some());
+                assert!(out1.belief_logits.unwrap().iter().all(|x| x.is_finite()));
+
+                // C <-> D suit-swap equivariance!
+                // Stages 1-3 are bit-exact via paired (C+D)+(S+H) summation; Stage 4 56-token SDPA
+                // IEEE-754 non-associativity (~1e-6, differs slightly between x86 AVX2 and ARM64 NEON FMA)
+                // can occasionally cross a +/-0.5 INT8 dynamic-quantization boundary -> O(1e-3) max_abs
+                // with >0.9999 cosine similarity.
+                let obs_sw = swap_cd_obs(&obs);
+                let out_sw = net.forward_with_scratch(&obs_sw, Some(&cache_wta), 0, &mut scratch);
+                assert_eq!(scratch.bytes_allocated(), cap_before);
+
+                let bel_orig = out1.belief_logits.unwrap();
+                let bel_sw = out_sw.belief_logits.unwrap();
+                let mut pol_dot = 0.0f64;
+                let mut pol_n1 = 0.0f64;
+                let mut pol_n2 = 0.0f64;
+                for c in 0..52usize {
+                    let cs = swap_cd_card_idx(c);
+                    let a = out1.policy_logits[c];
+                    let b = out_sw.policy_logits[cs];
+                    let dp = (b - a).abs();
+                    assert!(
+                        dp < 0.03,
+                        "reg={n_reg_tokens} ply={ply} card={c}->{cs} policy equivariance diff={dp}"
+                    );
+                    pol_dot += (a as f64) * (b as f64);
+                    pol_n1 += (a as f64) * (a as f64);
+                    pol_n2 += (b as f64) * (b as f64);
+                    for k in 0..3 {
+                        let db = (bel_sw[cs * 3 + k] - bel_orig[c * 3 + k]).abs();
+                        assert!(
+                            db < 0.03,
+                            "reg={n_reg_tokens} ply={ply} card={c}->{cs} bel[{k}] equivariance diff={db}"
+                        );
+                    }
+                }
+                if pol_n1 > 1e-12 && pol_n2 > 1e-12 {
+                    let cos = pol_dot / (pol_n1.sqrt() * pol_n2.sqrt());
+                    assert!(cos > 0.999, "reg={n_reg_tokens} ply={ply} policy eq cos={cos}");
+                }
+                for i in 0..NUM_VALUE_LOGITS {
+                    let dv = (out_sw.value_logits[i] - out1.value_logits[i]).abs();
+                    assert!(dv < 0.03, "reg={n_reg_tokens} ply={ply} val[{i}] inv diff={dv}");
+                }
+                for s in 0..4 {
+                    let du = (out_sw.value_rel[s] - out1.value_rel[s]).abs();
+                    assert!(du < 5e-3, "reg={n_reg_tokens} ply={ply} u[{s}] inv diff={du}");
+                }
+            }
+
+            // Mismatched objective bypasses utility residual (no halving!)
+            let obs12 = sample_obs_at_ply(12);
+            let out_pw = net.forward(&obs12, Some(&cache_pw), 0);
+            assert_eq!(out_pw.utility_residual, [0.0; 4]);
+            assert_eq!(out_pw.value_rel, out_pw.base_u_rel);
+        }
+
+        // Thread-local `eval_root_tl` seamlessly switches V4A <-> V4C on the same thread!
+        let cfg_v4a = V4TransformerConfig {
+            d_model: 64,
+            n_heads: 4,
+            head_dim: 16,
+            d_ff: 192,
+            n_hist_layers: 1,
+            n_card_layers: 1,
+            max_history_len: 52,
+            qk_norm: true,
+            utility_hidden: 64,
+            utility_mode: UtilityComposeMode::Simplex,
+            use_tactical_modulation: true,
+            has_belief_head: true,
+            n_reg_tokens: 3,
+        };
+        let cfg_v4c = V4TransformerConfig {
+            d_model: 64,
+            n_heads: 4,
+            head_dim: 16,
+            d_ff: 192,
+            n_hist_layers: 1,
+            n_card_layers: 1,
+            max_history_len: 52,
+            qk_norm: true,
+            utility_hidden: 64,
+            utility_mode: UtilityComposeMode::Simplex,
+            use_tactical_modulation: true,
+            has_belief_head: true,
+            n_reg_tokens: 3,
+        };
+        let v4c_meta = V4cAxialConfig {
+            n_stem_blocks: 2,
+            n_axial_layers: 1,
+            strict_cd_equivariance: true,
+        };
+        let net_a = V4TransformerNet::from_ihbn_bytes(&build_synthetic_v4_transformer(
+            &cfg_v4a,
+            ModelRules::PlayOk75Wta,
+            false,
+            9001,
+        ))
+        .unwrap();
+        let net_c = V4TransformerNet::from_ihbn_bytes(&build_synthetic_v4c_axial(
+            &cfg_v4c,
+            &v4c_meta,
+            ModelRules::PlayOk75Wta,
+            false,
+            9002,
+        ))
+        .unwrap();
+        let obs20 = sample_obs_at_ply(20);
+        let ref_a = net_a.forward(&obs20, Some(&cache_wta), 0);
+        let ref_c = net_c.forward(&obs20, Some(&cache_wta), 0);
+        assert_eq!(net_a.eval_root_tl(&obs20, Some(&cache_wta), 0).policy_logits, ref_a.policy_logits);
+        assert_eq!(net_c.eval_root_tl(&obs20, Some(&cache_wta), 0).policy_logits, ref_c.policy_logits);
+        assert_eq!(net_a.eval_root_tl(&obs20, Some(&cache_wta), 0).policy_logits, ref_a.policy_logits);
+        assert_eq!(net_c.eval_root_tl(&obs20, Some(&cache_wta), 0).policy_logits, ref_c.policy_logits);
+    }
+
+    #[test]
+    #[ignore = "release latency microbenchmark for native V4C D=256/384/512"]
+    fn v4c_axial_latency_benchmark() {
+        use std::{hint::black_box, time::Instant};
+
+        let cache = UtilityExpectationCache::new([25, 42, 68, 55], 75, ModelRules::PlayOk75Wta);
+        let obs_p0 = sample_obs_at_ply(0);
+        let obs_p26 = sample_obs_at_ply(26);
+        let obs_p48 = sample_obs_at_ply(48);
+
+        let configs = [
+            ("V4C-D256 (D=256 H=4 dh=64 F=640 S=3 A=1 Lh=1 Lc=3)", 256, 4, 640, 3, 1, 1, 3, 40),
+            ("V4C-D384 (D=384 H=6 dh=64 F=960 S=3 A=1 Lh=1 Lc=3)", 384, 6, 960, 3, 1, 1, 3, 30),
+            ("V4C-D512 (D=512 H=8 dh=64 F=1280 S=3 A=1 Lh=1 Lc=3)", 512, 8, 1280, 3, 1, 1, 3, 20),
+        ];
+
+        for (name, d_model, n_heads, d_ff, n_stem, n_axial, n_hist, n_card, iters) in configs {
+            let cfg = V4TransformerConfig {
+                d_model,
+                n_heads,
+                head_dim: d_model / n_heads,
+                d_ff,
+                n_hist_layers: n_hist,
+                n_card_layers: n_card,
+                max_history_len: 52,
+                qk_norm: true,
+                utility_hidden: 128,
+                utility_mode: UtilityComposeMode::Simplex,
+                use_tactical_modulation: true,
+                has_belief_head: true,
+                n_reg_tokens: 3,
+            };
+            let v4c = V4cAxialConfig {
+                n_stem_blocks: n_stem,
+                n_axial_layers: n_axial,
+                strict_cd_equivariance: true,
+            };
+            let bytes = build_synthetic_v4c_axial(&cfg, &v4c, ModelRules::PlayOk75Wta, false, 1337);
+            let net = V4TransformerNet::from_ihbn_bytes(&bytes).unwrap();
+            let mut scratch = net.make_scratch();
+
+            for (ply_name, obs) in [("ply0", &obs_p0), ("ply26", &obs_p26), ("ply48", &obs_p48)] {
+                for _ in 0..5 {
+                    black_box(net.forward_with_scratch(black_box(obs), Some(&cache), 0, &mut scratch));
+                }
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    black_box(net.forward_with_scratch(black_box(obs), Some(&cache), 0, &mut scratch));
+                }
+                let us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+                println!(
+                    "V4C-Axial {name} [{ply_name}] ({:.1} KB weights, {:.1} KB scratch): {us:.1} us/eval ({:.3} ms)",
+                    bytes.len() as f64 / 1024.0,
+                    scratch.bytes_allocated() as f64 / 1024.0,
+                    us / 1000.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "per-stage release profiler for native V4C D=384 and D=512"]
+    fn v4c_axial_stage_profile() {
+        use std::{hint::black_box, time::Instant};
+
+        let obs = sample_obs_at_ply(26);
+        let cache = UtilityExpectationCache::new([25, 42, 68, 55], 75, ModelRules::PlayOk75Wta);
+
+        for (label, d_model, n_heads, d_ff, iters) in [
+            ("V4C-D384 (D=384 H=6 dh=64 F=960 S=3 A=1 Lh=1 Lc=3)", 384usize, 6usize, 960usize, 30usize),
+            ("V4C-D512 (D=512 H=8 dh=64 F=1280 S=3 A=1 Lh=1 Lc=3)", 512usize, 8usize, 1280usize, 20usize),
+        ] {
+            let cfg = V4TransformerConfig {
+                d_model,
+                n_heads,
+                head_dim: d_model / n_heads,
+                d_ff,
+                n_hist_layers: 1,
+                n_card_layers: 3,
+                max_history_len: 52,
+                qk_norm: true,
+                utility_hidden: 128,
+                utility_mode: UtilityComposeMode::Simplex,
+                use_tactical_modulation: true,
+                has_belief_head: true,
+                n_reg_tokens: 3,
+            };
+            let v4c = V4cAxialConfig {
+                n_stem_blocks: 3,
+                n_axial_layers: 1,
+                strict_cd_equivariance: true,
+            };
+            let bytes = build_synthetic_v4c_axial(&cfg, &v4c, ModelRules::PlayOk75Wta, false, 1337);
+            let net = V4TransformerNet::from_ihbn_bytes(&bytes).unwrap();
+            let mut scratch = net.make_scratch();
+            let layout = match net.layout {
+                TransformerLayoutKind::V4C(ref l) => l,
+                TransformerLayoutKind::V4A(_) => unreachable!(),
+            };
+            let d = net.cfg.d_model;
+            let s_c = net.cfg.card_seq_len();
+            let n_g = net.cfg.n_global_tokens();
+
+            for _ in 0..5 {
+                black_box(net.forward_with_scratch(black_box(&obs), Some(&cache), 0, &mut scratch));
+            }
+            let t_tot = Instant::now();
+            for _ in 0..iters {
+                black_box(net.forward_with_scratch(black_box(&obs), Some(&cache), 0, &mut scratch));
+            }
+            let total_us = t_tot.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let mut us_grid_enc = 0.0;
+            let mut us_stem_axial = 0.0;
+            let mut us_hist = 0.0;
+            let mut us_card_blocks = 0.0;
+            let mut us_readout = 0.0;
+
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                net.encode_v4c_grid_and_global(&obs, layout, v4c, &mut scratch);
+                us_grid_enc += t0.elapsed().as_secs_f64() * 1e6;
+
+                let t0 = Instant::now();
+                net.run_v4c_stem_and_axial(layout, &mut scratch);
+                us_stem_axial += t0.elapsed().as_secs_f64() * 1e6;
+
+                let t0 = Instant::now();
+                let s_h = net.encode_history_v4c(&obs, layout, v4c, &mut scratch);
+                us_hist += t0.elapsed().as_secs_f64() * 1e6;
+
+                let t0 = Instant::now();
+                for blk in &layout.card_blocks {
+                    net.rmsnorm_seq(blk.norm_self, &scratch.card_seq, s_c, &mut scratch.norm_buf);
+                    net.linear_i8_batched::<false>(blk.self_qkv, &scratch.norm_buf, s_c, &mut scratch.q_act, &mut scratch.s_act, &mut scratch.qkv_buf);
+                    net.self_attention_sdpa(&mut scratch.qkv_buf, s_c, blk.self_q_norm, blk.self_k_norm, &mut scratch.sdpa_k, &mut scratch.sdpa_v, &mut scratch.attn_scores, &mut scratch.attn_out);
+                    net.linear_i8_batched::<true>(blk.self_out, &scratch.attn_out, s_c, &mut scratch.q_act, &mut scratch.s_act, &mut scratch.card_seq);
+                    net.rmsnorm_seq(blk.norm_cross_q, &scratch.card_seq, s_c, &mut scratch.norm_buf);
+                    net.rmsnorm_seq(blk.norm_cross_kv, &scratch.hist_seq, s_h, &mut scratch.kv_norm_buf);
+                    net.linear_i8_batched::<false>(blk.cross_q, &scratch.norm_buf, s_c, &mut scratch.q_act, &mut scratch.s_act, &mut scratch.qkv_buf[..s_c * d]);
+                    net.linear_i8_batched::<false>(blk.cross_kv, &scratch.kv_norm_buf, s_h, &mut scratch.q_act, &mut scratch.s_act, &mut scratch.kv_buf[..s_h * 2 * d]);
+                    net.cross_attention_sdpa_biased(&mut scratch.qkv_buf[..s_c * d], &mut scratch.kv_buf[..s_h * 2 * d], s_c, s_h, n_g, blk.cross_q_norm, blk.cross_k_norm, &layout.cross_rel_suit_bias, &scratch.v4c_hist_suit[..s_h], &scratch.v4c_hist_lead[..s_h], &mut scratch.sdpa_k, &mut scratch.sdpa_v, &mut scratch.attn_scores, &mut scratch.attn_out);
+                    net.linear_i8_batched::<true>(blk.cross_out, &scratch.attn_out, s_c, &mut scratch.q_act, &mut scratch.s_act, &mut scratch.card_seq);
+                    net.run_swiglu_residual(blk.norm_ffn, blk.w_gate_up, blk.w_down, &mut scratch.card_seq, s_c, &mut scratch.norm_buf, &mut scratch.q_act, &mut scratch.s_act, &mut scratch.ffn_gate_up, &mut scratch.ffn_act);
+                }
+                for t in 0..s_c {
+                    net.rmsnorm_inplace(layout.card_norm_out, &mut scratch.card_seq[t * d..(t + 1) * d]);
+                }
+                us_card_blocks += t0.elapsed().as_secs_f64() * 1e6;
+
+                let t0 = Instant::now();
+                black_box(net.run_readout_heads(&obs, Some(&cache), 0, &layout.heads, &mut scratch));
+                us_readout += t0.elapsed().as_secs_f64() * 1e6;
+            }
+            let inv = 1.0 / iters as f64;
+            println!("\n=== Native {label} [ply26] Stage Profile ({:.2} MB weights) ===", bytes.len() as f64 / (1024.0 * 1024.0));
+            println!("  Total forward_with_scratch  : {:7.1} us (100.0%)", total_us);
+            println!("  Input grid + global encode  : {:7.1} us ({:5.1}%)", us_grid_enc * inv, 100.0 * us_grid_enc * inv / total_us);
+            println!("  Stage 1+2 (3xStem + 1xAxial): {:7.1} us ({:5.1}%)", us_stem_axial * inv, 100.0 * us_stem_axial * inv / total_us);
+            println!("  Stage 3 (History 1L)        : {:7.1} us ({:5.1}%)", us_hist * inv, 100.0 * us_hist * inv / total_us);
+            println!("  Stage 4 (Card Cross 3L)     : {:7.1} us ({:5.1}%)", us_card_blocks * inv, 100.0 * us_card_blocks * inv / total_us);
+            println!("  Readout heads (Pol/Val/Bel) : {:7.1} us ({:5.1}%)", us_readout * inv, 100.0 * us_readout * inv / total_us);
         }
     }
 }
