@@ -2177,11 +2177,12 @@
       if (!autoJoinConfig.enabled) return;
       if (reason === "ws_disconnected" && activeWs?.readyState === WebSocket.OPEN) return;
       const cur = selectActiveTable();
-      // Only guard against interrupting a live game when the WebSocket is still alive;
-      // if reason === "ws_disconnected", `cur` is stale pre-disconnect state and blocking
-      // reload would deadlock forever on PlayOK's "CONNECT" screen.
+      // Guard against interrupting a live game. Only override for `ws_disconnected` once the
+      // WebSocket has been continuously dead for >= 180s (past PlayOK's reconnect window),
+      // so brief 60s drops never reload prematurely while permanent drops never deadlock forever.
+      const wsDeadMs = wsDisconnectedAt ? Date.now() - wsDisconnectedAt : 0;
       if (
-        reason !== "ws_disconnected" &&
+        !(reason === "ws_disconnected" && wsDeadMs >= 180000) &&
         cur &&
         cur.mySeat >= 0 &&
         (cur.ja & 1) !== 0 &&

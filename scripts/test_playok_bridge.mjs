@@ -1884,9 +1884,8 @@ const playState = {
   console.log("PASS Test 46: Proactive high-Elo room hunt leaves weak table for known stronger room #100...");
 }
 {
-  // Test 47: Mid-game WebSocket disconnect must auto-click visible CONNECT button immediately
-  // and must NOT be deadlocked by stale active-game state if WS stays closed > 45s.
-  const h = createHarness();
+  // Test 47: Mid-game WebSocket disconnect must auto-click visible CONNECT button immediately,
+  // hold 60s without reloading, and break deadlock via reload after 180s dead WS.
   let connectClicks = 0;
   const connectBtn = {
     textContent: "CONNECT",
@@ -1895,19 +1894,23 @@ const playState = {
       connectClicks++;
     },
   };
-  h.window.document.querySelectorAll = (sel) => (sel === "button" ? [connectBtn] : []);
+  const h = createHarness(null, { buttons: [connectBtn] });
   h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
   h.serverSend({ i: [73, 233] });
   h.serverSend({ i: [88, 233, 5, 1, 0] }); // seated in active game (ja=1, gameOutcome=8)
   h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
   h.advance(1000);
   // Simulate mid-game WS drop while table still has (ja & 1) !== 0 && gameOutcome === 8
-  h.ws.readyState = 3; // CLOSED
+  h.socket.readyState = 3;
+  h.socket.emit("close", {});
   h.advance(12000);
   assert.ok(connectClicks >= 1, `expected CONNECT button to be auto-clicked, got ${connectClicks}`);
-  // If CONNECT didn't restore WS after >45s, recoverToLobby('ws_disconnected') must reload cleanly (no deadlock!)
-  h.advance(46000);
-  assert.ok(h.reloads >= 1, `expected recoverToLobby('ws_disconnected') to reload after 45s even mid-game, got reloads=${h.reloads}`);
-  console.log("PASS Test 47: Mid-game WS disconnect auto-clicks CONNECT and recovers cleanly after 45s without deadlocking");
+  // At 60s, must NOT hard-reload yet (gives PlayOK / CONNECT time to reconnect in-place)
+  h.advance(48000);
+  assert.equal(h.reloadCount, 0, "must not hard-reload mid-game before 180s");
+  // Once WS has stayed permanently dead >= 180s, recoverToLobby('ws_disconnected') must break deadlock
+  h.advance(160000);
+  assert.ok(h.reloadCount >= 1, `expected recoverToLobby('ws_disconnected') to reload after 180s dead WS, got reloadCount=${h.reloadCount}`);
+  console.log("PASS Test 47: Mid-game WS disconnect auto-clicks CONNECT, holds 60s, and breaks deadlock after 180s");
 }
 console.log("All 47 PlayOK simulation tests passed");
