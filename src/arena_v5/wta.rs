@@ -1178,7 +1178,19 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         None => DefenderPool::Production(&defender),
     };
     let config = |arm: &Arm, crc: &Value| {
-        json!({
+        let pass_search_json = json!({
+            "enabled": arm.engine.cfg.pass_search.enabled,
+            "top_k": arm.engine.cfg.pass_search.top_k,
+            "anchors": arm.engine.cfg.pass_search.heuristic_anchors,
+            "worlds": arm.engine.cfg.pass_search.rollout_worlds,
+            "prior_w0": arm.engine.cfg.pass_search.prior_pseudo_worlds,
+            "tf_worlds": arm.engine.cfg.pass_search.root_tf_worlds,
+            "tf_equiv": arm.engine.cfg.pass_search.root_tf_equiv_worlds,
+            "tf_trick": arm.engine.cfg.pass_search.root_tf_trick,
+            "tf_on_finalists": arm.engine.cfg.pass_search.root_tf_on_finalists,
+            "opp_neural_pct": arm.engine.cfg.pass_search.opp_neural_pass_pct,
+        });
+        let mut obj = json!({
             "profile": "production", "dd_lut": arm.engine.dd_lut,
             "dd_budget_ms": arm.engine.dd_budget_ms, "pass_k": arm.engine.cfg.pass_top_k,
             "play_worlds": arm.engine.cfg.play_worlds,
@@ -1195,6 +1207,8 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
             "v10_moon_and_pass_fixes": arm.engine.cfg.v10_moon_and_pass_fixes,
             "dd_clean_prior": arm.engine.cfg.dd_clean_prior,
             "full_neural_opp_rollout": arm.engine.cfg.full_neural_opp_rollout,
+        });
+        let extra = json!({
             "alpha_mu": arm.engine.cfg.alpha_mu,
             "belief_mix_lambda": arm.engine.cfg.belief_mix_lambda,
             "alpha_mu_v2": arm.engine.cfg.alpha_mu_v2,
@@ -1208,21 +1222,16 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
             "root_transformer_prior_non_diluting": arm.engine.cfg.root_transformer_prior_non_diluting,
             "root_transformer_belief_temp": arm.engine.cfg.root_transformer_belief_temp,
             "use_play_v4_belief": arm.engine.cfg.use_play_v4_belief,
-            "pass_search": {
-                "enabled": arm.engine.cfg.pass_search.enabled,
-                "top_k": arm.engine.cfg.pass_search.top_k,
-                "anchors": arm.engine.cfg.pass_search.heuristic_anchors,
-                "worlds": arm.engine.cfg.pass_search.rollout_worlds,
-                "prior_w0": arm.engine.cfg.pass_search.prior_pseudo_worlds,
-                "tf_worlds": arm.engine.cfg.pass_search.root_tf_worlds,
-                "tf_equiv": arm.engine.cfg.pass_search.root_tf_equiv_worlds,
-                "tf_trick": arm.engine.cfg.pass_search.root_tf_trick,
-                "tf_on_finalists": arm.engine.cfg.pass_search.root_tf_on_finalists,
-                "opp_neural_pct": arm.engine.cfg.pass_search.opp_neural_pass_pct,
-            },
+            "pass_search": pass_search_json,
             "leaf_diagnostics": arm.engine.leaf_diagnostics().is_some(),
             "checkpoint_crc32": crc
-        })
+        });
+        if let (Some(dst), Some(src)) = (obj.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        obj
     };
     let defenders_cfg = match zoo_table.as_ref() {
         Some(zoo) => json!({
