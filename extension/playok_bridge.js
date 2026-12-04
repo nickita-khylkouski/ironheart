@@ -2175,7 +2175,13 @@
     publishState(true);
     setTimeout(() => {
       if (!autoJoinConfig.enabled) return;
-      if (reason === "ws_disconnected" && activeWs?.readyState === WebSocket.OPEN) return;
+      if (
+        reason === "ws_disconnected" &&
+        activeWs?.readyState === WebSocket.OPEN &&
+        !findVisibleConnectButton()
+      ) {
+        return;
+      }
       const cur = selectActiveTable();
       // Guard against interrupting a live game. Only override for `ws_disconnected` once the
       // WebSocket has been continuously dead for >= 180s (past PlayOK's reconnect window),
@@ -2354,6 +2360,22 @@
     return { paused: false, reason: "", blockingPeer: null };
   }
 
+  function findVisibleConnectButton() {
+    try {
+      return (
+        Array.from(document.querySelectorAll("button")).find(
+          (b) =>
+            b.offsetParent !== null &&
+            !b.disabled &&
+            b.textContent &&
+            b.textContent.trim().toUpperCase() === "CONNECT"
+        ) || null
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   function autoJoinTick() {
     const now = Date.now();
     const leaseState = syncTabLease(now);
@@ -2363,7 +2385,46 @@
       return;
     }
 
-    // Watchdog 0: WebSocket closed / dropped unexpectedly (e.g. post-abandonment kick or network drop),
+    // Watchdog 0a: PlayOK is actively showing a visible "CONNECT" reconnect button on screen.
+    // Handle this unconditionally (even if !wsConnectedEver after a failed reload handshake, or
+    // if activeWs is stuck in a zombie OPEN/CONNECTING state while PlayOK's UI dropped the session).
+    const visibleConnectBtn = !leaseState.paused ? findVisibleConnectButton() : null;
+    if (visibleConnectBtn) {
+      if (!wsDisconnectedAt) wsDisconnectedAt = now;
+      const downSec = Math.round((now - wsDisconnectedAt) / 1000);
+      let clickedConnect = false;
+      if (now - lastJoinActionAt >= 10000) {
+        try {
+          lastJoinActionAt = now;
+          visibleConnectBtn.click();
+          clickedConnect = true;
+          autoJoinStatus = `Disconnected (${downSec}s) → clicking CONNECT…`;
+          emitBridgeEvent("watchdog_click_connect", {
+            disconnectedMs: now - wsDisconnectedAt,
+            tableId: activeTableId,
+            wsConnectedEver,
+          });
+          publishState(true);
+        } catch (_) {
+          // ignore in non-browser env
+        }
+      }
+      if (!clickedConnect) {
+        autoJoinStatus = `Disconnected (${downSec}s) — CONNECT visible…`;
+      }
+      if (now - wsDisconnectedAt > 45000) {
+        recoverToLobby("ws_disconnected", {
+          disconnectedMs: now - wsDisconnectedAt,
+          tableId: activeTableId,
+          connectVisible: true,
+        });
+      } else if (!clickedConnect) {
+        publishState(false);
+      }
+      return;
+    }
+
+    // Watchdog 0b: WebSocket closed / dropped unexpectedly (e.g. post-abandonment kick or network drop),
     // OR we landed on the logged-in PlayOK Hearts main screen (no WebSocket opened yet).
     if (!activeWs || activeWs.readyState !== WebSocket.OPEN) {
       if (wsConnectedEver) {
@@ -2374,41 +2435,13 @@
         }
         if (!wsDisconnectedAt) wsDisconnectedAt = now;
         const downSec = Math.round((now - wsDisconnectedAt) / 1000);
-        // Fast path: if PlayOK shows a visible "CONNECT" reconnect button, click it immediately
-        // (with 10s cooldown) so mid-game disconnects reconnect in-place without abandoning!
-        let clickedConnect = false;
-        if (now - lastJoinActionAt >= 10000) {
-          try {
-            const connectBtn = Array.from(document.querySelectorAll("button")).find(
-              (b) =>
-                b.offsetParent !== null &&
-                b.textContent &&
-                b.textContent.trim().toUpperCase() === "CONNECT"
-            );
-            if (connectBtn) {
-              lastJoinActionAt = now;
-              connectBtn.click();
-              clickedConnect = true;
-              autoJoinStatus = `WS disconnected (${downSec}s) → clicking CONNECT…`;
-              emitBridgeEvent("watchdog_click_connect", {
-                disconnectedMs: now - wsDisconnectedAt,
-                tableId: activeTableId,
-              });
-              publishState(true);
-            }
-          } catch (_) {
-            // ignore in non-browser env
-          }
-        }
-        if (!clickedConnect) {
-          autoJoinStatus = `WS disconnected (${downSec}s) — waiting…`;
-        }
+        autoJoinStatus = `WS disconnected (${downSec}s) — waiting…`;
         if (now - wsDisconnectedAt > 45000) {
           recoverToLobby("ws_disconnected", {
             disconnectedMs: now - wsDisconnectedAt,
             tableId: activeTableId,
           });
-        } else if (!clickedConnect) {
+        } else {
           publishState(false);
         }
       } else {
@@ -3188,6 +3221,9 @@
         }
       });
       ws.addEventListener("error", () => {
+        if (activeWs === ws && ws.readyState !== WebSocket.OPEN && !wsDisconnectedAt) {
+          wsDisconnectedAt = Date.now();
+        }
         emitBridgeEvent("ws_error", { tableId: activeTableId });
       });
       ws.addEventListener("message", (ev) => {
@@ -3257,6 +3293,13 @@
   });
 
   window.addEventListener("hashchange", () => publishState(true));
+  window.addEventListener("online", () => {
+    emitBridgeEvent("network_online", { tableId: activeTableId });
+    if (autoJoinConfig.enabled) {
+      lastJoinActionAt = 0;
+      autoJoinTick();
+    }
+  });
   setInterval(() => publishState(false), 350);
   setInterval(() => autoJoinTick(), 2200);
 })();

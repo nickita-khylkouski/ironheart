@@ -1913,4 +1913,37 @@ const playState = {
   assert.ok(h.reloadCount >= 1, `expected recoverToLobby('ws_disconnected') to reload after 180s dead WS, got reloadCount=${h.reloadCount}`);
   console.log("PASS Test 47: Mid-game WS disconnect auto-clicks CONNECT, holds 60s, and breaks deadlock after 180s");
 }
-console.log("All 47 PlayOK simulation tests passed");
+{
+  // Test 48: Visible CONNECT button must be auto-clicked & recovered even if !wsConnectedEver
+  // (failed initial handshake after reload) OR activeWs is a stale zombie OPEN socket.
+  let clicksInit = 0;
+  const btnInit = {
+    textContent: "CONNECT",
+    offsetParent: {},
+    click() {
+      clicksInit++;
+    },
+  };
+  const hInit = createHarness(null, { connectSocket: false, buttons: [btnInit] });
+  hInit.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hInit.advance(12000);
+  assert.ok(clicksInit >= 1, `expected CONNECT click even when !wsConnectedEver, got ${clicksInit}`);
+  hInit.advance(50000);
+  assert.ok(hInit.reloadCount >= 1, `expected reload recovery if initial CONNECT persists >45s, got ${hInit.reloadCount}`);
+
+  let clicksZombie = 0;
+  const btnZombie = {
+    textContent: "CONNECT",
+    offsetParent: {},
+    click() {
+      clicksZombie++;
+    },
+  };
+  const hZombie = createHarness(null, { buttons: [btnZombie] });
+  // Socket still reports readyState === 1 (OPEN), yet PlayOK UI is showing CONNECT!
+  hZombie.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hZombie.advance(12000);
+  assert.ok(clicksZombie >= 1, `expected CONNECT click even on zombie OPEN socket, got ${clicksZombie}`);
+  console.log("PASS Test 48: Unconditional CONNECT watchdog handles failed initial handshake and zombie OPEN sockets");
+}
+console.log("All 48 PlayOK simulation tests passed");
