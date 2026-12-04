@@ -40,8 +40,20 @@ pub struct WtaArgs {
     /// Candidate neural value contribution in play and pass continuations (0 disables it).
     #[arg(long)]
     value_leaf_blend: Option<f64>,
+    /// Candidate-only opt-in: replace a neural leaf with an exact point
+    /// settlement when public information proves every remaining trick is
+    /// forced for the acting leader. Control and defenders keep existing
+    /// behavior. Not compatible with `--aa`.
+    #[arg(long)]
+    exact_value_sweep: bool,
+    /// Attach separate aggregate leaf counters to candidate and control (not
+    /// defenders) and report first eligible leaf queries and public-proof
+    /// matches after execution. No value override; instrumentation can affect
+    /// wall-clock-limited search work.
+    #[arg(long)]
+    leaf_diagnostics: bool,
     /// Compare two independent baseline executions.
-    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","pass_k","candidate_play","candidate_pass","candidate_belief"])]
+    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief"])]
     aa: bool,
     /// Evaluate the compact terminal LUT and current-trick queen bounds.
     #[arg(long)]
@@ -219,6 +231,12 @@ fn paired(pairs: &[[f64; 2]]) -> Value {
     let sums = pairs
         .iter()
         .fold([0., 0.], |[a, b], p| [a + p[0], b + p[1]]);
+    if pairs.len() < 2 {
+        return json!({"delta_p": (n > 0).then(|| (sums[0]-sums[1])/n as f64),
+            "delta_p_ci95": null, "delta_elo": if n>0 {extended_number(elo(sums[0],sums[1],n))} else {Value::Null},
+            "delta_elo_ci95": null, "bootstrap_replicates":0, "undefined_elo_resamples":0,
+            "uncertainty": "at least two independent families are required"});
+    }
     let mut rng = SmallRng::seed_from_u64(0x17ba7);
     let mut dp = Vec::with_capacity(BOOTSTRAPS);
     let mut de = Vec::with_capacity(BOOTSTRAPS);
@@ -265,6 +283,9 @@ fn apply_options(candidate: &mut Arm, args: &WtaArgs) {
     if let Some(v) = args.value_leaf_blend {
         candidate.engine.cfg.neural_value_leaf_blend = v;
     }
+    if args.exact_value_sweep {
+        candidate.engine.cfg.neural_value_exact_sweep = true;
+    }
     if let Some(v) = args.pass_k {
         candidate.engine.cfg.pass_top_k = v;
     }
@@ -286,6 +307,10 @@ fn paired_rate(families: &[Counts], numerator: usize, denominator: usize) -> Val
     };
     let mut indices: Vec<_> = (0..families.len()).collect();
     let estimate = difference(&indices);
+    if families.len() < 2 {
+        return json!({"delta_per_100": estimate, "ci95":null,
+            "undefined_resamples":0, "uncertainty":"at least two independent families are required"});
+    }
     let mut samples = Vec::with_capacity(BOOTSTRAPS);
     let mut rng = SmallRng::seed_from_u64(0x17ba7);
     for _ in 0..BOOTSTRAPS {
@@ -350,6 +375,8 @@ fn summarize(reports: &[Value]) -> Result<Value, String> {
                 || !config["pass_k"].is_u64()
                 || !config["dd_blend"].is_number()
                 || !config["value_leaf_blend"].is_number()
+                || !config["exact_value_sweep"].is_boolean()
+                || !config["leaf_diagnostics"].is_boolean()
                 || ["belief", "play", "pass"]
                     .iter()
                     .any(|k| !config["checkpoint_crc32"][k].is_string())
@@ -454,7 +481,7 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         engine: production_gm(&args.tier, WTA, true, true),
         moon: choose_moon_option,
     };
-    let control = baseline();
+    let mut control = baseline();
     let defender = baseline();
     let cand_belief_crc = match &args.candidate_belief {
         Some(p) => load_path(p, load_belief_model)?,
@@ -475,6 +502,14 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     });
     let mut candidate = baseline();
     apply_options(&mut candidate, &args);
+    if args.leaf_diagnostics {
+        for arm in [&mut candidate, &mut control] {
+            arm.engine.set_leaf_diagnostics(Some((
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            )));
+        }
+    }
     let candidate_lut = candidate.engine.dd_lut;
     let candidate_budget_ms = candidate.engine.dd_budget_ms;
     let defenders = &defender;
@@ -483,7 +518,10 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
             "profile": "production", "dd_lut": arm.engine.dd_lut,
             "dd_budget_ms": arm.engine.dd_budget_ms, "pass_k": arm.engine.cfg.pass_top_k,
             "dd_blend": arm.engine.search_weights.dd_uncertain_blend,
-            "value_leaf_blend": arm.engine.cfg.neural_value_leaf_blend, "checkpoint_crc32": crc
+            "value_leaf_blend": arm.engine.cfg.neural_value_leaf_blend,
+            "exact_value_sweep": arm.engine.cfg.neural_value_exact_sweep,
+            "leaf_diagnostics": arm.engine.leaf_diagnostics().is_some(),
+            "checkpoint_crc32": crc
         })
     };
     let configs = json!({"candidate": config(&candidate, &candidate_checkpoints),
@@ -547,6 +585,15 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
             counts = [[0; 5]; 2];
         }
     }
+    let diagnostics = |arm: &Arm| arm.engine.leaf_diagnostics().map(|(first, proved)| {
+        use std::sync::atomic::Ordering;
+        json!({"first_leaf_queries": first.load(Ordering::Relaxed),
+               "proved_leaf_queries": proved.load(Ordering::Relaxed)})
+    });
+    let leaf_diagnostics = args.leaf_diagnostics.then(|| json!({
+        "candidate": diagnostics(&candidate), "control": diagnostics(&control),
+        "scope": "separate focal-controller aggregates; defenders excluded; no family rates"
+    }));
     let [candidate, control] = totals.map(|s| s.report(4 * args.families));
     let executable = std::fs::read(std::env::current_exe().map_err(|e|e.to_string())?)
         .map_err(|e|e.to_string())?;
@@ -573,6 +620,8 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         "dd_blend": args.dd_blend,
         "pass_k": args.pass_k,
         "value_leaf_blend": args.value_leaf_blend,
+        "exact_value_sweep": args.exact_value_sweep,
+        "leaf_diagnostics": leaf_diagnostics,
         "candidate": candidate,
         "control": control,
         "paired": paired(&pairs),
@@ -606,6 +655,8 @@ mod tests {
             vec!["--value-leaf-blend", "0"],
             vec!["--dd-budget-ms", "31"],
             vec!["--dd-lut"],
+            vec!["--exact-value-sweep"],
+            vec!["--leaf-diagnostics"],
         ] {
             let matches = Cli::command().get_matches_from(std::iter::once("test").chain(flags));
             let args = Cli::from_arg_matches(&matches).unwrap().args;
@@ -630,6 +681,12 @@ mod tests {
             );
             assert_eq!(candidate.engine.cfg.neural_value_leaf_blend,
                 args.value_leaf_blend.unwrap_or(control.engine.cfg.neural_value_leaf_blend));
+            // The opt-in exact sweep must reach only the candidate.
+            assert_eq!(
+                candidate.engine.cfg.neural_value_exact_sweep,
+                args.exact_value_sweep
+            );
+            assert!(!control.engine.cfg.neural_value_exact_sweep);
             assert_eq!(candidate.engine.cfg.neural_prior_blend,control.engine.cfg.neural_prior_blend);
             assert_eq!(candidate.engine.cfg.neural_rollout_policy,control.engine.cfg.neural_rollout_policy);
             assert_eq!(
@@ -643,7 +700,8 @@ mod tests {
     #[test]
     fn summary_checks_family_identity_and_configuration() {
         let config = json!({"profile":"production","dd_lut":true,"dd_budget_ms":108,
-            "pass_k":8,"dd_blend":0.4,"value_leaf_blend":0.35,"checkpoint_crc32":{"belief":"b","pass":"s","play":"p"}});
+            "pass_k":8,"dd_blend":0.4,"value_leaf_blend":0.35,"exact_value_sweep":false,"leaf_diagnostics":false,
+            "checkpoint_crc32":{"belief":"b","pass":"s","play":"p"}});
         let report = |idx: usize| {
             json!({
                 "pool":Pool::Development,"tier":"gm","target":75,"objective":"winner_take_all",
@@ -664,6 +722,44 @@ mod tests {
         let mut different = report(1);
         different["effective_configurations"]["control"]["dd_lut"] = false.into();
         assert!(summarize(&[report(0), different]).is_err());
+        // The new identity field must be present and identical across arms.
+        let mut missing = report(1);
+        missing["effective_configurations"]["control"]
+            .as_object_mut()
+            .unwrap()
+            .remove("exact_value_sweep");
+        assert!(summarize(&[report(0), missing]).is_err());
+        let mut swept = report(1);
+        swept["effective_configurations"]["candidate"]["exact_value_sweep"] = true.into();
+        assert!(summarize(&[report(0), swept]).is_err());
+    }
+
+    #[test]
+    fn aa_conflicts_with_exact_sweep_but_allows_symmetric_diagnostics() {
+        use clap::{CommandFactory, FromArgMatches, Parser};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: WtaArgs,
+        }
+        for flags in [
+            vec!["--aa", "--exact-value-sweep"],
+
+        ] {
+            let matches = Cli::command().try_get_matches_from(std::iter::once("test").chain(flags));
+            assert!(matches.is_err(), "--aa must reject candidate-only options");
+        }
+        assert!(Cli::command().try_get_matches_from(["test", "--aa", "--leaf-diagnostics"]).is_ok());
+        // Without --aa the same flags parse cleanly.
+        for flags in [
+            vec!["--exact-value-sweep"],
+            vec!["--leaf-diagnostics"],
+        ] {
+            let matches = Cli::command().get_matches_from(std::iter::once("test").chain(flags));
+            let args = Cli::from_arg_matches(&matches).unwrap().args;
+            assert!(!args.aa);
+        }
     }
 
     #[test]
@@ -692,8 +788,19 @@ mod tests {
     }
 
     #[test]
+    fn one_family_reports_no_confidence_interval() {
+        let report = paired(&[[2., 1.]]);
+        assert_eq!(report["delta_p"], 0.25);
+        assert!(report["delta_p_ci95"].is_null());
+        assert_eq!(report["bootstrap_replicates"],0);
+        let rates = paired_rate(&[[[12,10,2,1,1],[6,4,2,1,1]]],2,1);
+        assert_eq!(rates["delta_per_100"],-30.);
+        assert!(rates["ci95"].is_null());
+    }
+
+    #[test]
     fn all_loss_bootstrap_reports_unidentified_odds() {
-        let report = paired(&[[0., 0.]]);
+        let report = paired(&[[0., 0.];2]);
         assert!(report["delta_elo"].is_null());
         assert_eq!(report["delta_p"], 0.);
         assert_eq!(report["delta_elo_ci95"], json!(["-inf", "+inf"]));

@@ -1,0 +1,229 @@
+{
+  "allow_moon_minus_26": true,
+  "candidate": {
+    "conceded_moons_per_100": 15.151515151515152,
+    "dd_seven_ms_p50_p95_p99": [
+      108.023792,
+      108.04125,
+      108.04475
+    ],
+    "dd_six_ms_p50_p95_p99": [
+      36.717125,
+      108.026333,
+      108.028083
+    ],
+    "deep_dd_ms_p50_p95_p99": [
+      108.01625,
+      108.040041,
+      108.04475
+    ],
+    "hands": 33,
+    "matches": 4,
+    "ordinary_hands": 26,
+    "ordinary_qs_takes": 5,
+    "own_moons_per_100": 6.0606060606060606,
+    "p_first": 0.25,
+    "pass_ms_p50_p95_p99": [
+      63.144917,
+      71.008375,
+      71.855625
+    ],
+    "play_ms_p50_p95_p99": [
+      3.238666,
+      108.0215,
+      108.036916
+    ],
+    "qs_takes_per_100": 21.21212121212121,
+    "wins": 1.0
+  },
+  "candidate_checkpoint_crc32": {
+    "belief": "d10e550d",
+    "pass": "d8ba5ee5",
+    "play": "6732393e"
+  },
+  "checkpoint_crc32": {
+    "belief": "d10e550d",
+    "pass": "d8ba5ee5",
+    "play": "6732393e"
+  },
+  "control": {
+    "conceded_moons_per_100": 13.157894736842106,
+    "dd_seven_ms_p50_p95_p99": [
+      108.02675,
+      108.038833,
+      108.042084
+    ],
+    "dd_six_ms_p50_p95_p99": [
+      41.261292,
+      108.042916,
+      108.055583
+    ],
+    "deep_dd_ms_p50_p95_p99": [
+      108.020834,
+      108.042084,
+      108.055583
+    ],
+    "hands": 38,
+    "matches": 4,
+    "ordinary_hands": 30,
+    "ordinary_qs_takes": 8,
+    "own_moons_per_100": 7.894736842105264,
+    "p_first": 0.5,
+    "pass_ms_p50_p95_p99": [
+      65.19425,
+      76.946625,
+      111.048875
+    ],
+    "play_ms_p50_p95_p99": [
+      4.145375,
+      108.02675,
+      108.041959
+    ],
+    "qs_takes_per_100": 28.947368421052634,
+    "wins": 2.0
+  },
+  "control_configuration": "production",
+  "dd_blend": null,
+  "dd_budget_ms": 108,
+  "dd_lut": true,
+  "defenders": "three frozen production copies",
+  "effective_configurations": {
+    "candidate": {
+      "checkpoint_crc32": {
+        "belief": "d10e550d",
+        "pass": "d8ba5ee5",
+        "play": "6732393e"
+      },
+      "dd_blend": 1.0,
+      "dd_budget_ms": 108,
+      "dd_lut": true,
+      "exact_value_sweep": true,
+      "leaf_diagnostics": true,
+      "pass_k": 16,
+      "profile": "production",
+      "value_leaf_blend": 0.35
+    },
+    "control": {
+      "checkpoint_crc32": {
+        "belief": "d10e550d",
+        "pass": "d8ba5ee5",
+        "play": "6732393e"
+      },
+      "dd_blend": 1.0,
+      "dd_budget_ms": 108,
+      "dd_lut": true,
+      "exact_value_sweep": false,
+      "leaf_diagnostics": true,
+      "pass_k": 16,
+      "profile": "production",
+      "value_leaf_blend": 0.35
+    },
+    "defenders": {
+      "checkpoint_crc32": {
+        "belief": "d10e550d",
+        "pass": "d8ba5ee5",
+        "play": "6732393e"
+      },
+      "dd_blend": 1.0,
+      "dd_budget_ms": 108,
+      "dd_lut": true,
+      "exact_value_sweep": false,
+      "leaf_diagnostics": false,
+      "pass_k": 16,
+      "profile": "production",
+      "value_leaf_blend": 0.35
+    }
+  },
+  "exact_value_sweep": true,
+  "executable_crc32": "e37a2057",
+  "families": 1,
+  "family_count_fields": [
+    "hands",
+    "ordinary_hands",
+    "ordinary_qs_takes",
+    "own_moons",
+    "conceded_moons"
+  ],
+  "family_counts": [
+    {
+      "arms": [
+        [
+          33,
+          26,
+          5,
+          2,
+          5
+        ],
+        [
+          38,
+          30,
+          8,
+          3,
+          5
+        ]
+      ],
+      "family": "119153740749554756",
+      "index": 1048192
+    }
+  ],
+  "family_wins": [
+    [
+      1.0,
+      2.0
+    ]
+  ],
+  "family_wins_order": [
+    "candidate",
+    "control"
+  ],
+  "first_family": 1048192,
+  "leaf_diagnostics": {
+    "candidate": {
+      "first_leaf_queries": 155167,
+      "proved_leaf_queries": 11458
+    },
+    "control": {
+      "first_leaf_queries": 178847,
+      "proved_leaf_queries": 13529
+    },
+    "scope": "separate focal-controller aggregates; defenders excluded; no family rates"
+  },
+  "objective": "winner_take_all",
+  "paired": {
+    "bootstrap_replicates": 0,
+    "delta_elo": -190.84850188786498,
+    "delta_elo_ci95": null,
+    "delta_p": -0.25,
+    "delta_p_ci95": null,
+    "uncertainty": "at least two independent families are required",
+    "undefined_elo_resamples": 0
+  },
+  "paired_rates": {
+    "conceded_moons_per_100_hands": {
+      "ci95": null,
+      "delta_per_100": 1.9936204146730474,
+      "uncertainty": "at least two independent families are required",
+      "undefined_resamples": 0
+    },
+    "ordinary_qs_per_100_ordinary_hands": {
+      "ci95": null,
+      "delta_per_100": -7.435897435897434,
+      "uncertainty": "at least two independent families are required",
+      "undefined_resamples": 0
+    },
+    "own_moons_per_100_hands": {
+      "ci95": null,
+      "delta_per_100": -1.8341307814992018,
+      "uncertainty": "at least two independent families are required",
+      "undefined_resamples": 0
+    }
+  },
+  "pass_k": null,
+  "pool": "Development",
+  "qs_breaks_hearts": true,
+  "target": 75,
+  "tie_at_target": "share_first",
+  "tier": "gm-ultra",
+  "value_leaf_blend": null,
+  "workers": 4
+}

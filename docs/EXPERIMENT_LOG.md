@@ -198,3 +198,11 @@ The paired selection-only value-loss diagnostic is also archived in [this JSON](
 The reserved GM-ultra pilot completed 64 matches per arm on 16 paired development families. Disabling value earned 12.5 first-place shares against 13.3333 for the .35 control. The difference was −1.3021 pp with a paired 95% interval [−14.8438,+11.4583]. This is unresolved and does not justify changing production. The [pilot report](../ml/opt_reviews/value_leaf_off_pilot.md) records command, raw evidence, correct arm-specific denominators, the exact executable and timing limitations. The final holdout remained closed.
 
 The pilot binary predates the tie-aware terminal-ceiling optimization. It retained the same corrected tie policy on both arms, and effective configurations differed only in the value blend. Do not pool it with a later binary. The next experiment targets actual proved-sweep leaves with an opt-in exact-settlement override and query counters; implementation does not imply a measured gain or a default change.
+
+## 22. Implement and exercise an opt-in exact leaf correction
+
+Azure DeepSeek Flash implemented a public forced-sweep proof and candidate-only arena switch. Astra independently reviewed the proof and both play/pass insertion points. Parent integration gave each focal arm separate counters, retained the loaded-net gate, allowed symmetric A/A instrumentation, made single-family confidence intervals unavailable, and corrected a stale no-network diagnostic fixture. Default strategy and checkpoint semantics remain unchanged; instrumentation itself adds work and can affect deadlines.
+
+The [experiment report](../ml/opt_reviews/exact_sweep_leaf_experiment.md) contains the public-information proof, negative tests, cross-objective DD checks, command and limits. Release tests passed 162 with five ignored. Rebuilt WASM package checks passed.
+
+A GM-ultra mechanism smoke completed family 1048192, four matches per arm. The proof fired 11,458 times in 155,167 candidate leaf queries and 13,529 in 178,847 control queries. These highly related simulated-query counts establish path coverage in that smoke, not general production frequency or strength. The one-family match outcome is not a strength gate. Keep the correction opt-in, keep production unchanged, and preserve final data for a locked candidate.

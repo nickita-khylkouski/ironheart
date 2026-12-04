@@ -49,6 +49,52 @@ fn eval_neural_value_utility(net: &PlayPolicyValueNet, view: &PlayerView, my: us
     (v_u01 as f64) * scale
 }
 
+/// Public, no-lookahead proof that every remaining trick is forced for the
+/// acting leader, plus exact settlement of all remaining penalty points.
+///
+/// Returns `None` unless the observation is a nonterminal empty table where
+/// `view.seat` is the leader with a nonempty hand and **every** card of that
+/// hand strictly outranks **every** unseen card of the same suit. Under that
+/// condition every legal own lead wins (opponents must follow lower or
+/// discard, and a discard cannot win), so the leader keeps the lead and takes
+/// every remaining penalty card.
+///
+/// Only public information is read: `view.hand`, `view.played`, the scoring
+/// fields, and the rules. No sampled private opponent hand or `initial_hand`
+/// is consulted. The exact raw vector is settled through the same
+/// `hand_outcome_utility_with_rules` path used by terminal rollouts so actual
+/// moon, objective, target and tie rules apply.
+#[inline]
+fn exact_sweep_settlement(view: &PlayerView) -> Option<[f32; 4]> {
+    // Nonterminal empty table, actor on lead, nonempty own hand.
+    if view.trick_len != 0 || view.trick_leader != view.seat || view.hand.is_empty() {
+        return None;
+    }
+    // Unseen = cards neither played nor in our hand (i.e. still in opponents' hands).
+    let unseen = CardSet::FULL.difference(view.played.union(view.hand));
+    // Every own card must strictly outrank every unseen card of the same suit.
+    let sweeps = view.hand.iter().all(|c| {
+        unseen
+            .iter()
+            .all(|d| d.suit() != c.suit() || d.rank_u8() < c.rank_u8())
+    });
+    if !sweeps {
+        return None;
+    }
+    // All 26 penalty points are either already scored or still unplayed.
+    // The leader takes every remaining one.
+    let mut raw = view.hand_points;
+    let remaining: u32 = 26u32.saturating_sub(raw.iter().map(|&p| p as u32).sum());
+    raw[view.seat] = raw[view.seat].saturating_add(remaining as u8);
+    Some(hand_outcome_utility_with_rules(
+        view.match_scores,
+        raw,
+        view.target_score,
+        view.objective,
+        view.allow_moon_minus_26,
+    ))
+}
+
 /// Configuration for `GrandmasterBot v4` (Exact Posterior MH-PIMC + CRN Paired Racing +
 /// Thread-Local Exact Double-Dummy Endgame Solver + Stratified Archetype MC-Passer).
 #[derive(Clone, Debug)]
@@ -75,6 +121,11 @@ pub struct PimcConfig {
     pub neural_value_leaf_trick: Option<u8>,
     /// Blend weight for neural value leaf vs rollout (`1.0` = return leaf value immediately).
     pub neural_value_leaf_blend: f64,
+    /// Opt-in: at the first eligible neural value leaf, replace the factored
+    /// estimate with an exact point settlement whenever public information
+    /// proves every remaining trick is forced for the acting leader. Default
+    /// `false`: existing behavior and checkpoint semantics are untouched.
+    pub neural_value_exact_sweep: bool,
     /// Use `play_net` for 50% of opponent rollout moves (`(world_idx + p) & 1 == 0`) for realistic strong defense.
     pub neural_opp_rollout: bool,
     /// Use `play_net` (policy + value leaf) inside MC-Passer world rollouts (`eval_pass_on_worlds`).
@@ -96,6 +147,7 @@ impl PimcConfig {
             neural_prior_blend: 0.75,
             neural_value_leaf_trick: Some(8),
             neural_value_leaf_blend: 0.35,
+            neural_value_exact_sweep: false,
             neural_opp_rollout: true,
             neural_pass_rollout: true,
         }
@@ -115,6 +167,7 @@ impl PimcConfig {
             neural_prior_blend: 0.75,
             neural_value_leaf_trick: Some(8),
             neural_value_leaf_blend: 0.35,
+            neural_value_exact_sweep: false,
             neural_opp_rollout: true,
             neural_pass_rollout: true,
         }
@@ -134,6 +187,7 @@ impl PimcConfig {
             neural_prior_blend: 0.75,
             neural_value_leaf_trick: Some(8),
             neural_value_leaf_blend: 0.35,
+            neural_value_exact_sweep: false,
             neural_opp_rollout: true,
             neural_pass_rollout: true,
         }
@@ -155,6 +209,7 @@ impl PimcConfig {
                 neural_prior_blend: 0.75,
                 neural_value_leaf_trick: Some(8),
                 neural_value_leaf_blend: 0.35,
+                neural_value_exact_sweep: false,
                 neural_opp_rollout: true,
                 neural_pass_rollout: true,
             }
@@ -173,6 +228,7 @@ impl PimcConfig {
                 neural_prior_blend: 0.75,
                 neural_value_leaf_trick: Some(8),
                 neural_value_leaf_blend: 0.35,
+                neural_value_exact_sweep: false,
                 neural_opp_rollout: true,
                 neural_pass_rollout: true,
             }
@@ -231,6 +287,14 @@ pub struct GrandmasterBot {
     /// Optional pass ranker network. When `Some`, its top-K triples seed /
     /// replace the MC-Passer candidate set (see `evaluate_pass_candidates`).
     pub pass_net: Option<Arc<PassRankerNet>>,
+    /// Optional diagnostic counter: the number of first eligible neural value
+    /// leaf queries evaluated (empty-table, lead, in the leaf trick window).
+    /// Purely observational and `None` by default.
+    pub(crate) leaf_first_queries: Option<Arc<AtomicU64>>,
+    /// Optional diagnostic counter: how many of those first leaf queries the
+    /// public exact-sweep proof matched. Purely observational and `None` by
+    /// default.
+    pub(crate) leaf_proof_matches: Option<Arc<AtomicU64>>,
 }
 
 impl GrandmasterBot {
@@ -281,7 +345,82 @@ impl GrandmasterBot {
             belief_net: None,
             play_net: None,
             pass_net: None,
+            leaf_first_queries: None,
+            leaf_proof_matches: None,
         }
+    }
+
+    /// Attach shared diagnostic counters for the first eligible neural value
+    /// leaf queries and public exact-sweep proof matches. Pure observation:
+    /// the proof is computed for counting only unless `neural_value_exact_sweep`
+    /// is set. Counter work can still affect a wall-clock-limited search.
+    /// Builder form.
+    pub fn with_leaf_diagnostics(
+        mut self,
+        first_leaf_queries: Arc<AtomicU64>,
+        proved_leaf_queries: Arc<AtomicU64>,
+    ) -> Self {
+        self.leaf_first_queries = Some(first_leaf_queries);
+        self.leaf_proof_matches = Some(proved_leaf_queries);
+        self
+    }
+
+    /// Attach (or clear) shared diagnostic leaf counters in place.
+    pub fn set_leaf_diagnostics(&mut self, counters: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>) {
+        match counters {
+            Some((first, proved)) => {
+                self.leaf_first_queries = Some(first);
+                self.leaf_proof_matches = Some(proved);
+            }
+            None => {
+                self.leaf_first_queries = None;
+                self.leaf_proof_matches = None;
+            }
+        }
+    }
+
+    /// The attached `(first_leaf_queries, proved_leaf_queries)` counters, if any.
+    pub fn leaf_diagnostics(&self) -> Option<(&Arc<AtomicU64>, &Arc<AtomicU64>)> {
+        match (&self.leaf_first_queries, &self.leaf_proof_matches) {
+            (Some(first), Some(proved)) => Some((first, proved)),
+            _ => None,
+        }
+    }
+
+    /// Whether any leaf diagnostic counter is attached.
+    #[inline]
+    fn leaf_diagnostics_enabled(&self) -> bool {
+        self.leaf_first_queries.is_some() || self.leaf_proof_matches.is_some()
+    }
+
+    #[inline]
+    fn count_leaf_first_query(&self) {
+        if let Some(c) = &self.leaf_first_queries {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn count_leaf_proof_match(&self) {
+        if let Some(c) = &self.leaf_proof_matches {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Compute the public exact-sweep proof at most once per leaf query, only
+    /// when the exact-sweep flag or a diagnostic counter asks for it. Returns
+    /// the exact all-seat settlement utility when the proof holds.
+    #[inline]
+    fn leaf_exact_sweep(&self, pv: &PlayerView) -> Option<[f32; 4]> {
+        if !(self.cfg.neural_value_exact_sweep || self.leaf_diagnostics_enabled()) {
+            return None;
+        }
+        self.count_leaf_first_query();
+        let proved = exact_sweep_settlement(pv);
+        if proved.is_some() {
+            self.count_leaf_proof_match();
+        }
+        proved
     }
 
     /// Rules for legacy pass callers that supply only a target score.
@@ -612,15 +751,19 @@ impl GrandmasterBot {
                 // Optional neural factored-value leaf cutoff / blend (trick_idx in [t, 11)).
                 // Finish active moon runs with the determinized stoppers.
                 if leaf_val.is_none() && leaf_blend > 0.0 && !Self::has_active_moon_run(&st) {
-                    if let (Some(t), Some(net)) =
-                        (self.cfg.neural_value_leaf_trick, self.play_net.as_ref())
-                    {
+                    if let (Some(t), Some(net)) = (self.cfg.neural_value_leaf_trick, self.play_net.as_ref()) {
                         if st.trick_idx >= t && st.trick_idx < 11 {
                             let pv = st.view_for(st.current_player());
-                            let v = eval_neural_value_utility(net, &pv, my);
-                            if leaf_blend >= 1.0 {
-                                return Some(v);
+                            // Opt-in exact public sweep: replace the neural leaf with the
+                            // exact point settlement when every remaining trick is proved.
+                            let proved = self.leaf_exact_sweep(&pv);
+                            if self.cfg.neural_value_exact_sweep {
+                                if let Some(u) = proved {
+                                    return Some(u[my] as f64);
+                                }
                             }
+                            let v = eval_neural_value_utility(net, &pv, my);
+                            if leaf_blend >= 1.0 { return Some(v); }
                             leaf_val = Some(v);
                         }
                     }
@@ -1476,15 +1619,19 @@ impl GrandmasterBot {
                             && leaf_blend > 0.0
                             && !Self::has_active_moon_run(&st)
                         {
-                            if let (Some(t), Some(net)) =
-                                (self.cfg.neural_value_leaf_trick, self.play_net.as_ref())
-                            {
+                            if let (Some(t), Some(net)) = (self.cfg.neural_value_leaf_trick, self.play_net.as_ref()) {
                                 if st.trick_idx >= t && st.trick_idx < 11 {
                                     let pv = st.view_for(st.current_player());
-                                    let v = eval_neural_value_utility(net, &pv, seat);
-                                    if leaf_blend >= 1.0 {
-                                        return (v, None);
+                                    // Opt-in exact public sweep: replace the neural leaf
+                                    // with the exact point settlement when proved.
+                                    let proved = self.leaf_exact_sweep(&pv);
+                                    if self.cfg.neural_value_exact_sweep {
+                                        if let Some(u) = proved {
+                                            return (u[seat] as f64, None);
+                                        }
                                     }
+                                    let v = eval_neural_value_utility(net, &pv, seat);
+                                    if leaf_blend >= 1.0 { return (v, None); }
                                     leaf_val = Some(v);
                                 }
                             }
@@ -2384,5 +2531,271 @@ mod pass_tests {
             (0.0..=100.0).contains(&u_wta),
             "WTA neural leaf should be in [0, 100], got {u_wta}"
         );
+    }
+
+    // --- Exact public sweep leaf experiment ---------------------------------
+
+    fn cards(s: &str) -> Vec<Card> {
+        s.split_whitespace()
+            .map(|x| Card::parse(x).unwrap())
+            .collect()
+    }
+
+    /// Reconstruct the reachable 32-card (8 cards/seat left) witness from
+    /// `examples/value_support_audit.rs`: seat 0 leads trick 8 holding the four
+    /// outstanding hearts plus A♠. Every own lead wins; the final raw vector is
+    /// forced to [4,4,5,13] and seat 1 alone finishes first.
+    fn sweep_witness_state() -> HandState {
+        let rows = [
+            "2C 3C 4C AC",
+            "2S QS 3S KS",
+            "3H TH 4H 2H",
+            "7H 5H 9H 6H",
+            "2D 3D AD 8H",
+            "5C 6C KC 7C",
+            "4S 5S JS 6S",
+            "QC 8C 9C TC",
+            "AS 4D 9D 7S",
+            "JH 5D TD JC",
+            "QH 6D JD 8S",
+            "KH 7D QD 9S",
+            "AH 8D KD TS",
+        ]
+        .map(cards);
+        let mut hands = [CardSet::EMPTY; 4];
+        for row in &rows {
+            for p in 0..4 {
+                hands[p].insert(row[p]);
+            }
+        }
+        assert!(hands.iter().all(|h| h.len() == 13));
+        let scores = [55, 54, 60, 65];
+        let dir = PassDirection::from_hand_index(9);
+        let mut initial = hands;
+        let mut passes = [[Card::parse("2C").unwrap(); 3]; 4];
+        for p in 0..4 {
+            if let Some(to) = dir.recipient(p) {
+                passes[p] = hands[to]
+                    .iter()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap();
+                for c in passes[p] {
+                    initial[to].remove(c);
+                    initial[p].insert(c);
+                }
+            }
+        }
+        let mut st = HandState::new_with_objective(
+            Deal { hands: initial },
+            dir,
+            scores,
+            75,
+            MatchObjective::PlayOkSharedFirst,
+            true,
+        );
+        st.apply_passes(passes);
+        assert_eq!(st.hands, hands);
+        for row in &rows[..8] {
+            for _ in 0..4 {
+                let c = row[st.current_player()];
+                assert!(st.legal_moves_for_current().contains(c));
+                st.play_card(c);
+            }
+        }
+        assert_eq!(
+            (st.trick_idx, st.current_player(), st.hand_points),
+            (8, 0, [0, 4, 5, 13])
+        );
+        st
+    }
+
+    fn dd_value(view: &PlayerView, hands: [CardSet; 4], nodes: u64) -> [f32; 4] {
+        let eg = EndgameState::from_determinized(view, hands);
+        let mut solver = crate::search::endgame::EndgameSolver::new();
+        solver
+            .solve_value_fast(&eg, nodes)
+            .expect("sufficient DD budget")
+    }
+
+    #[test]
+    fn exact_sweep_positive_matches_double_dummy() {
+        let st = sweep_witness_state();
+        let v = st.view_for(0);
+        let proved = exact_sweep_settlement(&v).expect("public sweep proof must hold");
+        let dd = dd_value(&v, st.hands, 1_000_000);
+        assert_eq!(dd[0], 0., "witness seat 0 is not first");
+        for p in 0..4 {
+            assert!(
+                (proved[p] - dd[p]).abs() < 1e-4,
+                "seat {p}: proof {proved:?} vs DD {dd:?}"
+            );
+        }
+        // Exact raw settlement must be the forced [4,4,5,13].
+        let expected = hand_outcome_utility_with_rules(
+            st.match_scores,
+            [4, 4, 5, 13],
+            75,
+            MatchObjective::PlayOkSharedFirst,
+            true,
+        );
+        assert_eq!(proved, expected);
+    }
+
+    #[test]
+    fn exact_sweep_rejects_partial_table_nonleader_and_losing_card() {
+        let st = sweep_witness_state();
+        // Positive control: empty table, actor on lead.
+        assert!(exact_sweep_settlement(&st.view_for(0)).is_some());
+
+        // Partial table: a card of trick 8 is already down.
+        let mut partial = st;
+        let lead = partial.legal_moves_for_current().first().unwrap();
+        partial.play_card(lead);
+        assert_eq!(partial.trick_len, 1);
+        assert!(exact_sweep_settlement(&partial.view_for(partial.current_player())).is_none());
+
+        // Non-leader: seat 1 holds no sweep and is not on lead at an empty table.
+        let nonleader = st.view_for(1);
+        assert_ne!(nonleader.trick_leader, nonleader.seat);
+        assert!(exact_sweep_settlement(&nonleader).is_none());
+
+        // One card loses: remove the highest heart from the leader and give it
+        // to an opponent, so one own heart no longer outranks the unseen heart.
+        let mut rigged = st;
+        let ace_hearts = Card::parse("AH").unwrap();
+        rigged.hands[0].remove(ace_hearts);
+        rigged.hands[1].insert(ace_hearts);
+        assert!(exact_sweep_settlement(&rigged.view_for(0)).is_none());
+    }
+
+    /// Seeded, legal three-trick states: compare the public-proof settlement
+    /// against exhaustive DD whenever the proof fires, across seats,
+    /// objectives, and moon rules. Guarantees at least one positive is tested.
+    #[test]
+    fn exact_sweep_matches_dd_across_seeded_three_trick_states() {
+        let objectives = [
+            MatchObjective::WinnerTakeAll,
+            MatchObjective::PlayOkPairwise,
+            MatchObjective::PlayOkSharedFirst,
+        ];
+        let mut positives = 0usize;
+        let mut tested = 0usize;
+        let mut seats_seen = [false; 4];
+        for seed in 0..160u64 {
+            let mut rng = SmallRng::seed_from_u64(0xE0 + seed);
+            let deal = Deal::random(&mut rng);
+            // Play the first ten tricks with a deterministic highest-card
+            // policy, keeping every move legal; 12 cards remain.
+            for objective in objectives {
+                for allow_moon_minus_26 in [false, true] {
+                    let mut st = HandState::new_with_objective(
+                        deal,
+                        PassDirection::Hold,
+                        [10, 20, 30, 40],
+                        75,
+                        objective,
+                        allow_moon_minus_26,
+                    );
+                    while st.trick_idx < 10 {
+                        let p = st.current_player();
+                        let mv = st.view_for(p).legal_moves().iter().last().unwrap();
+                        st.play_card(mv);
+                    }
+                    if st.is_finished() {
+                        continue;
+                    }
+                    let actor = st.current_player();
+                    let v = st.view_for(actor);
+                    tested += 1;
+                    let Some(proved) = exact_sweep_settlement(&v) else {
+                        continue;
+                    };
+                    positives += 1;
+                    seats_seen[actor] = true;
+                    let dd = dd_value(&v, st.hands, 5_000_000);
+                    for p in 0..4 {
+                        assert!(
+                            (proved[p] - dd[p]).abs() < 1e-3,
+                            "seed {seed} obj {objective:?} moon {allow_moon_minus_26} seat {p}: proof {proved:?} vs DD {dd:?}"
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!("exact sweep positives: {positives}/{tested}; positive leader coverage {seats_seen:?}");
+        assert!(tested > 0, "no legal three-trick states were exercised");
+        assert!(
+            positives > 0,
+            "seeded sweep never fired; the positive comparison must actually run"
+        );
+        assert!(
+            seats_seen.iter().all(|&s| s),
+            "the positive comparison must cover the acting leader seat"
+        );
+    }
+
+    #[test]
+    fn exact_sweep_flag_is_isolated_to_candidate_config() {
+        // The diagnostic counters are purely observational; the flag is the only
+        // switch that changes controller output.
+        let mut control = PimcConfig::fast();
+        control.neural_value_exact_sweep = false;
+        let mut candidate = PimcConfig::fast();
+        candidate.neural_value_exact_sweep = true;
+        // Every other field is inherited unchanged.
+        assert_eq!(candidate.play_worlds, control.play_worlds);
+        assert_eq!(candidate.neural_value_leaf_blend, 0.35);
+        assert_eq!(candidate.neural_value_leaf_trick, Some(8));
+        assert_eq!(candidate.neural_prior_blend, 0.75);
+        assert_eq!(candidate.neural_opp_rollout, control.neural_opp_rollout);
+        assert_eq!(candidate.neural_pass_rollout, control.neural_pass_rollout);
+
+        // Default constructors keep the experiment off.
+        for cfg in [
+            PimcConfig::fast(),
+            PimcConfig::standard(),
+            PimcConfig::deep(),
+            PimcConfig::ultra(),
+        ] {
+            assert!(!cfg.neural_value_exact_sweep);
+        }
+    }
+
+    #[test]
+    fn leaf_diagnostics_count_first_queries_and_proof_matches() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let st = sweep_witness_state();
+        let v = st.view_for(0);
+        assert!(exact_sweep_settlement(&v).is_some());
+
+        let first = Arc::new(AtomicU64::new(0));
+        let proved = Arc::new(AtomicU64::new(0));
+        let mut cfg = PimcConfig::fast();
+        cfg.neural_rollout_policy = false;
+        cfg.neural_value_leaf_trick = Some(8);
+        cfg.neural_value_leaf_blend = 0.35;
+        assert!(!cfg.neural_value_exact_sweep);
+        let bot = GrandmasterBot::new("diag", HeuristicWeights::default(), cfg)
+            .with_leaf_diagnostics(first.clone(), proved.clone());
+        // Diagnostics compute the proof for counting but do not override output.
+        let _ = bot.rollout_move(&st, 0, Card::parse("AS").unwrap(), 0);
+        assert_eq!(first.load(Ordering::Relaxed), 0);
+        assert_eq!(proved.load(Ordering::Relaxed), 0);
+        let net = Arc::new(PlayPolicyValueNet::load(include_bytes!("../../models/play.ihbn")).unwrap());
+        let bot = bot.with_play_net(net.clone());
+        let diagnostic_value = bot.rollout_move(&st, 0, Card::parse("AS").unwrap(), 0);
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(proved.load(Ordering::Relaxed), 1);
+        let reference = GrandmasterBot::new("reference", HeuristicWeights::default(), bot.cfg.clone())
+            .with_play_net(net);
+        assert_eq!(diagnostic_value, reference.rollout_move(&st, 0, Card::parse("AS").unwrap(), 0));
+        let (a, b) = bot.leaf_diagnostics().unwrap();
+        assert!(Arc::ptr_eq(a, &first) && Arc::ptr_eq(b, &proved));
+
+        // No default-profile proof work: without flag or counters the query is skipped.
+        let plain = GrandmasterBot::new("plain", HeuristicWeights::default(), PimcConfig::fast());
+        assert!(plain.leaf_diagnostics().is_none());
     }
 }
