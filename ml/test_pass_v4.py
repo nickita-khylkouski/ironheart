@@ -1,0 +1,413 @@
+"""Fast CPU unit tests (<5s) for `PassSetTransformerV4` Teacher & `PassNetV4Student`."""
+from __future__ import annotations
+
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+_ML_DIR = str(Path(__file__).resolve().parent)
+if _ML_DIR not in sys.path:
+    sys.path.insert(0, _ML_DIR)
+
+import ihbn as ihbn_mod
+import pass_v4_transformer as pv4
+from gpu_env import _EnvTables, deal_hands_gpu
+from gpu_models import PassNetGPU, _pass_interaction_features_gpu
+
+
+def _make_pass_batch(batch_size: int = 8, seed: int = 42, rules_id: int = 3):
+    torch.manual_seed(seed)
+    dev = torch.device("cpu")
+    pre_hands, pass_dir, match_scores = deal_hands_gpu(batch_size, dev, rules_id=rules_id, target_score=75)
+    # Ensure non-Hold pass directions L/R/A are all covered
+    pass_dir = torch.arange(batch_size, device=dev, dtype=torch.long) % 3
+    return pre_hands, pass_dir, match_scores
+
+
+def test_286_triple_lexicographic_and_permutation_parity():
+    """Verify exact 286-triple table parity with Rust `pass_triples()`, `gpu_env`, and arbitrary card permutations."""
+    dev = torch.device("cpu")
+    tb = _EnvTables.get(dev)
+    tri_np = pv4.build_pass_triples_table()
+    assert tri_np.shape == (286, 3)
+    assert np.array_equal(tri_np, tb.triples.cpu().numpy())
+
+    # Exact lexicographic ordering check: i=0..10, j=i+1..11, k=j+1..12
+    expected = [(i, j, k) for i in range(11) for j in range(i + 1, 12) for k in range(j + 1, 13)]
+    assert tri_np.tolist() == [list(t) for t in expected]
+
+    # Canonical inverse lookup matches all 6 permutations of each triple
+    pre_hands, pass_dir, match_scores = _make_pass_batch(batch_size=6, seed=7)
+    t_inp, _, _, hc13 = pv4.extract_pass_v4_inputs(pre_hands, 0, pass_dir, match_scores)
+    sample_idx = torch.tensor([0, 17, 64, 142, 231, 285], dtype=torch.long)
+    sample_cards = hc13.gather(1, tb.triples[sample_idx])  # [6, 3]
+    for perm in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+        got = pv4.canonical_triple_index_of_cards(hc13, sample_cards[:, list(perm)])
+        assert torch.equal(got, sample_idx), f"Failed for card perm {perm}"
+
+    # Verify swap_cd_hand_and_triple_perm is an exact involution & matches swapped card sets on all 286 triples
+    swp_hc13, _, tri_perm = pv4.swap_cd_hand_and_triple_perm(hc13)
+    swp2_hc13, _, tri_perm2 = pv4.swap_cd_hand_and_triple_perm(swp_hc13)
+    assert torch.equal(swp2_hc13, hc13), "C<->D swap must be an involution on sorted hands"
+    roundtrip = tri_perm2.gather(1, tri_perm)
+    assert torch.equal(roundtrip, torch.arange(286).unsqueeze(0).expand_as(roundtrip))
+
+    cd_map = tb.cd_card_perm
+    for b in range(hc13.shape[0]):
+        orig_cards_286 = hc13[b][tb.triples]       # [286, 3]
+        mapped_sets = torch.sort(cd_map[orig_cards_286], dim=1).values
+        swp_cards_286 = swp_hc13[b][tb.triples]    # [286, 3]
+        matched_sets = swp_cards_286[tri_perm[b]]  # [286, 3]
+        assert torch.equal(mapped_sets, matched_sets), f"Triple card-set mismatch at batch {b}"
+
+    # Verify PassSetTransformerV4 is permutation-equivariant to arbitrary ordering of the 13 input cards
+    torch.manual_seed(11)
+    model = pv4.PassSetTransformerV4(pv4.PassV4TeacherConfig(d_model=128, n_heads=2, d_ff=256, n_layers=2)).eval()
+    with torch.no_grad():
+        out_orig = model(t_inp)
+        # Apply a random permutation to the 13 hand card positions for each deal
+        B = hc13.shape[0]
+        rand_perm = torch.stack([torch.randperm(13) for _ in range(B)], dim=0)
+        inv_perm = torch.empty_like(rand_perm)
+        inv_perm.scatter_(1, rand_perm, torch.arange(13).unsqueeze(0).expand(B, 13))
+        perm_hc13 = hc13.gather(1, rand_perm)
+        perm_inp = pv4.PassTeacherInputs(
+            hand_cards_13=perm_hc13,
+            pass_dir=t_inp.pass_dir,
+            scores_rel=t_inp.scores_rel,
+            target_score=t_inp.target_score,
+            rules_id=t_inp.rules_id,
+            allow_moon_minus_26=t_inp.allow_moon_minus_26,
+            qs_breaks_hearts=t_inp.qs_breaks_hearts,
+        )
+        out_perm = model(perm_inp)
+        lut = torch.from_numpy(pv4._TRIPLE_INDEX_LUT_NP)
+        tri_map = lut[inv_perm[:, tb.triples[:, 0]], inv_perm[:, tb.triples[:, 1]], inv_perm[:, tb.triples[:, 2]]]
+        aligned_scores = out_perm.scores.gather(1, tri_map)
+        max_err = (out_orig.scores - aligned_scores).abs().max().item()
+        assert max_err < 1e-5, f"Card-order permutation equivariance error too large: {max_err}"
+
+
+def test_pass_v4_exact_cd_suit_equivariance():
+    """Verify `PassSetTransformerV4` is strictly mathematically equivariant under Clubs <-> Diamonds swap."""
+    torch.manual_seed(23)
+    cfg = pv4.PassV4TeacherConfig(d_model=256, n_heads=4, d_ff=768, n_layers=3, strict_cd_equivariant=True)
+    model = pv4.PassSetTransformerV4(cfg).eval()
+
+    # Craft diverse hands including 2♣, 2♦, club void, diamond void, Q♠, and random deals
+    pre_hands, pass_dir, match_scores = _make_pass_batch(batch_size=12, seed=99)
+    t_inp, _, _, hc13 = pv4.extract_pass_v4_inputs(pre_hands, 0, pass_dir, match_scores)
+    swp_hc13, _, tri_perm = pv4.swap_cd_hand_and_triple_perm(hc13)
+
+    swp_inp = pv4.PassTeacherInputs(
+        hand_cards_13=swp_hc13,
+        pass_dir=t_inp.pass_dir,
+        scores_rel=t_inp.scores_rel,
+        target_score=t_inp.target_score,
+        rules_id=t_inp.rules_id,
+        allow_moon_minus_26=t_inp.allow_moon_minus_26,
+        qs_breaks_hearts=t_inp.qs_breaks_hearts,
+    )
+
+    with torch.no_grad():
+        out_orig = model(t_inp)
+        out_swp = model(swp_inp)
+
+    aligned_scores = out_swp.scores.gather(1, tri_perm)
+    aligned_centered = out_swp.centered_scores.gather(1, tri_perm)
+    aligned_util = out_swp.util_pred.gather(1, tri_perm)
+
+    score_err = (out_orig.scores - aligned_scores).abs().max().item()
+    centered_err = (out_orig.centered_scores - aligned_centered).abs().max().item()
+    util_err = (out_orig.util_pred - aligned_util).abs().max().item()
+    ctx_err = (out_orig.ctx_emb - out_swp.ctx_emb).abs().max().item()
+
+    assert score_err < 1e-5, f"C<->D score equivariance err={score_err}"
+    assert centered_err < 1e-5, f"C<->D centered score err={centered_err}"
+    assert util_err < 1e-5, f"C<->D util_pred equivariance err={util_err}"
+    assert ctx_err < 1e-5, f"C<->D ctx_emb invariance err={ctx_err}"
+
+    # Verify non-trivial minor-suit discrimination: swapping ONLY one card's minor suit changes scores!
+    # Construct two hands that differ ONLY by moving K♣ -> K♦ (same minor counts? no, test C-C vs C-D pair!)
+    # Hand A: 2♣, 3♣, 4♦, 5♦ + 9 spades/hearts; Hand B: 2♣, 5♣, 4♦, 3♦ + same 9 spades/hearts
+    h_a = torch.tensor([[0, 1, 15, 16, 26, 27, 28, 29, 36, 39, 40, 41, 42]], dtype=torch.long)
+    h_b = torch.tensor([[0, 3, 14, 15, 26, 27, 28, 29, 36, 39, 40, 41, 42]], dtype=torch.long)
+    inp_a = pv4.PassTeacherInputs(
+        hand_cards_13=h_a,
+        pass_dir=torch.tensor([0]),
+        scores_rel=torch.tensor([[10.0, 20.0, 30.0, 40.0]]),
+        target_score=torch.tensor([75.0]),
+        rules_id=torch.tensor([3]),
+        allow_moon_minus_26=torch.tensor([1.0]),
+        qs_breaks_hearts=torch.tensor([1.0]),
+    )
+    inp_b = pv4.PassTeacherInputs(
+        hand_cards_13=h_b,
+        pass_dir=inp_a.pass_dir,
+        scores_rel=inp_a.scores_rel,
+        target_score=inp_a.target_score,
+        rules_id=inp_a.rules_id,
+        allow_moon_minus_26=inp_a.allow_moon_minus_26,
+        qs_breaks_hearts=inp_a.qs_breaks_hearts,
+    )
+    with torch.no_grad():
+        diff_same_vs_cross = (model(inp_a).scores - model(inp_b).scores).abs().max().item()
+    assert diff_same_vs_cross > 1e-3, "SuitPoolMix must distinguish same-minor vs cross-minor holdings"
+
+
+def test_relative_seat_rotation_invariance():
+    """Verify Teacher & Student are strictly invariant to absolute seat rotation."""
+    pre_hands, pass_dir, match_scores = _make_pass_batch(batch_size=6, seed=101)
+    torch.manual_seed(5)
+    teacher = pv4.PassSetTransformerV4(pv4.PassV4TeacherConfig(d_model=128, n_heads=2, d_ff=256, n_layers=2)).eval()
+    student = pv4.PassNetV4Student(pv4.PassV4StudentConfig(bag_d=64, ctx_d=128, bridge_teacher_dim=128)).eval()
+
+    t_ref, h52_ref, g54_ref, hc13_ref = pv4.extract_pass_v4_inputs(pre_hands, 0, pass_dir, match_scores)
+    with torch.no_grad():
+        tout_ref = teacher(t_ref)
+        sout_ref = student(h52_ref, g54_ref, hc13_ref, pass_dir)
+
+    for shift in (1, 2, 3):
+        inv_perm = torch.tensor([(a - shift) & 3 for a in range(4)], dtype=torch.long)
+        rot_hands = pre_hands[:, inv_perm, :]
+        rot_scores = match_scores[:, inv_perm]
+        t_rot, h52_rot, g54_rot, hc13_rot = pv4.extract_pass_v4_inputs(rot_hands, shift, pass_dir, rot_scores)
+        with torch.no_grad():
+            tout_rot = teacher(t_rot)
+            sout_rot = student(h52_rot, g54_rot, hc13_rot, pass_dir)
+        assert torch.allclose(tout_ref.scores, tout_rot.scores, atol=1e-6)
+        assert torch.allclose(sout_ref, sout_rot, atol=1e-6)
+
+
+def test_unmasked_sdpa_and_16_token_alignment():
+    """Verify every SDPA call uses `attn_mask=None`, `S=16`, and `head_dim=64` for H100 FlashAttention MFU."""
+    pre_hands, pass_dir, match_scores = _make_pass_batch(batch_size=4, seed=17)
+    t_inp, _, _, _ = pv4.extract_pass_v4_inputs(pre_hands, 0, pass_dir, match_scores)
+    model = pv4.PassSetTransformerV4(pv4.PassV4TeacherConfig()).eval()
+
+    calls = []
+    orig_sdpa = F.scaled_dot_product_attention
+
+    def _spy_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, **kwargs):
+        calls.append((tuple(q.shape), tuple(k.shape), tuple(v.shape), attn_mask))
+        return orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, **kwargs)
+
+    F.scaled_dot_product_attention = _spy_sdpa
+    try:
+        with torch.no_grad():
+            out = model(t_inp)
+    finally:
+        F.scaled_dot_product_attention = orig_sdpa
+
+    assert out.scores.shape == (4, 286)
+    assert len(calls) == model.cfg.n_layers == 3
+    for q_s, k_s, v_s, mask in calls:
+        assert mask is None, "SDPA must be strictly unmasked (attn_mask=None) for FlashAttention/cuDNN!"
+        assert q_s == (4, 4, 16, 64)
+        assert k_s == (4, 4, 16, 64)
+        assert v_s == (4, 4, 16, 64)
+
+
+def test_student_warm_start_qat_and_ihbn_parity():
+    """Verify warm-start parity from `PassNetGPU`, `.ihbn` round-trip, and bit-exact INT8 QAT reference match."""
+    torch.manual_seed(31)
+    pre_hands, pass_dir, match_scores = _make_pass_batch(batch_size=4, seed=41)
+    _, h52, g54, hc13 = pv4.extract_pass_v4_inputs(pre_hands, 0, pass_dir, match_scores, rules_id=3)
+
+    # 1) Function-preserving warm-start from v3 `PassNetGPU (64->128)` -> widened `PassNetV4Student (128->192)`
+    v3_pass = PassNetGPU(bag_d=64, ctx_d=128).eval()
+    v4_student = pv4.PassNetV4Student(pv4.PassV4StudentConfig(bag_d=128, ctx_d=192, with_triple_res=True)).eval()
+    v4_student.warm_start_from_v3(v3_pass)
+    with torch.no_grad():
+        s_v3 = v3_pass(h52, g54, hc13, pass_dir)
+        s_v4 = v4_student(h52, g54, hc13, pass_dir)
+    ws_err = (s_v3 - s_v4).abs().max().item()
+    assert ws_err < 1e-5, f"Warm-start parity mismatch: {ws_err}"
+
+    # 2) Drop-in 5-descriptor `.ihbn` export & bit-exact INT8 integer-reference parity
+    compat = pv4.PassNetV4Student(pv4.PassV4StudentConfig(bag_d=64, ctx_d=128, with_triple_res=False)).eval()
+    compat.warm_start_from_v3(v3_pass)
+    raw = compat.export_ihbn_compat(rules_id=3)
+    parsed = ihbn_mod.read_ihbn(raw)
+    assert parsed["model_kind"] == ihbn_mod.MODEL_KIND_PASS
+    assert len(parsed["descriptors"]) == 5
+
+    # Compare Python QAT forward vs exact integer-reference `ihbn.py` kernels (mirrors Rust `nnue.rs`)
+    compat.qat = True
+    with torch.no_grad():
+        qat_scores = compat(h52, g54, hc13, pass_dir).numpy()
+
+    ds = parsed["descriptors"]
+    tb = _EnvTables.get(torch.device("cpu"))
+    triples = pv4.build_pass_triples_table()
+    inter_all = _pass_interaction_features_gpu(hc13, tb).numpy()
+    for b in range(h52.shape[0]):
+        hand_cards = hc13[b].tolist()
+        bag_idx = hand_cards + g54[b].tolist()
+        h_bag = ihbn_mod.embedding_bag_crelu(ds[0], bag_idx)
+        z = ihbn_mod.crelu(ihbn_mod.affine(ds[1], h_bag))
+        a = ihbn_mod.affine(ds[2], z)
+        g = ihbn_mod.affine(ds[3], z)
+        d = int(pass_dir[b].item())
+        p_rows = [
+            d * 1326 + (hand_cards[j] * (hand_cards[j] - 1) // 2 + hand_cards[i])
+            for i in range(13)
+            for j in range(i + 1, 13)
+        ]
+        p_vals = ihbn_mod.affine_gather_rows(ds[4], z, p_rows)
+        pair_mat = np.zeros((13, 13), dtype=np.float32)
+        n = 0
+        for i in range(13):
+            for j in range(i + 1, 13):
+                pair_mat[i, j] = p_vals[n]
+                n += 1
+        ref_scores = np.empty(286, dtype=np.float32)
+        for t, (i, j, k) in enumerate(triples):
+            ref_scores[t] = (
+                a[hand_cards[i]]
+                + a[hand_cards[j]]
+                + a[hand_cards[k]]
+                + pair_mat[i, j]
+                + pair_mat[i, k]
+                + pair_mat[j, k]
+                + float(np.dot(g, inter_all[b, t]))
+            )
+        int8_err = float(np.max(np.abs(qat_scores[b] - ref_scores)))
+        assert int8_err < 1e-4, f"INT8 QAT vs ihbn integer-ref mismatch: {int8_err}"
+
+    # 3) Verify 8-descriptor V4 Student QAT vs manual INT8 integer-reference parity on triple_res head
+    with torch.no_grad():
+        v4_student.triple_out.weight.normal_(0.0, 0.25)
+        v4_student.triple_out.bias.normal_(0.0, 0.05)
+    v4_student.qat = True
+    kp = pv4.compute_kept_profile_24(hc13)
+    with torch.no_grad():
+        v4_qat_scores = v4_student(h52, g54, hc13, pass_dir, kept_profile_24=kp).numpy()
+    descs_v4 = v4_student.build_ihbn_descriptors()
+    assert len(descs_v4) == 8
+    assert 900_000 < v4_student.ihbn_size_bytes() < 1_500_000
+
+    # Check batch item 0 full 8-descriptor integer reference
+    hand_cards = hc13[0].tolist()
+    bag_idx = hand_cards + g54[0].tolist()
+    h_bag = ihbn_mod.embedding_bag_crelu(descs_v4[0], bag_idx)
+    z = ihbn_mod.crelu(ihbn_mod.affine(descs_v4[1], h_bag))
+    a = ihbn_mod.affine(descs_v4[2], z)
+    g = ihbn_mod.affine(descs_v4[3], z)
+    d = int(pass_dir[0].item())
+    p_rows = [
+        d * 1326 + (hand_cards[j] * (hand_cards[j] - 1) // 2 + hand_cards[i])
+        for i in range(13)
+        for j in range(i + 1, 13)
+    ]
+    p_vals = ihbn_mod.affine_gather_rows(descs_v4[4], z, p_rows)
+    pair_mat = np.zeros((13, 13), dtype=np.float32)
+    n = 0
+    for i in range(13):
+        for j in range(i + 1, 13):
+            pair_mat[i, j] = p_vals[n]
+            n += 1
+    g_ctx = ihbn_mod.affine(descs_v4[5], z)
+    kp0 = kp[0].numpy()
+    ref_v4 = np.empty(286, dtype=np.float32)
+    for t, (i, j, k) in enumerate(triples):
+        base_s = (
+            a[hand_cards[i]]
+            + a[hand_cards[j]]
+            + a[hand_cards[k]]
+            + pair_mat[i, j]
+            + pair_mat[i, k]
+            + pair_mat[j, k]
+            + float(np.dot(g, inter_all[0, t]))
+        )
+        g_kp = ihbn_mod.affine(descs_v4[6], kp0[t])
+        h_tri = ihbn_mod.crelu(g_ctx + g_kp)
+        res = float(ihbn_mod.affine(descs_v4[7], h_tri)[0])
+        ref_v4[t] = base_s + res
+    v4_int8_err = float(np.max(np.abs(v4_qat_scores[0] - ref_v4)))
+    assert v4_int8_err < 1e-4, f"V4 8-desc INT8 QAT vs integer-ref mismatch: {v4_int8_err}"
+
+
+def test_pass_v4_smoke_loss_and_gradients():
+    """Verify `pass_v4_smoke_loss` produces finite losses, full gradient flow, and decreases under AdamW."""
+    torch.manual_seed(55)
+    pre_hands, pass_dir, match_scores = _make_pass_batch(batch_size=8, seed=55)
+    t_inp, h52, g54, _ = pv4.extract_pass_v4_inputs(pre_hands, 0, pass_dir, match_scores)
+
+    teacher = pv4.PassSetTransformerV4(pv4.PassV4TeacherConfig(d_model=128, n_heads=2, d_ff=256, n_layers=2))
+    student = pv4.PassNetV4Student(pv4.PassV4StudentConfig(bag_d=64, ctx_d=128, bridge_teacher_dim=128))
+    opt_t = torch.optim.AdamW(teacher.parameters(), lr=5e-4)
+    opt_s = torch.optim.AdamW(student.parameters(), lr=2e-3)
+
+    losses_0 = pv4.pass_v4_smoke_loss(teacher, student, t_inp, h52, g54)
+    for k, v in losses_0.items():
+        assert torch.isfinite(v), f"Non-finite loss {k}={v}"
+
+    opt_t.zero_grad(set_to_none=True)
+    opt_s.zero_grad(set_to_none=True)
+    losses_0["total"].backward()
+
+    # Every trainable parameter in Teacher & Student must receive finite gradients
+    for name, p in list(teacher.named_parameters()) + list(student.named_parameters()):
+        assert p.grad is not None, f"Missing gradient for {name}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite gradient for {name}"
+
+    # Step 1: update Teacher alone -> teacher_dmc must strictly decrease
+    opt_t.step()
+    losses_after_t = pv4.pass_v4_smoke_loss(teacher, student, t_inp, h52, g54)
+    assert float(losses_after_t["teacher_dmc"].item()) < float(losses_0["teacher_dmc"].item()), (
+        f"Expected teacher_dmc to decrease: {losses_0['teacher_dmc'].item():.4f} -> "
+        f"{losses_after_t['teacher_dmc'].item():.4f}"
+    )
+
+    # Step 2: update Student against frozen Teacher -> student_total must strictly decrease
+    opt_s.zero_grad(set_to_none=True)
+    losses_after_t["student_total"].backward()
+    opt_s.step()
+    losses_after_s = pv4.pass_v4_smoke_loss(teacher, student, t_inp, h52, g54)
+    assert float(losses_after_s["student_total"].item()) < float(losses_after_t["student_total"].item()), (
+        f"Expected student_total to decrease: {losses_after_t['student_total'].item():.4f} -> "
+        f"{losses_after_s['student_total'].item():.4f}"
+    )
+
+
+def test_parameter_counts_and_sizes():
+    """Verify exact parameter counts & INT8 `.ihbn` footprints match design targets."""
+    teacher = pv4.PassSetTransformerV4()
+    student_v4 = pv4.PassNetV4Student(pv4.PassV4StudentConfig(bag_d=128, ctx_d=192, with_triple_res=True))
+    student_compat = pv4.PassNetV4Student(
+        pv4.PassV4StudentConfig(bag_d=64, ctx_d=128, with_triple_res=False, bridge_teacher_dim=0)
+    )
+
+    t_params = pv4.count_parameters(teacher)
+    s4_params = pv4.count_parameters(student_v4)
+    sc_params = pv4.count_parameters(student_compat)
+    s4_bytes = student_v4.ihbn_size_bytes()
+    sc_bytes = student_compat.ihbn_size_bytes()
+
+    assert 2_000_000 < t_params < 4_500_000, f"Unexpected teacher params: {t_params}"
+    assert 1_000_000 < s4_params < 1_500_000, f"Unexpected V4 student params: {s4_params}"
+    assert 700_000 < sc_params < 800_000, f"Unexpected compat student params: {sc_params}"
+    assert s4_bytes < 1_400_000, f"V4 student .ihbn too large: {s4_bytes}"
+    assert sc_bytes < 800_000, f"Compat student .ihbn too large: {sc_bytes}"
+
+
+if __name__ == "__main__":
+    t0 = time.perf_counter()
+    tests = [
+        test_286_triple_lexicographic_and_permutation_parity,
+        test_pass_v4_exact_cd_suit_equivariance,
+        test_relative_seat_rotation_invariance,
+        test_unmasked_sdpa_and_16_token_alignment,
+        test_student_warm_start_qat_and_ihbn_parity,
+        test_pass_v4_smoke_loss_and_gradients,
+        test_parameter_counts_and_sizes,
+    ]
+    for fn in tests:
+        fn()
+        print(f"PASS {fn.__name__}")
+    print(f"All {len(tests)} tests passed in {time.perf_counter() - t0:.2f}s")

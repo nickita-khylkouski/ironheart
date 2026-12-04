@@ -28,13 +28,18 @@ use crate::core::card::{Card, CardSet, PassDirection};
 use crate::core::rules::MatchObjective;
 use crate::core::{Bot, PlayerView};
 use crate::ml::ihbn::{
-    ARCH_ID_PLAY_V1, ARCH_ID_PLAY_V2, ARCH_ID_PLAY_V3, IhbnModel, MODEL_KIND_PASS,
-    MODEL_KIND_PLAY, OP_AFFINE, OP_EMBED_BAG,
+    ARCH_ID_PASS_V3, ARCH_ID_PASS_V4, ARCH_ID_PLAY_V1, ARCH_ID_PLAY_V2, ARCH_ID_PLAY_V3,
+    ARCH_ID_PLAY_V4, IhbnModel, MODEL_KIND_PASS, MODEL_KIND_PLAY, OP_AFFINE, OP_EMBED_BAG, crelu,
+    dot_i8, dot4_i8_signed_rhs127, dot4x2_i8_signed_rhs127, dot4x4_i8_signed_rhs127,
+    quantize_activation,
 };
 use crate::ml::obs::{
-    CanonicalObs, PASS_BAG_ROWS, PLAY_BAG_ROWS, ModelRules, sparse_indices_pass, sparse_indices_play,
-    u01_hand_outcome,
+    CanonicalObs, MAX_PASS_SPARSE_INDICES, MAX_TRICK_REL_SPARSE_INDICES, ModelRules,
+    NUM_STUDENT_SCORE_CTX, PASS_BAG_ROWS, PLAY_BAG_ROWS, TRICK_REL_BAG_ROWS,
+    build_student_score_ctx, sparse_indices_pass_buf, sparse_indices_play,
+    trick_rel_sparse_indices_buf, u01_hand_outcome,
 };
+use crate::ml::v4_infer::{UtilityComposeMode, compose_utility_residual};
 
 pub use crate::ml::ihbn::{MODEL_KIND_BELIEF, Model};
 /// Re-exported canonical ABI (previous private duplicates were deleted).
@@ -50,9 +55,11 @@ pub const PASS_BAG_D: usize = 64;
 pub const NUM_COMPONENTS: usize = 144; // 4 w * 4 q * 9 k
 pub const NUM_VALUE_LOGITS: usize = 149; // 5 + 144
 pub const NUM_PLAY_TACTICAL_FEATURES: usize = 24;
+pub const NUM_BELIEF_LOGITS: usize = 156; // 52 cards * 3 opponent seats
 pub const NUM_TRIPLES: usize = 286;
 pub const NUM_PAIRS: usize = 78; // C(13,2)
 pub const PAIR_MATRIX_ROWS: usize = 3 * 1326; // 3 dirs * C(52,2)
+pub const NUM_KEPT_PROFILE_FEATS: usize = 24;
 
 /// Component index: `((w*4 + q)*9 + k)`.
 #[inline(always)]
@@ -786,6 +793,11 @@ impl UtilityExpectationCache {
         (self.start_scores, self.target_score, self.rules)
     }
 
+    #[inline]
+    pub const fn objective(&self) -> MatchObjective {
+        self.objective
+    }
+
     pub fn new(start_scores: [i16; 4], target_score: u16, rules_id: impl Into<ModelRules>) -> Self {
         let rules_id = rules_id.into();
         Self::with_match_rules(
@@ -1378,16 +1390,31 @@ pub(crate) fn add_tactical_dots_into(
     }
 }
 
+/// Play architecture variant auto-detected from the `.ihbn` header `arch_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayNetKind {
+    V1,
+    V2,
+    V3,
+    V4Student,
+}
+
 /// Play policy + factored value network backed by the canonical
 /// `crate::ml::ihbn::IhbnModel`.
-/// Supports v1 (5 descriptors: bag, linear1, linear2, policy, value),
-/// v2 (6 descriptors: + policy_tactical 24x96), and v3 (6 descriptors with
-/// dynamic trunk widths `bag_d -> h1_d -> h2_d`).
+/// Supports:
+/// - v1 (`ARCH_ID_PLAY_V1`, 5 descriptors: bag, linear1, linear2, policy, value)
+/// - v2 (`ARCH_ID_PLAY_V2`, 6 descriptors: + policy_tactical 24x96)
+/// - v3 (`ARCH_ID_PLAY_V3`, 6 descriptors: dynamic trunk widths `bag_d -> h1_d -> h2_d`)
+/// - v4 student (`ARCH_ID_PLAY_V4`, 10 or 11 descriptors: canonical bag + trick-relation bag,
+///   3-layer CReLU MLP `l1 -> l2 -> l3`, policy, 149-dim factored value, 24-dim tactical head,
+///   2-layer direct match-utility residual head, and optional 156-dim unified belief head).
 #[derive(Clone)]
 pub struct PlayNet {
     pub model: IhbnModel,
     pub rules: ModelRules,
     pub has_tactical: bool,
+    pub kind: PlayNetKind,
+    pub has_belief: bool,
 }
 
 impl PlayNet {
@@ -1396,6 +1423,7 @@ impl PlayNet {
     }
 
     /// Load from `.ihbn` bytes (canonical name for the Wave 2 spec).
+    /// Auto-detects v1, v2, v3, and v4 Student play models from `arch_id`.
     pub fn from_ihbn_bytes(data: &[u8]) -> Result<Self, String> {
         let model = IhbnModel::load(data).map_err(|e| e.0)?;
         if model.model_kind != MODEL_KIND_PLAY {
@@ -1405,13 +1433,92 @@ impl PlayNet {
             ));
         }
         let n_desc = model.descriptors().len();
-        let (has_tactical, dynamic_widths) = match (model.arch_id, n_desc) {
-            (ARCH_ID_PLAY_V1, 5) => (false, false),
-            (ARCH_ID_PLAY_V2, 6) => (true, false),
-            (ARCH_ID_PLAY_V3, 6) => (true, true),
+        let rules = ModelRules::from_u32(model.rules_id)
+            .ok_or_else(|| format!("ihbn: unknown rules_id {}", model.rules_id))?;
+
+        if model.arch_id == ARCH_ID_PLAY_V4 {
+            if n_desc != 10 && n_desc != 11 {
+                return Err(format!(
+                    "play v4: expected 10 or 11 descriptors, got {n_desc}"
+                ));
+            }
+            let d0 = model.descriptor(0).map_err(|e| format!("ihbn: bag: {e}"))?;
+            let d1 = model
+                .descriptor(1)
+                .map_err(|e| format!("ihbn: trick_bag: {e}"))?;
+            let d2 = model.descriptor(2).map_err(|e| format!("ihbn: l1: {e}"))?;
+            let d3 = model.descriptor(3).map_err(|e| format!("ihbn: l2: {e}"))?;
+            let d4 = model.descriptor(4).map_err(|e| format!("ihbn: l3: {e}"))?;
+            let d8 = model
+                .descriptor(8)
+                .map_err(|e| format!("ihbn: util_res_h: {e}"))?;
+            let (bag_d, trick_bag_d, h1, h2, h3, util_h) =
+                (d0.cols, d1.cols, d2.rows, d3.rows, d4.rows, d8.rows);
+            for (nm, w, max_w) in [
+                ("bag", bag_d, PLAY_V3_MAX_WIDTH),
+                ("trick_bag", trick_bag_d, 512),
+                ("l1", h1, PLAY_V3_MAX_WIDTH),
+                ("l2", h2, PLAY_V3_MAX_WIDTH),
+                ("l3", h3, PLAY_V3_MAX_WIDTH),
+                ("util_res_h", util_h, 512),
+            ] {
+                if !(PLAY_V3_MIN_WIDTH..=max_w).contains(&w) {
+                    return Err(format!(
+                        "play v4: {nm} width {w} outside [{PLAY_V3_MIN_WIDTH}..={max_w}]"
+                    ));
+                }
+            }
+            check_desc_op(&model, 0, OP_EMBED_BAG, PLAY_BAG_ROWS, bag_d, "bag")?;
+            check_desc_op(
+                &model,
+                1,
+                OP_EMBED_BAG,
+                TRICK_REL_BAG_ROWS,
+                trick_bag_d,
+                "trick_bag",
+            )?;
+            check_desc_op(&model, 2, OP_AFFINE, h1, bag_d + trick_bag_d, "l1")?;
+            check_desc_op(&model, 3, OP_AFFINE, h2, h1, "l2")?;
+            check_desc_op(&model, 4, OP_AFFINE, h3, h2, "l3")?;
+            check_desc_op(&model, 5, OP_AFFINE, 52, h3, "policy")?;
+            check_desc_op(&model, 6, OP_AFFINE, NUM_VALUE_LOGITS, h3, "value")?;
+            check_desc_op(
+                &model,
+                7,
+                OP_AFFINE,
+                NUM_PLAY_TACTICAL_FEATURES,
+                h3,
+                "policy_tactical",
+            )?;
+            check_desc_op(
+                &model,
+                8,
+                OP_AFFINE,
+                util_h,
+                h3 + NUM_STUDENT_SCORE_CTX,
+                "util_res_h",
+            )?;
+            check_desc_op(&model, 9, OP_AFFINE, 4, util_h, "util_res_out")?;
+            let has_belief = n_desc == 11;
+            if has_belief {
+                check_desc_op(&model, 10, OP_AFFINE, NUM_BELIEF_LOGITS, h3, "belief")?;
+            }
+            return Ok(Self {
+                model,
+                rules,
+                has_tactical: true,
+                kind: PlayNetKind::V4Student,
+                has_belief,
+            });
+        }
+
+        let (kind, has_tactical, dynamic_widths) = match (model.arch_id, n_desc) {
+            (ARCH_ID_PLAY_V1, 5) => (PlayNetKind::V1, false, false),
+            (ARCH_ID_PLAY_V2, 6) => (PlayNetKind::V2, true, false),
+            (ARCH_ID_PLAY_V3, 6) => (PlayNetKind::V3, true, true),
             _ => {
                 return Err(format!(
-                    "play: expected 5 (v1) or 6 (v2/v3) descriptors, got arch={:#x} n={n_desc}",
+                    "play: expected 5 (v1), 6 (v2/v3), or 10/11 (v4) descriptors, got arch={:#x} n={n_desc}",
                     model.arch_id
                 ));
             }
@@ -1450,19 +1557,62 @@ impl PlayNet {
                 "policy_tactical",
             )?;
         }
-        let rules = ModelRules::from_u32(model.rules_id)
-            .ok_or_else(|| format!("ihbn: unknown rules_id {}", model.rules_id))?;
         Ok(Self {
             model,
             rules,
             has_tactical,
+            kind,
+            has_belief: false,
         })
     }
 
     #[inline]
+    pub fn is_v4(&self) -> bool {
+        self.kind == PlayNetKind::V4Student
+    }
+
+    #[inline]
+    pub fn has_belief_head(&self) -> bool {
+        self.has_belief
+    }
+
+    #[inline]
+    fn policy_desc(&self) -> usize {
+        if self.is_v4() { 5 } else { 3 }
+    }
+
+    #[inline]
+    fn value_desc(&self) -> usize {
+        if self.is_v4() { 6 } else { 4 }
+    }
+
+    #[inline]
+    fn tactical_desc(&self) -> usize {
+        if self.is_v4() { 7 } else { 5 }
+    }
+
+    /// Trunk widths: `(bag_d, h1, final_trunk_d)`.
+    /// For v1/v2/v3 this is `(bag_d, h1_d, h2_d)`; for v4 Student this is `(bag_d, h1, h3)`.
+    #[inline]
     pub fn widths(&self) -> (usize, usize, usize) {
         let ds = self.model.descriptors();
-        (ds[0].cols, ds[1].rows, ds[2].rows)
+        if self.is_v4() {
+            (ds[0].cols, ds[2].rows, ds[4].rows)
+        } else {
+            (ds[0].cols, ds[1].rows, ds[2].rows)
+        }
+    }
+
+    /// Detailed widths for v4 Student: `(bag_d, trick_bag_d, h1, h2, h3, util_h)`.
+    #[inline]
+    pub fn v4_widths(&self) -> Option<(usize, usize, usize, usize, usize, usize)> {
+        if !self.is_v4() {
+            return None;
+        }
+        let ds = self.model.descriptors();
+        Some((
+            ds[0].cols, ds[1].cols, ds[2].rows, ds[3].rows, ds[4].rows, ds[8].rows,
+        ))
     }
 
     fn bag_indices(obs: &CanonicalObs) -> Vec<usize> {
@@ -1471,25 +1621,87 @@ impl PlayNet {
         idx
     }
 
-    /// Shared trunk -> CReLU features (`96`-dim for v1/v2, dynamic `h2_d` for v3).
+    /// Shared trunk -> CReLU features (`96`-dim for v1/v2, `h2_d` for v3, `h3` for v4 Student).
     pub fn trunk(&self, obs: &CanonicalObs) -> Vec<f32> {
         let rows = Self::bag_indices(obs);
-        let h = self
+        let h_can = self
             .model
             .embedding_bag(0, &rows)
             .expect("play bag embedding");
-        let h = self.model.affine_crelu(1, &h).expect("play linear1");
-        self.model.affine_crelu(2, &h).expect("play linear2")
+        if self.is_v4() {
+            let mut trick_buf = [0usize; MAX_TRICK_REL_SPARSE_INDICES];
+            let trick_len = trick_rel_sparse_indices_buf(obs, &mut trick_buf);
+            let h_tr = self
+                .model
+                .embedding_bag(1, &trick_buf[..trick_len])
+                .expect("play v4 trick bag embedding");
+            let mut h_cat = Vec::with_capacity(h_can.len() + h_tr.len());
+            h_cat.extend_from_slice(&h_can);
+            h_cat.extend_from_slice(&h_tr);
+            let h = self.model.affine_crelu(2, &h_cat).expect("play v4 l1");
+            let h = self.model.affine_crelu(3, &h).expect("play v4 l2");
+            self.model.affine_crelu(4, &h).expect("play v4 l3")
+        } else {
+            let h = self.model.affine_crelu(1, &h_can).expect("play linear1");
+            self.model.affine_crelu(2, &h).expect("play linear2")
+        }
     }
 
     /// Run trunk once and output quantized `i8` final trunk activations (`q_z`) without heap allocs
-    /// for all networks with width <= 512 (covers v1, v2, and all v3 widths).
+    /// for all standard v1/v2/v3/v4 widths (up to 512 on the ultra-compact L1 stack path, and
+    /// stack-allocated up to 1536 for wide v4 models).
     fn eval_trunk_q(&self, obs: &CanonicalObs, q_z_out: &mut [i8]) {
-        let (bag_d, h1_d, h2_d) = self.widths();
-        debug_assert_eq!(q_z_out.len(), h2_d);
         let mut rows_buf = [0usize; crate::ml::obs::MAX_PLAY_SPARSE_INDICES];
         let rows_len = crate::ml::obs::sparse_indices_play_buf(obs, &mut rows_buf);
         let rows = &rows_buf[..rows_len];
+
+        if let Some((bag_d, trick_bag_d, h1, h2, h3, _util_h)) = self.v4_widths() {
+            debug_assert_eq!(q_z_out.len(), h3);
+            let mut trick_buf = [0usize; MAX_TRICK_REL_SPARSE_INDICES];
+            let trick_len = trick_rel_sparse_indices_buf(obs, &mut trick_buf);
+            let trick_rows = &trick_buf[..trick_len];
+            let cat_d = bag_d + trick_bag_d;
+            if cat_d <= 512 && h1 <= 512 && h2 <= 512 && h3 <= 512 {
+                let mut acc = [0i32; 512];
+                let mut q_cat = [0i8; 512];
+                let mut q_h1 = [0i8; 512];
+                let mut q_h2 = [0i8; 512];
+                self.model
+                    .embedding_bag_crelu_quantized_into(
+                        0,
+                        rows,
+                        &mut acc[..bag_d],
+                        &mut q_cat[..bag_d],
+                    )
+                    .expect("play v4 bag");
+                self.model
+                    .embedding_bag_crelu_quantized_into(
+                        1,
+                        trick_rows,
+                        &mut acc[..trick_bag_d],
+                        &mut q_cat[bag_d..cat_d],
+                    )
+                    .expect("play v4 trick_bag");
+                self.model
+                    .affine_crelu_quantized_into(2, &q_cat[..cat_d], &mut q_h1[..h1])
+                    .expect("play v4 l1");
+                self.model
+                    .affine_crelu_quantized_into(3, &q_h1[..h1], &mut q_h2[..h2])
+                    .expect("play v4 l2");
+                self.model
+                    .affine_crelu_quantized_into(4, &q_h2[..h2], q_z_out)
+                    .expect("play v4 l3");
+            } else {
+                let z = self.trunk(obs);
+                for (dst, &v) in q_z_out.iter_mut().zip(z.iter()) {
+                    *dst = crate::ml::ihbn::quantize_activation(v) as i8;
+                }
+            }
+            return;
+        }
+
+        let (bag_d, h1_d, h2_d) = self.widths();
+        debug_assert_eq!(q_z_out.len(), h2_d);
         let mut acc = [0i32; 512];
         let mut q_bag = [0i8; 512];
         let mut q_h1 = [0i8; 512];
@@ -1519,31 +1731,81 @@ impl PlayNet {
     fn policy_logits_from_qz(&self, obs: &CanonicalObs, q_z: &[i8]) -> [f32; 52] {
         let mut out = [0.0f32; 52];
         self.model
-            .affine_q_into(3, q_z, &mut out)
+            .affine_q_into(self.policy_desc(), q_z, &mut out)
             .expect("play policy head");
         if self.has_tactical {
             let mut g = [0.0f32; NUM_PLAY_TACTICAL_FEATURES];
             self.model
-                .affine_q_into(5, q_z, &mut g)
+                .affine_q_into(self.tactical_desc(), q_z, &mut g)
                 .expect("play tactical head");
             add_tactical_dots_into(obs, &g, obs.legal_mask(), &mut out);
         }
         out
     }
 
+    /// Evaluate the V4 Student direct match-utility residual head (`Desc 8 -> CReLU -> Desc 9`)
+    /// from already-quantized `q_z` and optional 144-bucket `base_u` without heap allocations.
+    fn eval_utility_residual_from_qz(
+        &self,
+        obs: &CanonicalObs,
+        q_z: &[i8],
+        base_u: Option<[f32; 4]>,
+    ) -> [f32; 4] {
+        debug_assert!(self.is_v4());
+        let h3 = q_z.len();
+        let util_h = self.model.descriptors()[8].rows;
+        let in_d = h3 + NUM_STUDENT_SCORE_CTX;
+        let s_ctx = build_student_score_ctx(obs, base_u);
+        let mut delta = [0.0f32; 4];
+        if in_d <= 528 && util_h <= 512 {
+            let mut q_in = [0i8; 528];
+            let mut q_uh = [0i8; 512];
+            q_in[..h3].copy_from_slice(q_z);
+            for i in 0..NUM_STUDENT_SCORE_CTX {
+                q_in[h3 + i] = crate::ml::ihbn::quantize_activation(s_ctx[i]) as i8;
+            }
+            self.model
+                .affine_crelu_quantized_into(8, &q_in[..in_d], &mut q_uh[..util_h])
+                .expect("play v4 util_res_h");
+            self.model
+                .affine_q_into(9, &q_uh[..util_h], &mut delta)
+                .expect("play v4 util_res_out");
+        } else {
+            let mut q_in = vec![0i8; in_d];
+            let mut q_uh = vec![0i8; util_h];
+            q_in[..h3].copy_from_slice(q_z);
+            for i in 0..NUM_STUDENT_SCORE_CTX {
+                q_in[h3 + i] = crate::ml::ihbn::quantize_activation(s_ctx[i]) as i8;
+            }
+            self.model
+                .affine_crelu_quantized_into(8, &q_in, &mut q_uh)
+                .expect("play v4 util_res_h");
+            self.model
+                .affine_q_into(9, &q_uh, &mut delta)
+                .expect("play v4 util_res_out");
+        }
+        delta
+    }
+
     pub fn policy_logits_from_trunk(&self, z: &[f32]) -> [f32; 52] {
-        let v = self.model.affine(3, z).expect("play policy head");
+        let v = self
+            .model
+            .affine(self.policy_desc(), z)
+            .expect("play policy head");
         let mut out = [0f32; 52];
         out.copy_from_slice(&v);
         out
     }
 
-    /// Full policy logits combining card-identity `a[c]` with optional v2/v3
+    /// Full policy logits combining card-identity `a[c]` with optional v2/v3/v4
     /// state-conditioned tactical feature dot product `dot(g(z), f_card(c, obs))`.
     pub fn policy_logits_for_obs(&self, obs: &CanonicalObs, z: &[f32]) -> [f32; 52] {
         let mut out = self.policy_logits_from_trunk(z);
         if self.has_tactical {
-            let g = self.model.affine(5, z).expect("play tactical head");
+            let g = self
+                .model
+                .affine(self.tactical_desc(), z)
+                .expect("play tactical head");
             let feats = play_card_tactical_features(obs);
             let mut m = obs.legal_mask();
             while m != 0 {
@@ -1561,7 +1823,10 @@ impl PlayNet {
     }
 
     pub fn value_logits_from_trunk(&self, z: &[f32]) -> [f32; 149] {
-        let v = self.model.affine(4, z).expect("play value head");
+        let v = self
+            .model
+            .affine(self.value_desc(), z)
+            .expect("play value head");
         let mut out = [0f32; 149];
         out.copy_from_slice(&v);
         out
@@ -1573,6 +1838,50 @@ impl PlayNet {
             self.policy_logits_for_obs(obs, &z),
             self.value_logits_from_trunk(&z),
         )
+    }
+
+    /// Raw 4-seat direct utility residual `delta` for V4 Student models (`None` for v1/v2/v3).
+    pub fn utility_residual(&self, obs: &CanonicalObs, base_u: Option<[f32; 4]>) -> Option<[f32; 4]> {
+        if !self.is_v4() {
+            return None;
+        }
+        let h3 = self.widths().2;
+        let mut qz_stack = [0i8; 512];
+        let mut qz_heap = Vec::new();
+        let q_z: &mut [i8] = if h3 <= 512 {
+            &mut qz_stack[..h3]
+        } else {
+            qz_heap.resize(h3, 0);
+            &mut qz_heap
+        };
+        self.eval_trunk_q(obs, q_z);
+        Some(self.eval_utility_residual_from_qz(obs, q_z, base_u))
+    }
+
+    /// Zero-alloc evaluation of the optional V4 Student unified belief head (`[52 * 3 = 156]`).
+    /// Returns `false` if this model has no belief head.
+    pub fn belief_logits_into(
+        &self,
+        obs: &CanonicalObs,
+        out: &mut [f32; NUM_BELIEF_LOGITS],
+    ) -> bool {
+        if !self.has_belief {
+            return false;
+        }
+        let h3 = self.widths().2;
+        let mut qz_stack = [0i8; 512];
+        let mut qz_heap = Vec::new();
+        let q_z: &mut [i8] = if h3 <= 512 {
+            &mut qz_stack[..h3]
+        } else {
+            qz_heap.resize(h3, 0);
+            &mut qz_heap
+        };
+        self.eval_trunk_q(obs, q_z);
+        self.model
+            .affine_q_into(10, q_z, out)
+            .expect("play v4 belief head");
+        true
     }
 
     /// Hot path for opponent rollouts: policy head only, no value head and no
@@ -1615,13 +1924,13 @@ impl PlayNet {
     }
 
     pub fn policy_only(&self, obs: &CanonicalObs) -> PolicyOutput {
-        let h2_d = self.widths().2;
+        let h_out = self.widths().2;
         let mut qz_stack = [0i8; 512];
         let mut qz_heap = Vec::new();
-        let q_z: &mut [i8] = if h2_d <= 512 {
-            &mut qz_stack[..h2_d]
+        let q_z: &mut [i8] = if h_out <= 512 {
+            &mut qz_stack[..h_out]
         } else {
-            qz_heap.resize(h2_d, 0);
+            qz_heap.resize(h_out, 0);
             &mut qz_heap
         };
         self.eval_trunk_q(obs, q_z);
@@ -1635,19 +1944,31 @@ impl PlayNet {
     }
 
     /// Full path: policy + composed value (relative seats), zero-alloc quantized trunk.
+    /// For V4 Student models, automatically applies the direct match-utility residual
+    /// (`util_res_h -> util_res_out -> compose_utility_residual`) on top of the 144-bucket base.
     pub fn policy_value(
         &self,
         obs: &CanonicalObs,
         cache: &UtilityExpectationCache,
         my_seat: usize,
     ) -> PlayValueOutput {
-        let h2_d = self.widths().2;
+        self.policy_value_belief(obs, cache, my_seat).0
+    }
+
+    /// Single-trunk evaluation of policy + composed value + optional V4 unified belief head.
+    pub fn policy_value_belief(
+        &self,
+        obs: &CanonicalObs,
+        cache: &UtilityExpectationCache,
+        my_seat: usize,
+    ) -> (PlayValueOutput, Option<[f32; NUM_BELIEF_LOGITS]>) {
+        let h_out = self.widths().2;
         let mut qz_stack = [0i8; 512];
         let mut qz_heap = Vec::new();
-        let q_z: &mut [i8] = if h2_d <= 512 {
-            &mut qz_stack[..h2_d]
+        let q_z: &mut [i8] = if h_out <= 512 {
+            &mut qz_stack[..h_out]
         } else {
-            qz_heap.resize(h2_d, 0);
+            qz_heap.resize(h_out, 0);
             &mut qz_heap
         };
         self.eval_trunk_q(obs, q_z);
@@ -1655,20 +1976,42 @@ impl PlayNet {
         let (p, _) = Self::masked_softmax_52(&logits, obs.legal_mask());
         let mut vlogits = [0.0f32; 149];
         self.model
-            .affine_q_into(4, q_z, &mut vlogits)
+            .affine_q_into(self.value_desc(), q_z, &mut vlogits)
             .expect("play value head");
         let mut class = [0f32; 5];
         class.copy_from_slice(&vlogits[..5]);
         let mut comp = [0f32; 144];
         comp.copy_from_slice(&vlogits[5..]);
         let ctx = outcome_context_from_obs(obs);
-        let value = compose_value(&class, &comp, &ctx, cache, my_seat);
-        PlayValueOutput {
-            policy_probs: p,
-            policy_logits: logits,
-            value_logits: vlogits,
-            value_rel: value,
-        }
+        let base_u = compose_value(&class, &comp, &ctx, cache, my_seat);
+        let value = if self.is_v4() && cache.objective() == self.rules.objective() {
+            let delta = self.eval_utility_residual_from_qz(obs, q_z, Some(base_u));
+            compose_utility_residual(
+                delta,
+                base_u,
+                UtilityComposeMode::for_objective(cache.objective()),
+            )
+        } else {
+            base_u
+        };
+        let belief = if self.has_belief {
+            let mut b = [0.0f32; NUM_BELIEF_LOGITS];
+            self.model
+                .affine_q_into(10, q_z, &mut b)
+                .expect("play v4 belief head");
+            Some(b)
+        } else {
+            None
+        };
+        (
+            PlayValueOutput {
+                policy_probs: p,
+                policy_logits: logits,
+                value_logits: vlogits,
+                value_rel: value,
+            },
+            belief,
+        )
     }
 
     /// Zero-alloc fast rollout argmax: evaluates ONLY legal card rows (via `affine_q_mask_into`)
@@ -1681,24 +2024,24 @@ impl PlayNet {
         if mask.is_power_of_two() {
             return Some(mask.trailing_zeros() as usize);
         }
-        let h2_d = self.widths().2;
+        let h_out = self.widths().2;
         let mut qz_stack = [0i8; 512];
         let mut qz_heap = Vec::new();
-        let q_z: &mut [i8] = if h2_d <= 512 {
-            &mut qz_stack[..h2_d]
+        let q_z: &mut [i8] = if h_out <= 512 {
+            &mut qz_stack[..h_out]
         } else {
-            qz_heap.resize(h2_d, 0);
+            qz_heap.resize(h_out, 0);
             &mut qz_heap
         };
         self.eval_trunk_q(obs, q_z);
         let mut logits = [f32::NEG_INFINITY; 52];
         self.model
-            .affine_q_mask_into(3, q_z, mask, &mut logits)
+            .affine_q_mask_into(self.policy_desc(), q_z, mask, &mut logits)
             .expect("play policy head");
         if self.has_tactical {
             let mut g = [0.0f32; NUM_PLAY_TACTICAL_FEATURES];
             self.model
-                .affine_q_into(5, q_z, &mut g)
+                .affine_q_into(self.tactical_desc(), q_z, &mut g)
                 .expect("play tactical head");
             add_tactical_dots_into(obs, &g, mask, &mut logits);
         }
@@ -1716,34 +2059,45 @@ impl PlayNet {
         best_c
     }
 
-    /// Zero-alloc value-leaf path: runs quantized trunk + value head ONLY, skipping the
-    /// 52-row policy head, 24-dim tactical head, and softmax. Bit-exact with `policy_value().value_rel`.
+    /// Zero-alloc value-leaf path: runs quantized trunk + value head (+ V4 utility residual if v4)
+    /// ONLY, skipping the 52-row policy head, 24-dim tactical head, and softmax.
+    /// Bit-exact with `policy_value().value_rel`.
     pub fn value_only(
         &self,
         obs: &CanonicalObs,
         cache: &UtilityExpectationCache,
         my_seat: usize,
     ) -> [f32; 4] {
-        let h2_d = self.widths().2;
+        let h_out = self.widths().2;
         let mut qz_stack = [0i8; 512];
         let mut qz_heap = Vec::new();
-        let q_z: &mut [i8] = if h2_d <= 512 {
-            &mut qz_stack[..h2_d]
+        let q_z: &mut [i8] = if h_out <= 512 {
+            &mut qz_stack[..h_out]
         } else {
-            qz_heap.resize(h2_d, 0);
+            qz_heap.resize(h_out, 0);
             &mut qz_heap
         };
         self.eval_trunk_q(obs, q_z);
         let mut vlogits = [0.0f32; 149];
         self.model
-            .affine_q_into(4, q_z, &mut vlogits)
+            .affine_q_into(self.value_desc(), q_z, &mut vlogits)
             .expect("play value head");
         let mut class = [0f32; 5];
         class.copy_from_slice(&vlogits[..5]);
         let mut comp = [0f32; 144];
         comp.copy_from_slice(&vlogits[5..]);
         let ctx = outcome_context_from_obs(obs);
-        compose_value(&class, &comp, &ctx, cache, my_seat)
+        let base_u = compose_value(&class, &comp, &ctx, cache, my_seat);
+        if self.is_v4() && cache.objective() == self.rules.objective() {
+            let delta = self.eval_utility_residual_from_qz(obs, q_z, Some(base_u));
+            compose_utility_residual(
+                delta,
+                base_u,
+                UtilityComposeMode::for_objective(cache.objective()),
+            )
+        } else {
+            base_u
+        }
     }
 }
 
@@ -1829,12 +2183,302 @@ pub fn interaction_features(hand: &[u8; 13], triple: [usize; 3]) -> [f32; 16] {
     f
 }
 
-/// 286-pass neural ranker backed by the canonical `.ihbn` model
-/// (descriptors: bag, context, single, interaction, pair).
+/// Exact 24-dim `C <-> D`-invariant kept/passed triple profile in `[0, 1]`.
+/// Bit-exact mirror of `compute_kept_profile_24` in `ml/pass_v4_transformer.py`:
+/// - `0..4`:   kept suit lengths (`min(C,D)*0.1`, `max(C,D)*0.1`, `S*0.1`, `H*0.1`)
+/// - `4..8`:   newly created voids (`n_minor_voids*0.5`, `any_minor_void`, `spade_void`, `heart_void`)
+/// - `8..11`:  newly created singletons (`n_minor_sing*0.5`, `spade_sing`, `heart_sing`)
+/// - `11..15`: Q♠ structure (`kept_has_qs`, `passed_has_qs`, `kept_spades_below_qs*0.1`, `passed_spades_below_qs/3`)
+/// - `15..19`: K♠/A♠ structure (`kept_has_ks`, `kept_has_as`, `passed_has_ks`, `passed_has_as`)
+/// - `19..21`: Heart danger (`passed_hearts/3`, `passed_high_hearts/3` for Q♥/K♥/A♥)
+/// - `21..24`: Suit coherence (`all_same_suit`, `any_same_suit_pair`, `passed_same_minor_pair`)
+pub fn compute_kept_profile_24(
+    hand: &[u8; 13],
+    triple: [usize; 3],
+) -> [f32; NUM_KEPT_PROFILE_FEATS] {
+    let pre = PassHandPrecomp::new(hand);
+    pre.kept_profile_24(triple)
+}
+
+/// Precomputed hand invariants for zero-allocation 286-triple evaluation.
+struct PassHandPrecomp {
+    cards: [u8; 13],
+    suits: [u8; 13],
+    count_h: [u8; 4],
+    h_has_qs: bool,
+    h_has_ks: bool,
+    h_has_as: bool,
+    h_sp_below: u8,
+}
+
+/// Exact `quantize_activation(k as f32 * 0.1)` lookup for `k in 0..=10`.
+const Q_TENTH: [i8; 11] = [0, 13, 25, 38, 51, 64, 76, 89, 102, 114, 127];
+/// Exact `quantize_activation(k as f32 / 3.0)` lookup for `k in 0..=3`.
+const Q_THIRD: [i8; 4] = [0, 42, 85, 127];
+/// Exact `quantize_activation(k as f32 * 0.5)` lookup for `k in 0..=2`.
+const Q_HALF: [i8; 3] = [0, 64, 127];
+
+impl PassHandPrecomp {
+    #[inline]
+    fn new(hand: &[u8; 13]) -> Self {
+        let mut suits = [0u8; 13];
+        let mut count_h = [0u8; 4];
+        let mut h_has_qs = false;
+        let mut h_has_ks = false;
+        let mut h_has_as = false;
+        let mut h_sp_below = 0u8;
+        for p in 0..13usize {
+            let c = hand[p];
+            let s = c / 13;
+            suits[p] = s;
+            count_h[s as usize] += 1;
+            if c == 36 {
+                h_has_qs = true;
+            } else if c == 37 {
+                h_has_ks = true;
+            } else if c == 38 {
+                h_has_as = true;
+            } else if (26..36).contains(&c) {
+                h_sp_below += 1;
+            }
+        }
+        Self {
+            cards: *hand,
+            suits,
+            count_h,
+            h_has_qs,
+            h_has_ks,
+            h_has_as,
+            h_sp_below,
+        }
+    }
+
+    /// Exact dot product `dot(g[0..16], interaction_features(hand, triple))` reusing hand invariants.
+    #[inline]
+    fn interaction_dot(&self, g: &[f32; 16], triple: [usize; 3]) -> f32 {
+        let [i, j, k] = triple;
+        let c0 = self.cards[i];
+        let c1 = self.cards[j];
+        let c2 = self.cards[k];
+        let s0 = self.suits[i] as usize;
+        let s1 = self.suits[j] as usize;
+        let s2 = self.suits[k] as usize;
+        let mut count_t = [0u8; 4];
+        count_t[s0] += 1;
+        count_t[s1] += 1;
+        count_t[s2] += 1;
+
+        let mut acc = 0.0f32;
+        for s in 0..4usize {
+            let hc = self.count_h[s];
+            let kc = hc - count_t[s];
+            if hc > 0 && kc == 0 {
+                acc += g[s];
+            }
+            if hc >= 2 && kc == 1 {
+                acc += g[4 + s];
+            }
+        }
+        let t_has_qs = c0 == 36 || c1 == 36 || c2 == 36;
+        let t_has_ks = c0 == 37 || c1 == 37 || c2 == 37;
+        let t_has_as = c0 == 38 || c1 == 38 || c2 == 38;
+        let p_sp_below = u8::from((26..36).contains(&c0))
+            + u8::from((26..36).contains(&c1))
+            + u8::from((26..36).contains(&c2));
+        let k_has_qs = self.h_has_qs && !t_has_qs;
+        if k_has_qs {
+            let k_sp_below = self.h_sp_below - p_sp_below;
+            if k_sp_below == 0 {
+                acc += g[8];
+            } else if k_sp_below == 1 {
+                acc += g[9];
+            }
+        }
+        if t_has_qs && (t_has_ks || t_has_as) {
+            acc += g[10];
+        }
+        if t_has_qs && p_sp_below > 0 {
+            acc += g[11];
+        }
+        if t_has_ks && t_has_as {
+            acc += g[12];
+        }
+        if count_t[3] >= 2 {
+            acc += g[13];
+        }
+        let p_hi_hearts = u8::from(c0 >= 49) + u8::from(c1 >= 49) + u8::from(c2 >= 49);
+        if p_hi_hearts >= 2 {
+            acc += g[14];
+        }
+        if s0 == s1 && s1 == s2 {
+            acc += g[15];
+        }
+        acc
+    }
+
+    #[inline]
+    fn kept_profile_24(&self, triple: [usize; 3]) -> [f32; NUM_KEPT_PROFILE_FEATS] {
+        let [i, j, k] = triple;
+        let c0 = self.cards[i];
+        let c1 = self.cards[j];
+        let c2 = self.cards[k];
+        let s0 = self.suits[i] as usize;
+        let s1 = self.suits[j] as usize;
+        let s2 = self.suits[k] as usize;
+        let mut count_t = [0u8; 4];
+        count_t[s0] += 1;
+        count_t[s1] += 1;
+        count_t[s2] += 1;
+
+        let hc = self.count_h[0];
+        let hd = self.count_h[1];
+        let hs = self.count_h[2];
+        let hh = self.count_h[3];
+        let kc = hc - count_t[0];
+        let kd = hd - count_t[1];
+        let ks = hs - count_t[2];
+        let kh = hh - count_t[3];
+
+        let void_c = hc > 0 && kc == 0;
+        let void_d = hd > 0 && kd == 0;
+        let sing_c = hc >= 2 && kc == 1;
+        let sing_d = hd >= 2 && kd == 1;
+
+        let p_has_qs = c0 == 36 || c1 == 36 || c2 == 36;
+        let p_has_ks = c0 == 37 || c1 == 37 || c2 == 37;
+        let p_has_as = c0 == 38 || c1 == 38 || c2 == 38;
+        let p_sp_below = u8::from((26..36).contains(&c0))
+            + u8::from((26..36).contains(&c1))
+            + u8::from((26..36).contains(&c2));
+        let k_sp_below = self.h_sp_below - p_sp_below;
+        let p_hi_hearts = u8::from(c0 >= 49) + u8::from(c1 >= 49) + u8::from(c2 >= 49);
+
+        [
+            (kc.min(kd) as f32) * 0.1,
+            (kc.max(kd) as f32) * 0.1,
+            (ks as f32) * 0.1,
+            (kh as f32) * 0.1,
+            ((u8::from(void_c) + u8::from(void_d)) as f32) * 0.5,
+            f32::from(void_c || void_d),
+            f32::from(hs > 0 && ks == 0),
+            f32::from(hh > 0 && kh == 0),
+            ((u8::from(sing_c) + u8::from(sing_d)) as f32) * 0.5,
+            f32::from(hs >= 2 && ks == 1),
+            f32::from(hh >= 2 && kh == 1),
+            f32::from(self.h_has_qs && !p_has_qs),
+            f32::from(p_has_qs),
+            (k_sp_below as f32) * 0.1,
+            (p_sp_below as f32) / 3.0,
+            f32::from(self.h_has_ks && !p_has_ks),
+            f32::from(self.h_has_as && !p_has_as),
+            f32::from(p_has_ks),
+            f32::from(p_has_as),
+            (count_t[3] as f32) / 3.0,
+            (p_hi_hearts as f32) / 3.0,
+            f32::from(s0 == s1 && s1 == s2),
+            f32::from(s0 == s1 || s1 == s2 || s0 == s2),
+            f32::from(count_t[0] >= 2 || count_t[1] >= 2),
+        ]
+    }
+
+    /// Direct quantized `kept_profile_24` padded to 32 bytes (trailing 8 zeros) for single-vector
+    /// AVX2/NEON INT8 dot products. Bit-exact with `quantize_activation(kept_profile_24(triple)[m])`.
+    #[inline]
+    fn kept_profile_24_q32(&self, triple: [usize; 3]) -> [i8; 32] {
+        let [i, j, k] = triple;
+        let c0 = self.cards[i];
+        let c1 = self.cards[j];
+        let c2 = self.cards[k];
+        let s0 = self.suits[i] as usize;
+        let s1 = self.suits[j] as usize;
+        let s2 = self.suits[k] as usize;
+        let mut count_t = [0u8; 4];
+        count_t[s0] += 1;
+        count_t[s1] += 1;
+        count_t[s2] += 1;
+
+        let hc = self.count_h[0];
+        let hd = self.count_h[1];
+        let hs = self.count_h[2];
+        let hh = self.count_h[3];
+        let kc = (hc - count_t[0]) as usize;
+        let kd = (hd - count_t[1]) as usize;
+        let ks = (hs - count_t[2]) as usize;
+        let kh = (hh - count_t[3]) as usize;
+
+        let void_c = hc > 0 && kc == 0;
+        let void_d = hd > 0 && kd == 0;
+        let sing_c = hc >= 2 && kc == 1;
+        let sing_d = hd >= 2 && kd == 1;
+
+        let p_has_qs = c0 == 36 || c1 == 36 || c2 == 36;
+        let p_has_ks = c0 == 37 || c1 == 37 || c2 == 37;
+        let p_has_as = c0 == 38 || c1 == 38 || c2 == 38;
+        let p_sp_below = (u8::from((26..36).contains(&c0))
+            + u8::from((26..36).contains(&c1))
+            + u8::from((26..36).contains(&c2))) as usize;
+        let k_sp_below = (self.h_sp_below as usize) - p_sp_below;
+        let p_hi_hearts =
+            (u8::from(c0 >= 49) + u8::from(c1 >= 49) + u8::from(c2 >= 49)) as usize;
+
+        let qb = |b: bool| -> i8 { if b { 127 } else { 0 } };
+        let mut out = [0i8; 32];
+        out[0] = Q_TENTH[kc.min(kd)];
+        out[1] = Q_TENTH[kc.max(kd)];
+        out[2] = Q_TENTH[ks];
+        out[3] = Q_TENTH[kh];
+        out[4] = Q_HALF[usize::from(void_c) + usize::from(void_d)];
+        out[5] = qb(void_c || void_d);
+        out[6] = qb(hs > 0 && ks == 0);
+        out[7] = qb(hh > 0 && kh == 0);
+        out[8] = Q_HALF[usize::from(sing_c) + usize::from(sing_d)];
+        out[9] = qb(hs >= 2 && ks == 1);
+        out[10] = qb(hh >= 2 && kh == 1);
+        out[11] = qb(self.h_has_qs && !p_has_qs);
+        out[12] = qb(p_has_qs);
+        out[13] = Q_TENTH[k_sp_below];
+        out[14] = Q_THIRD[p_sp_below];
+        out[15] = qb(self.h_has_ks && !p_has_ks);
+        out[16] = qb(self.h_has_as && !p_has_as);
+        out[17] = qb(p_has_ks);
+        out[18] = qb(p_has_as);
+        out[19] = Q_THIRD[count_t[3] as usize];
+        out[20] = Q_THIRD[p_hi_hearts];
+        out[21] = qb(s0 == s1 && s1 == s2);
+        out[22] = qb(s0 == s1 || s1 == s2 || s0 == s2);
+        out[23] = qb(count_t[0] >= 2 || count_t[1] >= 2);
+        out
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum PassArch {
+    /// 5-descriptor pass ranker (`bag`, `context`, `single`, `interaction`, `pair`),
+    /// covering classic v3 (`64 -> 128`) and widened v4 compat (`128 -> 192`).
+    V3Compat { bag_d: usize, ctx_d: usize },
+    /// 8-descriptor V4 Student (`ARCH_ID_PASS_V4 = 0x0001_0013`):
+    /// 5 core descriptors + zero-init 3-way `kept_24` CReLU synergy residual
+    /// (`triple_ctx [R, ctx_d]`, `triple_kept [R, 24]`, `triple_out [1, R]`).
+    V4TripleRes {
+        bag_d: usize,
+        ctx_d: usize,
+        triple_res_dim: usize,
+    },
+}
+
+const PASS_MIN_WIDTH: usize = 16;
+const PASS_MAX_WIDTH: usize = 1024;
+const PASS_TRIPLE_RES_MIN: usize = 8;
+const PASS_TRIPLE_RES_MAX: usize = 256;
+
+/// 286-pass neural ranker backed by the canonical `.ihbn` model.
+/// Auto-detects both 5-descriptor v3/compat (`bag`, `context`, `single`, `interaction`, `pair`)
+/// and 8-descriptor V4 Student (`ARCH_ID_PASS_V4`, adding `triple_ctx`, `triple_kept`, `triple_out`).
 #[derive(Clone)]
 pub struct PassRankerNet {
     pub model: IhbnModel,
     pub rules: ModelRules,
+    arch: PassArch,
 }
 
 #[derive(Clone, Debug)]
@@ -1850,7 +2494,7 @@ impl PassRankerNet {
         Self::from_ihbn_bytes(data)
     }
 
-    /// Load from `.ihbn` bytes (canonical name for the Wave 2 spec).
+    /// Load from `.ihbn` bytes (auto-detects 5-descriptor v3/compat and 8-descriptor V4 Student).
     pub fn from_ihbn_bytes(data: &[u8]) -> Result<Self, String> {
         let model = IhbnModel::load(data).map_err(|e| e.0)?;
         if model.model_kind != MODEL_KIND_PASS {
@@ -1859,27 +2503,129 @@ impl PassRankerNet {
                 model.model_kind
             ));
         }
-        if model.descriptors().len() != 5 {
-            return Err(
-                "pass: expected 5 descriptors (bag,context,single,interaction,pair)".into(),
-            );
+        let n_descs = model.descriptors().len();
+        if n_descs != 5 && n_descs != 8 {
+            return Err(format!(
+                "pass: expected 5 (v3/compat) or 8 (v4 triple_res) descriptors, got {n_descs}"
+            ));
         }
-        check_desc_op(&model, 0, OP_EMBED_BAG, PASS_BAG_ROWS, PASS_BAG_D, "bag")?;
-        check_desc_op(&model, 1, OP_AFFINE, 128, 64, "context")?;
-        check_desc_op(&model, 2, OP_AFFINE, 52, 128, "single")?;
-        check_desc_op(&model, 3, OP_AFFINE, 16, 128, "interaction")?;
-        check_desc_op(&model, 4, OP_AFFINE, PAIR_MATRIX_ROWS, 128, "pair")?;
+        if n_descs == 8 && model.arch_id != ARCH_ID_PASS_V4 {
+            return Err(format!(
+                "pass: 8-descriptor model requires arch_id {ARCH_ID_PASS_V4:#x}, got {:#x}",
+                model.arch_id
+            ));
+        }
+        if n_descs == 5 && model.arch_id != ARCH_ID_PASS_V3 && model.arch_id != ARCH_ID_PASS_V4 {
+            return Err(format!(
+                "pass: unsupported arch_id {:#x} for 5-descriptor pass model",
+                model.arch_id
+            ));
+        }
+        let d0 = model
+            .descriptor(0)
+            .map_err(|e| format!("ihbn: missing bag descriptor: {e}"))?;
+        let d1 = model
+            .descriptor(1)
+            .map_err(|e| format!("ihbn: missing context descriptor: {e}"))?;
+        let bag_d = d0.cols;
+        let ctx_d = d1.rows;
+        if !(PASS_MIN_WIDTH..=PASS_MAX_WIDTH).contains(&bag_d)
+            || !(PASS_MIN_WIDTH..=PASS_MAX_WIDTH).contains(&ctx_d)
+        {
+            return Err(format!(
+                "pass: bag_d={bag_d} or ctx_d={ctx_d} out of supported range [{PASS_MIN_WIDTH}..={PASS_MAX_WIDTH}]"
+            ));
+        }
+        check_desc_op(&model, 0, OP_EMBED_BAG, PASS_BAG_ROWS, bag_d, "bag")?;
+        check_desc_op(&model, 1, OP_AFFINE, ctx_d, bag_d, "context")?;
+        check_desc_op(&model, 2, OP_AFFINE, 52, ctx_d, "single")?;
+        check_desc_op(&model, 3, OP_AFFINE, 16, ctx_d, "interaction")?;
+        check_desc_op(&model, 4, OP_AFFINE, PAIR_MATRIX_ROWS, ctx_d, "pair")?;
+
+        let arch = if n_descs == 8 {
+            let d5 = model
+                .descriptor(5)
+                .map_err(|e| format!("ihbn: missing triple_ctx descriptor: {e}"))?;
+            let r_dim = d5.rows;
+            if !(PASS_TRIPLE_RES_MIN..=PASS_TRIPLE_RES_MAX).contains(&r_dim) {
+                return Err(format!(
+                    "pass: triple_res_dim={r_dim} out of supported range [{PASS_TRIPLE_RES_MIN}..={PASS_TRIPLE_RES_MAX}]"
+                ));
+            }
+            check_desc_op(&model, 5, OP_AFFINE, r_dim, ctx_d, "triple_ctx")?;
+            check_desc_op(
+                &model,
+                6,
+                OP_AFFINE,
+                r_dim,
+                NUM_KEPT_PROFILE_FEATS,
+                "triple_kept",
+            )?;
+            check_desc_op(&model, 7, OP_AFFINE, 1, r_dim, "triple_out")?;
+            PassArch::V4TripleRes {
+                bag_d,
+                ctx_d,
+                triple_res_dim: r_dim,
+            }
+        } else {
+            PassArch::V3Compat { bag_d, ctx_d }
+        };
+
         let rules = ModelRules::from_u32(model.rules_id)
             .ok_or_else(|| format!("ihbn: unknown rules_id {}", model.rules_id))?;
-        Ok(Self { model, rules })
+        Ok(Self { model, rules, arch })
+    }
+
+    #[inline]
+    pub fn is_v4(&self) -> bool {
+        self.model.arch_id == ARCH_ID_PASS_V4
+    }
+
+    #[inline]
+    pub fn has_triple_res(&self) -> bool {
+        matches!(self.arch, PassArch::V4TripleRes { .. })
+    }
+
+    /// `(bag_d, ctx_d, optional_triple_res_dim)`.
+    #[inline]
+    pub fn widths(&self) -> (usize, usize, Option<usize>) {
+        match self.arch {
+            PassArch::V3Compat { bag_d, ctx_d } => (bag_d, ctx_d, None),
+            PassArch::V4TripleRes {
+                bag_d,
+                ctx_d,
+                triple_res_dim,
+            } => (bag_d, ctx_d, Some(triple_res_dim)),
+        }
+    }
+
+    #[inline]
+    fn eval_trunk_q(&self, obs: &CanonicalObs, q_z: &mut [i8]) {
+        let (bag_d, ctx_d, _) = self.widths();
+        debug_assert_eq!(q_z.len(), ctx_d);
+        let mut rows = [0usize; MAX_PASS_SPARSE_INDICES];
+        let n_rows = sparse_indices_pass_buf(obs, &mut rows);
+        let mut acc_bag = [0i32; PASS_MAX_WIDTH];
+        let mut q_bag = [0i8; PASS_MAX_WIDTH];
+        self.model
+            .embedding_bag_crelu_quantized_into(
+                0,
+                &rows[..n_rows],
+                &mut acc_bag[..bag_d],
+                &mut q_bag[..bag_d],
+            )
+            .expect("pass bag embedding");
+        self.model
+            .affine_crelu_quantized_into(1, &q_bag[..bag_d], q_z)
+            .expect("pass context");
     }
 
     pub fn trunk(&self, obs: &CanonicalObs) -> Vec<f32> {
-        let mut rows = Vec::new();
-        sparse_indices_pass(obs, &mut rows);
+        let mut rows = [0usize; MAX_PASS_SPARSE_INDICES];
+        let n_rows = sparse_indices_pass_buf(obs, &mut rows);
         let h = self
             .model
-            .embedding_bag(0, &rows)
+            .embedding_bag(0, &rows[..n_rows])
             .expect("pass bag embedding");
         self.model.affine_crelu(1, &h).expect("pass context")
     }
@@ -1887,18 +2633,23 @@ impl PassRankerNet {
     /// Gathered pair scores for the 78 pairs of this hand, in `(i,j)` position
     /// order. Only 78 rows of the `3*1326` matrix are touched (§3).
     pub fn pair_scores_gathered(&self, z: &[f32], hand: &[u8; 13], dir: usize) -> [f32; NUM_PAIRS] {
-        let mut rows = Vec::with_capacity(NUM_PAIRS);
+        let dir_safe = dir.min(2);
+        let mut rows = [0usize; NUM_PAIRS];
+        let mut n = 0usize;
         for i in 0..13 {
             for j in (i + 1)..13 {
-                rows.push(pair_row(dir, hand[i] as usize, hand[j] as usize));
+                rows[n] = pair_row(dir_safe, hand[i] as usize, hand[j] as usize);
+                n += 1;
             }
         }
-        let vals = self
-            .model
-            .affine_gather_rows(4, z, &rows)
-            .expect("pass pair gather");
+        let mut qz = [0i8; PASS_MAX_WIDTH];
+        for (dst, &v) in qz[..z.len()].iter_mut().zip(z.iter()) {
+            *dst = quantize_activation(v) as i8;
+        }
         let mut out = [0f32; NUM_PAIRS];
-        out.copy_from_slice(&vals);
+        self.model
+            .affine_gather_rows_q_into(4, &qz[..z.len()], &rows, &mut out)
+            .expect("pass pair gather");
         out
     }
 
@@ -1907,49 +2658,243 @@ impl PassRankerNet {
         self.model.affine(4, z).expect("pass pair full")
     }
 
-    pub fn score_all(&self, obs: &CanonicalObs) -> PassScores {
-        let hand_vec = obs.hand_cards();
-        debug_assert_eq!(hand_vec.len(), 13, "pass ranker needs a 13-card hand");
-        let mut hand = [0u8; 13];
-        for (i, &c) in hand_vec.iter().enumerate() {
-            hand[i] = c;
+    /// Zero-allocation INT8 SIMD 3-way `kept_24` CReLU residual over all 286 triples:
+    /// `res[t] = triple_out(crelu(triple_ctx(z) + triple_kept(kept_24(t))))`.
+    fn add_v4_triple_residual(
+        &self,
+        q_z: &[i8],
+        pre: &PassHandPrecomp,
+        triples: &[[usize; 3]; NUM_TRIPLES],
+        r_dim: usize,
+        scores: &mut [f32; NUM_TRIPLES],
+    ) {
+        let mut g_ctx = [0.0f32; PASS_TRIPLE_RES_MAX];
+        self.model
+            .affine_q_into(5, q_z, &mut g_ctx[..r_dim])
+            .expect("pass triple_ctx");
+
+        let d6 = *self.model.descriptor(6).expect("pass triple_kept");
+        let d7 = *self.model.descriptor(7).expect("pass triple_out");
+
+        // Pre-pad each 24-byte weight row of `triple_kept` to 32 bytes (trailing 8 zeros) on stack
+        // so AVX2 / NEON `sdot` executes a single full-width vector with zero tail loop.
+        let mut w6_pad = [[0i8; 32]; PASS_TRIPLE_RES_MAX];
+        let mut s6 = [0.0f32; PASS_TRIPLE_RES_MAX];
+        let mut b6 = [0.0f32; PASS_TRIPLE_RES_MAX];
+        for r in 0..r_dim {
+            w6_pad[r][..NUM_KEPT_PROFILE_FEATS].copy_from_slice(self.model.q_row(&d6, r));
+            s6[r] = self.model.scale(&d6, r);
+            b6[r] = self.model.bias(&d6, r);
         }
-        self.score_all_from_hand(&hand, obs)
+
+        let w7 = self.model.q_row(&d7, 0);
+        let s7 = self.model.scale(&d7, 0);
+        let b7 = self.model.bias(&d7, 0);
+
+        let _ = (dot4x4_i8_signed_rhs127, dot4x2_i8_signed_rhs127, dot4_i8_signed_rhs127);
+
+        let mut t = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        while t + 4 <= NUM_TRIPLES {
+            let x0 = pre.kept_profile_24_q32(triples[t]);
+            let x1 = pre.kept_profile_24_q32(triples[t + 1]);
+            let x2 = pre.kept_profile_24_q32(triples[t + 2]);
+            let x3 = pre.kept_profile_24_q32(triples[t + 3]);
+            let mut qh = [[0i8; PASS_TRIPLE_RES_MAX]; 4];
+            let mut r = 0usize;
+            while r + 4 <= r_dim {
+                let dots = dot4x4_i8_signed_rhs127(
+                    &w6_pad[r],
+                    &w6_pad[r + 1],
+                    &w6_pad[r + 2],
+                    &w6_pad[r + 3],
+                    &x0,
+                    &x1,
+                    &x2,
+                    &x3,
+                );
+                for dr in 0..4 {
+                    let row = r + dr;
+                    let sr = s6[row];
+                    let br = b6[row];
+                    let gc = g_ctx[row];
+                    for dt in 0..4 {
+                        let g_kp = br + (dots[dr][dt] as f32) * sr / 127.0;
+                        qh[dt][row] = quantize_activation(crelu(gc + g_kp)) as i8;
+                    }
+                }
+                r += 4;
+            }
+            while r < r_dim {
+                let sr = s6[r];
+                let br = b6[r];
+                let gc = g_ctx[r];
+                let xs = [&x0, &x1, &x2, &x3];
+                for dt in 0..4 {
+                    let dot = dot_i8(&w6_pad[r], xs[dt]);
+                    let g_kp = br + (dot as f32) * sr / 127.0;
+                    qh[dt][r] = quantize_activation(crelu(gc + g_kp)) as i8;
+                }
+                r += 1;
+            }
+            for dt in 0..4 {
+                let dot7 = dot_i8(w7, &qh[dt][..r_dim]);
+                scores[t + dt] += b7 + (dot7 as f32) * s7 / 127.0;
+            }
+            t += 4;
+        }
+
+        while t + 2 <= NUM_TRIPLES {
+            let x0 = pre.kept_profile_24_q32(triples[t]);
+            let x1 = pre.kept_profile_24_q32(triples[t + 1]);
+            let mut qh0 = [0i8; PASS_TRIPLE_RES_MAX];
+            let mut qh1 = [0i8; PASS_TRIPLE_RES_MAX];
+            let mut r = 0usize;
+            while r + 4 <= r_dim {
+                let dots = dot4x2_i8_signed_rhs127(
+                    &w6_pad[r],
+                    &w6_pad[r + 1],
+                    &w6_pad[r + 2],
+                    &w6_pad[r + 3],
+                    &x0,
+                    &x1,
+                );
+                for dr in 0..4 {
+                    let row = r + dr;
+                    let sr = s6[row];
+                    let br = b6[row];
+                    let gc = g_ctx[row];
+                    let g_kp0 = br + (dots[dr][0] as f32) * sr / 127.0;
+                    let g_kp1 = br + (dots[dr][1] as f32) * sr / 127.0;
+                    qh0[row] = quantize_activation(crelu(gc + g_kp0)) as i8;
+                    qh1[row] = quantize_activation(crelu(gc + g_kp1)) as i8;
+                }
+                r += 4;
+            }
+            while r < r_dim {
+                let sr = s6[r];
+                let br = b6[r];
+                let gc = g_ctx[r];
+                let d0 = dot_i8(&w6_pad[r], &x0);
+                let d1 = dot_i8(&w6_pad[r], &x1);
+                qh0[r] = quantize_activation(crelu(gc + (br + (d0 as f32) * sr / 127.0))) as i8;
+                qh1[r] = quantize_activation(crelu(gc + (br + (d1 as f32) * sr / 127.0))) as i8;
+                r += 1;
+            }
+            let dot7_0 = dot_i8(w7, &qh0[..r_dim]);
+            let dot7_1 = dot_i8(w7, &qh1[..r_dim]);
+            scores[t] += b7 + (dot7_0 as f32) * s7 / 127.0;
+            scores[t + 1] += b7 + (dot7_1 as f32) * s7 / 127.0;
+            t += 2;
+        }
+
+        while t < NUM_TRIPLES {
+            let x0 = pre.kept_profile_24_q32(triples[t]);
+            let mut qh0 = [0i8; PASS_TRIPLE_RES_MAX];
+            let mut r = 0usize;
+            while r + 4 <= r_dim {
+                let dots = dot4_i8_signed_rhs127(
+                    &w6_pad[r],
+                    &w6_pad[r + 1],
+                    &w6_pad[r + 2],
+                    &w6_pad[r + 3],
+                    &x0,
+                );
+                for dr in 0..4 {
+                    let row = r + dr;
+                    let g_kp = b6[row] + (dots[dr] as f32) * s6[row] / 127.0;
+                    qh0[row] = quantize_activation(crelu(g_ctx[row] + g_kp)) as i8;
+                }
+                r += 4;
+            }
+            while r < r_dim {
+                let d0 = dot_i8(&w6_pad[r], &x0);
+                let g_kp = b6[r] + (d0 as f32) * s6[r] / 127.0;
+                qh0[r] = quantize_activation(crelu(g_ctx[r] + g_kp)) as i8;
+                r += 1;
+            }
+            let dot7_0 = dot_i8(w7, &qh0[..r_dim]);
+            scores[t] += b7 + (dot7_0 as f32) * s7 / 127.0;
+            t += 1;
+        }
     }
 
-    pub fn score_all_from_hand(&self, hand: &[u8; 13], obs: &CanonicalObs) -> PassScores {
-        let dir = obs.pass_dir() as usize;
-        let z = self.trunk(obs);
-        let a = self.model.affine(2, &z).expect("pass single"); // a[card]
-        let g = self.model.affine(3, &z).expect("pass interaction"); // g[16]
-        let pairs = self.pair_scores_gathered(&z, hand, dir);
-        // pair score by hand positions
-        let mut pair_of = [[0f32; 13]; 13];
+    pub fn score_all(&self, obs: &CanonicalObs) -> PassScores {
+        let mut hand = [0u8; 13];
         let mut n = 0usize;
-        for i in 0..13 {
-            for j in (i + 1)..13 {
-                pair_of[i][j] = pairs[n];
-                pair_of[j][i] = pairs[n];
+        for c in 0..52u8 {
+            if obs.cards[c as usize][0] != 0 {
+                if n < 13 {
+                    hand[n] = c;
+                }
                 n += 1;
             }
         }
+        debug_assert_eq!(n, 13, "pass ranker needs a 13-card hand");
+        self.score_all_from_hand(&hand, obs)
+    }
+
+    /// Zero-allocation INT8 SIMD evaluation of all 286 pass triples (both v3 5-desc and v4 8-desc).
+    pub fn score_all_from_hand(&self, hand: &[u8; 13], obs: &CanonicalObs) -> PassScores {
+        let dir = (obs.pass_dir() as usize).min(2);
+        let (_, ctx_d, triple_res_dim) = self.widths();
+        let mut qz_buf = [0i8; PASS_MAX_WIDTH];
+        let q_z = &mut qz_buf[..ctx_d];
+        self.eval_trunk_q(obs, q_z);
+
+        let mut a = [0.0f32; 52];
+        let mut g = [0.0f32; 16];
+        self.model
+            .affine_q_into(2, q_z, &mut a)
+            .expect("pass single");
+        self.model
+            .affine_q_into(3, q_z, &mut g)
+            .expect("pass interaction");
+
+        let mut pair_rows = [0usize; NUM_PAIRS];
+        let mut n = 0usize;
+        for i in 0..13 {
+            for j in (i + 1)..13 {
+                pair_rows[n] = pair_row(dir, hand[i] as usize, hand[j] as usize);
+                n += 1;
+            }
+        }
+        let mut pairs = [0.0f32; NUM_PAIRS];
+        self.model
+            .affine_gather_rows_q_into(4, q_z, &pair_rows, &mut pairs)
+            .expect("pass pair gather");
+
+        let mut pair_of = [[0f32; 13]; 13];
+        let mut p_idx = 0usize;
+        for i in 0..13 {
+            for j in (i + 1)..13 {
+                pair_of[i][j] = pairs[p_idx];
+                pair_of[j][i] = pairs[p_idx];
+                p_idx += 1;
+            }
+        }
+
+        let pre = PassHandPrecomp::new(hand);
         let triples = pass_triples();
         let mut scores = [0f32; NUM_TRIPLES];
-        let mut best_index = 0usize;
-        let mut best_v = f32::NEG_INFINITY;
         for (t, &triple) in triples.iter().enumerate() {
             let [i, j, k] = triple;
-            let f = interaction_features(hand, triple);
-            let mut s = a[hand[i] as usize]
+            scores[t] = a[hand[i] as usize]
                 + a[hand[j] as usize]
                 + a[hand[k] as usize]
                 + pair_of[i][j]
                 + pair_of[i][k]
-                + pair_of[j][k];
-            for m in 0..16 {
-                s += g[m] * f[m];
-            }
-            scores[t] = s;
+                + pair_of[j][k]
+                + pre.interaction_dot(&g, triple);
+        }
+
+        if let Some(r_dim) = triple_res_dim {
+            self.add_v4_triple_residual(q_z, &pre, &triples, r_dim, &mut scores);
+        }
+
+        let mut best_index = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (t, &s) in scores.iter().enumerate() {
             if s > best_v {
                 best_v = s;
                 best_index = t;
@@ -1967,10 +2912,15 @@ impl PassRankerNet {
     /// Top-K triples by score as global card ids, highest first. Used to
     /// seed MC-Passer candidate sets in `GrandmasterBot`.
     pub fn top_k(&self, obs: &CanonicalObs, k: usize) -> Vec<([u8; 3], f32)> {
-        let hand_vec = obs.hand_cards();
         let mut hand = [0u8; 13];
-        for (i, &c) in hand_vec.iter().enumerate() {
-            hand[i] = c;
+        let mut n = 0usize;
+        for c in 0..52u8 {
+            if obs.cards[c as usize][0] != 0 {
+                if n < 13 {
+                    hand[n] = c;
+                }
+                n += 1;
+            }
         }
         let s = self.score_all_from_hand(&hand, obs);
         let triples = pass_triples();
@@ -2102,7 +3052,7 @@ impl Bot for NnueBot {
 // ===========================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::OnceLock;
 
@@ -2397,7 +3347,7 @@ mod tests {
         assert_eq!(obs.globals[30], 13);
         assert_eq!(obs.hand_cards().len(), 13);
         let mut rows = Vec::new();
-        sparse_indices_pass(&obs, &mut rows);
+        crate::ml::sparse_indices_pass(&obs, &mut rows);
         assert!(rows.iter().all(|&r| r < PASS_BAG_ROWS));
     }
 
@@ -3124,5 +4074,854 @@ mod tests {
             pct(0.95),
             pct(0.99)
         );
+    }
+
+    pub(crate) fn build_synthetic_v4_student_ihbn(
+        seed: u64,
+        rules: ModelRules,
+        bag_d: usize,
+        trick_bag_d: usize,
+        h1: usize,
+        h2: usize,
+        h3: usize,
+        util_h: usize,
+        zero_util_out: bool,
+        with_belief: bool,
+    ) -> Vec<u8> {
+        use crate::ml::ihbn::{IhbnWriteDesc, write_ihbn_bytes};
+        let mut rng = Rng(seed);
+        let mk_bag = |rng: &mut Rng, rows: usize, cols: usize| -> IhbnWriteDesc {
+            let q: Vec<i8> = (0..rows * cols).map(|_| (rng.f32() * 55.0) as i8).collect();
+            let scales = vec![0.008f32; cols];
+            let biases: Vec<f32> = (0..cols).map(|_| rng.f32() * 0.02).collect();
+            IhbnWriteDesc::EmbedBag {
+                rows,
+                cols,
+                q,
+                scales,
+                biases,
+            }
+        };
+        let mk_aff = |rng: &mut Rng, rows: usize, cols: usize, zero: bool| -> IhbnWriteDesc {
+            let q: Vec<i8> = if zero {
+                vec![0i8; rows * cols]
+            } else {
+                (0..rows * cols).map(|_| (rng.f32() * 60.0) as i8).collect()
+            };
+            let scales = vec![0.01f32; rows];
+            let biases: Vec<f32> = if zero {
+                vec![0.0f32; rows]
+            } else {
+                (0..rows).map(|_| rng.f32() * 0.03).collect()
+            };
+            IhbnWriteDesc::Affine {
+                rows,
+                cols,
+                q,
+                scales,
+                biases,
+            }
+        };
+        let mut descs = vec![
+            mk_bag(&mut rng, PLAY_BAG_ROWS, bag_d),
+            mk_bag(&mut rng, TRICK_REL_BAG_ROWS, trick_bag_d),
+            mk_aff(&mut rng, h1, bag_d + trick_bag_d, false),
+            mk_aff(&mut rng, h2, h1, false),
+            mk_aff(&mut rng, h3, h2, false),
+            mk_aff(&mut rng, 52, h3, false),
+            mk_aff(&mut rng, NUM_VALUE_LOGITS, h3, false),
+            mk_aff(&mut rng, NUM_PLAY_TACTICAL_FEATURES, h3, false),
+            mk_aff(&mut rng, util_h, h3 + NUM_STUDENT_SCORE_CTX, false),
+            mk_aff(&mut rng, 4, util_h, zero_util_out),
+        ];
+        if with_belief {
+            descs.push(mk_aff(&mut rng, NUM_BELIEF_LOGITS, h3, false));
+        }
+        write_ihbn_bytes(MODEL_KIND_PLAY, rules.as_u32(), ARCH_ID_PLAY_V4, &descs)
+            .expect("synthetic v4 student write_ihbn_bytes")
+    }
+
+    #[test]
+    fn play_v4_student_10_and_11_desc_parity_and_utility_residual() {
+        let obs = encode_view_play(&test_view());
+        let cache = test_cache();
+
+        // 1. 10-descriptor V4 Student with zero-initialized util_res_out -> exact 144-bucket base identity
+        let bytes10 = build_synthetic_v4_student_ihbn(
+            4201,
+            ModelRules::PlayOk75Pairwise,
+            256,
+            64,
+            256,
+            192,
+            128,
+            64,
+            true,
+            false,
+        );
+        let net10 = PlayNet::from_ihbn_bytes(&bytes10).expect("10-desc v4 student must load");
+        assert!(net10.is_v4());
+        assert_eq!(net10.kind, PlayNetKind::V4Student);
+        assert!(!net10.has_belief_head());
+        assert_eq!(net10.widths(), (256, 256, 128));
+        assert_eq!(net10.v4_widths(), Some((256, 64, 256, 192, 128, 64)));
+
+        let pol = net10.policy_only(&obs);
+        let (ref_pl, ref_vl) = net10.play_logits(&obs);
+        for c in 0..52 {
+            assert!(
+                (pol.logits[c] - ref_pl[c]).abs() < 1e-5,
+                "v4 policy_only vs play_logits mismatch at {c}"
+            );
+        }
+        assert_eq!(net10.best_legal_card(&obs), pol.best_card);
+
+        let pv10 = net10.policy_value(&obs, cache, 0);
+        let vo10 = net10.value_only(&obs, cache, 0);
+        for i in 0..149 {
+            assert!((pv10.value_logits[i] - ref_vl[i]).abs() < 1e-5);
+        }
+        let mut class = [0f32; 5];
+        class.copy_from_slice(&ref_vl[..5]);
+        let mut comp = [0f32; 144];
+        comp.copy_from_slice(&ref_vl[5..]);
+        let base_u = compose_value(&class, &comp, &outcome_context_from_obs(&obs), cache, 0);
+        for s in 0..4 {
+            assert!(
+                (pv10.value_rel[s] - base_u[s]).abs() < 1e-5,
+                "zero util_res_out must preserve 144-bucket base_u[{s}]: {} vs {}",
+                pv10.value_rel[s],
+                base_u[s]
+            );
+            assert!((vo10[s] - pv10.value_rel[s]).abs() < 1e-6);
+        }
+        let mut b_buf = [0.0f32; NUM_BELIEF_LOGITS];
+        assert!(!net10.belief_logits_into(&obs, &mut b_buf));
+
+        // 2. 11-descriptor V4 Student with active util_res_out + unified belief head
+        let bytes11 = build_synthetic_v4_student_ihbn(
+            4202,
+            ModelRules::CardGamesIo100,
+            256,
+            64,
+            256,
+            192,
+            128,
+            64,
+            false,
+            true,
+        );
+        let net11 = PlayNet::from_ihbn_bytes(&bytes11).expect("11-desc v4 student must load");
+        assert!(net11.is_v4());
+        assert!(net11.has_belief_head());
+        let cache_cg100 =
+            UtilityExpectationCache::new([25, 42, 68, 55], 100, ModelRules::CardGamesIo100);
+        let (pv11, belief11) = net11.policy_value_belief(&obs, &cache_cg100, 0);
+        let vo11 = net11.value_only(&obs, &cache_cg100, 0);
+        let u_sum: f32 = pv11.value_rel.iter().sum();
+        assert!((u_sum - 1.0).abs() < 1e-5, "simplex sum {u_sum}");
+        for s in 0..4 {
+            assert!(pv11.value_rel[s] >= 0.0 && pv11.value_rel[s] <= 1.0);
+            assert!((vo11[s] - pv11.value_rel[s]).abs() < 1e-6);
+        }
+        let delta = net11.utility_residual(&obs, None).unwrap();
+        assert!(delta.iter().any(|&x| x.abs() > 1e-4));
+
+        let b_comb = belief11.expect("11-desc v4 student must produce belief logits");
+        assert!(net11.belief_logits_into(&obs, &mut b_buf));
+        for i in 0..NUM_BELIEF_LOGITS {
+            assert!((b_comb[i] - b_buf[i]).abs() < 1e-6);
+        }
+
+        // 3. Reject malformed descriptor counts for ARCH_ID_PLAY_V4
+        let bad = crate::ml::ihbn::write_ihbn_bytes(
+            MODEL_KIND_PLAY,
+            ModelRules::CardGamesIo100.as_u32(),
+            ARCH_ID_PLAY_V4,
+            &[],
+        )
+        .expect("empty desc container writes");
+        assert!(PlayNet::from_ihbn_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn v4_student_mismatched_objective_bypasses_residual_no_halving() {
+        // PlayOk75Wta (Simplex) V4 Student with ACTIVE non-zero utility_residual head
+        // evaluated under a PlayOk75Pairwise cache (sum(base_u) == 2.0) MUST bypass
+        // utility_residual and return exact base_u without halving!
+        let bytes = build_synthetic_v4_student_ihbn(
+            4299,
+            ModelRules::PlayOk75Wta,
+            256,
+            64,
+            256,
+            192,
+            128,
+            64,
+            false,
+            true,
+        );
+        let net = PlayNet::from_ihbn_bytes(&bytes).expect("v4 student load");
+        let obs = encode_view_play(&test_view());
+        let cache_pw =
+            UtilityExpectationCache::new([18, 34, 49, 27], 75, ModelRules::PlayOk75Pairwise);
+
+        let (pv, _) = net.policy_value_belief(&obs, &cache_pw, 0);
+        let vo = net.value_only(&obs, &cache_pw, 0);
+
+        let mut class = [0f32; 5];
+        class.copy_from_slice(&pv.value_logits[..5]);
+        let mut comp = [0f32; 144];
+        comp.copy_from_slice(&pv.value_logits[5..]);
+        let base_u = compose_value(&class, &comp, &outcome_context_from_obs(&obs), &cache_pw, 0);
+
+        let sum_base: f32 = base_u.iter().sum();
+        let sum_pv: f32 = pv.value_rel.iter().sum();
+        let sum_vo: f32 = vo.iter().sum();
+        assert!((sum_base - 2.0).abs() < 1e-2, "expected pairwise sum~2.0, got {sum_base}");
+        assert!((sum_pv - 2.0).abs() < 1e-2, "policy_value_belief halved pairwise sum: {sum_pv}");
+        assert!((sum_vo - 2.0).abs() < 1e-2, "value_only halved pairwise sum: {sum_vo}");
+        for s in 0..4 {
+            assert!(
+                (pv.value_rel[s] - base_u[s]).abs() < 1e-6,
+                "policy_value_belief[{s}]={} != base_u[{s}]={}",
+                pv.value_rel[s],
+                base_u[s]
+            );
+            assert!(
+                (vo[s] - base_u[s]).abs() < 1e-6,
+                "value_only[{s}]={} != base_u[{s}]={}",
+                vo[s],
+                base_u[s]
+            );
+        }
+
+        // Under matching PlayOk75Wta cache, active residual IS applied and sums to 1.0
+        let cache_wta =
+            UtilityExpectationCache::new([18, 34, 49, 27], 75, ModelRules::PlayOk75Wta);
+        let (pv_wta, _) = net.policy_value_belief(&obs, &cache_wta, 0);
+        let vo_wta = net.value_only(&obs, &cache_wta, 0);
+        let sum_wta: f32 = pv_wta.value_rel.iter().sum();
+        assert!((sum_wta - 1.0).abs() < 1e-5, "matching wta simplex sum={sum_wta}");
+        for s in 0..4 {
+            assert!((vo_wta[s] - pv_wta.value_rel[s]).abs() < 1e-6);
+        }
+    }
+
+    /// Release latency microbenchmark for `PlayNetV4Student` (`ARCH_ID_PLAY_V4`):
+    /// `cargo test --release --lib -- --ignored --nocapture v4_student_latency_benchmark`
+    #[test]
+    #[ignore]
+    fn v4_student_latency_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let bytes = build_synthetic_v4_student_ihbn(
+            202604,
+            ModelRules::PlayOk75Pairwise,
+            256,
+            64,
+            256,
+            192,
+            128,
+            64,
+            false,
+            true,
+        );
+        let net = PlayNet::from_ihbn_bytes(&bytes).expect("v4 student load");
+        let obs = encode_view_play(&test_view());
+        let cache = test_cache();
+        let mut belief_buf = [0.0f32; NUM_BELIEF_LOGITS];
+
+        eprintln!(
+            "V4 Student model size: {:.2} MB (11 descs: bag=256, trick=64, h1=256, h2=192, h3=128, util_h=64, belief=156)",
+            bytes.len() as f64 / (1024.0 * 1024.0)
+        );
+
+        let n = 10_000usize;
+        let bench = |label: &str, mut f: Box<dyn FnMut()>| {
+            for _ in 0..500 {
+                f();
+            }
+            let mut times = Vec::with_capacity(n);
+            let t_all = Instant::now();
+            for _ in 0..n {
+                let t = Instant::now();
+                f();
+                times.push(t.elapsed().as_nanos() as f64);
+            }
+            let mean_us = t_all.elapsed().as_secs_f64() * 1e6 / (n as f64);
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let pct = |p: f64| times[((p * (n as f64 - 1.0)) as usize).min(n - 1)] / 1000.0;
+            eprintln!(
+                "  {label:<24}: mean={mean_us:6.2} us | p50={:6.2} us | p95={:6.2} us | p99={:6.2} us",
+                pct(0.50),
+                pct(0.95),
+                pct(0.99)
+            );
+        };
+
+        bench(
+            "best_legal_card",
+            Box::new(|| {
+                black_box(net.best_legal_card(black_box(&obs)));
+            }),
+        );
+        bench(
+            "policy_only",
+            Box::new(|| {
+                black_box(net.policy_only(black_box(&obs)));
+            }),
+        );
+        bench(
+            "value_only (+util_res)",
+            Box::new(|| {
+                black_box(net.value_only(black_box(&obs), cache, 0));
+            }),
+        );
+        bench(
+            "policy_value (+util)",
+            Box::new(|| {
+                black_box(net.policy_value(black_box(&obs), cache, 0));
+            }),
+        );
+        bench(
+            "policy_value_belief",
+            Box::new(|| {
+                black_box(net.policy_value_belief(black_box(&obs), cache, 0));
+            }),
+        );
+        bench(
+            "belief_logits_into",
+            Box::new(|| {
+                black_box(net.belief_logits_into(black_box(&obs), &mut belief_buf));
+            }),
+        );
+    }
+
+    pub(crate) fn build_synthetic_v4_pass_ihbn(
+        seed: u64,
+        rules: ModelRules,
+        bag_d: usize,
+        ctx_d: usize,
+        triple_res_dim: Option<usize>,
+        zero_triple_out: bool,
+        cd_symmetric: bool,
+    ) -> Vec<u8> {
+        let mut rng = Rng(seed);
+        let mk_emb = |rng: &mut Rng, rows: usize, cols: usize, sym_cd: bool| {
+            let mut q = vec![0i8; rows * cols];
+            for v in &mut q {
+                *v = ((rng.next() % 121) as i32 - 60) as i8;
+            }
+            if sym_cd && rows >= 26 {
+                for r in 0..13 {
+                    let src = q[r * cols..(r + 1) * cols].to_vec();
+                    q[(13 + r) * cols..(14 + r) * cols].copy_from_slice(&src);
+                }
+            }
+            let scales = (0..cols)
+                .map(|_| 0.008 + ((rng.next() % 20) as f32) * 0.0005)
+                .collect();
+            let biases = (0..cols)
+                .map(|_| ((rng.next() % 100) as f32 - 50.0) * 0.005)
+                .collect();
+            crate::ml::ihbn::IhbnWriteDesc::EmbedBag {
+                rows,
+                cols,
+                q,
+                scales,
+                biases,
+            }
+        };
+        let mk_aff = |rng: &mut Rng, rows: usize, cols: usize, zero_all: bool| {
+            let q = if zero_all {
+                vec![0i8; rows * cols]
+            } else {
+                (0..rows * cols)
+                    .map(|_| ((rng.next() % 121) as i32 - 60) as i8)
+                    .collect()
+            };
+            let scales = if zero_all {
+                vec![1.0f32; rows]
+            } else {
+                (0..rows)
+                    .map(|_| 0.01 + ((rng.next() % 20) as f32) * 0.0005)
+                    .collect()
+            };
+            let biases = if zero_all {
+                vec![0.0f32; rows]
+            } else {
+                (0..rows)
+                    .map(|_| ((rng.next() % 100) as f32 - 50.0) * 0.004)
+                    .collect()
+            };
+            crate::ml::ihbn::IhbnWriteDesc::Affine {
+                rows,
+                cols,
+                q,
+                scales,
+                biases,
+            }
+        };
+
+        let bag = mk_emb(&mut rng, PASS_BAG_ROWS, bag_d, cd_symmetric);
+        let context = mk_aff(&mut rng, ctx_d, bag_d, false);
+        let mut single = mk_aff(&mut rng, 52, ctx_d, false);
+        let mut interaction = mk_aff(&mut rng, 16, ctx_d, false);
+        let mut pair = mk_aff(&mut rng, PAIR_MATRIX_ROWS, ctx_d, false);
+
+        if cd_symmetric {
+            let cd_card = |c: usize| -> usize {
+                if c < 13 {
+                    c + 13
+                } else if c < 26 {
+                    c - 13
+                } else {
+                    c
+                }
+            };
+            if let crate::ml::ihbn::IhbnWriteDesc::Affine {
+                q, scales, biases, ..
+            } = &mut single
+            {
+                for r in 0..13 {
+                    let src = q[r * ctx_d..(r + 1) * ctx_d].to_vec();
+                    q[(13 + r) * ctx_d..(14 + r) * ctx_d].copy_from_slice(&src);
+                    scales[13 + r] = scales[r];
+                    biases[13 + r] = biases[r];
+                }
+            }
+            if let crate::ml::ihbn::IhbnWriteDesc::Affine {
+                q, scales, biases, ..
+            } = &mut interaction
+            {
+                for (a, b) in [(0usize, 1usize), (4, 5)] {
+                    let src = q[a * ctx_d..(a + 1) * ctx_d].to_vec();
+                    q[b * ctx_d..(b + 1) * ctx_d].copy_from_slice(&src);
+                    scales[b] = scales[a];
+                    biases[b] = biases[a];
+                }
+            }
+            if let crate::ml::ihbn::IhbnWriteDesc::Affine {
+                q, scales, biases, ..
+            } = &mut pair
+            {
+                for dir in 0..3usize {
+                    for c1 in 0..52usize {
+                        for c2 in (c1 + 1)..52usize {
+                            let s1 = cd_card(c1);
+                            let s2 = cd_card(c2);
+                            let (lo, hi) = if s1 < s2 { (s1, s2) } else { (s2, s1) };
+                            let r_orig = pair_row(dir, c1, c2);
+                            let r_swap = pair_row(dir, lo, hi);
+                            if r_orig < r_swap {
+                                let src = q[r_orig * ctx_d..(r_orig + 1) * ctx_d].to_vec();
+                                q[r_swap * ctx_d..(r_swap + 1) * ctx_d].copy_from_slice(&src);
+                                scales[r_swap] = scales[r_orig];
+                                biases[r_swap] = biases[r_orig];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut descs = vec![bag, context, single, interaction, pair];
+        let arch_id = if let Some(r_dim) = triple_res_dim {
+            descs.push(mk_aff(&mut rng, r_dim, ctx_d, false));
+            // triple_kept has bias=False in Python (zero biases)
+            let mut tk = mk_aff(&mut rng, r_dim, NUM_KEPT_PROFILE_FEATS, false);
+            if let crate::ml::ihbn::IhbnWriteDesc::Affine { biases, .. } = &mut tk {
+                biases.fill(0.0);
+            }
+            descs.push(tk);
+            descs.push(mk_aff(&mut rng, 1, r_dim, zero_triple_out));
+            ARCH_ID_PASS_V4
+        } else {
+            ARCH_ID_PASS_V3
+        };
+
+        crate::ml::ihbn::write_ihbn_bytes(MODEL_KIND_PASS, rules.as_u32(), arch_id, &descs)
+            .expect("synthetic v4 pass ihbn bytes")
+    }
+
+    #[test]
+    fn pass_v4_kept_profile_24_exact_and_cd_invariant() {
+        // 1. Verify quantized lookup tables are bit-exact with quantize_activation
+        for k in 0..=10usize {
+            assert_eq!(Q_TENTH[k] as i32, quantize_activation((k as f32) * 0.1));
+        }
+        for k in 0..=3usize {
+            assert_eq!(Q_THIRD[k] as i32, quantize_activation((k as f32) / 3.0));
+        }
+        for k in 0..=2usize {
+            assert_eq!(Q_HALF[k] as i32, quantize_activation((k as f32) * 0.5));
+        }
+
+        // 2. Concrete spot-check covering all 24 features
+        // Hand: 2C(0), 3C(1), 2D(13), 3D(14), 4D(15), 2S(26), 5S(29), QS(36), KS(37), AS(38), 2H(39), QH(49), AH(51)
+        let hand: [u8; 13] = [0, 1, 13, 14, 15, 26, 29, 36, 37, 38, 39, 49, 51];
+        // Pass [2C, 3C, QH] -> indices [0, 1, 11]: voids Clubs (kc=0, kd=3), keeps QS/KS/AS + 2 spades below QS, passes 1 high heart + same minor pair
+        let kp = compute_kept_profile_24(&hand, [0, 1, 11]);
+        assert!((kp[0] - 0.0).abs() < 1e-6); // min(0,3)*0.1
+        assert!((kp[1] - 0.3).abs() < 1e-6); // max(0,3)*0.1
+        assert!((kp[2] - 0.5).abs() < 1e-6); // ks=5 -> 0.5
+        assert!((kp[3] - 0.2).abs() < 1e-6); // kh=2 -> 0.2
+        assert!((kp[4] - 0.5).abs() < 1e-6); // 1 minor void -> 0.5
+        assert_eq!(kp[5], 1.0);              // any_minor_void
+        assert_eq!(kp[6], 0.0);              // void_s
+        assert_eq!(kp[7], 0.0);              // void_h
+        assert_eq!(kp[8], 0.0);              // n_minor_sing
+        assert_eq!(kp[9], 0.0);              // sing_s
+        assert_eq!(kp[10], 0.0);             // sing_h
+        assert_eq!(kp[11], 1.0);             // k_has_qs
+        assert_eq!(kp[12], 0.0);             // p_has_qs
+        assert!((kp[13] - 0.2).abs() < 1e-6);// k_sp_below = 2 -> 0.2
+        assert_eq!(kp[14], 0.0);             // p_sp_below = 0
+        assert_eq!(kp[15], 1.0);             // k_has_ks
+        assert_eq!(kp[16], 1.0);             // k_has_as
+        assert_eq!(kp[17], 0.0);             // p_has_ks
+        assert_eq!(kp[18], 0.0);             // p_has_as
+        assert!((kp[19] - 1.0 / 3.0).abs() < 1e-6); // p_hearts = 1/3
+        assert!((kp[20] - 1.0 / 3.0).abs() < 1e-6); // p_hi_hearts = 1/3
+        assert_eq!(kp[21], 0.0);             // all_same
+        assert_eq!(kp[22], 1.0);             // any_pair
+        assert_eq!(kp[23], 1.0);             // same_minor_pair (2 Clubs)
+
+        // Pass [QS, KS, AS] -> indices [7, 8, 9]: all same suit (Spades), passed QS/KS/AS, kept 2 spades below QS
+        let kp2 = compute_kept_profile_24(&hand, [7, 8, 9]);
+        assert_eq!(kp2[11], 0.0); // k_has_qs
+        assert_eq!(kp2[12], 1.0); // p_has_qs
+        assert_eq!(kp2[17], 1.0); // p_has_ks
+        assert_eq!(kp2[18], 1.0); // p_has_as
+        assert_eq!(kp2[21], 1.0); // all_same
+        assert_eq!(kp2[22], 1.0); // any_pair
+        assert_eq!(kp2[23], 0.0); // same_minor_pair
+
+        // 3. Fuzz across 20 random hands x 286 triples: [0,1] bounds, quantized LUT parity,
+        // interaction_dot parity, AND exact C<->D invariance!
+        let mut rng = Rng(0xC0DE_5137);
+        let triples = pass_triples();
+        let g_test: [f32; 16] = std::array::from_fn(|i| ((i as f32) - 7.5) * 0.13);
+        let cd_swap = |c: u8| -> u8 {
+            if c < 13 {
+                c + 13
+            } else if c < 26 {
+                c - 13
+            } else {
+                c
+            }
+        };
+
+        for _ in 0..20 {
+            let mut deck: Vec<u8> = (0..52).collect();
+            for i in (1..52).rev() {
+                let j = (rng.next() as usize) % (i + 1);
+                deck.swap(i, j);
+            }
+            let mut h = [0u8; 13];
+            h.copy_from_slice(&deck[..13]);
+            h.sort_unstable();
+
+            let mut h_cd = h.map(cd_swap);
+            h_cd.sort_unstable();
+
+            let pre = PassHandPrecomp::new(&h);
+            let pre_cd = PassHandPrecomp::new(&h_cd);
+
+            for &tri in &triples {
+                let kp_f = pre.kept_profile_24(tri);
+                let kp_q = pre.kept_profile_24_q32(tri);
+                for m in 0..NUM_KEPT_PROFILE_FEATS {
+                    assert!(kp_f[m] >= 0.0 && kp_f[m] <= 1.0, "out of [0,1]: {m}={}", kp_f[m]);
+                    assert_eq!(
+                        kp_q[m] as i32,
+                        quantize_activation(kp_f[m]),
+                        "q32 mismatch at feat {m}"
+                    );
+                }
+                assert_eq!(&kp_q[24..32], &[0i8; 8]);
+
+                // interaction_dot vs interaction_features
+                let f16 = interaction_features(&h, tri);
+                let ref_dot: f32 = (0..16).map(|m| g_test[m] * f16[m]).sum();
+                let fast_dot = pre.interaction_dot(&g_test, tri);
+                assert!((ref_dot - fast_dot).abs() < 1e-5);
+
+                // Strict C<->D invariance of kept_profile_24
+                let mut sw_pos = [0usize; 3];
+                for p in 0..3 {
+                    let target = cd_swap(h[tri[p]]);
+                    sw_pos[p] = h_cd.iter().position(|&x| x == target).unwrap();
+                }
+                sw_pos.sort_unstable();
+                let kp_cd = pre_cd.kept_profile_24(sw_pos);
+                for m in 0..NUM_KEPT_PROFILE_FEATS {
+                    assert_eq!(
+                        kp_f[m].to_bits(),
+                        kp_cd[m].to_bits(),
+                        "C<->D invariance failed at feat {m}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pass_v4_student_8_desc_parity_warmstart_and_cd_equivariance() {
+        // 1. Default 8-descriptor PassNetV4Student (bag=128, ctx=192, triple_res_dim=32 -> ~1.16 MiB)
+        let bytes_v4 = build_synthetic_v4_pass_ihbn(
+            20260410,
+            ModelRules::PlayOk75Wta,
+            128,
+            192,
+            Some(32),
+            false,
+            false,
+        );
+        let mib = bytes_v4.len() as f64 / (1024.0 * 1024.0);
+        assert!(
+            (1.10..=1.22).contains(&mib),
+            "expected ~1.16 MiB for default PassNetV4Student, got {mib:.3} MiB"
+        );
+        let net_v4 = PassRankerNet::from_ihbn_bytes(&bytes_v4).expect("8-desc v4 pass must load");
+        assert!(net_v4.is_v4());
+        assert!(net_v4.has_triple_res());
+        assert_eq!(net_v4.widths(), (128, 192, Some(32)));
+
+        let hand_arr: [u8; 13] = [0, 2, 7, 13, 18, 22, 26, 30, 36, 38, 41, 49, 51];
+        let mut hand_set = CardSet::EMPTY;
+        for &c in &hand_arr {
+            hand_set.insert(Card(c));
+        }
+        let obs = CanonicalObs::from_pass_hand(
+            0,
+            hand_set,
+            PassDirection::Left,
+            [18, 44, 52, 31],
+            75,
+            ModelRules::PlayOk75Wta,
+        );
+
+        // 2. Exact scalar reference parity (using IhbnModel::embedding_bag / affine / compute_kept_profile_24)
+        // across both R=32 (SIMD aligned) and R=18 (non-multiple-of-4 tail)
+        for r_dim in [32usize, 18] {
+            let b = build_synthetic_v4_pass_ihbn(
+                7700 + r_dim as u64,
+                ModelRules::PlayOk75Wta,
+                128,
+                192,
+                Some(r_dim),
+                false,
+                false,
+            );
+            let net = PassRankerNet::from_ihbn_bytes(&b).expect("v4 pass load");
+            let got = net.score_all_from_hand(&hand_arr, &obs);
+
+            // Reference scalar evaluation
+            let z = net.trunk(&obs);
+            let a = net.model.affine(2, &z).unwrap();
+            let g = net.model.affine(3, &z).unwrap();
+            let pairs = net.pair_scores_gathered(&z, &hand_arr, 0);
+            let g_ctx = net.model.affine(5, &z).unwrap();
+            let mut pair_of = [[0.0f32; 13]; 13];
+            let mut n = 0;
+            for i in 0..13 {
+                for j in (i + 1)..13 {
+                    pair_of[i][j] = pairs[n];
+                    pair_of[j][i] = pairs[n];
+                    n += 1;
+                }
+            }
+            let triples = pass_triples();
+            for (t, &tri) in triples.iter().enumerate() {
+                let [i, j, k] = tri;
+                let f = interaction_features(&hand_arr, tri);
+                let mut ref_s = a[hand_arr[i] as usize]
+                    + a[hand_arr[j] as usize]
+                    + a[hand_arr[k] as usize]
+                    + pair_of[i][j]
+                    + pair_of[i][k]
+                    + pair_of[j][k];
+                let mut idot = 0.0f32;
+                for m in 0..16 {
+                    idot += g[m] * f[m];
+                }
+                ref_s += idot;
+                let kp = compute_kept_profile_24(&hand_arr, tri);
+                let g_kp = net.model.affine(6, &kp).unwrap();
+                let h_tri: Vec<f32> = (0..r_dim).map(|r| crelu(g_ctx[r] + g_kp[r])).collect();
+                let res = net.model.affine(7, &h_tri).unwrap()[0];
+                ref_s += res;
+                assert!(
+                    (got.scores[t] - ref_s).abs() < 1e-5,
+                    "R={r_dim} triple {t}: simd={} vs ref={ref_s}",
+                    got.scores[t]
+                );
+            }
+        }
+
+        // 3. Zero-init triple_out warm-start identity vs 5-descriptor widened compat (128->192)
+        let bytes_v4_zero = build_synthetic_v4_pass_ihbn(
+            9090,
+            ModelRules::PlayOk75Wta,
+            128,
+            192,
+            Some(32),
+            true,
+            false,
+        );
+        let bytes_v3_compat = build_synthetic_v4_pass_ihbn(
+            9090,
+            ModelRules::PlayOk75Wta,
+            128,
+            192,
+            None,
+            false,
+            false,
+        );
+        let net_zero = PassRankerNet::from_ihbn_bytes(&bytes_v4_zero).unwrap();
+        let net_compat = PassRankerNet::from_ihbn_bytes(&bytes_v3_compat).unwrap();
+        assert!(!net_compat.is_v4());
+        assert!(!net_compat.has_triple_res());
+        assert_eq!(net_compat.widths(), (128, 192, None));
+        let s_zero = net_zero.score_all(&obs);
+        let s_compat = net_compat.score_all(&obs);
+        assert_eq!(s_zero.best_index, s_compat.best_index);
+        for t in 0..NUM_TRIPLES {
+            assert_eq!(
+                s_zero.scores[t].to_bits(),
+                s_compat.scores[t].to_bits(),
+                "zero-init warm-start mismatch at triple {t}"
+            );
+        }
+
+        // 4. Strict C<->D equivariance across all 286 triples with ACTIVE random 3-way triple residual!
+        let bytes_sym = build_synthetic_v4_pass_ihbn(
+            5555,
+            ModelRules::PlayOk75Wta,
+            128,
+            192,
+            Some(32),
+            false,
+            true,
+        );
+        let net_sym = PassRankerNet::from_ihbn_bytes(&bytes_sym).unwrap();
+        let cd_swap = |c: u8| -> u8 {
+            if c < 13 {
+                c + 13
+            } else if c < 26 {
+                c - 13
+            } else {
+                c
+            }
+        };
+        let mut hand_cd = hand_arr.map(cd_swap);
+        hand_cd.sort_unstable();
+        let mut set_cd = CardSet::EMPTY;
+        for &c in &hand_cd {
+            set_cd.insert(Card(c));
+        }
+        let obs_cd = CanonicalObs::from_pass_hand(
+            0,
+            set_cd,
+            PassDirection::Left,
+            [18, 44, 52, 31],
+            75,
+            ModelRules::PlayOk75Wta,
+        );
+        let s_orig = net_sym.score_all_from_hand(&hand_arr, &obs);
+        let s_swap = net_sym.score_all_from_hand(&hand_cd, &obs_cd);
+        let triples = pass_triples();
+        for (t, &tri) in triples.iter().enumerate() {
+            let mut sw_pos = [0usize; 3];
+            for p in 0..3 {
+                let target = cd_swap(hand_arr[tri[p]]);
+                sw_pos[p] = hand_cd.iter().position(|&x| x == target).unwrap();
+            }
+            sw_pos.sort_unstable();
+            let t_swap = triples.iter().position(|&x| x == sw_pos).unwrap();
+            assert!(
+                (s_orig.scores[t] - s_swap.scores[t_swap]).abs() < 1e-5,
+                "C<->D equivariance mismatch at t={t} -> {t_swap}: {} vs {}",
+                s_orig.scores[t],
+                s_swap.scores[t_swap]
+            );
+        }
+
+        // 5. Reject malformed 8-desc container with wrong arch_id (ARCH_ID_PASS_V3)
+        let mut bad_arch = bytes_v4.clone();
+        bad_arch[16..20].copy_from_slice(&ARCH_ID_PASS_V3.to_le_bytes());
+        let crc = crate::ml::ihbn::crc32_ieee(&bad_arch[32..]);
+        bad_arch[28..32].copy_from_slice(&crc.to_le_bytes());
+        assert!(PassRankerNet::from_ihbn_bytes(&bad_arch).is_err());
+    }
+
+    /// Release latency microbenchmark for 5-desc v3 vs 8-desc `PassNetV4Student` (all 286 triples):
+    /// `cargo test --release --lib -- --ignored --nocapture pass_v4_student_latency_benchmark`
+    #[test]
+    #[ignore]
+    fn pass_v4_student_latency_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let bytes_v3 =
+            build_synthetic_v4_pass_ihbn(3030, ModelRules::PlayOk75Wta, 64, 128, None, false, false);
+        let bytes_v4 = build_synthetic_v4_pass_ihbn(
+            3031,
+            ModelRules::PlayOk75Wta,
+            128,
+            192,
+            Some(32),
+            false,
+            false,
+        );
+        let net_v3 = PassRankerNet::from_ihbn_bytes(&bytes_v3).unwrap();
+        let net_v4 = PassRankerNet::from_ihbn_bytes(&bytes_v4).unwrap();
+
+        let hand_arr: [u8; 13] = [0, 2, 7, 13, 18, 22, 26, 30, 36, 38, 41, 49, 51];
+        let mut hand_set = CardSet::EMPTY;
+        for &c in &hand_arr {
+            hand_set.insert(Card(c));
+        }
+        let obs = CanonicalObs::from_pass_hand(
+            0,
+            hand_set,
+            PassDirection::Left,
+            [18, 44, 52, 31],
+            75,
+            ModelRules::PlayOk75Wta,
+        );
+
+        let n = 5_000usize;
+        for (label, net, sz) in [
+            ("PassNetV3 (5-desc, 64->128)", &net_v3, bytes_v3.len()),
+            (
+                "PassNetV4Student (8-desc, 128->192, R=32)",
+                &net_v4,
+                bytes_v4.len(),
+            ),
+        ] {
+            for _ in 0..300 {
+                black_box(net.score_all_from_hand(black_box(&hand_arr), black_box(&obs)));
+            }
+            let mut times = Vec::with_capacity(n);
+            let t_all = Instant::now();
+            for _ in 0..n {
+                let t = Instant::now();
+                black_box(net.score_all_from_hand(black_box(&hand_arr), black_box(&obs)));
+                times.push(t.elapsed().as_nanos() as f64);
+            }
+            let mean_us = t_all.elapsed().as_secs_f64() * 1e6 / (n as f64);
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let pct = |p: f64| times[((p * (n as f64 - 1.0)) as usize).min(n - 1)] / 1000.0;
+            println!(
+                "{label:<44} ({:.2} MiB): mean={mean_us:6.2} us | p50={:6.2} us | p95={:6.2} us | p99={:6.2} us (all 286 triples)",
+                sz as f64 / (1024.0 * 1024.0),
+                pct(0.50),
+                pct(0.95),
+                pct(0.99),
+            );
+        }
     }
 }

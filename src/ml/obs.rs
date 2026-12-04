@@ -1113,6 +1113,9 @@ pub fn sparse_indices_belief(obs: &CanonicalObs, out: &mut Vec<usize>) {
     sparse_indices_play(obs, out)
 }
 
+/// Maximum sparse indices emitted for a pass observation (`52` cards + `54` globals = `106`).
+pub const MAX_PASS_SPARSE_INDICES: usize = 52 + 54;
+
 /// Sparse indices into the pass bag ([`PASS_BAG_ROWS`] rows): 52 hand rows
 /// (card ascending, only cards in hand) then globals in offset order.
 /// Replaces `out`.
@@ -1124,6 +1127,240 @@ pub fn sparse_indices_pass(obs: &CanonicalObs, out: &mut Vec<usize>) {
         }
     }
     push_globals(obs, 52, out);
+}
+
+/// Zero-allocation stack-buffer version of [`sparse_indices_pass`].
+/// Returns the exact number of indices written into `out[..n]`.
+pub fn sparse_indices_pass_buf(
+    obs: &CanonicalObs,
+    out: &mut [usize; MAX_PASS_SPARSE_INDICES],
+) -> usize {
+    let mut n = 0usize;
+    for card in 0..52usize {
+        if obs.cards[card][0] != 0 {
+            out[n] = card;
+            n += 1;
+        }
+    }
+    for g in 0..54usize {
+        let v = if g == 50 && obs.globals[g] == ModelRules::PlayOk75Wta as u8 {
+            0
+        } else {
+            obs.globals[g] as usize
+        };
+        assert!(
+            v < GLOBAL_TABLE_SIZES[g],
+            "global {g} value {v} out of table range"
+        );
+        out[n] = 52 + GLOBAL_OFFSETS[g] + v;
+        n += 1;
+    }
+    n
+}
+
+// ---- V4 Student & V4 Transformer feature bridges (mirrors ml/arch_v4_transformer.py) ----
+
+/// Compact trick-relation sparse bag rows for `PlayNetV4Student` (`ARCH_ID_PLAY_V4`).
+pub const TRICK_REL_BAG_ROWS: usize = 2048;
+/// Maximum trick-relation tokens emitted per state (`2 * 52 = 104`).
+pub const MAX_TRICK_REL_SPARSE_INDICES: usize = 104;
+/// Quantization-friendly `[0, 1]` score/tempo context width for V4 utility residual head.
+pub const NUM_STUDENT_SCORE_CTX: usize = 16;
+/// Continuous + one-hot global feature width for `PlayBeliefTransformerV4`.
+pub const NUM_TEACHER_GLOBAL_FEATURES: usize = 66;
+
+/// Zero-allocation stack-buffer extraction of V4 Student trick-relation bag indices (`[0, 2048)`).
+/// Bit-exact mirror of `extract_trick_rel_sparse_from_history` in `ml/arch_v4_transformer.py`.
+pub fn trick_rel_sparse_indices_buf(
+    obs: &CanonicalObs,
+    out: &mut [usize; MAX_TRICK_REL_SPARSE_INDICES],
+) -> usize {
+    let mut slot_card = [52u8; 52];
+    let mut slot_actor = [4u8; 52];
+    for card in 0..52usize {
+        let ord = obs.cards[card][3];
+        if ord > 0 && ord <= 52 {
+            let slot = (ord as usize) - 1;
+            slot_card[slot] = card as u8;
+            slot_actor[slot] = obs.cards[card][4].saturating_sub(1) & 3;
+        }
+    }
+    let mut len = 0usize;
+    for slot in 0..52usize {
+        let play_card = slot_card[slot] as usize;
+        if play_card >= 52 {
+            continue;
+        }
+        let lead_slot = (slot / 4) * 4;
+        let lead_card = slot_card[lead_slot] as usize;
+        if lead_card >= 52 {
+            continue;
+        }
+        let actor = slot_actor[slot] as usize;
+        let trick = slot / 4;
+        let pos = slot % 4;
+        let lead_suit = lead_card / 13;
+        let play_suit = play_card / 13;
+        let play_rank = play_card % 13;
+        let followed = usize::from(play_suit == lead_suit);
+        let is_slough = 1 - followed;
+        let trick_bucket = (trick * 4) / 13;
+        let rank_bucket = (play_rank * 4) / 13;
+
+        let tok_a = (((actor * 4 + lead_suit) * 4 + play_suit) * 4 + pos) * 2 + followed;
+        let tok_b =
+            512 + (((actor * 4 + trick_bucket) * 4 + play_suit) * 4 + rank_bucket) * 2 + is_slough;
+        out[len] = tok_a;
+        len += 1;
+        out[len] = tok_b;
+        len += 1;
+    }
+    len
+}
+
+/// Decode the 4 relative match scores and target score from `CanonicalObs::globals`.
+#[inline]
+pub fn decode_scores_rel_and_target(obs: &CanonicalObs) -> ([f32; 4], f32) {
+    let mut scores = [0.0f32; 4];
+    for r in 0..4 {
+        let u = (obs.globals[r * 2] as u16) | ((obs.globals[r * 2 + 1] as u16) << 8);
+        scores[r] = (u as i32 - 32768) as f32;
+    }
+    let target = ((obs.globals[8] as u16) | ((obs.globals[9] as u16) << 8)) as f32;
+    (scores, target)
+}
+
+/// Construct quantization-friendly 16-dim score/tempo context strictly in `[0, 1]`.
+/// Exact mirror of `build_student_score_ctx` in `ml/arch_v4_transformer.py`:
+/// `[base_u(4), rel_gap_01(4), rel_s_01(4), trick_idx/12, trick_len/3, hearts_broken, qs_live]`.
+pub fn build_student_score_ctx(
+    obs: &CanonicalObs,
+    base_u: Option<[f32; 4]>,
+) -> [f32; NUM_STUDENT_SCORE_CTX] {
+    let (s, tgt) = decode_scores_rel_and_target(obs);
+    let mut gap = [0.0f32; 4];
+    let mut mean_gap = 0.0f32;
+    let mut mean_s = 0.0f32;
+    for r in 0..4 {
+        gap[r] = (tgt - s[r]) / 25.0;
+        mean_gap += gap[r];
+        mean_s += s[r];
+    }
+    mean_gap *= 0.25;
+    mean_s *= 0.25;
+
+    let bu = match base_u {
+        Some(u) => [
+            u[0].clamp(0.0, 1.0),
+            u[1].clamp(0.0, 1.0),
+            u[2].clamp(0.0, 1.0),
+            u[3].clamp(0.0, 1.0),
+        ],
+        None => [0.25; 4],
+    };
+    let mut out = [0.0f32; NUM_STUDENT_SCORE_CTX];
+    for r in 0..4 {
+        out[r] = bu[r];
+        out[4 + r] = 0.5 + 0.5 * (gap[r] - mean_gap).tanh();
+        out[8 + r] = 0.5 + 0.5 * ((s[r] - mean_s) / 25.0).tanh();
+    }
+    out[12] = (obs.globals[45] as f32 / 12.0).clamp(0.0, 1.0);
+    out[13] = (obs.globals[46] as f32 / 3.0).clamp(0.0, 1.0);
+    out[14] = (obs.globals[47] as f32).clamp(0.0, 1.0);
+    out[15] = if obs.cards[36][3] == 0 { 1.0 } else { 0.0 }; // QS_INDEX = 36
+    out
+}
+
+/// Build the 66-dim continuous + one-hot global feature vector for `PlayBeliefTransformerV4`.
+/// Exact mirror of `global_feats` in `extract_v4_teacher_inputs_from_state` (`ml/arch_v4_transformer.py`).
+pub fn build_v4_teacher_global_feats(obs: &CanonicalObs) -> [f32; NUM_TEACHER_GLOBAL_FEATURES] {
+    let (s, tgt) = decode_scores_rel_and_target(obs);
+    let tgt_safe = tgt.max(1.0);
+    let mut gap = [0.0f32; 4];
+    let mut mean_gap = 0.0f32;
+    let mut mean_s = 0.0f32;
+    for r in 0..4 {
+        gap[r] = (tgt - s[r]) / 25.0;
+        mean_gap += gap[r];
+        mean_s += s[r];
+    }
+    mean_gap *= 0.25;
+    mean_s *= 0.25;
+
+    let mut out = [0.0f32; NUM_TEACHER_GLOBAL_FEATURES];
+    let mut idx = 0usize;
+    for r in 0..4 {
+        out[idx] = s[r] / tgt_safe;
+        idx += 1;
+    }
+    for r in 0..4 {
+        out[idx] = (s[r] - mean_s) / 25.0;
+        idx += 1;
+    }
+    for r in 0..4 {
+        out[idx] = gap[r] - mean_gap;
+        idx += 1;
+    }
+    out[idx] = tgt / 100.0;
+    idx += 1;
+    // voids_rel (16)
+    for k in 0..16 {
+        out[idx] = obs.globals[10 + k] as f32;
+        idx += 1;
+    }
+    // pen_rel (4)
+    for r in 0..4 {
+        out[idx] = obs.globals[26 + r] as f32;
+        idx += 1;
+    }
+    // hsizes_rel / 13.0 (4)
+    for r in 0..4 {
+        out[idx] = obs.globals[30 + r] as f32 / 13.0;
+        idx += 1;
+    }
+    // hpts_rel / 26.0 (4)
+    for r in 0..4 {
+        out[idx] = obs.globals[34 + r] as f32 / 26.0;
+        idx += 1;
+    }
+    // my_suit_cnt / 13.0 (4)
+    for suit in 0..4 {
+        out[idx] = obs.globals[38 + suit] as f32 / 13.0;
+        idx += 1;
+    }
+    // pass_dir one-hot (4)
+    let pass_dir = (obs.globals[43] as usize).min(3);
+    out[idx + pass_dir] = 1.0;
+    idx += 4;
+    // rules_id one-hot (4)
+    let rules_id = (obs.globals[50] as usize).min(3);
+    out[idx + rules_id] = 1.0;
+    idx += 4;
+    // trick_idx/12, trick_len/3, hearts_broken, out_known, in_known (5)
+    out[idx] = obs.globals[45] as f32 / 12.0;
+    idx += 1;
+    out[idx] = obs.globals[46] as f32 / 3.0;
+    idx += 1;
+    out[idx] = obs.globals[47] as f32;
+    idx += 1;
+    out[idx] = obs.globals[48] as f32;
+    idx += 1;
+    out[idx] = obs.globals[49] as f32;
+    idx += 1;
+    // cur_leader_rel one-hot (4)
+    let cur_leader = obs.globals[44] as usize;
+    if cur_leader < 4 {
+        out[idx + cur_leader] = 1.0;
+    }
+    idx += 4;
+    // open_leader_rel one-hot (4)
+    let open_leader = obs.globals[51] as usize;
+    if open_leader < 4 {
+        out[idx + open_leader] = 1.0;
+    }
+    idx += 4;
+    debug_assert_eq!(idx, NUM_TEACHER_GLOBAL_FEATURES);
+    out
 }
 
 #[cfg(test)]

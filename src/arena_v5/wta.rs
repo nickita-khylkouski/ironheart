@@ -1,13 +1,17 @@
 //! Production-controller duplicate matches. An arm only owns the focal decisions.
 use super::{BOOTSTRAPS, Pool, family_indices, mix};
 use crate::api::{load_belief_model, load_pass_model, load_play_model, production_gm};
+use crate::bots::nnue::{PassRankerNet, PlayPolicyValueNet};
+use crate::bots::{GreedyBot, HeuristicBot};
+use crate::core::game::PassView;
 use crate::core::*;
+use crate::ml::obs::CanonicalObs;
 use crate::search::{GrandmasterBot, endgame::with_thread_local_solver};
 use clap::Args;
 use rand::{Rng, SeedableRng, rngs::SmallRng};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Instant};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 const WTA: MatchObjective = MatchObjective::PlayOkSharedFirst;
 
@@ -53,8 +57,13 @@ pub struct WtaArgs {
     #[arg(long)]
     leaf_diagnostics: bool,
     /// Compare two independent baseline executions.
-    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards","alpha_mu","belief_mix"])]
+    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","root_transformer","root_transformer_prior","root_transformer_belief_temp","use_play_v4_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards","alpha_mu","belief_mix","alpha_mu_v2","belief_mix_adaptive","belief_mix_linear","full_neural_opp_pass","pass_prior_blend","moon_safe_def"])]
     aa: bool,
+    /// Symmetric opponent mode: pit the focal bot against a diverse 3-seat Human-Zoo table
+    /// (temperature-perturbed neural club human, noisy Gen6 tactical heuristic, and casual Gen2/greedy human)
+    /// instead of 3 frozen production GM copies. Compatible with `--aa` to measure baseline Human-Zoo Elo.
+    #[arg(long)]
+    opp_zoo: bool,
     /// Evaluate the compact terminal LUT and current-trick queen bounds.
     #[arg(long)]
     dd_lut: bool,
@@ -99,6 +108,26 @@ pub struct WtaArgs {
     /// Candidate-only opt-in (v11): early-trick public/private belief mixture weight (e.g. 0.15 or 0.25).
     #[arg(long)]
     belief_mix: Option<f64>,
+    /// Candidate-only opt-in (v11.5): SIMD-funded αμ v2 (32 worlds, 320 cap, gated 3rd candidate,
+    /// ply-2 rollout reservation, graceful top-2 retention on cap).
+    #[arg(long)]
+    alpha_mu_v2: bool,
+    /// Candidate-only opt-in (v11.5): sharpness- & ambiguity-adaptive cosine belief mixture schedule.
+    #[arg(long)]
+    belief_mix_adaptive: bool,
+    /// Candidate-only opt-in (v11.5): exact Arjonilla linear belief mixture `(1-λ)P_private + λP_uniform`.
+    #[arg(long)]
+    belief_mix_linear: bool,
+    /// Candidate-only opt-in (v11.5): use `pass_net` for 100% of simulated opponents in MC-Passer.
+    #[arg(long)]
+    full_neural_opp_pass: bool,
+    /// Candidate-only opt-in (v11.5): variance-calibrated `pass_net` prior shrinkage weight in MC-Passer.
+    #[arg(long)]
+    pass_prior_blend: Option<f64>,
+    /// Candidate-only opt-in (v12): eliminate Co-Defender Perfection Delusion during opponent moon threats
+    /// (realistic mixed co-defender rollouts + 0.65 DD/rollout blend under StopMoon/WatchMoon).
+    #[arg(long)]
+    moon_safe_def: bool,
     /// Optional candidate play model (.ihbn) to benchmark against --models under identical production GM settings.
     #[arg(long)]
     candidate_play: Option<PathBuf>,
@@ -108,6 +137,20 @@ pub struct WtaArgs {
     /// Optional candidate belief model (.ihbn) to benchmark against --models under identical production GM settings.
     #[arg(long)]
     candidate_belief: Option<PathBuf>,
+    /// Candidate-only opt-in (v12): attach a `V4TransformerNet` (.ihbn) at the search root
+    /// (unified Sinkhorn+DP belief logits + calibrated legal_policy_probs root prior + moon-threat escalation).
+    #[arg(long)]
+    root_transformer: Option<PathBuf>,
+    /// Candidate-only override for `PimcConfig::root_transformer_prior_blend` (default 0.85).
+    #[arg(long)]
+    root_transformer_prior: Option<f64>,
+    /// Candidate-only override for `PimcConfig::root_transformer_belief_temp` (default 1.0).
+    #[arg(long)]
+    root_transformer_belief_temp: Option<f32>,
+    /// Candidate-only opt-in (v12): prefer `PlayNetV4Student::belief_logits_into` (`4.76us` unified
+    /// belief head on `--candidate-play`) over legacy `belief.ihbn`.
+    #[arg(long)]
+    use_play_v4_belief: bool,
 }
 
 #[derive(Default)]
@@ -150,10 +193,25 @@ impl Stats {
             json!([50usize, 95, 99].map(|p| v[(p * v.len()).div_ceil(100) - 1] as f64 / 1e6))
         }
         let scale = 100. / self.hands as f64;
+        let p_first = if matches > 0 {
+            self.wins / matches as f64
+        } else {
+            0.0
+        };
+        let table_elo = if matches == 0 {
+            Value::Null
+        } else if p_first <= 0.0 {
+            extended_number(f64::NEG_INFINITY)
+        } else if p_first >= 1.0 {
+            extended_number(f64::INFINITY)
+        } else {
+            extended_number(400.0 * ((3.0 * p_first) / (1.0 - p_first)).log10())
+        };
         json!({
             "wins": self.wins,
             "matches": matches,
-            "p_first": self.wins / matches as f64,
+            "p_first": p_first,
+            "table_elo": table_elo,
             "hands": self.hands,
             "ordinary_qs_takes": self.ordinary_qs_takes,
             "ordinary_hands": self.ordinary_hands,
@@ -174,10 +232,297 @@ struct Arm {
     moon: fn([i16; 4], usize, u16, MatchObjective) -> i8,
 }
 
-fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Arm) -> Stats {
+enum ZooKind {
+    /// Strong club human: temperature-perturbed neural policy & pass ranker (T=0.85).
+    NoisyNeural {
+        play_net: Option<Arc<PlayPolicyValueNet>>,
+        pass_net: Option<Arc<PassRankerNet>>,
+        fallback: HeuristicBot,
+        temp: f64,
+    },
+    /// Tactical club heuristic human: Gen6 heuristic with softmax play/pass noise.
+    NoisyHeuristic {
+        bot: HeuristicBot,
+        play_temp: f64,
+        pass_temp: f64,
+    },
+    /// Casual PlayOK human: Gen2 heuristic + noise with 25% GreedyBot habits.
+    CasualHybrid {
+        bot: HeuristicBot,
+        play_temp: f64,
+        greedy_prob: f64,
+    },
+}
+
+struct ZooOpponent {
+    label: &'static str,
+    kind: ZooKind,
+    moon: fn([i16; 4], usize, u16, MatchObjective) -> i8,
+}
+
+fn zoo_softmax_pick(scores: &[f64], temp: f64, seed: u64) -> usize {
+    if scores.len() <= 1 {
+        return 0;
+    }
+    let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !max_s.is_finite() || temp <= 1e-9 {
+        return scores
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+    }
+    let inv_t = 1.0 / temp;
+    let mut weights = Vec::with_capacity(scores.len());
+    let mut total = 0.0_f64;
+    for &s in scores {
+        let w = if s.is_finite() {
+            ((s - max_s) * inv_t).clamp(-40.0, 0.0).exp()
+        } else {
+            0.0
+        };
+        weights.push(w);
+        total += w;
+    }
+    if total <= 0.0 {
+        return 0;
+    }
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut cut = rng.gen_range(0.0..total);
+    for (i, &w) in weights.iter().enumerate() {
+        cut -= w;
+        if cut <= 0.0 {
+            return i;
+        }
+    }
+    weights.len() - 1
+}
+
+fn zoo_cardset_to_triple(cs: CardSet) -> [Card; 3] {
+    let mut out = [Card::TWO_CLUBS; 3];
+    let mut i = 0usize;
+    for c in cs.iter() {
+        if i < 3 {
+            out[i] = c;
+            i += 1;
+        }
+    }
+    out
+}
+
+impl ZooOpponent {
+    fn human_zoo_table(
+        play_net: Option<Arc<PlayPolicyValueNet>>,
+        pass_net: Option<Arc<PassRankerNet>>,
+    ) -> [Self; 3] {
+        [
+            Self {
+                label: "club_noisy_neural_t085",
+                kind: ZooKind::NoisyNeural {
+                    play_net,
+                    pass_net,
+                    fallback: HeuristicBot::gen6(),
+                    temp: 0.85,
+                },
+                moon: choose_moon_option,
+            },
+            Self {
+                label: "tactical_heuristic_gen6_noisy",
+                kind: ZooKind::NoisyHeuristic {
+                    bot: HeuristicBot::gen6(),
+                    play_temp: 6.0,
+                    pass_temp: 8.0,
+                },
+                moon: choose_moon_option,
+            },
+            Self {
+                label: "casual_gen2_greedy_human",
+                kind: ZooKind::CasualHybrid {
+                    bot: HeuristicBot::gen2(),
+                    play_temp: 10.0,
+                    greedy_prob: 0.25,
+                },
+                moon: choose_moon_option,
+            },
+        ]
+    }
+
+    fn choose_pass(&self, view: PassView, hand_seed: u64) -> [Card; 3] {
+        let seed = mix(
+            hand_seed
+                ^ ((view.seat as u64) << 56)
+                ^ view.hand.bits()
+                ^ 0x5A00_9A55_1234_5678,
+        );
+        match &self.kind {
+            ZooKind::NoisyNeural {
+                pass_net,
+                fallback,
+                temp,
+                ..
+            } => {
+                if let Some(net) = pass_net {
+                    let obs = CanonicalObs::from_pass_hand(
+                        view.seat,
+                        view.hand,
+                        view.pass_dir,
+                        view.match_scores,
+                        view.target_score,
+                        net.rules,
+                    );
+                    let top = net.top_k(&obs, 8);
+                    let valid: Vec<([Card; 3], f64)> = top
+                        .into_iter()
+                        .filter_map(|(c, s)| {
+                            let tri = [Card(c[0]), Card(c[1]), Card(c[2])];
+                            let mut m = CardSet::EMPTY;
+                            for card in tri {
+                                m.insert(card);
+                            }
+                            if m.len() == 3 && m.difference(view.hand).is_empty() {
+                                Some((tri, f64::from(s)))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !valid.is_empty() {
+                        let scores: Vec<f64> = valid.iter().map(|(_, s)| *s).collect();
+                        return valid[zoo_softmax_pick(&scores, *temp, seed)].0;
+                    }
+                }
+                fallback.choose_pass_for(view)
+            }
+            ZooKind::NoisyHeuristic { bot, pass_temp, .. } => {
+                let archs = bot.score_pass_archetypes_for(
+                    view.hand,
+                    view.pass_dir,
+                    view.match_scores,
+                    view.seat,
+                    view.target_score,
+                    view.objective,
+                );
+                let mut cands: Vec<([Card; 3], f64)> = Vec::with_capacity(5);
+                for (mask, _, sc) in archs {
+                    if mask.len() == 3 && mask.difference(view.hand).is_empty() {
+                        cands.push((zoo_cardset_to_triple(mask), f64::from(sc)));
+                        if cands.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+                if cands.is_empty() {
+                    bot.choose_pass_for(view)
+                } else {
+                    let scores: Vec<f64> = cands.iter().map(|(_, s)| *s).collect();
+                    cands[zoo_softmax_pick(&scores, *pass_temp, seed)].0
+                }
+            }
+            ZooKind::CasualHybrid {
+                bot, greedy_prob, ..
+            } => {
+                let mut rng = SmallRng::seed_from_u64(seed);
+                if rng.gen_range(0.0..1.0) < *greedy_prob {
+                    GreedyBot.choose_pass(
+                        view.seat,
+                        view.hand,
+                        view.pass_dir,
+                        view.match_scores,
+                        view.target_score,
+                    )
+                } else {
+                    bot.choose_pass_for(view)
+                }
+            }
+        }
+    }
+
+    fn choose_play(&self, view: &PlayerView, hand_seed: u64) -> Card {
+        let legal = view.legal_moves();
+        if legal.len() == 1 {
+            return legal.first().unwrap();
+        }
+        let cards: Vec<Card> = legal.iter().collect();
+        let seed = mix(
+            hand_seed
+                ^ ((view.seat as u64) << 56)
+                ^ ((view.trick_idx as u64) << 48)
+                ^ view.played.bits()
+                ^ view.hand.bits().rotate_left(19),
+        );
+        match &self.kind {
+            ZooKind::NoisyNeural {
+                play_net,
+                fallback,
+                temp,
+                ..
+            } => {
+                if let Some(net) = play_net {
+                    let hold = view.pass_dir == PassDirection::Hold;
+                    let obs = CanonicalObs::from_player_view(
+                        view,
+                        net.rules,
+                        hold || view.passed_out.len() == 3,
+                        hold || view.received.len() == 3,
+                    );
+                    let out = net.policy_only(&obs);
+                    let scores: Vec<f64> = cards
+                        .iter()
+                        .map(|c| f64::from(out.logits[c.index()]))
+                        .collect();
+                    return cards[zoo_softmax_pick(&scores, *temp, seed)];
+                }
+                let mode = fallback.detect_mode(view);
+                let scores: Vec<f64> = cards
+                    .iter()
+                    .map(|&c| fallback.score_play(view, c, mode).0)
+                    .collect();
+                cards[zoo_softmax_pick(&scores, 6.0, seed)]
+            }
+            ZooKind::NoisyHeuristic { bot, play_temp, .. } => {
+                let mode = bot.detect_mode(view);
+                let scores: Vec<f64> = cards
+                    .iter()
+                    .map(|&c| bot.score_play(view, c, mode).0)
+                    .collect();
+                cards[zoo_softmax_pick(&scores, *play_temp, seed)]
+            }
+            ZooKind::CasualHybrid {
+                bot,
+                play_temp,
+                greedy_prob,
+            } => {
+                let mut rng = SmallRng::seed_from_u64(seed);
+                if rng.gen_range(0.0..1.0) < *greedy_prob {
+                    GreedyBot.choose_play(view)
+                } else {
+                    let mode = bot.detect_mode(view);
+                    let scores: Vec<f64> = cards
+                        .iter()
+                        .map(|&c| bot.score_play(view, c, mode).0)
+                        .collect();
+                    cards[zoo_softmax_pick(&scores, *play_temp, mix(seed))]
+                }
+            }
+        }
+    }
+}
+
+enum DefenderPool<'a> {
+    Production(&'a Arm),
+    HumanZoo(&'a [ZooOpponent; 3]),
+}
+
+fn play_match_with_defenders(
+    seed: u64,
+    rotation: usize,
+    target: u16,
+    hero: &Arm,
+    defenders: &DefenderPool<'_>,
+) -> Stats {
     let mut stats = Stats::default();
     let mut scores = [0i16; 4];
-    let seats = [hero, defender, defender, defender];
     for h in 0.. {
         // Coordinate zero is the focal seat. Rotate the same physical deal
         // into these coordinates, including hands beyond either arm's finish.
@@ -189,12 +534,22 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
         st.qs_breaks_hearts = true;
         if dir != PassDirection::Hold {
             let passes = std::array::from_fn(|s| {
-                let now = Instant::now();
-                let cards = seats[s].engine.choose_pass_for(st.pass_view(s));
                 if s == 0 {
+                    let now = Instant::now();
+                    let cards = hero.engine.choose_pass_for(st.pass_view(0));
                     stats.pass.push(now.elapsed().as_nanos() as u64);
+                    cards
+                } else {
+                    match defenders {
+                        DefenderPool::Production(def) => {
+                            def.engine.choose_pass_for(st.pass_view(s))
+                        }
+                        DefenderPool::HumanZoo(zoo) => {
+                            let z = &zoo[(rotation + s - 1) % 3];
+                            z.choose_pass(st.pass_view(s), hand_seed)
+                        }
+                    }
                 }
-                cards
             });
             st.apply_passes(passes);
         }
@@ -202,17 +557,25 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
         while !st.is_finished() {
             let seat = st.current_player();
             let view = st.view_for(seat);
-            let now = Instant::now();
-            let moves = seats[seat].engine.explain_play(&view);
-            let card = moves[0].card;
-            if seat == 0 {
+            let card = if seat == 0 {
+                let now = Instant::now();
+                let moves = hero.engine.explain_play(&view);
                 let ns = now.elapsed().as_nanos() as u64;
                 stats.play.push(ns);
                 if (6..=7).contains(&(13 - view.trick_idx)) && moves[0].reason.contains("DD") {
                     stats.deep_dd.push(ns);
                     stats.deep_by_tricks[(7 - view.trick_idx) as usize].push(ns);
                 }
-            }
+                moves[0].card
+            } else {
+                match defenders {
+                    DefenderPool::Production(def) => def.engine.explain_play(&view)[0].card,
+                    DefenderPool::HumanZoo(zoo) => {
+                        let z = &zoo[(rotation + seat - 1) % 3];
+                        z.choose_play(&view, hand_seed)
+                    }
+                }
+            };
             if let Some(t) = st.play_card(card) {
                 hero_took_queen |= t.winner == 0 && t.cards.contains(&Card::QUEEN_SPADES);
             }
@@ -224,7 +587,15 @@ fn play_match(seed: u64, rotation: usize, target: u16, hero: &Arm, defender: &Ar
             stats.moons += usize::from(s == 0);
             stats.conceded += usize::from(s != 0);
             let (minus, plus) = moon_branch_scores(scores, s);
-            scores = if (seats[s].moon)(scores, s, target, WTA) < 0 {
+            let moon_fn = if s == 0 {
+                hero.moon
+            } else {
+                match defenders {
+                    DefenderPool::Production(def) => def.moon,
+                    DefenderPool::HumanZoo(zoo) => zoo[(rotation + s - 1) % 3].moon,
+                }
+            };
+            scores = if moon_fn(scores, s, target, WTA) < 0 {
                 minus
             } else {
                 plus
@@ -354,6 +725,34 @@ fn apply_options(candidate: &mut Arm, args: &WtaArgs) {
     if let Some(v) = args.belief_mix {
         candidate.engine.cfg.belief_mix_lambda = v.clamp(0.0, 1.0);
     }
+    if args.alpha_mu_v2 {
+        candidate.engine.cfg.alpha_mu = true;
+        candidate.engine.cfg.alpha_mu_v2 = true;
+    }
+    if args.belief_mix_adaptive {
+        candidate.engine.cfg.belief_mix_adaptive = true;
+    }
+    if args.belief_mix_linear {
+        candidate.engine.cfg.belief_mix_linear = true;
+    }
+    if args.full_neural_opp_pass {
+        candidate.engine.cfg.full_neural_opp_pass = true;
+    }
+    if let Some(v) = args.pass_prior_blend {
+        candidate.engine.cfg.pass_prior_blend = v.max(0.0);
+    }
+    if args.moon_safe_def {
+        candidate.engine.cfg.moon_safe_def = true;
+    }
+    if let Some(v) = args.root_transformer_prior {
+        candidate.engine.cfg.root_transformer_prior_blend = v.max(0.0);
+    }
+    if let Some(v) = args.root_transformer_belief_temp {
+        candidate.engine.cfg.root_transformer_belief_temp = v.max(1e-3);
+    }
+    if args.use_play_v4_belief {
+        candidate.engine.cfg.use_play_v4_belief = true;
+    }
     if let Some(v) = args.pass_k {
         candidate.engine.cfg.pass_top_k = v;
     }
@@ -437,6 +836,15 @@ fn summarize(reports: &[Value]) -> Result<Value, String> {
         }
         for arm in ["candidate", "control", "defenders"] {
             let config = &report["effective_configurations"][arm];
+            let valid_crc = ["belief", "play", "pass"]
+                .iter()
+                .all(|k| config["checkpoint_crc32"][k].is_string());
+            if arm == "defenders" && config["profile"] == "human_zoo" {
+                if !config["zoo_seats"].is_array() || !valid_crc {
+                    return Err("incomplete defenders human_zoo configuration".into());
+                }
+                continue;
+            }
             if config["profile"] != "production"
                 || !config["dd_lut"].is_boolean()
                 || config.get("dd_budget_ms").is_none()
@@ -445,9 +853,7 @@ fn summarize(reports: &[Value]) -> Result<Value, String> {
                 || !config["value_leaf_blend"].is_number()
                 || !config["exact_value_sweep"].is_boolean()
                 || !config["leaf_diagnostics"].is_boolean()
-                || ["belief", "play", "pass"]
-                    .iter()
-                    .any(|k| !config["checkpoint_crc32"][k].is_string())
+                || !valid_crc
             {
                 return Err(format!("incomplete {arm} configuration"));
             }
@@ -502,8 +908,27 @@ fn summarize(reports: &[Value]) -> Result<Value, String> {
     }
     let indices: Vec<_> = rows.keys().copied().collect();
     let (wins, counts): (Vec<_>, Vec<_>) = rows.into_values().unzip();
+    let total_matches = 4 * wins.len();
+    let sums = wins
+        .iter()
+        .fold([0.0f64, 0.0f64], |[a, b], w| [a + w[0], b + w[1]]);
+    let table_elo = |w: f64| {
+        let p = w / total_matches as f64;
+        if p <= 0.0 {
+            extended_number(f64::NEG_INFINITY)
+        } else if p >= 1.0 {
+            extended_number(f64::INFINITY)
+        } else {
+            extended_number(400.0 * ((3.0 * p) / (1.0 - p)).log10())
+        }
+    };
     Ok(
         json!({"pool":first["pool"], "family_indices":indices, "families":counts.len(),
+        "matches_per_arm": total_matches,
+        "candidate_p_first": sums[0] / total_matches as f64,
+        "control_p_first": sums[1] / total_matches as f64,
+        "candidate_table_elo": table_elo(sums[0]),
+        "control_table_elo": table_elo(sums[1]),
         "effective_configurations":first["effective_configurations"], "tier":first["tier"], "target":first["target"],
         "paired":paired(&wins), "paired_rates":rate_report(&counts)}),
     )
@@ -551,6 +976,12 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     };
     let mut control = baseline();
     let defender = baseline();
+    let zoo_table = args.opp_zoo.then(|| {
+        ZooOpponent::human_zoo_table(
+            defender.engine.play_net.clone(),
+            defender.engine.pass_net.clone(),
+        )
+    });
     let cand_belief_crc = match &args.candidate_belief {
         Some(p) => load_path(p, load_belief_model)?,
         None => belief_crc.clone(),
@@ -563,12 +994,28 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         Some(p) => load_path(p, load_play_model)?,
         None => play_crc.clone(),
     };
-    let candidate_checkpoints = json!({
+    let (cand_root_tf, cand_root_tf_crc) = match &args.root_transformer {
+        Some(p) => {
+            let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let crc = format!("{:08x}", crate::ml::ihbn::crc32_ieee(&bytes));
+            let net = crate::ml::V4TransformerNet::from_ihbn_bytes(&bytes)
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+            (Some(Arc::new(net)), Some(crc))
+        }
+        None => (None, None),
+    };
+    let mut candidate_checkpoints = json!({
         "belief": cand_belief_crc,
         "pass": cand_pass_crc,
         "play": cand_play_crc,
     });
+    if let Some(crc) = cand_root_tf_crc {
+        candidate_checkpoints["root_transformer"] = json!(crc);
+    }
     let mut candidate = baseline();
+    if let Some(tf) = cand_root_tf {
+        candidate.engine.set_root_transformer(Some(tf));
+    }
     apply_options(&mut candidate, &args);
     if args.leaf_diagnostics {
         for arm in [&mut candidate, &mut control] {
@@ -580,7 +1027,10 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     }
     let candidate_lut = candidate.engine.dd_lut;
     let candidate_budget_ms = candidate.engine.dd_budget_ms;
-    let defenders = &defender;
+    let defender_pool = match zoo_table.as_ref() {
+        Some(zoo) => DefenderPool::HumanZoo(zoo),
+        None => DefenderPool::Production(&defender),
+    };
     let config = |arm: &Arm, crc: &Value| {
         json!({
             "profile": "production", "dd_lut": arm.engine.dd_lut,
@@ -601,12 +1051,30 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
             "full_neural_opp_rollout": arm.engine.cfg.full_neural_opp_rollout,
             "alpha_mu": arm.engine.cfg.alpha_mu,
             "belief_mix_lambda": arm.engine.cfg.belief_mix_lambda,
+            "alpha_mu_v2": arm.engine.cfg.alpha_mu_v2,
+            "belief_mix_adaptive": arm.engine.cfg.belief_mix_adaptive,
+            "belief_mix_linear": arm.engine.cfg.belief_mix_linear,
+            "full_neural_opp_pass": arm.engine.cfg.full_neural_opp_pass,
+            "pass_prior_blend": arm.engine.cfg.pass_prior_blend,
+            "moon_safe_def": arm.engine.cfg.moon_safe_def,
+            "root_transformer": arm.engine.root_transformer.is_some(),
+            "root_transformer_prior_blend": arm.engine.cfg.root_transformer_prior_blend,
+            "root_transformer_belief_temp": arm.engine.cfg.root_transformer_belief_temp,
+            "use_play_v4_belief": arm.engine.cfg.use_play_v4_belief,
             "leaf_diagnostics": arm.engine.leaf_diagnostics().is_some(),
             "checkpoint_crc32": crc
         })
     };
+    let defenders_cfg = match zoo_table.as_ref() {
+        Some(zoo) => json!({
+            "profile": "human_zoo",
+            "zoo_seats": zoo.iter().map(|z| z.label).collect::<Vec<_>>(),
+            "checkpoint_crc32": checkpoints,
+        }),
+        None => config(&defender, &checkpoints),
+    };
     let configs = json!({"candidate": config(&candidate, &candidate_checkpoints),
-        "control": config(&control, &checkpoints), "defenders": config(defenders, &checkpoints)});
+        "control": config(&control, &checkpoints), "defenders": defenders_cfg});
     let run = |(family, r): (usize, usize)| {
         let mut stats = [Stats::default(), Stats::default()];
         for offset in 0..2 {
@@ -617,12 +1085,12 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
                 rayon::broadcast(|_| clear());
             }
             clear();
-            stats[arm] = play_match(
+            stats[arm] = play_match_with_defenders(
                 args.pool.family(family),
                 r,
                 args.target,
                 if arm == 0 { &candidate } else { &control },
-                defenders,
+                &defender_pool,
             );
         }
         stats
@@ -689,7 +1157,12 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         "allow_moon_minus_26": true,
         "tie_at_target": "share_first",
         "control_configuration": "production",
-        "defenders": "three frozen production copies",
+        "opp_zoo": args.opp_zoo,
+        "defenders": if args.opp_zoo {
+            "human_zoo (club_noisy_neural_t085, tactical_heuristic_gen6_noisy, casual_gen2_greedy_human)"
+        } else {
+            "three frozen production copies"
+        },
         "effective_configurations": configs,
         "family_wins_order": ["candidate", "control"],
         "pool": args.pool,
@@ -884,5 +1357,139 @@ mod tests {
         assert_eq!(report["delta_p"], 0.);
         assert_eq!(report["delta_elo_ci95"], json!(["-inf", "+inf"]));
         assert_eq!(report["undefined_elo_resamples"], BOOTSTRAPS);
+    }
+
+    #[test]
+    fn human_zoo_opponents_are_deterministic_and_legal() {
+        let zoo = ZooOpponent::human_zoo_table(None, None);
+        let defenders = DefenderPool::HumanZoo(&zoo);
+        let mut engine = production_gm("gm", WTA, true, true);
+        engine.cfg.play_worlds = 4;
+        engine.cfg.pass_worlds = 4;
+        engine.cfg.endgame_worlds = 4;
+        let hero = Arm {
+            engine,
+            moon: choose_moon_option,
+        };
+        let seed = Pool::Development.family(0);
+        let a = play_match_with_defenders(seed, 0, 50, &hero, &defenders);
+        let b = play_match_with_defenders(seed, 0, 50, &hero, &defenders);
+        assert!(a.hands > 0);
+        assert_eq!(a.wins, b.wins);
+        assert_eq!(a.hands, b.hands);
+        assert_eq!(a.ordinary_hands, b.ordinary_hands);
+        assert_eq!(a.ordinary_qs_takes, b.ordinary_qs_takes);
+        assert_eq!(a.moons, b.moons);
+        assert_eq!(a.conceded, b.conceded);
+        assert_eq!(a.queens, b.queens);
+
+        // Verify all 3 Zoo seats return valid 3-card passes from a dealt hand.
+        let deal = Deal::random(&mut SmallRng::seed_from_u64(seed));
+        let st = HandState::new_with_objective(deal, PassDirection::Left, [0; 4], 75, WTA, true);
+        for (i, opp) in zoo.iter().enumerate() {
+            let pv = st.pass_view(i + 1);
+            let pass = opp.choose_pass(pv, seed);
+            let mut seen = CardSet::EMPTY;
+            for c in pass {
+                assert!(pv.hand.contains(c), "{} passed unowned card", opp.label);
+                assert!(!seen.contains(c), "{} passed duplicate card", opp.label);
+                seen = seen.with(c);
+            }
+            assert_eq!(seen.len(), 3);
+        }
+    }
+
+    #[test]
+    fn human_zoo_and_v115_cli_flags_and_summarize() {
+        use clap::{CommandFactory, FromArgMatches, Parser};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: WtaArgs,
+        }
+
+        // --opp-zoo works both standalone and with --aa.
+        for flags in [vec!["--opp-zoo"], vec!["--opp-zoo", "--aa"]] {
+            let matches = Cli::command()
+                .try_get_matches_from(std::iter::once("test").chain(flags))
+                .expect("--opp-zoo should parse cleanly");
+            let args = Cli::from_arg_matches(&matches).unwrap().args;
+            assert!(args.opp_zoo);
+        }
+
+        // All v11.5 candidate flags must conflict with --aa.
+        for flags in [
+            vec!["--aa", "--alpha-mu-v2"],
+            vec!["--aa", "--belief-mix-adaptive"],
+            vec!["--aa", "--belief-mix-linear"],
+            vec!["--aa", "--full-neural-opp-pass"],
+            vec!["--aa", "--pass-prior-blend", "2.5"],
+        ] {
+            let matches =
+                Cli::command().try_get_matches_from(std::iter::once("test").chain(flags));
+            assert!(matches.is_err(), "--aa must reject v11.5 candidate flags");
+        }
+
+        // Applying v11.5 candidate flags modifies only the candidate arm.
+        let matches = Cli::command().get_matches_from([
+            "test",
+            "--alpha-mu-v2",
+            "--belief-mix-adaptive",
+            "--belief-mix-linear",
+            "--full-neural-opp-pass",
+            "--pass-prior-blend",
+            "2.5",
+        ]);
+        let args = Cli::from_arg_matches(&matches).unwrap().args;
+        let control = Arm {
+            engine: production_gm("gm", WTA, true, true),
+            moon: choose_moon_option,
+        };
+        let mut candidate = Arm {
+            engine: production_gm("gm", WTA, true, true),
+            moon: choose_moon_option,
+        };
+        apply_options(&mut candidate, &args);
+        assert!(!control.engine.cfg.alpha_mu_v2 && candidate.engine.cfg.alpha_mu_v2);
+        assert!(
+            !control.engine.cfg.belief_mix_adaptive && candidate.engine.cfg.belief_mix_adaptive
+        );
+        assert!(control.engine.cfg.belief_mix_linear && candidate.engine.cfg.belief_mix_linear);
+        let mut linear_off = Arm {
+            engine: production_gm("gm", WTA, true, true),
+            moon: choose_moon_option,
+        };
+        linear_off.engine.cfg.belief_mix_linear = false;
+        apply_options(&mut linear_off, &args);
+        assert!(linear_off.engine.cfg.belief_mix_linear);
+        assert!(
+            !control.engine.cfg.full_neural_opp_pass && candidate.engine.cfg.full_neural_opp_pass
+        );
+        assert_eq!(control.engine.cfg.pass_prior_blend, 0.0);
+        assert!((candidate.engine.cfg.pass_prior_blend - 2.5).abs() < 1e-12);
+
+        // summarize() accepts matching human_zoo reports and rejects mixing production + human_zoo.
+        let arm_cfg = json!({"profile":"production","dd_lut":true,"dd_budget_ms":108,
+            "pass_k":8,"dd_blend":0.4,"value_leaf_blend":0.35,"exact_value_sweep":false,"leaf_diagnostics":false,
+            "checkpoint_crc32":{"belief":"b","pass":"s","play":"p"}});
+        let zoo_def = json!({"profile":"human_zoo",
+            "zoo_seats":["club_noisy_neural_t085","tactical_heuristic_gen6_noisy","casual_gen2_greedy_human"],
+            "checkpoint_crc32":{"belief":"b","pass":"s","play":"p"}});
+        let make_rep = |idx: usize, def: &Value| {
+            json!({
+                "pool":Pool::Development,"tier":"gm","target":75,"objective":"winner_take_all",
+                "qs_breaks_hearts":true,"allow_moon_minus_26":true,"tie_at_target":"share_first","workers":8,"executable_crc32":"test",
+                "effective_configurations":{"candidate":arm_cfg,"control":arm_cfg,"defenders":def},
+                "family_count_fields":COUNT_FIELDS,"family_wins_order":["candidate","control"],
+                "families":1,"first_family":idx,"family_wins":[[3.0, 2.5]],
+                "family_counts":[{"index":idx,"family":Pool::Development.family(idx).to_string(),
+                    "arms":[[10,9,1,1,0],[10,8,2,1,1]]}]
+            })
+        };
+        let zoo_sum = summarize(&[make_rep(0, &zoo_def), make_rep(1, &zoo_def)]).unwrap();
+        assert!(zoo_sum["candidate_table_elo"].as_f64().unwrap() > 200.0);
+        assert!(zoo_sum["control_table_elo"].as_f64().unwrap() > 100.0);
+        assert!(summarize(&[make_rep(0, &zoo_def), make_rep(1, &arm_cfg)]).is_err());
     }
 }

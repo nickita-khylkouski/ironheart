@@ -170,6 +170,30 @@ pub struct PimcConfig {
     pub alpha_mu: bool,
     /// v11 opt-in: Arjonilla et al. early-trick public/private belief mixture weight (`0.0` = disabled).
     pub belief_mix_lambda: f64,
+    /// v11.5 opt-in: SIMD-funded αμ v2 (32 worlds, 320 rollout cap, gated 3rd candidate,
+    /// ply-2 rollout reservation, and graceful top-2 retention on cap).
+    pub alpha_mu_v2: bool,
+    /// v11.5 opt-in: sharpness- & ambiguity-adaptive cosine schedule for `belief_mix_lambda`.
+    pub belief_mix_adaptive: bool,
+    /// v11.5 opt-in: exact Arjonilla linear mixture `(1-λ)P_private + λP_uniform` instead of geometric tempering.
+    pub belief_mix_linear: bool,
+    /// v11.5 opt-in: use `pass_net` for 100% of simulated opponents inside `sample_pass_worlds`.
+    pub full_neural_opp_pass: bool,
+    /// v11.5 opt-in: variance-calibrated `pass_net` prior shrinkage weight in MC-Passer (`0.0` = disabled).
+    pub pass_prior_blend: f64,
+    /// v11.5/v12 opt-in: eliminate Co-Defender Perfection Delusion during opponent moon threats
+    /// (keep realistic mixed co-defender rollouts instead of forcing 100% `opp-sharp-def`, and
+    /// blend endgame DD 0.65/0.35 with realistic rollouts during `StopMoon`/`WatchMoon`).
+    pub moon_safe_def: bool,
+    /// v12 opt-in: calibrated log-prob prior blend weight when `root_transformer` is attached
+    /// (replaces `play_net` root prior at 0 extra cost; ignored when `root_transformer.is_none()`).
+    pub root_transformer_prior_blend: f64,
+    /// v12 opt-in: temperature applied to `V4TransformerNet` raw belief logits before Exact-DP
+    /// (`1.0` = natively calibrated Sinkhorn+DP logits).
+    pub root_transformer_belief_temp: f32,
+    /// v12 opt-in: prefer `PlayPolicyValueNet::belief_logits_into` (`4.76us` V4Student unified
+    /// belief head) over legacy `belief_net` when `root_transformer` is not attached.
+    pub use_play_v4_belief: bool,
 }
 
 impl PimcConfig {
@@ -211,15 +235,24 @@ impl PimcConfig {
             full_neural_opp_rollout: false,
             alpha_mu: false,
             belief_mix_lambda: 0.0,
+            alpha_mu_v2: false,
+            belief_mix_adaptive: false,
+            belief_mix_linear: false,
+            full_neural_opp_pass: false,
+            pass_prior_blend: 0.0,
+            moon_safe_def: false,
+            root_transformer_prior_blend: 0.85,
+            root_transformer_belief_temp: 1.0,
+            use_play_v4_belief: false,
         }
     }
 
-    /// Standard Grandmaster strength (v11 promoted stack: v10 + αμ root refinement + 0.15 public/private belief mixture).
+    /// Standard Grandmaster strength (v12 promoted stack: v12 V4C Root Transformer + 8-desc PassV4 + 5-trick DD20 + 0.08 linear belief mix).
     pub fn standard() -> Self {
         Self {
             play_worlds: 96,
             endgame_worlds: 64,
-            endgame_exact_cards: 28, // 7 tricks
+            endgame_exact_cards: 20, // 5 tricks (v12 gated: +13.2 4xGM / +26.8 Zoo, -68..-83 ms DeepDD)
             endgame_node_limit: 400_000,
             pass_top_k: 10,
             pass_worlds: 141, // exact multiple of 3 for 1/3 Q♠ stratification
@@ -239,16 +272,25 @@ impl PimcConfig {
             dd_clean_prior: true,
             full_neural_opp_rollout: true,
             alpha_mu: true,
-            belief_mix_lambda: 0.15,
+            belief_mix_lambda: 0.08,
+            alpha_mu_v2: false,
+            belief_mix_adaptive: false,
+            belief_mix_linear: true,
+            full_neural_opp_pass: false,
+            pass_prior_blend: 0.0,
+            moon_safe_def: false,
+            root_transformer_prior_blend: 0.85,
+            root_transformer_belief_temp: 1.0,
+            use_play_v4_belief: false,
         }
     }
 
-    /// Deep Advisor / Tournament-Killer mode (multi-core parallel worlds + 7-trick exact DD endgame).
+    /// Deep Advisor / Tournament-Killer mode (multi-core parallel worlds + v12 5-trick exact DD endgame).
     pub fn deep() -> Self {
         Self {
             play_worlds: 112,
             endgame_worlds: 64,
-            endgame_exact_cards: 28, // 7 tricks
+            endgame_exact_cards: 20, // 5 tricks (v12 gated: cures Trick-6/7 108 ms DD deadline collapse)
             endgame_node_limit: 900_000,
             pass_top_k: 12,
             pass_worlds: 141, // exact multiple of 3 for 1/3 Q♠ stratification
@@ -268,7 +310,16 @@ impl PimcConfig {
             dd_clean_prior: true,
             full_neural_opp_rollout: true,
             alpha_mu: true,
-            belief_mix_lambda: 0.15,
+            belief_mix_lambda: 0.08,
+            alpha_mu_v2: false,
+            belief_mix_adaptive: false,
+            belief_mix_linear: true,
+            full_neural_opp_pass: false,
+            pass_prior_blend: 0.0,
+            moon_safe_def: false,
+            root_transformer_prior_blend: 0.85,
+            root_transformer_belief_temp: 1.0,
+            use_play_v4_belief: false,
         }
     }
 
@@ -279,7 +330,7 @@ impl PimcConfig {
             Self {
                 play_worlds: 240,
                 endgame_worlds: 80,
-                endgame_exact_cards: 28, // 7 tricks exact DD (native multi-core)
+                endgame_exact_cards: 20, // 5 tricks exact DD (v12 gated: +46.1 4xGM / +27.7 Zoo w/ RootTF)
                 endgame_node_limit: 900_000,
                 pass_top_k: 16,
                 pass_worlds: 282, // exact multiple of 3 for 1/3 Q♠ stratification
@@ -299,7 +350,16 @@ impl PimcConfig {
                 dd_clean_prior: true,
                 full_neural_opp_rollout: true,
                 alpha_mu: true,
-                belief_mix_lambda: 0.15,
+                belief_mix_lambda: 0.08,
+                alpha_mu_v2: false,
+                belief_mix_adaptive: false,
+                belief_mix_linear: true,
+                full_neural_opp_pass: false,
+                pass_prior_blend: 0.0,
+                moon_safe_def: false,
+                root_transformer_prior_blend: 0.85,
+                root_transformer_belief_temp: 1.0,
+                use_play_v4_belief: false,
             }
         }
         #[cfg(not(feature = "native"))]
@@ -307,7 +367,7 @@ impl PimcConfig {
             Self {
                 play_worlds: 240,
                 endgame_worlds: 80,
-                endgame_exact_cards: 24, // 6 tricks exact DD in single-threaded WASM (fast & high solve %)
+                endgame_exact_cards: 20, // 5 tricks exact DD in single-threaded WASM (fast & high solve %)
                 endgame_node_limit: 400_000,
                 pass_top_k: 16,
                 pass_worlds: 282, // exact multiple of 3 for 1/3 Q♠ stratification
@@ -327,7 +387,16 @@ impl PimcConfig {
                 dd_clean_prior: true,
                 full_neural_opp_rollout: true,
                 alpha_mu: true,
-                belief_mix_lambda: 0.15,
+                belief_mix_lambda: 0.08,
+                alpha_mu_v2: false,
+                belief_mix_adaptive: false,
+                belief_mix_linear: true,
+                full_neural_opp_pass: false,
+                pass_prior_blend: 0.0,
+                moon_safe_def: false,
+                root_transformer_prior_blend: 0.85,
+                root_transformer_belief_temp: 1.0,
+                use_play_v4_belief: false,
             }
         }
     }
@@ -353,6 +422,11 @@ pub(crate) fn rollout_observation(
         hold || view.passed_out.len() == 3,
         hold || view.received.len() == 3,
     )
+}
+
+enum PreparedSampler {
+    Single(PreparedBelief),
+    Linear(crate::search::is_search::PreparedMixedBelief),
 }
 
 /// Non-NN Grandmaster Hearts Engine (v5) combining:
@@ -384,6 +458,11 @@ pub struct GrandmasterBot {
     /// Optional pass ranker network. When `Some`, its top-K triples seed /
     /// replace the MC-Passer candidate set (see `evaluate_pass_candidates`).
     pub pass_net: Option<Arc<PassRankerNet>>,
+    /// Optional v12 Root Transformer network (`V4TransformerNet`, INT8 SIMD).
+    /// When `Some`, evaluated once per non-trivial play root via `eval_root_tl` to supply
+    /// unified `[52x3]` Sinkhorn+DP belief logits, calibrated `legal_policy_probs` root prior,
+    /// and zero-cost early moon-threat escalation. Default `None`: v11 behavior untouched.
+    pub root_transformer: Option<Arc<crate::ml::V4TransformerNet>>,
     /// Optional diagnostic counter: the number of first eligible neural value
     /// leaf queries evaluated (empty-table, lead, in the leaf trick window).
     /// Purely observational and `None` by default.
@@ -442,6 +521,7 @@ impl GrandmasterBot {
             belief_net: None,
             play_net: None,
             pass_net: None,
+            root_transformer: None,
             leaf_first_queries: None,
             leaf_proof_matches: None,
         }
@@ -562,27 +642,142 @@ impl GrandmasterBot {
     pub fn set_pass_net(&mut self, net: Option<Arc<PassRankerNet>>) {
         self.pass_net = net;
     }
+    pub fn with_root_transformer(mut self, net: Arc<crate::ml::V4TransformerNet>) -> Self {
+        self.root_transformer = Some(net);
+        self
+    }
+    pub fn set_root_transformer(&mut self, net: Option<Arc<crate::ml::V4TransformerNet>>) {
+        self.root_transformer = net;
+    }
+
+    #[inline]
+    fn effective_belief_mix_lambda(&self, pb: &PreparedBelief, trick_idx: u8) -> f64 {
+        if self.cfg.belief_mix_lambda <= 0.0 || trick_idx >= 7 {
+            return 0.0;
+        }
+        if self.cfg.belief_mix_adaptive {
+            let mix_cfg = crate::search::is_search::BeliefMixtureConfig::adaptive_cosine(
+                self.cfg.belief_mix_lambda,
+            );
+            mix_cfg.adaptive_lambda(pb, trick_idx)
+        } else {
+            let mix_cfg = crate::search::is_search::BeliefMixtureConfig::with_early_lambda(
+                self.cfg.belief_mix_lambda,
+            );
+            mix_cfg.lambda_for_trick(trick_idx)
+        }
+    }
+
+    /// Fixed (non-adaptive) geometric tempering lambda when applicable, so we can scale logits
+    /// BEFORE building the Exact-DP table (1 DP build instead of 2; Bug #3 fix).
+    #[inline]
+    fn fixed_geometric_mix_lambda(&self, trick_idx: u8) -> f64 {
+        if self.cfg.belief_mix_lambda > 0.0
+            && !self.cfg.belief_mix_linear
+            && !self.cfg.belief_mix_adaptive
+            && trick_idx < 7
+        {
+            crate::search::is_search::BeliefMixtureConfig::with_early_lambda(
+                self.cfg.belief_mix_lambda,
+            )
+            .lambda_for_trick(trick_idx)
+        } else {
+            0.0
+        }
+    }
+
+    /// Build a `PreparedSampler` from raw `[52x3]` belief logits (reused across `V4TransformerNet`,
+    /// `PlayNetV4Student`, and legacy `belief_net`) with single-pass DP when geometric tempering
+    /// has a known fixed `lambda`.
+    fn prepare_sampler_from_logits(
+        &self,
+        view: &PlayerView,
+        raw_156: &[f32; 156],
+        temp: f32,
+    ) -> Option<PreparedSampler> {
+        let inv_t = 1.0 / temp.max(1e-3);
+        let mut logits = std::array::from_fn(|c| {
+            std::array::from_fn(|j| raw_156[c * 3 + j] * inv_t)
+        });
+        let fixed_geom = self.fixed_geometric_mix_lambda(view.trick_idx);
+        if fixed_geom > 1e-9 {
+            let s = (1.0 - fixed_geom).clamp(0.0, 1.0) as f32;
+            for row in &mut logits {
+                for v in row {
+                    *v *= s;
+                }
+            }
+            return PreparedBelief::prepare(view, &logits)
+                .ok()
+                .map(PreparedSampler::Single);
+        }
+        let pb = PreparedBelief::prepare(view, &logits).ok()?;
+        let lambda = self.effective_belief_mix_lambda(&pb, view.trick_idx);
+        if lambda > 1e-9 {
+            if self.cfg.belief_mix_linear {
+                return Some(PreparedSampler::Linear(
+                    crate::search::is_search::PreparedMixedBelief::from_private_with_lambda(
+                        pb, lambda,
+                    ),
+                ));
+            }
+            if let Ok(mixed) =
+                crate::search::is_search::build_mixed_prepared_belief_with_lambda(&pb, lambda)
+            {
+                return Some(PreparedSampler::Single(mixed));
+            }
+        }
+        Some(PreparedSampler::Single(pb))
+    }
+
+    fn eval_legacy_belief_logits(&self, view: &PlayerView) -> Option<[f32; 156]> {
+        let net = self.belief_net.as_ref()?;
+        let rules = crate::ml::obs::ModelRules::from_u32(net.rules_id)?;
+        let obs = rollout_observation(view, rules);
+        let mut idx_buf = [0usize; crate::ml::obs::MAX_PLAY_SPARSE_INDICES];
+        let idx_len = crate::ml::obs::sparse_indices_play_buf(&obs, &mut idx_buf);
+        let mut logits_arr = [0.0f32; 156];
+        net.belief_logits_into(&idx_buf[..idx_len], &mut logits_arr)
+            .ok()?;
+        Some(logits_arr)
+    }
 
     /// Prepare the exact-DP neural belief table once for `view` (when a belief
     /// net is attached and the observation is consistent). Reusing this across
     /// PIMC racing rounds avoids running the neural forward pass + DP 3x per move.
     pub fn prepare_belief_for_view(&self, view: &PlayerView) -> Option<PreparedBelief> {
-        let net = self.belief_net.as_ref()?;
-        let rules = crate::ml::obs::ModelRules::from_u32(net.rules_id)?;
-        let pb = PreparedBelief::prepare_with_model(view, net, rules).ok()?;
-        if self.cfg.belief_mix_lambda > 0.0 && view.trick_idx < 7 {
-            let mix_cfg = crate::search::is_search::BeliefMixtureConfig::with_early_lambda(
+        let raw = self.eval_legacy_belief_logits(view)?;
+        let mut logits = std::array::from_fn(|c| std::array::from_fn(|j| raw[c * 3 + j]));
+        if self.cfg.belief_mix_lambda > 0.0 && !self.cfg.belief_mix_adaptive && view.trick_idx < 7 {
+            let lambda = crate::search::is_search::BeliefMixtureConfig::with_early_lambda(
                 self.cfg.belief_mix_lambda,
-            );
-            if let Ok(mixed) = crate::search::is_search::build_mixed_prepared_belief(
-                &pb,
-                view.trick_idx,
-                &mix_cfg,
-            ) {
+            )
+            .lambda_for_trick(view.trick_idx);
+            if lambda > 1e-9 {
+                let s = (1.0 - lambda).clamp(0.0, 1.0) as f32;
+                for row in &mut logits {
+                    for v in row {
+                        *v *= s;
+                    }
+                }
+                return PreparedBelief::prepare(view, &logits).ok();
+            }
+        }
+        let pb = PreparedBelief::prepare(view, &logits).ok()?;
+        let lambda = self.effective_belief_mix_lambda(&pb, view.trick_idx);
+        if lambda > 1e-9 {
+            if let Ok(mixed) =
+                crate::search::is_search::build_mixed_prepared_belief_with_lambda(&pb, lambda)
+            {
                 return Some(mixed);
             }
         }
         Some(pb)
+    }
+
+    fn prepare_sampler_for_view(&self, view: &PlayerView) -> Option<PreparedSampler> {
+        let raw = self.eval_legacy_belief_logits(view)?;
+        self.prepare_sampler_from_logits(view, &raw, 1.0)
     }
 
     /// Sample posterior worlds for `view`: neural exact-DP sampler when a
@@ -594,32 +789,30 @@ impl GrandmasterBot {
         count: usize,
         rng: &mut SmallRng,
     ) -> Vec<SampledWorld> {
-        if let Some(prepared) = self.prepare_belief_for_view(view) {
-            return if self.cfg.stratified_qs_belief {
-                prepared.sample_worlds_stratified(count, rng)
-            } else {
-                prepared.sample_worlds(count, rng)
-            };
-        }
-        sample_worlds_with_weights(view, count, &self.search_weights, rng)
+        let prepared = self.prepare_sampler_for_view(view);
+        self.sample_worlds_with_prepared(prepared.as_ref(), view, count, rng)
     }
 
     #[inline]
     fn sample_worlds_with_prepared(
         &self,
-        prepared: Option<&PreparedBelief>,
+        prepared: Option<&PreparedSampler>,
         view: &PlayerView,
         count: usize,
         rng: &mut SmallRng,
     ) -> Vec<SampledWorld> {
-        if let Some(p) = prepared {
-            if self.cfg.stratified_qs_belief {
-                p.sample_worlds_stratified(count, rng)
-            } else {
-                p.sample_worlds(count, rng)
+        match prepared {
+            Some(PreparedSampler::Single(p)) => {
+                if self.cfg.stratified_qs_belief {
+                    p.sample_worlds_stratified(count, rng)
+                } else {
+                    p.sample_worlds(count, rng)
+                }
             }
-        } else {
-            sample_worlds_with_weights(view, count, &self.search_weights, rng)
+            Some(PreparedSampler::Linear(m)) => {
+                m.sample_worlds(count, self.cfg.stratified_qs_belief, rng)
+            }
+            None => sample_worlds_with_weights(view, count, &self.search_weights, rng),
         }
     }
 
@@ -756,6 +949,30 @@ impl GrandmasterBot {
         }
         let recv = st.received[p];
         recv.len() == 3 && recv.iter().all(|c| c.rank_u8() <= 7)
+    }
+
+    /// Returns `(force_sharp_def, realistic_co_defender)`:
+    /// - When `moon_safe_def == false` (v11 default): matches `opp_moon_alert(st, p)` exactly.
+    /// - When `moon_safe_def == true`: keeps sharp `opp_bots[1]` defense when opponents defend
+    ///   against OUR (`my`) moon shoot, but avoids Co-Defender Perfection Delusion when an
+    ///   OPPONENT is the moon threat (keeping realistic mixed neural/ensemble co-defenders).
+    #[inline(always)]
+    fn opp_moon_alert_for(st: &HandState, p: usize, my: usize, moon_safe_def: bool) -> (bool, bool) {
+        if !Self::opp_moon_alert(st, p) {
+            return (false, false);
+        }
+        if !moon_safe_def {
+            return (true, false);
+        }
+        // Check whether focal player `my` is the sole scorer (our own moon attempt).
+        let my_shooting = st.hand_points[my] >= 8
+            && (0..4).all(|s| s == my || st.hand_points[s] == 0);
+        if my_shooting {
+            (true, false)
+        } else {
+            // Opponent is threatening a moon: do NOT assume hyper-vigilant co-defender perfection.
+            (false, true)
+        }
     }
 
     /// True when a moon is still unbroken with >= 6 points collected or 0 points scored so far
@@ -946,23 +1163,28 @@ impl GrandmasterBot {
                 }
             }
             let p = st.current_player();
-            let moon_alert = p != my && Self::opp_moon_alert(&st, p);
+            let (sharp_moon_alert, co_def_realistic) = if p != my {
+                Self::opp_moon_alert_for(&st, p, my, self.cfg.moon_safe_def)
+            } else {
+                (false, false)
+            };
             // Fast neural rollout: my decisions use the play net policy when
             // attached and `neural_rollout_policy` is enabled; when
-            // `neural_opp_rollout` is enabled, 50% of opponent rollout seats
-            // also use the neural policy — except under active moon threats
-            // (`moon_alert`), where sharp stopper-preserving defense is used.
+            // `neural_opp_rollout` is enabled, opponent rollout seats use the
+            // neural policy (except under `sharp_moon_alert`, or mixed 50/50
+            // with heterogeneous heuristic co-defenders under `moon_safe_def`).
             let use_neural = (p == my && self.cfg.neural_rollout_policy)
                 || (p != my
-                    && !moon_alert
+                    && !sharp_moon_alert
                     && self.cfg.neural_opp_rollout
-                    && (self.cfg.full_neural_opp_rollout || ((world_idx + p) & 1 == 0)));
+                    && ((self.cfg.full_neural_opp_rollout && !co_def_realistic)
+                        || ((world_idx + p) & 1 == 0)));
             let mv = if use_neural {
                 self.neural_play_from_state(&st, p).unwrap_or_else(|| {
                     self.bot_for_seat(p, my, world_idx)
                         .choose_play_from_state(&st, p)
                 })
-            } else if moon_alert {
+            } else if sharp_moon_alert {
                 self.opp_bots[1].choose_play_from_state(&st, p)
             } else {
                 self.bot_for_seat(p, my, world_idx)
@@ -1110,10 +1332,71 @@ impl GrandmasterBot {
         let moves: Vec<Card> = pruned.iter().collect();
         let num_moves = moves.len();
 
+        // v12 Root Transformer: evaluated ONCE per non-trivial play root (skips ~35-42% trivial moves).
+        // Supplies unified [52x3] Sinkhorn+DP belief logits, calibrated legal_policy_probs root prior,
+        // and zero-cost early opponent moon-threat escalation.
+        let root_v4: Option<crate::ml::V4TransformerOutput> =
+            self.root_transformer.as_ref().map(|tf| {
+                let obs = rollout_observation(view, tf.rules);
+                TL_UTILITY_CACHE.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.as_ref().is_none_or(|c| !c.matches_view(view)) {
+                        *slot = Some(UtilityExpectationCache::for_view(view));
+                    }
+                    tf.eval_root_tl(&obs, slot.as_ref(), my)
+                })
+            });
+        let neural_opp_moon_seat: Option<usize> = root_v4.as_ref().and_then(|o| {
+            let vl = &o.value_logits[..5];
+            let m = vl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if !m.is_finite() {
+                return None;
+            }
+            let mut sum = 0.0f32;
+            let mut opp_max = 0.0f32;
+            let mut best_rel = 1usize;
+            for (i, &v) in vl.iter().enumerate() {
+                let e = (v - m).exp();
+                sum += e;
+                if i >= 2 && e > opp_max {
+                    opp_max = e;
+                    best_rel = i - 1; // value_logits[2..5] = rel opponents 1, 2, 3
+                }
+            }
+            (sum > 0.0 && (opp_max / sum) >= 0.08).then_some((my + best_rel) & 3)
+        });
+
         // Precompute heuristic scores for calibrated prior shrinkage & equivalent-card tiebreaks
         let (mode, priors) = self.rollout_bot.root_priors(view);
         let h_scores = priors.map(|(score, _)| score);
         let h_max = h_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+        // Unified 4-tier PreparedSampler (reused across both Exact-DD endgame and PIMC-Race):
+        //   Tier 1: V4TransformerNet raw Sinkhorn+DP belief_logits (never belief_card_probs!)
+        //   Tier 2: PlayNetV4Student 4.76us unified belief head (when opt-in or belief_net absent)
+        //   Tier 3: Legacy belief_net (.ihbn)
+        //   Tier 4: None (Wave-1 MH fallback)
+        let prepared_belief: Option<PreparedSampler> = root_v4
+            .as_ref()
+            .and_then(|o| o.belief_logits.as_ref())
+            .and_then(|b| {
+                self.prepare_sampler_from_logits(view, b, self.cfg.root_transformer_belief_temp)
+            })
+            .or_else(|| {
+                if !self.cfg.use_play_v4_belief && self.belief_net.is_some() {
+                    return None;
+                }
+                let net = self.play_net.as_ref()?;
+                if !net.has_belief_head() {
+                    return None;
+                }
+                let obs = rollout_observation(view, net.rules);
+                let mut b = [0.0f32; 156];
+                net.belief_logits_into(&obs, &mut b)
+                    .then(|| self.prepare_sampler_from_logits(view, &b, 1.0))
+                    .flatten()
+            })
+            .or_else(|| self.prepare_sampler_for_view(view));
 
         let cards_left = view.hand_sizes.iter().sum::<u8>();
         let bonus_cards = if view.qs_played() && view.remaining_points_in_deck() <= 5 {
@@ -1132,7 +1415,12 @@ impl GrandmasterBot {
         let mut is_pure_exact_dd = false;
 
         if use_exact {
-            let raw_worlds = self.sample_worlds_for_view(view, self.cfg.endgame_worlds, &mut rng);
+            let raw_worlds = self.sample_worlds_with_prepared(
+                prepared_belief.as_ref(),
+                view,
+                self.cfg.endgame_worlds,
+                &mut rng,
+            );
             let raw_count = raw_worlds.len();
             if raw_count == 0 {
                 let mut fb = self.rollout_bot.explain_play(view);
@@ -1214,11 +1502,22 @@ impl GrandmasterBot {
                 active_moves.insert(moves[m_idx]);
             }
 
-            // Mitigate omniscient-DD strategy fusion on uncertain 6+ trick Q♠ / ShootMoon / StopMoon states
-            let blend_rollout = cards_left >= 21
-                && (view.qs_still_out()
-                    || matches!(mode, PlayMode::ShootMoon | PlayMode::StopMoon(_)));
-            let dd_alpha = self.search_weights.dd_uncertain_blend.clamp(0.0, 1.0);
+            // Mitigate omniscient-DD strategy fusion on uncertain 6+ trick Q♠ / ShootMoon / StopMoon states.
+            // Under `moon_safe_def`, also blend DD (0.65) with realistic imperfect-co-defender rollouts
+            // (0.35) whenever defending against an opponent moon threat (`StopMoon` / `WatchMoon`, >= 4 tricks left).
+            let moon_safe_blend = self.cfg.moon_safe_def
+                && cards_left >= 16
+                && matches!(mode, PlayMode::StopMoon(_) | PlayMode::WatchMoon(_));
+            let blend_rollout = moon_safe_blend
+                || (cards_left >= 21
+                    && (view.qs_still_out()
+                        || matches!(mode, PlayMode::ShootMoon | PlayMode::StopMoon(_))));
+            let base_dd_alpha = self.search_weights.dd_uncertain_blend.clamp(0.0, 1.0);
+            let dd_alpha = if moon_safe_blend {
+                base_dd_alpha.min(0.65)
+            } else {
+                base_dd_alpha
+            };
 
             let lut = (self.dd_lut && cards_left >= 17 && (!has_deadline || !dd_expired())).then(|| {
                 super::endgame::TerminalLut::new(
@@ -1441,8 +1740,12 @@ impl GrandmasterBot {
             }
         } else {
             // 3-Stage CRN Paired Racing (Successive Halving) PIMC
-            let prepared_belief = self.prepare_belief_for_view(view);
-            let adaptive_worlds = self.adaptive_world_count(view, mode, self.cfg.play_worlds);
+            let effective_mode = match (mode, neural_opp_moon_seat) {
+                (PlayMode::Normal, Some(seat)) => PlayMode::WatchMoon(seat),
+                _ => mode,
+            };
+            let adaptive_worlds =
+                self.adaptive_world_count(view, effective_mode, self.cfg.play_worlds);
             let total_rollout_budget = adaptive_worlds * num_moves.min(5);
 
             let mut active: Vec<usize> = (0..num_moves).collect();
@@ -1594,7 +1897,7 @@ impl GrandmasterBot {
                     world_weights.push(w.weight);
                 }
                 total_worlds_used += n3;
-                if self.cfg.alpha_mu {
+                if self.cfg.alpha_mu || self.cfg.alpha_mu_v2 {
                     amu_worlds = Some(worlds3);
                 }
 
@@ -1627,9 +1930,13 @@ impl GrandmasterBot {
             eff_worlds_used = (total_worlds_used as f64).max(1.0);
             method_tag = format!("PIMC-Race ({}w)", total_worlds_used);
 
-            // Optional v11 αμ / shared-followup root refinement on close early tricks (0..=5)
-            if self.cfg.alpha_mu && active.len() >= 2 && view.trick_idx <= 5 {
-                let amu_cfg = crate::search::is_search::AlphaMuConfig::default();
+            // Optional v11/v11.5 αμ / shared-followup root refinement on close early tricks (0..=5)
+            if (self.cfg.alpha_mu || self.cfg.alpha_mu_v2) && active.len() >= 2 && view.trick_idx <= 5 {
+                let amu_cfg = if self.cfg.alpha_mu_v2 {
+                    crate::search::is_search::AlphaMuConfig::v2_simd()
+                } else {
+                    crate::search::is_search::AlphaMuConfig::default()
+                };
                 let l_idx = active[0];
                 let r_idx = active[1];
                 if crate::search::is_search::should_trigger_alpha_mu(
@@ -1640,12 +1947,30 @@ impl GrandmasterBot {
                     view.objective,
                     &amu_cfg,
                 ) {
-                    let cand_cards: Vec<Card> = active
-                        .iter()
-                        .take(amu_cfg.max_root_candidates)
-                        .map(|&m_idx| moves[m_idx])
-                        .collect();
-                    let eval_worlds = amu_worlds.unwrap_or_else(|| {
+                    let cand_cards: Vec<Card> = if self.cfg.alpha_mu_v2 {
+                        let mut cands = vec![moves[l_idx], moves[r_idx]];
+                        if active.len() >= 3 && amu_cfg.max_root_candidates >= 3 {
+                            let c3 = active[2];
+                            if crate::search::is_search::should_trigger_alpha_mu(
+                                view.trick_idx,
+                                &world_scores[l_idx],
+                                &world_scores[c3],
+                                &world_weights,
+                                view.objective,
+                                &amu_cfg,
+                            ) {
+                                cands.push(moves[c3]);
+                            }
+                        }
+                        cands
+                    } else {
+                        active
+                            .iter()
+                            .take(amu_cfg.max_root_candidates)
+                            .map(|&m_idx| moves[m_idx])
+                            .collect()
+                    };
+                    let mut eval_worlds = amu_worlds.unwrap_or_else(|| {
                         self.sample_worlds_with_prepared(
                             prepared_belief.as_ref(),
                             view,
@@ -1653,6 +1978,16 @@ impl GrandmasterBot {
                             &mut rng,
                         )
                     });
+                    if self.cfg.alpha_mu_v2 && eval_worlds.len() < amu_cfg.max_worlds {
+                        let need = amu_cfg.max_worlds - eval_worlds.len();
+                        let extra = self.sample_worlds_with_prepared(
+                            prepared_belief.as_ref(),
+                            view,
+                            need,
+                            &mut rng,
+                        );
+                        eval_worlds.extend(extra);
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     let res = {
                         let t0 = std::time::Instant::now();
@@ -1701,24 +2036,43 @@ impl GrandmasterBot {
         } else {
             (self.search_weights.prior_blend * obj_ev_scale) / eff_worlds_used.sqrt()
         };
-        let neural_prior_scale = if is_pure_exact_dd || self.cfg.neural_prior_blend <= 0.0 {
+        let effective_neural_prior_blend = if root_v4.is_some() {
+            self.cfg.root_transformer_prior_blend
+        } else {
+            self.cfg.neural_prior_blend
+        };
+        let neural_prior_scale = if is_pure_exact_dd || effective_neural_prior_blend <= 0.0 {
             0.0
         } else {
-            (self.cfg.neural_prior_blend * obj_ev_scale) / eff_worlds_used.sqrt()
+            (effective_neural_prior_blend * obj_ev_scale) / eff_worlds_used.sqrt()
         };
         let neural_prior: Option<([f32; 52], f64)> = if neural_prior_scale > 0.0 {
-            self.play_net.as_ref().map(|net| {
-                let obs = rollout_observation(view, net.rules);
-                let out = net.policy_only(&obs);
-                let mut n_max = f64::NEG_INFINITY;
+            if let Some(ref o) = root_v4 {
+                let probs = o.legal_policy_probs(legal.bits());
+                let p_max = legal
+                    .iter()
+                    .map(|c| probs[c.index()] as f64)
+                    .fold(0.0f64, f64::max)
+                    .max(1e-9);
+                let mut lp = [f32::NEG_INFINITY; 52];
                 for c in legal.iter() {
-                    let l = out.logits[c.index()] as f64;
-                    if l > n_max {
-                        n_max = l;
-                    }
+                    lp[c.index()] = ((probs[c.index()] as f64 / p_max).max(1e-6).ln()) as f32;
                 }
-                (out.logits, n_max)
-            })
+                Some((lp, 0.0))
+            } else {
+                self.play_net.as_ref().map(|net| {
+                    let obs = rollout_observation(view, net.rules);
+                    let out = net.policy_only(&obs);
+                    let mut n_max = f64::NEG_INFINITY;
+                    for c in legal.iter() {
+                        let l = out.logits[c.index()] as f64;
+                        if l > n_max {
+                            n_max = l;
+                        }
+                    }
+                    (out.logits, n_max)
+                })
+            }
         } else {
             None
         };
@@ -1746,12 +2100,13 @@ impl GrandmasterBot {
             });
         }
         evals.sort_by(|a, b| {
-            descending_score_then_prior(
-                a.score,
-                h_scores[a.card.index()],
-                b.score,
-                h_scores[b.card.index()],
-            )
+            let pa = root_v4
+                .as_ref()
+                .map_or(h_scores[a.card.index()], |o| o.policy_logits[a.card.index()] as f64);
+            let pb = root_v4
+                .as_ref()
+                .map_or(h_scores[b.card.index()], |o| o.policy_logits[b.card.index()] as f64);
+            descending_score_then_prior(a.score, pa, b.score, pb)
         });
         evals
     }
@@ -1842,7 +2197,7 @@ impl GrandmasterBot {
             for &opp in &opps {
                 let use_neural = self.cfg.neural_opp_pass
                     && self.pass_net.is_some()
-                    && ((w_idx + opp) & 1 == 0);
+                    && (self.cfg.full_neural_opp_pass || ((w_idx + opp) & 1 == 0));
                 opp_passes[opp] = if use_neural {
                     self.neural_pass(
                         opp,
@@ -1990,19 +2345,24 @@ impl GrandmasterBot {
                         }
                     }
                     let p = st.current_player();
-                    let moon_alert = p != seat && Self::opp_moon_alert(&st, p);
+                    let (sharp_moon_alert, co_def_realistic) = if p != seat {
+                        Self::opp_moon_alert_for(&st, p, seat, self.cfg.moon_safe_def)
+                    } else {
+                        (false, false)
+                    };
                     let use_neural = self.cfg.neural_pass_rollout
                         && ((p == seat && self.cfg.neural_rollout_policy)
                             || (p != seat
-                                && !moon_alert
+                                && !sharp_moon_alert
                                 && self.cfg.neural_opp_rollout
-                                && (self.cfg.full_neural_opp_rollout || ((w_idx + p) & 1 == 0))));
+                                && ((self.cfg.full_neural_opp_rollout && !co_def_realistic)
+                                    || ((w_idx + p) & 1 == 0))));
                     let mv = if use_neural {
                         self.neural_play_from_state(&st, p).unwrap_or_else(|| {
                             self.bot_for_seat(p, seat, w_idx)
                                 .choose_play_from_state(&st, p)
                         })
-                    } else if moon_alert {
+                    } else if sharp_moon_alert {
                         self.opp_bots[1].choose_play_from_state(&st, p)
                     } else {
                         self.bot_for_seat(p, seat, w_idx)
@@ -2400,6 +2760,23 @@ impl GrandmasterBot {
         // CRN drift-calibrated PassEval list (finalists exact, eliminated keep exact paired gap)
         let leader = active[0];
         let leader_final_ev = mean_unweighted(&u_vals[leader]);
+        let pass_prior_scale = if self.cfg.pass_prior_blend > 0.0
+            && self.cfg.v10_moon_and_pass_fixes
+            && !neural_all.is_empty()
+        {
+            (self.cfg.pass_prior_blend * pass_ev_scale) / (total_w as f64).max(1.0).sqrt()
+        } else {
+            0.0
+        };
+        let max_prior = if pass_prior_scale > 0.0 {
+            shortlist
+                .iter()
+                .map(|x| x.2)
+                .filter(|v| v.is_finite())
+                .fold(f64::NEG_INFINITY, f64::max)
+        } else {
+            f64::NEG_INFINITY
+        };
         let mut evals = Vec::with_capacity(num_cands);
 
         for c_idx in 0..num_cands {
@@ -2416,9 +2793,19 @@ impl GrandmasterBot {
                 let paired_diff = (raw_u - l_ev_nc).min(-1e-3);
                 leader_final_ev + paired_diff
             };
+            let score = if pass_prior_scale > 0.0 && max_prior.is_finite() {
+                let p_norm = if prior.is_finite() {
+                    (prior - max_prior).clamp(-3.0, 0.0)
+                } else {
+                    -3.0
+                };
+                cal_u + pass_prior_scale * p_norm
+            } else {
+                cal_u
+            };
             evals.push((PassEval {
                 cards: triple,
-                score: cal_u,
+                score,
                 reason: format!(
                     "MC-Pass [{}] ({}w): EV={:.2}{}",
                     kind, nc, cal_u, pts_note

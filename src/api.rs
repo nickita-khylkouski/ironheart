@@ -6,6 +6,7 @@ use crate::core::{
     PlayerView, Rank, Suit, resolve_trick,
 };
 use crate::ml::ihbn::IhbnModel;
+use crate::ml::v4_infer::V4TransformerNet;
 use crate::search::{GrandmasterBot, PimcConfig, SearchWeights};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -290,6 +291,7 @@ impl EvalResponse {
 static BELIEF_MODEL: Mutex<Option<Arc<IhbnModel>>> = Mutex::new(None);
 static PLAY_MODEL: Mutex<Option<Arc<PlayPolicyValueNet>>> = Mutex::new(None);
 static PASS_MODEL: Mutex<Option<Arc<PassRankerNet>>> = Mutex::new(None);
+static ROOT_TRANSFORMER_MODEL: Mutex<Option<Arc<V4TransformerNet>>> = Mutex::new(None);
 
 /// Which optional neural models are currently loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -333,6 +335,9 @@ pub fn clear_loaded_models() {
     if let Ok(mut g) = PASS_MODEL.lock() {
         *g = None;
     }
+    if let Ok(mut g) = ROOT_TRANSFORMER_MODEL.lock() {
+        *g = None;
+    }
 }
 
 fn load_ok_json(kind: &str, bytes_len: usize) -> String {
@@ -355,8 +360,8 @@ pub fn load_belief_model(bytes: &[u8]) -> Result<String, String> {
     Ok(load_ok_json("belief", bytes.len()))
 }
 
-/// Validate `.ihbn` bytes as a play policy/value model and hot-load them.
-/// Replaces any previously loaded play model.
+/// Validate `.ihbn` bytes as a play policy/value model (v1, v2, v3, or v4 Student)
+/// and hot-load them. Replaces any previously loaded play model.
 pub fn load_play_model(bytes: &[u8]) -> Result<String, String> {
     let net = PlayPolicyValueNet::from_ihbn_bytes(bytes)?;
     *PLAY_MODEL
@@ -375,6 +380,27 @@ pub fn load_pass_model(bytes: &[u8]) -> Result<String, String> {
     Ok(load_ok_json("pass", bytes.len()))
 }
 
+/// Validate `.ihbn` bytes as a V4 direct root Transformer (`MODEL_KIND_PLAY_TRANSFORMER`,
+/// `ARCH_ID_PLAY_V4_TRANSFORMER`) and hot-load them. Replaces any previously loaded
+/// root transformer model without affecting the rollout `PLAY_MODEL` slot.
+pub fn load_root_transformer_model(bytes: &[u8]) -> Result<String, String> {
+    let net = V4TransformerNet::from_ihbn_bytes(bytes)?;
+    *ROOT_TRANSFORMER_MODEL
+        .lock()
+        .map_err(|_| "root transformer model registry poisoned".to_string())? = Some(Arc::new(net));
+    Ok(load_ok_json("root_transformer", bytes.len()))
+}
+
+/// Whether an optional V4 Root Transformer model is currently loaded.
+pub fn has_root_transformer_model() -> bool {
+    slot_is_some(&ROOT_TRANSFORMER_MODEL)
+}
+
+/// Cheap `Arc` snapshot of the currently loaded V4 Root Transformer model (if any).
+pub fn root_transformer_model() -> Option<Arc<V4TransformerNet>> {
+    ROOT_TRANSFORMER_MODEL.lock().ok().and_then(|g| g.clone())
+}
+
 /// Cheap snapshot of the currently loaded neural models for `build_bot`.
 fn neural_models_snapshot() -> (
     Option<Arc<IhbnModel>>,
@@ -388,14 +414,18 @@ fn neural_models_snapshot() -> (
     )
 }
 
-/// Attach any loaded neural models to a `GrandmasterBot`. No-op (same bot,
-/// zero extra work beyond three uncontended lock checks) when none loaded.
-fn attach_neural_models(bot: GrandmasterBot) -> GrandmasterBot {
+/// Attach any loaded neural models (belief, play, pass, and optional V4 Root
+/// Transformer) to a `GrandmasterBot`. No-op (same bot, zero extra work beyond
+/// uncontended lock checks) when none loaded.
+fn attach_neural_models(mut bot: GrandmasterBot) -> GrandmasterBot {
     let (belief, play, pass) = neural_models_snapshot();
-    if belief.is_none() && play.is_none() && pass.is_none() {
-        return bot;
+    if belief.is_some() || play.is_some() || pass.is_some() {
+        bot = bot.with_neural_models(belief, play, pass);
     }
-    bot.with_neural_models(belief, play, pass)
+    if let Some(root_tf) = root_transformer_model() {
+        bot = bot.with_root_transformer(root_tf);
+    }
+    bot
 }
 
 pub(crate) fn production_gm(
@@ -1042,9 +1072,12 @@ mod tests {
         assert!(out.contains("minus_26_utility"), "{out}");
     }
 
+    static MODEL_REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn neural_model_loaders_validate_and_report_status() {
         // Serialize against any other test that touches the global registry.
+        let _guard = MODEL_REGISTRY_TEST_LOCK.lock().unwrap();
         clear_loaded_models();
         assert_eq!(
             loaded_models_json(),
@@ -1054,6 +1087,7 @@ mod tests {
         assert!(load_belief_model(b"not an ihbn").is_err());
         assert!(load_play_model(b"not an ihbn").is_err());
         assert!(load_pass_model(&[0u8; 64]).is_err());
+        assert!(load_root_transformer_model(b"not an ihbn").is_err());
         assert_eq!(
             loaded_models_json(),
             r#"{"belief":false,"play":false,"pass":false}"#
@@ -1072,14 +1106,131 @@ mod tests {
             r#"{"belief":true,"play":false,"pass":false}"#
         );
         assert!(loaded_models().belief);
-        // A known-valid belief model is rejected by the play/pass loaders.
+        // A known-valid belief model is rejected by the play/pass/root_transformer loaders.
         assert!(load_play_model(golden).is_err());
         assert!(load_pass_model(golden).is_err());
+        assert!(load_root_transformer_model(golden).is_err());
         clear_loaded_models();
         assert_eq!(
             loaded_models_json(),
             r#"{"belief":false,"play":false,"pass":false}"#
         );
+    }
+
+    #[test]
+    fn v4_student_and_root_transformer_loaders() {
+        let _guard = MODEL_REGISTRY_TEST_LOCK.lock().unwrap();
+        clear_loaded_models();
+        assert!(!loaded_models().play);
+        assert!(!has_root_transformer_model());
+        assert!(root_transformer_model().is_none());
+
+        // 1. Load a V4 Student model seamlessly through load_play_model
+        let student_bytes = crate::bots::nnue::tests::build_synthetic_v4_student_ihbn(
+            7701,
+            crate::ml::obs::ModelRules::PlayOk75Pairwise,
+            64,
+            32,
+            64,
+            64,
+            32,
+            32,
+            false,
+            true,
+        );
+        // Root transformer loader rejects V4 Student bytes
+        assert!(load_root_transformer_model(&student_bytes).is_err());
+        let ok_play = load_play_model(&student_bytes).expect("V4 Student must load via load_play_model");
+        assert!(ok_play.contains("\"ok\":true"), "{ok_play}");
+        assert!(ok_play.contains("\"model\":\"play\""), "{ok_play}");
+        assert!(loaded_models().play);
+        assert!(!has_root_transformer_model());
+
+        // Evaluate a live play JSON request with the V4 Student attached to gm-fast
+        let req = r#"{
+            "bot": "gm-fast",
+            "mode": "play",
+            "match_scores": [10, 20, 30, 15],
+            "target_score": 75,
+            "pass_dir": "hold",
+            "objective": "playok_pairwise",
+            "allow_moon_minus_26": true,
+            "hand": ["4C","9C","4D","8D","9D","KD","5S","7S","JS","3H","7H","QH"],
+            "completed_tricks": [],
+            "current_trick": {"leader": 1, "cards": ["2S","TS","KS"]}
+        }"#;
+        let eval_out = evaluate_json(req);
+        let v: serde_json::Value = serde_json::from_str(&eval_out).unwrap();
+        assert_eq!(v["ok"], true, "V4 Student gm-fast eval failed: {eval_out}");
+
+        // 2. Load a V4 Root Transformer through load_root_transformer_model
+        let cfg = crate::ml::v4_infer::V4TransformerConfig {
+            d_model: 64,
+            n_heads: 4,
+            head_dim: 16,
+            d_ff: 128,
+            n_hist_layers: 1,
+            n_card_layers: 1,
+            max_history_len: 52,
+            qk_norm: true,
+            utility_hidden: 32,
+            utility_mode: crate::ml::v4_infer::UtilityComposeMode::Simplex,
+            use_tactical_modulation: true,
+            has_belief_head: true,
+            n_reg_tokens: 3,
+        };
+        let root_bytes = crate::ml::v4_infer::tests::build_synthetic_v4_transformer(
+            &cfg,
+            crate::ml::obs::ModelRules::PlayOk75Pairwise,
+            false,
+            7702,
+        );
+        // Play loader rejects Root Transformer bytes
+        assert!(load_play_model(&root_bytes).is_err());
+        let ok_root = load_root_transformer_model(&root_bytes)
+            .expect("V4 Root Transformer must load via load_root_transformer_model");
+        assert!(ok_root.contains("\"ok\":true"), "{ok_root}");
+        assert!(ok_root.contains("\"model\":\"root_transformer\""), "{ok_root}");
+        assert!(has_root_transformer_model());
+        assert!(root_transformer_model().is_some());
+
+        // 3. Load an 8-descriptor PassNetV4Student seamlessly through load_pass_model
+        let pass_v4_bytes = crate::bots::nnue::tests::build_synthetic_v4_pass_ihbn(
+            7703,
+            crate::ml::obs::ModelRules::PlayOk75Pairwise,
+            128,
+            192,
+            Some(32),
+            false,
+            false,
+        );
+        assert!(load_play_model(&pass_v4_bytes).is_err());
+        assert!(load_root_transformer_model(&pass_v4_bytes).is_err());
+        let ok_pass = load_pass_model(&pass_v4_bytes)
+            .expect("8-desc PassNetV4Student must load via load_pass_model");
+        assert!(ok_pass.contains("\"ok\":true"), "{ok_pass}");
+        assert!(ok_pass.contains("\"model\":\"pass\""), "{ok_pass}");
+        assert!(loaded_models().pass);
+        let pass_req = r#"{
+            "bot": "gm-fast",
+            "mode": "pass",
+            "match_scores": [10, 20, 30, 15],
+            "target_score": 75,
+            "pass_dir": "left",
+            "objective": "playok_pairwise",
+            "allow_moon_minus_26": true,
+            "hand": ["2C","5C","9C","AC","3D","8D","KD","4S","QS","AS","6H","TH","AH"]
+        }"#;
+        let pass_out = evaluate_json(pass_req);
+        let pv: serde_json::Value = serde_json::from_str(&pass_out).unwrap();
+        assert_eq!(pv["ok"], true, "V4 Pass Student eval failed: {pass_out}");
+        assert_eq!(pv["best_pass"].as_array().unwrap().len(), 3);
+
+        clear_loaded_models();
+        assert!(!loaded_models().play);
+        assert!(!loaded_models().pass);
+        assert!(!has_root_transformer_model());
+        assert!(root_transformer_model().is_none());
     }
 
     #[test]

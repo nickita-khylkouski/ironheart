@@ -1512,4 +1512,296 @@ const playState = {
   assert.equal(h.reloadCount, 0, "logged-out landing screen must NEVER auto-click guest or reload");
   console.log("PASS Test 37: Logged-out landing screen (kguest=1) never auto-reloads");
 }
-console.log("All 37 PlayOK simulation tests passed");
+{
+  // Test 38: Fix #1 — Post-match rematch EV gate leaves low-Elo anchors & guests instead of blindly clicking Start,
+  // while still clicking Start to rematch strong rated tables.
+  // Case A: Low-Elo anchor (exact L352->L361 scenario: rating=1220 vs [905, 1266, 1172])
+  const hA = createHarness();
+  hA.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hA.serverSend({ i: [31], s: ["set_cols", "5"] });
+  hA.serverSend({ i: [33, 1220] });
+  hA.serverSend({ i: [32, 0], s: ["#200... (20)"] });
+  hA.serverSend({
+    i: [27, 3, 0, 0, 202, 1220, 0, 202, 905, 0, 202, 1266, 0, 202, 1172, 0, 0, 1450],
+    s: ["nickitak", "anchor905", "p1266", "p1172", "shark1450"],
+  });
+  hA.serverSend({ i: [70, 202, 0, 1, 1, 1, 1], s: ["100, 10m", "nickitak", "anchor905", "p1266", "p1172"] });
+  hA.serverSend({ i: [73, 202] });
+  hA.serverSend({ i: [88, 202, 4, 1, 0] }); // in-game
+  hA.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hA.advance(3000);
+  hA.clearSent();
+  hA.serverSend({ i: [88, 202, 4, 8, 0] }); // match ended, all 4 seated (canClickStart = true)
+  hA.advance(2500);
+  assert.equal(hA.sentPackets.some(p => p.i[0] === 85 && p.i[1] === 202), false, "must NOT rematch low-Elo anchor table #202");
+  assert.ok(hA.sentPackets.some(p => p.i[0] === 73 && p.i[1] === 202), "must leave low-Elo anchor table #202 post-match");
+
+  // Case B: Strong rated table ([1520, 1480, 1610] vs rating=1220) -> MUST rematch (click Start [85])
+  const hB = createHarness();
+  hB.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hB.serverSend({ i: [31], s: ["set_cols", "5"] });
+  hB.serverSend({ i: [33, 1220] });
+  hB.serverSend({ i: [32, 0], s: ["#100... (30)"] });
+  hB.serverSend({
+    i: [27, 3, 0, 0, 203, 1220, 0, 203, 1520, 0, 203, 1480, 0, 203, 1610],
+    s: ["nickitak", "s1", "s2", "s3"],
+  });
+  hB.serverSend({ i: [70, 203, 0, 1, 1, 1, 1], s: ["75, 7m", "nickitak", "s1", "s2", "s3"] });
+  hB.serverSend({ i: [73, 203] });
+  hB.serverSend({ i: [88, 203, 4, 1, 0] });
+  hB.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hB.advance(3000);
+  hB.clearSent();
+  hB.serverSend({ i: [88, 203, 4, 8, 0] }); // match ended, canClickStart = true
+  hB.advance(2500);
+  assert.ok(hB.sentPackets.some(p => p.i[0] === 85 && p.i[1] === 203), "must click Start [85] to rematch strong table #203");
+  assert.equal(hB.sentPackets.some(p => p.i[0] === 73 && p.i[1] === 203), false, "must NOT leave strong table #203");
+
+  // Case C: Guest-contaminated table post-match -> MUST leave instead of rematching
+  const hC = createHarness();
+  hC.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hC.serverSend({ i: [31], s: ["set_cols", "5"] });
+  hC.serverSend({ i: [33, 1220] });
+  hC.serverSend({ i: [32, 0], s: ["#100... (20)"] });
+  hC.serverSend({
+    i: [27, 3, 0, 0, 204, 1220, 2, 204, 1200, 0, 204, 1300, 0, 204, 1350],
+    s: ["nickitak", "g9999g", "r1", "r2"],
+  });
+  hC.serverSend({ i: [70, 204, 0, 1, 1, 1, 1], s: ["75, 7m", "nickitak", "g9999g", "r1", "r2"] });
+  hC.serverSend({ i: [73, 204] });
+  hC.serverSend({ i: [88, 204, 4, 1, 0] });
+  hC.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hC.advance(3000);
+  hC.clearSent();
+  hC.serverSend({ i: [88, 204, 4, 8, 0] });
+  hC.advance(2500);
+  assert.equal(hC.sentPackets.some(p => p.i[0] === 85 && p.i[1] === 204), false, "must NOT rematch guest table #204");
+  assert.ok(hC.sentPackets.some(p => p.i[0] === 73 && p.i[1] === 204), "must leave guest table #204 post-match");
+  console.log("PASS Test 38: Post-match rematch gate skips low-Elo anchor & guest tables while rematching strong tables");
+}
+{
+  // Test 39: Fix #2 — Rebalanced scoreLobbyTableForMaxElo prefers 2/4 strong rated tables over 3/4 weak/guest tables,
+  // and prefers 1/4 rated tables over 3/4 all-guest tables.
+  const h1 = createHarness();
+  h1.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h1.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h1.serverSend({ i: [33, 1220] });
+  h1.serverSend({ i: [32, 0], s: ["#100... (60)"] });
+  h1.serverSend({
+    i: [
+      27, 3, 0,
+      0, 301, 1650,
+      0, 301, 1720,
+      0, 302, 905,
+      0, 302, 1150,
+      0, 302, 1180,
+      2, 303, 1200,
+      2, 303, 1200,
+      2, 303, 1200,
+    ],
+    s: ["shark1", "shark2", "low905", "low1150", "low1180", "g1111g", "g2222g", "g3333g"],
+  });
+  h1.serverSend({ i: [70, 302, 0, 1, 1, 1, 0], s: ["75, 7m", "low905", "low1150", "low1180", ""] });
+  h1.serverSend({ i: [70, 303, 0, 1, 1, 1, 0], s: ["75, 7m", "g1111g", "g2222g", "g3333g", ""] });
+  h1.serverSend({ i: [70, 301, 0, 1, 1, 0, 0], s: ["75, 7m", "shark1", "shark2", "", ""] });
+  h1.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  const join1 = h1.sentPackets.find(p => p.i[0] === 72);
+  assert.ok(join1, "must join a table");
+  assert.equal(join1.i[1], 301, "2/4 strong 1685-avg table #301 must beat 3/4 905-anchor #302 and 3/4 all-guest #303");
+
+  // Also verify 1/4 rated table beats 3/4 all-guest table
+  const h2 = createHarness();
+  h2.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h2.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h2.serverSend({ i: [33, 1220] });
+  h2.serverSend({ i: [32, 0], s: ["#100... (40)"] });
+  h2.serverSend({
+    i: [27, 3, 0, 0, 304, 1250, 2, 305, 1200, 2, 305, 1200, 2, 305, 1200],
+    s: ["rated1", "g4444g", "g5555g", "g6666g"],
+  });
+  h2.serverSend({ i: [70, 305, 0, 1, 1, 1, 0], s: ["75, 7m", "g4444g", "g5555g", "g6666g", ""] });
+  h2.serverSend({ i: [70, 304, 0, 1, 0, 0, 0], s: ["75, 7m", "rated1", "", "", ""] });
+  h2.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  const join2 = h2.sentPackets.find(p => p.i[0] === 72);
+  assert.ok(join2);
+  assert.equal(join2.i[1], 304, "1/4 rated table #304 must beat 3/4 all-guest table #305");
+  console.log("PASS Test 39: Rebalanced table scoring beats 3/4 low-Elo anchors & guests with strong rated tables");
+}
+{
+  // Test 40: Fix #3 — Host ttype gating counts players actually meeting minRatingForTtype(targetTtype)
+  // and always sets fast 7m game clock (tg=7, honoring set_tab_gt).
+  // Case A: Rating=1550, but all 10 other players in room are 1050-1180 -> MUST keep ttype=0 (public), tg=7!
+  const hLowRoom = createHarness();
+  hLowRoom.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hLowRoom.serverSend({
+    i: [31],
+    s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3", "set_tab_gt", "5 7 10 15"],
+  });
+  hLowRoom.serverSend({ i: [33, 1550] });
+  hLowRoom.serverSend({ i: [32, 0], s: ["amsterdam (20)"] });
+  hLowRoom.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 1550,
+      0, 0, 1050, 0, 0, 1080, 0, 0, 1100, 0, 0, 1120, 0, 0, 1140,
+      0, 0, 1150, 0, 0, 1160, 0, 0, 1170, 0, 0, 1180, 0, 0, 1190,
+    ],
+    s: ["nickitak", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10"],
+  });
+  hLowRoom.serverSend({ i: [71, -1, 0], s: [] });
+  hLowRoom.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hLowRoom.advance(3000);
+  hLowRoom.clearSent();
+  hLowRoom.serverSend({ i: [73, 410] });
+  hLowRoom.serverSend({ i: [88, 410, 5, 4, 0] }); // host + seated
+  const optsLow = new Map(hLowRoom.sentPackets.filter(p => p.i[0] === 82 && p.i[1] === 410).map(p => [p.s[0], p.i[2]]));
+  assert.equal(optsLow.get("ttype"), 0, "must NOT gate ttype>0 when 0 players in room meet 1200+ gate");
+  assert.equal(optsLow.get("tg"), 7, "host config must set fast 7m clock (tg=7)");
+  assert.equal(optsLow.get("nop"), 75, "host config must set nop=75");
+
+  // Case B: Rating=1550 with 6 players >= 1500 in room -> MUST gate ttype=5 and set tg=7!
+  const hHighRoom = createHarness();
+  hHighRoom.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hHighRoom.serverSend({
+    i: [31],
+    s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3", "set_tab_gt", "5 7 10 15"],
+  });
+  hHighRoom.serverSend({ i: [33, 1550] });
+  hHighRoom.serverSend({ i: [32, 0], s: ["#100... (40)"] });
+  hHighRoom.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 1550,
+      0, 0, 1520, 0, 0, 1580, 0, 0, 1610, 0, 0, 1650, 0, 0, 1700, 0, 0, 1750,
+    ],
+    s: ["nickitak", "h1", "h2", "h3", "h4", "h5", "h6"],
+  });
+  hHighRoom.serverSend({ i: [71, -1, 0], s: [] });
+  hHighRoom.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hHighRoom.advance(3000);
+  hHighRoom.clearSent();
+  hHighRoom.serverSend({ i: [73, 411] });
+  hHighRoom.serverSend({ i: [88, 411, 5, 4, 0] });
+  const optsHigh = new Map(hHighRoom.sentPackets.filter(p => p.i[0] === 82 && p.i[1] === 411).map(p => [p.s[0], p.i[2]]));
+  assert.equal(optsHigh.get("ttype"), 5, "must gate ttype=5 when >=6 players in room meet 1500+ gate");
+  assert.equal(optsHigh.get("tg"), 7, "host config must set tg=7");
+  console.log("PASS Test 40: Host ttype gate counts eligible-Elo players only and sets fast 7m clock (tg=7)");
+}
+{
+  // Test 41: Fix #4 — EV-gated table hopping (Case 2e) refuses to hop from a strong 2/4 table to a weak 3/4 table,
+  // but DOES hop when a clearly higher-EV table (+250 score) opens.
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h.serverSend({ i: [33, 1250] });
+  h.serverSend({ i: [32, 0], s: ["#100... (40)"] });
+  h.serverSend({
+    i: [
+      27, 3, 0,
+      0, 401, 1250,
+      0, 401, 1650,
+      0, 402, 910, 0, 402, 1020, 0, 402, 1050,
+      0, 403, 1680, 0, 403, 1720, 0, 403, 1750,
+    ],
+    s: ["nickitak", "pro1", "w1", "w2", "w3", "p1", "p2", "p3"],
+  });
+  h.serverSend({ i: [70, 401, 0, 1, 1, 0, 0], s: ["75, 7m", "nickitak", "pro1", "", ""] });
+  h.serverSend({ i: [73, 401] });
+  h.serverSend({ i: [88, 401, 4, 4, 0] }); // seated waiting at #401 (2/4 with 1650 pro)
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+
+  // Weak 3/4 150pt 15m anchor table opens after 7s -> MUST NOT hop!
+  h.serverSend({ i: [70, 402, 0, 1, 1, 1, 0], s: ["150, 15m", "w1", "w2", "w3", ""] });
+  h.clearSent();
+  h.advance(9000);
+  assert.equal(h.sentPackets.some(p => p.i[0] === 73 && p.i[1] === 401), false, "must NOT hop from strong 2/4 #401 to weak 3/4 #402");
+
+  // Strong 3/4 75pt 7m table #403 opens -> EV delta >= +250 -> MUST hop!
+  h.serverSend({ i: [70, 403, 0, 1, 1, 1, 0], s: ["75, 7m", "p1", "p2", "p3", ""] });
+  h.advance(2500);
+  assert.ok(h.sentPackets.some(p => p.i[0] === 73 && p.i[1] === 401), "must hop from 2/4 #401 to higher-EV 3/4 #403");
+  console.log("PASS Test 41: Case 2e EV-gated hopping rejects weak 3/4 traps and hops to higher-EV tables");
+}
+{
+  // Test 42: Fix #5 — Room quality Elo persists to sessionStorage and scoreRoomCandidate prefers
+  // a strong 30-player room (avgElo=1780) over a crowded 85-player low-Elo room (avgElo=1080).
+  const shared = new Map();
+  // Visit #100... and observe 1780 avg Elo
+  const h1 = createHarness(shared);
+  h1.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h1.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h1.serverSend({ i: [33, 1250] });
+  h1.serverSend({ i: [32, 0], s: ["#100... (30)\namsterdam (85)\nboston (2)"] });
+  h1.serverSend({
+    i: [27, 3, 0, 0, 0, 1250, 0, 0, 1750, 0, 0, 1800, 0, 0, 1790],
+    s: ["nickitak", "e1", "e2", "e3"],
+  });
+  h1.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+
+  // Visit amsterdam and observe 1080 avg Elo
+  const h2 = createHarness(shared);
+  h2.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h2.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h2.serverSend({ i: [33, 1250] });
+  h2.serverSend({ i: [32, 1], s: ["#100... (30)\namsterdam (85)\nboston (2)"] });
+  h2.serverSend({
+    i: [27, 3, 0, 0, 0, 1250, 0, 0, 1050, 0, 0, 1090, 0, 0, 1100],
+    s: ["nickitak", "a1", "a2", "a3"],
+  });
+  h2.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+
+  // Verify room history was persisted to sessionStorage!
+  const savedRaw = shared.get("ironheart_playok_room_history_v1");
+  assert.ok(savedRaw, "getCurrentRoomQuality must persist room history to sessionStorage");
+  const savedHist = JSON.parse(savedRaw);
+  assert.equal(savedHist["#100..."].observedAvgElo, 1780, "#100... observedAvgElo must be persisted");
+  assert.equal(savedHist["amsterdam"].observedAvgElo, 1080, "amsterdam observedAvgElo must be persisted");
+
+  // Reload into tiny empty boston (2) -> must pick /join #100... over crowded low-Elo amsterdam (85)!
+  const h3 = createHarness(shared);
+  h3.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h3.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h3.serverSend({ i: [33, 1250] });
+  h3.serverSend({ i: [32, 2], s: ["#100... (30)\namsterdam (85)\nboston (2)"] });
+  h3.serverSend({ i: [71, -1, 0], s: [] });
+  h3.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h3.advance(5000);
+  const hopPkt = h3.sentPackets.find(p => p.i[0] === 20 && p.s && p.s[0].startsWith("/join "));
+  assert.ok(hopPkt, "must switch out of empty boston");
+  assert.equal(hopPkt.s[0], "/join #100...", "strong 1780-avg room #100... (30) must beat crowded 1080-avg amsterdam (85)");
+  console.log("PASS Test 42: Persisted room Elo history picks high-Elo room over crowded low-Elo room");
+}
+{
+  // Test 43: Fix #6 — Pre-game isUnrated clears cleanly when host toggles unrated -> rated (no one-way latch),
+  // and all-guest table never displays fake "avg 1200".
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h.serverSend({ i: [33, 1300] });
+  h.serverSend({ i: [32, 0], s: ["#100... (20)"] });
+  h.serverSend({ i: [27, 3, 0, 0, 501, 1400, 2, 502, 1200], s: ["host1", "g7777g"] });
+
+  // Sit at #501 while it is initially unrated "(x)", before Auto-Join runs
+  h.serverSend({ i: [70, 501, 0, 1, 1, 0, 0], s: ["75, 7m, (x)", "host1", "nickitak", "", ""] });
+  h.serverSend({ i: [73, 501] });
+  h.serverSend({ i: [88, 501, 4, 4, 0] }); // seated waiting (not host)
+  // Host switches #501 from unrated "(x)" -> rated via lobby update op=70!
+  h.serverSend({ i: [70, 501, 0, 1, 1, 0, 0], s: ["75, 7m", "host1", "nickitak", "", ""] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h.advance(3000);
+  assert.equal(h.sentPackets.some(p => p.i[0] === 73 && p.i[1] === 501), false, "pre-game isUnrated must clear cleanly so bot does not falsely leave #501");
+
+  // Also verify single all-guest table in solo room shows "1g" (never fake "avg 1200")
+  const hG = createHarness();
+  hG.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hG.serverSend({ i: [31], s: ["set_cols", "5"] });
+  hG.serverSend({ i: [33, 1300] });
+  hG.serverSend({ i: [32, 0], s: ["solo (10)"] });
+  hG.serverSend({ i: [27, 3, 0, 2, 502, 1200], s: ["g7777g"] });
+  hG.serverSend({ i: [70, 502, 0, 1, 0, 0, 0], s: ["75, 7m", "g7777g", "", "", ""] });
+  hG.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.match(hG.latestState.auto_join_status, /1g/, "all-guest table must report guest count (1g), not fake avg 1200");
+  assert.equal(/avg 1200/.test(hG.latestState.auto_join_status), false, "must never display fake avg 1200 for all-guest table");
+  console.log("PASS Test 43: Pre-game isUnrated clears cleanly and all-guest stats never fabricate avg 1200");
+}
+console.log("All 43 PlayOK simulation tests passed");

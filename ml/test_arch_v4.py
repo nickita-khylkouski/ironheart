@@ -577,3 +577,374 @@ def test_default_param_counts_flops_and_cpu_latency_budget():
             student(d208, s106, tac24, trick_rel_sparse=tr_sp, score_ctx=t_inp.score_ctx)
         avg_ms = (time.perf_counter() - t0) * 1e3 / iters
     assert avg_ms < 1.5, f"PyTorch CPU single-eval latency {avg_ms:.3f} ms exceeded 1.5 ms budget"
+
+
+# ---------------------------------------------------------------------------
+# 6. Challenger Architectures (V4A vs V4B vs V4C): Zero-Leakage, Grads, DDP, Symmetry
+# ---------------------------------------------------------------------------
+
+
+def _swap_cd_inputs(inp: v4.V4TeacherInputs) -> v4.V4TeacherInputs:
+    """Swap Clubs (suit 0, cards 0..12) <-> Diamonds (suit 1, cards 13..25) in V4TeacherInputs."""
+    B = inp.card_bin.shape[0]
+    cd_perm = torch.cat([torch.arange(13, 26), torch.arange(0, 13), torch.arange(26, 52)], dim=0)
+    # Lookup table for card indices in 0..51 (52=pad stays 52)
+    card_lut = torch.cat([cd_perm, torch.tensor([52], dtype=torch.long)], dim=0)
+
+    # Swap voids_rel [13..29) (4 seats x 4 suits) and my_suit_cnt [41..45) (4 suits) in global_feats
+    g = inp.global_feats.clone()
+    suit_perm = torch.tensor([1, 0, 2, 3], dtype=torch.long)
+    voids = g[:, 13:29].view(B, 4, 4)[:, :, suit_perm].reshape(B, 16)
+    g[:, 13:29] = voids
+    g[:, 41:45] = g[:, 41:45][:, suit_perm]
+
+    return v4.V4TeacherInputs(
+        card_bin=inp.card_bin[:, cd_perm, :].clone(),
+        domain_mask=inp.domain_mask[:, cd_perm, :].clone(),
+        card_played_actor=inp.card_played_actor[:, cd_perm].clone(),
+        card_played_trick=inp.card_played_trick[:, cd_perm].clone(),
+        card_played_pos=inp.card_played_pos[:, cd_perm].clone(),
+        hist_card=card_lut[inp.hist_card.clamp(0, 52)],
+        hist_actor=inp.hist_actor.clone(),
+        hist_trick=inp.hist_trick.clone(),
+        hist_pos=inp.hist_pos.clone(),
+        hist_flags=inp.hist_flags.clone(),
+        hist_valid=inp.hist_valid.clone(),
+        global_feats=g,
+        score_ctx=inp.score_ctx.clone(),
+        legal_mask=inp.legal_mask[:, cd_perm].clone(),
+        tactical_24=inp.tactical_24[:, cd_perm, :].clone() if inp.tactical_24 is not None else None,
+        base_u=inp.base_u.clone() if inp.base_u is not None else None,
+    )
+
+
+@pytest.mark.parametrize("variant", ["V4A", "V4B", "V4C"])
+def test_variants_shapes_grads_ddp_ply0_and_bf16(variant: str):
+    """Verify V4A/V4B/V4C forward, backward, optional pass head, ply-0 safety, BF16, & zero unused params (DDP)."""
+    import arch_v4_variants as v4v
+
+    torch.manual_seed(11)
+    model = v4v.build_v4_model(variant, d_model=128, n_heads=2, with_pass_head=True)
+
+    # (1) Mid-hand forward + backward + DDP zero-unused-parameter check
+    state = _make_game_batch(batch_size=4, plies=19, seed=101)
+    _, _, tac24, _ = encode_play_obs_gpu(state)
+    base_u = torch.full((4, 4), 0.25)
+    t_inp, _ = v4.extract_v4_teacher_inputs_from_state(state, tactical_24=tac24, base_u=base_u)
+
+    out = model(t_inp)
+    assert out.policy_logits.shape == (4, 52)
+    assert out.masked_policy_logits.shape == (4, 52)
+    assert out.value_logits.shape == (4, 149)
+    assert out.utility_residual.shape == (4, 4)
+    assert out.utility_pred.shape == (4, 4)
+    assert out.belief_logits.shape == (4, 52, 3)
+    assert out.masked_belief_logits.shape == (4, 52, 3)
+    assert out.pass_logits is not None and out.pass_logits.shape == (4, 52)
+
+    for t in (
+        out.policy_logits, out.masked_policy_logits, out.value_logits,
+        out.utility_residual, out.utility_pred, out.belief_logits,
+        out.masked_belief_logits, out.pass_logits,
+    ):
+        assert torch.isfinite(t).all()
+    assert torch.allclose(out.utility_pred, base_u, atol=1e-6)
+
+    # policy_only fast path
+    out_p = model(t_inp, policy_only=True)
+    assert out_p.value_logits is None and out_p.belief_logits is None and out_p.pass_logits is None
+    assert torch.allclose(out_p.policy_logits, out.policy_logits, atol=1e-5)
+
+    # Backward: EVERY trainable parameter must receive a finite gradient (DDP find_unused_parameters=False!)
+    target_u = torch.tensor([[0.10, 0.40, 0.30, 0.20]]).expand(4, 4)
+    loss = (
+        out.policy_logits.square().mean()
+        + out.value_logits.square().mean()
+        + (out.utility_pred - target_u).square().mean()
+        + out.belief_logits.square().mean()
+        + out.pass_logits.square().mean()
+    )
+    loss.backward()
+    missing = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing, f"{variant} has unused parameters (breaks DDP): {missing}"
+    for n, p in model.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"{variant} non-finite grad on {n}"
+
+    # (2) Empty history (ply 0, L=0) must be finite in forward & backward
+    model.zero_grad(set_to_none=True)
+    st0 = _make_game_batch(batch_size=4, plies=0, seed=7)
+    t_inp0, _ = v4.extract_v4_teacher_inputs_from_state(st0)
+    out0 = model(t_inp0)
+    assert torch.isfinite(out0.policy_logits).all()
+    assert torch.isfinite(out0.belief_logits).all()
+    assert torch.isfinite(out0.utility_pred).all()
+    (out0.policy_logits.sum() + out0.value_logits.sum() + out0.utility_pred.sum() + out0.belief_logits.sum() + out0.pass_logits.sum()).backward()
+    for p in model.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+
+    # (3) BF16 autocast forward
+    model.eval()
+    with torch.no_grad(), torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out_bf = model(t_inp)
+    assert torch.isfinite(out_bf.policy_logits).all()
+    assert torch.isfinite(out_bf.belief_logits).all()
+    assert torch.isfinite(out_bf.utility_pred).all()
+
+
+@pytest.mark.parametrize("variant", ["V4A", "V4B", "V4C"])
+def test_variants_strict_zero_information_leakage_padding_and_seat_rotation(variant: str):
+    """Strict zero-leakage test:
+    1) Adversarially reassigning ALL hidden unseen opponent cards in `GPUHeartsState` must leave
+       extracted public inputs AND all model outputs BIT-IDENTICAL.
+    2) Corrupting padded history slots (`hist_valid == False`) has 0.0 effect.
+    3) Rotating all 4 absolute seats yields identical relative-seat outputs.
+    """
+    from dataclasses import replace
+    import arch_v4_variants as v4v
+
+    torch.manual_seed(22)
+    model = v4v.build_v4_model(variant, d_model=128, n_heads=2, with_pass_head=True).eval()
+
+    state = _make_game_batch(batch_size=4, plies=17, seed=88)
+    _, _, tac24, _ = encode_play_obs_gpu(state)
+    t_inp, _ = v4.extract_v4_teacher_inputs_from_state(state, tactical_24=tac24)
+
+    # (1) Adversarial hidden-card permutation among opponents (leave public state & acting hand untouched)
+    adv_hands = state.hands.clone()
+    adv_owner = state.card_owner_abs.clone()
+    for b in range(state.batch_size):
+        my = int(state.current_actor[b].item())
+        opp_seats = [(my + k) & 3 for k in (1, 2, 3)]
+        # Collect all unseen opponent cards in this row and rotate their owners cyclically!
+        unseen_cards = ((~state.hands[b, my]) & (~state.played_bool[b])).nonzero(as_tuple=False).ravel()
+        for c in unseen_cards.tolist():
+            old_own = int(state.card_owner_abs[b, c].item())
+            assert old_own in opp_seats
+            new_own = opp_seats[(opp_seats.index(old_own) + 1) % 3]
+            adv_hands[b, old_own, c] = False
+            adv_hands[b, new_own, c] = True
+            adv_owner[b, c] = new_own
+    adv_state = replace(state, hands=adv_hands, card_owner_abs=adv_owner)
+    _, _, adv_tac24, _ = encode_play_obs_gpu(adv_state)
+    adv_inp, _ = v4.extract_v4_teacher_inputs_from_state(adv_state, tactical_24=adv_tac24)
+
+    # Input tensors must be bit-identical
+    assert torch.equal(t_inp.card_bin, adv_inp.card_bin)
+    assert torch.equal(t_inp.domain_mask, adv_inp.domain_mask)
+    assert torch.equal(t_inp.hist_card, adv_inp.hist_card)
+    assert torch.equal(t_inp.global_feats, adv_inp.global_feats)
+
+    with torch.no_grad():
+        out_ref = model(t_inp)
+        out_adv = model(adv_inp)
+        assert torch.equal(out_ref.policy_logits, out_adv.policy_logits)
+        assert torch.equal(out_ref.value_logits, out_adv.value_logits)
+        assert torch.equal(out_ref.utility_pred, out_adv.utility_pred)
+        assert torch.equal(out_ref.belief_logits, out_adv.belief_logits)
+        assert torch.equal(out_ref.pass_logits, out_adv.pass_logits)
+
+        # (2) Corrupt padded history slots with arbitrary garbage -> exact 0.0 effect
+        corrupt_inp = v4.V4TeacherInputs(
+            card_bin=t_inp.card_bin,
+            domain_mask=t_inp.domain_mask,
+            card_played_actor=t_inp.card_played_actor,
+            card_played_trick=t_inp.card_played_trick,
+            card_played_pos=t_inp.card_played_pos,
+            hist_card=torch.where(t_inp.hist_valid, t_inp.hist_card, torch.randint(0, 52, t_inp.hist_card.shape)),
+            hist_actor=torch.where(t_inp.hist_valid, t_inp.hist_actor, torch.randint(0, 4, t_inp.hist_actor.shape)),
+            hist_trick=torch.where(t_inp.hist_valid, t_inp.hist_trick, torch.randint(0, 13, t_inp.hist_trick.shape)),
+            hist_pos=torch.where(t_inp.hist_valid, t_inp.hist_pos, torch.randint(0, 4, t_inp.hist_pos.shape)),
+            hist_flags=torch.where(t_inp.hist_valid.unsqueeze(-1), t_inp.hist_flags, torch.randn_like(t_inp.hist_flags) * 99.0),
+            hist_valid=t_inp.hist_valid,
+            global_feats=t_inp.global_feats,
+            score_ctx=t_inp.score_ctx,
+            legal_mask=t_inp.legal_mask,
+            tactical_24=t_inp.tactical_24,
+            base_u=t_inp.base_u,
+        )
+        out_corrupt = model(corrupt_inp)
+        assert torch.allclose(out_ref.policy_logits, out_corrupt.policy_logits, atol=1e-6)
+        assert torch.allclose(out_ref.value_logits, out_corrupt.value_logits, atol=1e-6)
+        assert torch.allclose(out_ref.utility_pred, out_corrupt.utility_pred, atol=1e-6)
+        assert torch.allclose(out_ref.belief_logits, out_corrupt.belief_logits, atol=1e-6)
+        assert torch.allclose(out_ref.pass_logits, out_corrupt.pass_logits, atol=1e-6)
+
+        # (3) Seat rotation invariance (shifts 1, 2, 3)
+        for shift in (1, 2, 3):
+            rot_st = _rotate_state_seats(state, shift)
+            _, _, rtac24, _ = encode_play_obs_gpu(rot_st)
+            rt_inp, _ = v4.extract_v4_teacher_inputs_from_state(rot_st, tactical_24=rtac24)
+            out_rot = model(rt_inp)
+            assert torch.allclose(out_ref.policy_logits, out_rot.policy_logits, atol=1e-5)
+            assert torch.allclose(out_ref.value_logits, out_rot.value_logits, atol=1e-5)
+            assert torch.allclose(out_ref.belief_logits, out_rot.belief_logits, atol=1e-5)
+            assert torch.allclose(out_ref.pass_logits, out_rot.pass_logits, atol=1e-5)
+
+
+def test_v4c_exact_cd_suit_equivariance():
+    """Verify V4C (`SuitEquivariantAxialHybrid`) is mathematically equivariant under Clubs <-> Diamonds swap."""
+    import arch_v4_variants as v4v
+
+    torch.manual_seed(33)
+    model = v4v.build_v4_model("V4C", d_model=128, n_heads=2, with_pass_head=True).eval()
+    # Non-zero init on relative suit biases & utility head to make sure biases & utility are tested non-trivially!
+    with torch.no_grad():
+        model.hist_rel_suit_bias.normal_(0.0, 0.3)
+        model.cross_rel_suit_bias.normal_(0.0, 0.3)
+        model.utility_res_net[-1].weight.normal_(0.0, 0.1)
+
+    state = _make_game_batch(batch_size=4, plies=21, seed=77)
+    _, _, tac24, _ = encode_play_obs_gpu(state)
+    base_u = torch.tensor([[0.40, 0.25, 0.20, 0.15]]).expand(4, 4)
+    t_inp, _ = v4.extract_v4_teacher_inputs_from_state(state, tactical_24=tac24, base_u=base_u)
+    swapped_inp = _swap_cd_inputs(t_inp)
+
+    cd_perm = torch.cat([torch.arange(13, 26), torch.arange(0, 13), torch.arange(26, 52)], dim=0)
+    with torch.no_grad():
+        out_ref = model(t_inp)
+        out_swp = model(swapped_inp)
+
+    # Card-level heads MUST swap C <-> D exactly
+    assert torch.allclose(out_ref.policy_logits[:, cd_perm], out_swp.policy_logits, atol=1e-5)
+    assert torch.allclose(out_ref.belief_logits[:, cd_perm, :], out_swp.belief_logits, atol=1e-5)
+    assert torch.allclose(out_ref.pass_logits[:, cd_perm], out_swp.pass_logits, atol=1e-5)
+    # Global value & utility heads MUST be strictly invariant under C <-> D swap
+    assert torch.allclose(out_ref.value_logits, out_swp.value_logits, atol=1e-5)
+    assert torch.allclose(out_ref.utility_residual, out_swp.utility_residual, atol=1e-5)
+    assert torch.allclose(out_ref.utility_pred, out_swp.utility_pred, atol=1e-5)
+
+
+def test_variants_parameter_parity_and_flops():
+    """Verify default V4A, V4B, V4C are parameter-matched (~6.4M-7.2M) and compute positive FLOPs."""
+    import arch_v4_variants as v4v
+
+    counts = {}
+    for name in ("V4A", "V4B", "V4C"):
+        m = v4v.build_v4_model(name, d_model=256, n_heads=4)
+        n_params = v4.count_parameters(m)
+        fl = v4v.estimate_variant_flops(m, hist_len=52)
+        counts[name] = (n_params, fl["fwd_mflops"])
+        assert 5_800_000 < n_params < 7_600_000, f"{name} params out of parity range: {n_params}"
+        assert fl["fwd_mflops"] > 200.0, f"{name} unexpected flops: {fl}"
+
+
+@pytest.mark.parametrize("variant", ["V4A", "V4B", "V4C"])
+def test_variants_hist_all_valid_exact_match(variant: str):
+    """Verify `hist_all_valid=True` fast path matches `hist_all_valid=False` to 1e-5 at ply 0 & ply 23."""
+    import arch_v4_variants as v4v
+
+    torch.manual_seed(44)
+    model = v4v.build_v4_model(variant, d_model=128, n_heads=2, pad_seq_multiple=16).eval()
+
+    for ply in (0, 23):
+        st = _make_game_batch(batch_size=4, plies=ply, seed=50 + ply)
+        _, _, tac24, _ = encode_play_obs_gpu(st)
+        t_ref, _ = v4.extract_v4_teacher_inputs_from_state(st, tactical_24=tac24)
+        t_fast = v4.V4TeacherInputs(
+            card_bin=t_ref.card_bin,
+            domain_mask=t_ref.domain_mask,
+            card_played_actor=t_ref.card_played_actor,
+            card_played_trick=t_ref.card_played_trick,
+            card_played_pos=t_ref.card_played_pos,
+            hist_card=t_ref.hist_card[:, :ply],
+            hist_actor=t_ref.hist_actor[:, :ply],
+            hist_trick=t_ref.hist_trick[:, :ply],
+            hist_pos=t_ref.hist_pos[:, :ply],
+            hist_flags=t_ref.hist_flags[:, :ply],
+            hist_valid=t_ref.hist_valid[:, :ply],
+            global_feats=t_ref.global_feats,
+            score_ctx=t_ref.score_ctx,
+            legal_mask=t_ref.legal_mask,
+            tactical_24=t_ref.tactical_24,
+            base_u=t_ref.base_u,
+            hist_all_valid=True,
+        )
+        with torch.no_grad():
+            o_ref = model(t_ref)
+            o_fast = model(t_fast)
+        assert torch.allclose(o_ref.policy_logits, o_fast.policy_logits, atol=1e-4)
+        assert torch.allclose(o_ref.value_logits, o_fast.value_logits, atol=1e-4)
+        assert torch.allclose(o_ref.belief_logits, o_fast.belief_logits, atol=1e-4)
+
+
+def test_configure_h100_sdpa_safe_and_idempotent():
+    """Verify `configure_h100_sdpa_for_short_seq()` is cleanly exported, idempotent, and safe on CPU/CUDA."""
+    from arch_v4_transformer import configure_h100_sdpa_for_short_seq
+
+    configure_h100_sdpa_for_short_seq()
+    configure_h100_sdpa_for_short_seq()
+
+
+def test_v4c_d384_flagship_v12_integration():
+    """Verify flagship V4C (D=384, h=6, dropout=0.08, pad_seq_multiple=16) integrates with v12_online_train."""
+    import v12_online_train as v12
+
+    torch.manual_seed(55)
+    model, meta = v12.build_v12_model(
+        "v4c", d_model=384, n_heads=6, dropout=0.08, pad_seq_multiple=16
+    )
+    assert meta["arch"] == "v4c"
+    assert meta["class"] == "SuitEquivariantAxialHybrid"
+    assert meta["config"]["d_model"] == 384
+    assert meta["config"]["n_heads"] == 6
+    assert meta["config"]["d_ff"] == 960
+    assert abs(meta["config"]["dropout"] - 0.08) < 1e-9
+    assert meta["config"]["pad_seq_multiple"] == 16
+    assert 15_000_000 < meta["params"] < 17_000_000
+    assert 4_000.0 < meta["train_mflops"] < 6_000.0
+
+    # Round-trip reload from saved arch_meta["config"] (as used by export/resume loaders)
+    model_rt, meta_rt = v12.build_v12_model("v4c", **meta["config"])
+    assert meta_rt["params"] == meta["params"]
+    model_rt.load_state_dict(model.state_dict(), strict=True)
+
+    # Train-mode forward/backward (with dropout=0.08 active!) + policy_only + eval hist_all_valid parity
+    st = _make_game_batch(batch_size=2, plies=19, seed=108)
+    _, _, tac24, _ = encode_play_obs_gpu(st)
+    t_inp, _ = v4.extract_v4_teacher_inputs_from_state(st, tactical_24=tac24)
+
+    model.train()
+    out_tr = v12.normalize_v4_output(model(t_inp, policy_only=False))
+    loss = (
+        out_tr.policy_logits.square().mean()
+        + out_tr.value_logits.square().mean()
+        + out_tr.utility_pred.square().mean()
+        + out_tr.belief_logits.square().mean()
+    )
+    loss.backward()
+    for name, p in model.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"missing/non-finite grad: {name}"
+
+    model.eval()
+    with torch.no_grad():
+        out_pol = v12.normalize_v4_output(model(t_inp, policy_only=True))
+        out_full = v12.normalize_v4_output(model(t_inp, policy_only=False))
+        assert torch.allclose(out_pol.policy_logits, out_full.policy_logits, atol=1e-5)
+
+        t_fast = v4.V4TeacherInputs(
+            card_bin=t_inp.card_bin,
+            domain_mask=t_inp.domain_mask,
+            card_played_actor=t_inp.card_played_actor,
+            card_played_trick=t_inp.card_played_trick,
+            card_played_pos=t_inp.card_played_pos,
+            hist_card=t_inp.hist_card[:, :19],
+            hist_actor=t_inp.hist_actor[:, :19],
+            hist_trick=t_inp.hist_trick[:, :19],
+            hist_pos=t_inp.hist_pos[:, :19],
+            hist_flags=t_inp.hist_flags[:, :19],
+            hist_valid=t_inp.hist_valid[:, :19],
+            global_feats=t_inp.global_feats,
+            score_ctx=t_inp.score_ctx,
+            legal_mask=t_inp.legal_mask,
+            tactical_24=t_inp.tactical_24,
+            base_u=t_inp.base_u,
+            hist_all_valid=True,
+        )
+        out_fast = v12.normalize_v4_output(model(t_fast, policy_only=False))
+        assert torch.allclose(out_full.policy_logits, out_fast.policy_logits, atol=1e-4)
+        assert torch.allclose(out_full.belief_logits, out_fast.belief_logits, atol=1e-4)
+
+
+

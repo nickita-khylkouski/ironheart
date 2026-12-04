@@ -324,7 +324,7 @@ def _is_val_hand(hand_uid: str, val_frac: float, seed: int) -> bool:
 def pack_playok_dataset(
     jsonl_path: str | Path,
     out_path: str | Path,
-    val_frac: float = 0.15,
+    val_frac: float = 0.20,
     seed: int = 42,
     device: torch.device = torch.device("cpu"),
 ) -> dict[str, Any]:
@@ -676,6 +676,42 @@ class OuterBeliefBlender:
 # 4. Recipe A: Lightweight Human-Meta Opponent PlayNet (`human_meta_play.ihbn`)
 # ---------------------------------------------------------------------------
 
+def _fit_logit_temp(logits: torch.Tensor, legal: torch.Tensor, act: torch.Tensor) -> float:
+    """Find scalar T > 0 minimizing masked policy NLL on a calibration set."""
+    best_t = 1.0
+    best_nll = float("inf")
+    for ti in range(70, 221, 2):  # 0.70 .. 2.20 step 0.02
+        t = ti / 100.0
+        masked = (logits / t).masked_fill(~legal, -1e9)
+        nll = float(-F.log_softmax(masked, dim=1).gather(1, act.unsqueeze(1)).mean().item())
+        if nll < best_nll:
+            best_nll = nll
+            best_t = t
+    # Local 0.005 refinement
+    lo = max(0.50, best_t - 0.04)
+    hi = min(2.50, best_t + 0.04)
+    for k in range(17):
+        t = lo + (hi - lo) * (k / 16.0)
+        masked = (logits / t).masked_fill(~legal, -1e9)
+        nll = float(-F.log_softmax(masked, dim=1).gather(1, act.unsqueeze(1)).mean().item())
+        if nll < best_nll:
+            best_nll = nll
+            best_t = t
+    return float(best_t)
+
+
+def _scale_playnet_policy_temp(net: PlayNetGPU, temp: float) -> None:
+    """Scale both policy and policy_tactical linear heads by 1/temp (preserves Top-1/Top-2 & value)."""
+    if abs(temp - 1.0) < 1e-6:
+        return
+    inv_t = 1.0 / float(temp)
+    with torch.no_grad():
+        net.policy.weight.mul_(inv_t)
+        net.policy.bias.mul_(inv_t)
+        net.policy_tactical.weight.mul_(inv_t)
+        net.policy_tactical.bias.mul_(inv_t)
+
+
 def train_human_meta_play(
     bundle_path: str | Path,
     init_play_path: str | Path,
@@ -692,6 +728,10 @@ def train_human_meta_play(
     qat: bool = True,
     eval_every: int = 25,
     seed: int = 42,
+    ema_decay: float = 0.0,
+    calibrate_temp: bool = False,
+    elo_w1600: float = 1.0,
+    elo_w1800: float = 1.0,
 ) -> dict[str, Any]:
     """Fine-tune a KL-anchored Human-Meta PlayNet opponent on real PlayOK human plays."""
     torch.manual_seed(seed)
@@ -706,114 +746,207 @@ def train_human_meta_play(
     rules_id = int(init_hdr["rules_id"])
 
     anchor = frozen_ihbn(init_raw, device)
-    net = PlayNetGPU(arch=arch, with_aux=False).to(device)
-    net.load_from_ihbn(init_raw, allow_wider=False)
-    net.qat = qat
 
-    if freeze_trunk:
-        for mod in (net.bag, net.l1, net.l2, net.value):
-            mod.requires_grad_(False)
-        net.bag_bias.requires_grad_(False)
-    else:
-        # Keep value head frozen so only opponent play policy adapts cleanly
-        net.value.requires_grad_(False)
-
-    params = [p for p in net.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
-
-    val_data = bundle.get_play_split("val", model_rules_id=rules_id)
-
-    @torch.no_grad()
-    def _eval_val(model: nn.Module) -> dict[str, float]:
-        model.eval()
-        pol, _ = model(val_data["dense_208"], val_data["sparse_106"], val_data["tactical_24"], policy_only=True)
-        masked = pol.float().masked_fill(~val_data["legal_mask"], -1e9)
-        logp = F.log_softmax(masked, dim=1)
-        act = val_data["action"]
-        nll = float(-logp.gather(1, act.unsqueeze(1)).mean().item())
-        top1 = float((masked.argmax(dim=1) == act).float().mean().item())
-        top2 = float((masked.topk(2, dim=1).indices == act.unsqueeze(1)).any(dim=1).float().mean().item())
-        return {"val_nll": nll, "val_top1": top1, "val_top2": top2, "val_n": int(act.numel())}
-
-    base_metrics = _eval_val(anchor)
-    best_nll = base_metrics["val_nll"]
-    best_raw = init_raw
-    best_step = 0
-    gen = torch.Generator(device=device).manual_seed(seed)
-
-    print(
-        f"[human-meta-play] device={device} arch={arch} freeze_trunk={freeze_trunk} "
-        f"train_n={bundle.play_train_idx.numel()} val_n={bundle.play_val_idx.numel()} | "
-        f"base val_nll={base_metrics['val_nll']:.4f} val_top1={base_metrics['val_top1']*100:.2f}%"
-    )
-
-    for step in range(1, steps + 1):
-        net.train()
-        batch = bundle.sample_play_batch(batch_size, split="train", model_rules_id=rules_id, generator=gen)
-        pol, _ = net(batch["dense_208"], batch["sparse_106"], batch["tactical_24"], policy_only=True)
-        legal = batch["legal_mask"]
-        act = batch["action"]
-
-        masked = pol.float().masked_fill(~legal, -1e9)
-        logp = F.log_softmax(masked, dim=1)
-        nll_hard = -logp.gather(1, act.unsqueeze(1)).squeeze(1)
-
-        if label_smoothing > 0.0:
-            # Uniform smoothing strictly over LEGAL moves only!
-            legal_f = legal.float()
-            n_leg = legal_f.sum(dim=1).clamp_min(1.0)
-            ce_unif = -(logp * legal_f).sum(dim=1) / n_leg
-            ce = ((1.0 - label_smoothing) * nll_hard + label_smoothing * ce_unif).mean()
+    def _make_net() -> PlayNetGPU:
+        m = PlayNetGPU(arch=arch, with_aux=False).to(device)
+        m.load_from_ihbn(init_raw, allow_wider=False)
+        m.qat = qat
+        if freeze_trunk:
+            for mod in (m.bag, m.l1, m.l2, m.value):
+                mod.requires_grad_(False)
+            m.bag_bias.requires_grad_(False)
         else:
-            ce = nll_hard.mean()
+            # Keep value head frozen so only opponent play policy adapts cleanly
+            m.value.requires_grad_(False)
+        return m
 
-        if kl_anchor > 0.0:
-            with torch.no_grad():
-                a_pol, _ = anchor(batch["dense_208"], batch["sparse_106"], batch["tactical_24"], policy_only=True)
-                a_masked = a_pol.float().masked_fill(~legal, -1e9)
-                a_logp = F.log_softmax(a_masked, dim=1)
-                a_p = a_logp.exp() * legal.float()
-            kl = (a_p * (a_logp - logp).masked_fill(~legal, 0.0)).sum(dim=1).mean()
-        else:
-            kl = torch.zeros((), device=device)
+    def _run_loop(
+        train_pool: torch.Tensor,
+        eval_data: dict[str, torch.Tensor],
+        n_steps: int,
+        loop_seed: int,
+        verbose: bool,
+    ) -> tuple[bytes, bytes, int, dict[str, float]]:
+        net = _make_net()
+        ema_net = _make_net() if ema_decay > 0.0 else None
+        if ema_net is not None:
+            ema_net.requires_grad_(False)
+            ema_net.load_state_dict(net.state_dict())
 
-        loss = ce + kl_anchor * kl
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        opt.step()
-        sched.step()
+        params = [p for p in net.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, n_steps), eta_min=lr * 0.1)
 
-        if step % eval_every == 0 or step == steps:
-            vm = _eval_val(net)
-            tag = ""
-            if vm["val_nll"] < best_nll:
-                best_nll = vm["val_nll"]
-                best_step = step
-                best_raw = net.export_ihbn(rules_id)
-                ihbn_mod.read_ihbn(best_raw)
-                (out_p / "human_meta_play.ihbn").write_bytes(best_raw)
-                tag = " *BEST*"
+        use_elo_weights = (elo_w1600 > 1.0 or elo_w1800 > 1.0) and ("opp_rating" in bundle.play)
+        sample_weights: torch.Tensor | None = None
+        if use_elo_weights:
+            pool_elo = bundle.play["opp_rating"][train_pool]
+            sample_weights = torch.ones(train_pool.numel(), device=device, dtype=torch.float32)
+            if elo_w1600 > 1.0:
+                sample_weights = torch.where(
+                    pool_elo >= 1600, torch.full_like(sample_weights, float(elo_w1600)), sample_weights
+                )
+            if elo_w1800 > 1.0:
+                sample_weights = torch.where(
+                    pool_elo >= 1800, torch.full_like(sample_weights, float(elo_w1800)), sample_weights
+                )
+
+        @torch.no_grad()
+        def _eval_split(model: nn.Module) -> dict[str, float]:
+            model.eval()
+            pol, _ = model(eval_data["dense_208"], eval_data["sparse_106"], eval_data["tactical_24"], policy_only=True)
+            masked = pol.float().masked_fill(~eval_data["legal_mask"], -1e9)
+            logp = F.log_softmax(masked, dim=1)
+            act = eval_data["action"]
+            nll = float(-logp.gather(1, act.unsqueeze(1)).mean().item())
+            top1 = float((masked.argmax(dim=1) == act).float().mean().item())
+            top2 = float((masked.topk(2, dim=1).indices == act.unsqueeze(1)).any(dim=1).float().mean().item())
+            return {"val_nll": nll, "val_top1": top1, "val_top2": top2, "val_n": int(act.numel())}
+
+        base_m = _eval_split(anchor)
+        best_nll = base_m["val_nll"]
+        best_raw_local = init_raw
+        best_step_local = 0
+        gen = torch.Generator(device=device).manual_seed(loop_seed)
+
+        if verbose:
             print(
-                f"  step {step:4d}/{steps}: ce={ce.item():.4f} kl={kl.item():.4f} | "
-                f"val_nll={vm['val_nll']:.4f} val_top1={vm['val_top1']*100:.2f}%{tag}"
+                f"[human-meta-play] device={device} arch={arch} freeze_trunk={freeze_trunk} "
+                f"ema={ema_decay} cal_T={calibrate_temp} elo_w=({elo_w1600},{elo_w1800}) "
+                f"train_n={train_pool.numel()} val_n={eval_data['action'].numel()} | "
+                f"base val_nll={base_m['val_nll']:.4f} val_top1={base_m['val_top1']*100:.2f}%"
             )
 
-    # Always write latest + summary
-    latest_raw = net.export_ihbn(rules_id)
-    ihbn_mod.read_ihbn(latest_raw)
+        for step in range(1, n_steps + 1):
+            net.train()
+            if sample_weights is not None:
+                chosen = torch.multinomial(sample_weights, batch_size, replacement=True, generator=gen)
+                sel = train_pool[chosen]
+            else:
+                sel = train_pool[torch.randint(0, train_pool.numel(), (batch_size,), device=device, generator=gen)]
+            batch = bundle._gather_play(sel, model_rules_id=rules_id)
+            pol, _ = net(batch["dense_208"], batch["sparse_106"], batch["tactical_24"], policy_only=True)
+            legal = batch["legal_mask"]
+            act = batch["action"]
+
+            masked = pol.float().masked_fill(~legal, -1e9)
+            logp = F.log_softmax(masked, dim=1)
+            nll_hard = -logp.gather(1, act.unsqueeze(1)).squeeze(1)
+
+            if label_smoothing > 0.0:
+                legal_f = legal.float()
+                n_leg = legal_f.sum(dim=1).clamp_min(1.0)
+                ce_unif = -(logp * legal_f).sum(dim=1) / n_leg
+                ce = ((1.0 - label_smoothing) * nll_hard + label_smoothing * ce_unif).mean()
+            else:
+                ce = nll_hard.mean()
+
+            if kl_anchor > 0.0:
+                with torch.no_grad():
+                    a_pol, _ = anchor(batch["dense_208"], batch["sparse_106"], batch["tactical_24"], policy_only=True)
+                    a_masked = a_pol.float().masked_fill(~legal, -1e9)
+                    a_logp = F.log_softmax(a_masked, dim=1)
+                    a_p = a_logp.exp() * legal.float()
+                kl = (a_p * (a_logp - logp).masked_fill(~legal, 0.0)).sum(dim=1).mean()
+            else:
+                kl = torch.zeros((), device=device)
+
+            loss = ce + kl_anchor * kl
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
+            sched.step()
+
+            if ema_net is not None:
+                with torch.no_grad():
+                    # Warm up EMA decay early so step 1..50 don't lag at anchor
+                    d = min(ema_decay, (1.0 + step) / (10.0 + step))
+                    for p_ema, p in zip(ema_net.parameters(), net.parameters()):
+                        p_ema.mul_(d).add_(p, alpha=1.0 - d)
+
+            eval_model = ema_net if ema_net is not None else net
+            if step % eval_every == 0 or step == n_steps:
+                vm = _eval_split(eval_model)
+                tag = ""
+                if vm["val_nll"] < best_nll:
+                    best_nll = vm["val_nll"]
+                    best_step_local = step
+                    best_raw_local = eval_model.export_ihbn(rules_id)
+                    ihbn_mod.read_ihbn(best_raw_local)
+                    tag = " *BEST*"
+                if verbose:
+                    print(
+                        f"  step {step:4d}/{n_steps}: ce={ce.item():.4f} kl={kl.item():.4f} | "
+                        f"val_nll={vm['val_nll']:.4f} val_top1={vm['val_top1']*100:.2f}%{tag}"
+                    )
+
+        latest_model = ema_net if ema_net is not None else net
+        latest_raw_local = latest_model.export_ihbn(rules_id)
+        ihbn_mod.read_ihbn(latest_raw_local)
+        return best_raw_local, latest_raw_local, best_step_local, base_m
+
+    val_data = bundle.get_play_split("val", model_rules_id=rules_id)
+    best_raw, latest_raw, best_step, base_metrics = _run_loop(
+        bundle.play_train_idx, val_data, steps, seed, verbose=True
+    )
+
+    calibrated_temp = 1.0
+    if calibrate_temp:
+        # Fit scalar logit temperature T strictly on an internal 85/15 hand-grouped split of TRAIN ONLY
+        # (zero access to val_data / locked PlayOK validation hands!).
+        tr_idx = bundle.play_train_idx
+        tr_hidx = bundle.play["hand_idx"][tr_idx]
+        uniq_h = torch.unique(tr_hidx)
+        g_split = torch.Generator(device="cpu").manual_seed(seed + 7919)
+        perm = torch.randperm(uniq_h.numel(), generator=g_split).to(device)
+        n_cal_h = max(1, int(round(uniq_h.numel() * 0.15)))
+        cal_hands = uniq_h[perm[:n_cal_h]]
+        is_cal = torch.isin(tr_hidx, cal_hands)
+        fit_pool = tr_idx[~is_cal]
+        cal_pool = tr_idx[is_cal]
+        cal_data = bundle._gather_play(cal_pool, model_rules_id=rules_id)
+        cal_steps = max(eval_every, best_step if best_step > 0 else steps)
+        _, cal_latest_raw, _, _ = _run_loop(fit_pool, cal_data, cal_steps, seed + 17, verbose=False)
+        cal_net = frozen_ihbn(cal_latest_raw, device)
+        with torch.no_grad():
+            c_pol, _ = cal_net(cal_data["dense_208"], cal_data["sparse_106"], cal_data["tactical_24"], policy_only=True)
+            calibrated_temp = _fit_logit_temp(c_pol.float(), cal_data["legal_mask"], cal_data["action"])
+        print(
+            f"[human-meta-play] internal train-only calibration ({n_cal_h} train hands, {cal_pool.numel()} plays): "
+            f"T={calibrated_temp:.3f} (val untouched)"
+        )
+        # Apply calibrated scalar temperature to best checkpoint and re-export bit-exact .ihbn
+        cal_export = _make_net()
+        cal_export.load_from_ihbn(best_raw, allow_wider=False)
+        _scale_playnet_policy_temp(cal_export, calibrated_temp)
+        best_raw = cal_export.export_ihbn(rules_id)
+        ihbn_mod.read_ihbn(best_raw)
+
+    (out_p / "human_meta_play.ihbn").write_bytes(best_raw)
     (out_p / "human_meta_play_latest.ihbn").write_bytes(latest_raw)
-    if not (out_p / "human_meta_play.ihbn").is_file():
-        (out_p / "human_meta_play.ihbn").write_bytes(best_raw)
 
     # Verify quantized exported `.ihbn` on held-out PlayOK val split!
     best_qnet = frozen_ihbn(best_raw, device)
-    best_q_metrics = _eval_val(best_qnet)
+    with torch.no_grad():
+        pol, _ = best_qnet(val_data["dense_208"], val_data["sparse_106"], val_data["tactical_24"], policy_only=True)
+        masked = pol.float().masked_fill(~val_data["legal_mask"], -1e9)
+        logp = F.log_softmax(masked, dim=1)
+        act = val_data["action"]
+        best_q_metrics = {
+            "val_nll": float(-logp.gather(1, act.unsqueeze(1)).mean().item()),
+            "val_top1": float((masked.argmax(dim=1) == act).float().mean().item()),
+            "val_top2": float((masked.topk(2, dim=1).indices == act.unsqueeze(1)).any(dim=1).float().mean().item()),
+            "val_n": int(act.numel()),
+        }
     summary = {
         "recipe": "train-human-play",
         "base": base_metrics,
         "best_step": best_step,
+        "ema_decay": ema_decay,
+        "calibrated_temp": calibrated_temp,
+        "elo_w1600": elo_w1600,
+        "elo_w1800": elo_w1800,
         "best_quantized": best_q_metrics,
         "exported_ihbn": str(out_p / "human_meta_play.ihbn"),
     }
@@ -1167,7 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pack = sub.add_parser("pack", help="Pack live_hands.jsonl into compact train/val .pt bundle")
     p_pack.add_argument("--input", default="/tmp/live_hands_all.jsonl")
     p_pack.add_argument("--out", default="/tmp/playok_human_meta.pt")
-    p_pack.add_argument("--val-frac", type=float, default=0.15)
+    p_pack.add_argument("--val-frac", type=float, default=0.20)
     p_pack.add_argument("--seed", type=int, default=42)
     p_pack.add_argument("--device", default="cpu")
 

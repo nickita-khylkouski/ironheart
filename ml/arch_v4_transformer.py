@@ -77,8 +77,8 @@ class V4TeacherConfig:
     """Hyperparameters for `PlayBeliefTransformerV4` (all dims 64-aligned for H100 Tensor Cores)."""
 
     d_model: int = 256
-    n_heads: int = 8
-    d_ff: int = 768  # SwiGLU hidden width (3 * d_model, 64-aligned)
+    n_heads: int = 4   # head_dim=64 for H100 FlashAttention / cuDNN SDPA wgmma kernels
+    d_ff: int = 768    # SwiGLU hidden width (3 * d_model, 64-aligned)
     n_hist_layers: int = 2
     n_card_layers: int = 4
     dropout: float = 0.0
@@ -87,6 +87,8 @@ class V4TeacherConfig:
     utility_hidden: int = 128
     utility_mode: Literal["simplex", "logit"] = "simplex"
     use_tactical_modulation: bool = True
+    with_pass_head: bool = False
+    pad_seq_multiple: int = 8  # Pads card & history seq lens to multiple of 8 (56) or 16 (64)
 
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
@@ -95,6 +97,23 @@ class V4TeacherConfig:
             raise ValueError("d_model and d_ff must be 64-aligned for H100 Tensor Cores")
         if self.utility_mode not in ("simplex", "logit"):
             raise ValueError(f"Unsupported utility_mode={self.utility_mode!r}")
+        if self.pad_seq_multiple < 1:
+            raise ValueError(f"pad_seq_multiple must be >= 1, got {self.pad_seq_multiple}")
+
+    @property
+    def n_global_tokens(self) -> int:
+        m = self.pad_seq_multiple
+        total = ((53 + m - 1) // m) * m
+        return total - 52
+
+    @property
+    def card_seq_len(self) -> int:
+        return 52 + self.n_global_tokens
+
+    def hist_seq_len(self, hist_len: int | None = None) -> int:
+        L = self.max_history_len if hist_len is None else int(hist_len)
+        m = self.pad_seq_multiple
+        return ((1 + L + m - 1) // m) * m
 
 
 @dataclass(frozen=True)
@@ -170,11 +189,12 @@ class V4TeacherInputs:
     legal_mask: torch.Tensor
     tactical_24: torch.Tensor | None = None
     base_u: torch.Tensor | None = None
+    hist_all_valid: bool = False  # True when all hist slots [0..L) are valid (enables unmasked FlashAttention!)
 
 
 @dataclass
 class V4ModelOutput:
-    """Unified forward output shared by `PlayBeliefTransformerV4` and `PlayNetV4Student`."""
+    """Unified forward output shared by V4 Teachers (`V4A`/`V4B`/`V4C`) and `PlayNetV4Student`."""
 
     policy_logits: torch.Tensor        # [B, 52] raw policy logits
     masked_policy_logits: torch.Tensor # [B, 52] illegal actions masked to -1e9
@@ -183,6 +203,7 @@ class V4ModelOutput:
     utility_pred: torch.Tensor | None  # [B, 4] composed match utility in (0, 1)
     belief_logits: torch.Tensor | None # [B, 52, 3] raw opponent ownership logits
     masked_belief_logits: torch.Tensor | None  # [B, 52, 3] impossible owners masked to -1e9
+    pass_logits: torch.Tensor | None = None  # optional [B, 52] per-card pass score logits
 
 
 # ---------------------------------------------------------------------------
@@ -335,8 +356,52 @@ class _FastRMSNorm(nn.Module):
         return F.rms_norm(x, self.normalized_shape, w, self.eps)
 
 
+def build_additive_attn_mask(
+    key_valid_mask: torch.Tensor,
+    dtype: torch.dtype,
+    neg_val: float = -1e4,
+) -> torch.Tensor:
+    """Convert `[B, S_k]` bool validity mask to `[B, 1, 1, S_k]` additive float/bf16 SDPA bias.
+
+    Using a finite additive bias (`-1e4`, where `exp(-1e4) == 0.0` in both FP32 and BF16) triggers
+    fused cuDNN / Memory-Efficient SDPA kernels on H100 (unlike bool masks on unaligned lengths)
+    and guarantees zero NaN gradients even on edge-case rows.
+    """
+    zeros = torch.zeros((), device=key_valid_mask.device, dtype=dtype)
+    negs = torch.full((), neg_val, device=key_valid_mask.device, dtype=dtype)
+    return torch.where(key_valid_mask, zeros, negs)[:, None, None, :]
+
+
+def build_rope_cache(
+    seq_len: int,
+    head_dim: int,
+    base: float = 1000.0,
+    device: torch.device | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build 1D RoPE `(cos, sin)` buffers of shape `[1, seq_len, 1, head_dim // 2]`."""
+    half = head_dim // 2
+    inv_freq = 1.0 / (base ** (torch.arange(0, half, device=device, dtype=torch.float32) / half))
+    pos = torch.arange(seq_len, device=device, dtype=torch.float32)
+    freqs = torch.outer(pos, inv_freq)  # [seq_len, half]
+    return freqs.cos()[None, :, None, :], freqs.sin()[None, :, None, :]
+
+
+def apply_rotary_emb(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Apply 1D RoPE to `x` of shape `[B, S, H, Dh]` (applied before transpose while contiguous)."""
+    half = x.shape[-1] // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    c = cos[:, : x.shape[1], :, :].to(dtype=x.dtype)
+    s = sin[:, : x.shape[1], :, :].to(dtype=x.dtype)
+    return torch.cat((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1)
+
+
 class _MultiHeadAttentionSDPA(nn.Module):
-    """FlashAttention / cuDNN SDPA multi-head self- or cross-attention with optional QK-RMSNorm."""
+    """FlashAttention / cuDNN SDPA multi-head self- or cross-attention with optional QK-RMSNorm & RoPE."""
 
     def __init__(
         self,
@@ -372,11 +437,16 @@ class _MultiHeadAttentionSDPA(nn.Module):
         x: torch.Tensor,
         kv: torch.Tensor | None = None,
         key_valid_mask: torch.Tensor | None = None,
+        attn_bias: torch.Tensor | None = None,
+        rope_cos: torch.Tensor | None = None,
+        rope_sin: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run SDPA attention.
+        """Run fused SDPA attention.
 
-        `key_valid_mask`: optional `[B, S_k]` bool tensor (`True` = attend, `False` = mask out).
-        Caller must ensure at least one True entry per batch row (guaranteed by `[CLS_HIST]`).
+        Supports:
+          - `attn_bias`: precomputed `[B, 1|H, 1|S_q, S_k]` additive float/bf16 mask/bias (fastest!)
+          - `key_valid_mask`: optional `[B, S_k]` bool tensor (converted to additive bias if `attn_bias` is None)
+          - `rope_cos`, `rope_sin`: optional 1D RoPE tables for self-attention `[1, S, 1, Dh//2]`
         """
         B, S_q, D = x.shape
         H, Dh = self.n_heads, self.head_dim
@@ -384,28 +454,59 @@ class _MultiHeadAttentionSDPA(nn.Module):
         if self.is_cross:
             assert kv is not None
             S_k = kv.shape[1]
-            q = self.q_proj(x).view(B, S_q, H, Dh).transpose(1, 2)
+            q = self.q_norm(self.q_proj(x).view(B, S_q, H, Dh))
             k, v = self.kv_proj(kv).view(B, S_k, 2, H, Dh).unbind(dim=2)
-            k = k.transpose(1, 2)
-            v = v.transpose(1, 2)
+            k = self.k_norm(k)
         else:
             q, k, v = self.qkv_proj(x).view(B, S_q, 3, H, Dh).unbind(dim=2)
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
-            v = v.transpose(1, 2)
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+            if rope_cos is not None and rope_sin is not None:
+                q = apply_rotary_emb(q, rope_cos, rope_sin)
+                k = apply_rotary_emb(k, rope_cos, rope_sin)
 
-        q = self.q_norm(q)
-        k = self.k_norm(k)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
 
-        attn_mask = None
-        if key_valid_mask is not None:
-            # Shape [B, 1, 1, S_k] broadcasts across heads and queries cleanly in PyTorch SDPA.
-            attn_mask = key_valid_mask[:, None, None, :]
+        attn_mask = attn_bias
+        if attn_mask is None and key_valid_mask is not None:
+            attn_mask = build_additive_attn_mask(key_valid_mask, q.dtype)
+        elif attn_mask is not None and attn_mask.dtype != q.dtype:
+            attn_mask = attn_mask.to(dtype=q.dtype)
 
         drop_p = self.dropout if self.training else 0.0
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop_p)
-        out = out.transpose(1, 2).contiguous().view(B, S_q, D)
+        if S_q <= 4 and k.shape[2] <= 4 and attn_mask is None and drop_p == 0.0:
+            # Tiny sequences (e.g. 4-suit axial mixing): direct BF16 matmul avoids FMHA 64x64 tile waste
+            # (measured 5.05 ms vs 7.16 ms EFFICIENT vs 22.86 ms FLASH on H100).
+            scale = 1.0 / math.sqrt(Dh)
+            scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+            weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+            out = torch.matmul(weights, v)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop_p)
+        out = out.transpose(1, 2).reshape(B, S_q, D)
         return self.out_proj(out)
+
+
+def configure_h100_sdpa_for_short_seq() -> None:
+    """Configure PyTorch CUDA SDPA backends for short-sequence (`S <= 64`) H100 BF16 training.
+
+    On H100 (PyTorch 2.6+cu124), CUTLASS `EFFICIENT_ATTENTION` is 2.33x–2.79x faster than
+    `FLASH_ATTENTION` at `S=32..64, Dh=64` (1.09 ms vs 2.53 ms at `B=4096, H=4, S=64`), because
+    FlashAttention-2's 128x64 tiles and 4-kernel backward loop are tuned for long LLM contexts.
+    Idempotent and safe no-op on CPU-only environments.
+    """
+    if torch.cuda.is_available():
+        for fn_name, val in (
+            ("enable_flash_sdp", False),
+            ("enable_cudnn_sdp", True),
+            ("enable_mem_efficient_sdp", True),
+            ("enable_math_sdp", True),
+        ):
+            fn = getattr(torch.backends.cuda, fn_name, None)
+            if callable(fn):
+                fn(val)
 
 
 class _HistoryEncoderBlock(nn.Module):
@@ -425,11 +526,16 @@ class _HistoryEncoderBlock(nn.Module):
         self.norm2 = _FastRMSNorm(cfg.d_model)
         self.ffn = _SwiGLU(cfg.d_model, cfg.d_ff, n_layers=cfg.n_hist_layers, dropout=cfg.dropout)
 
-    def forward(self, h: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
-        h = h + self.attn(self.norm1(h), key_valid_mask=valid_mask)
+    def forward(
+        self,
+        h: torch.Tensor,
+        valid_f: torch.Tensor | None,
+        attn_bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        h = h + self.attn(self.norm1(h), attn_bias=attn_bias)
         h = h + self.ffn(self.norm2(h))
         # Strict zeroing on padded slots prevents any residual leak from padding tokens.
-        return h * valid_mask.unsqueeze(-1).to(h.dtype)
+        return h * valid_f if valid_f is not None else h
 
 
 class _CardTransformerBlock(nn.Module):
@@ -463,25 +569,25 @@ class _CardTransformerBlock(nn.Module):
         self,
         card_seq: torch.Tensor,
         hist_seq: torch.Tensor,
-        hist_valid_mask: torch.Tensor,
+        hist_attn_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         card_seq = card_seq + self.self_attn(self.norm_self(card_seq))
         card_seq = card_seq + self.cross_attn(
             self.norm_cross_q(card_seq),
             kv=self.norm_cross_kv(hist_seq),
-            key_valid_mask=hist_valid_mask,
+            attn_bias=hist_attn_bias,
         )
         card_seq = card_seq + self.ffn(self.norm_ffn(card_seq))
         return card_seq
 
 
 # ---------------------------------------------------------------------------
-# Teacher: PlayBeliefTransformerV4
+# Teacher: PlayBeliefTransformerV4 (Baseline V4A)
 # ---------------------------------------------------------------------------
 
 
 class PlayBeliefTransformerV4(nn.Module):
-    """H100-optimized Card-Attention + Chronological Trick-Sequence Transformer Teacher.
+    """H100-optimized Card-Attention + Chronological Trick-Sequence Transformer Teacher (V4A).
 
     Jointly predicts:
       1. `policy_logits [B, 52]` (+ legal-masked logits) directly from contextualized card tokens
@@ -491,17 +597,21 @@ class PlayBeliefTransformerV4(nn.Module):
          Match-Utility Residual head (breaking the 144-bucket conditional independence ceiling).
       4. `belief_logits [B, 52, 3]` per-card opponent ownership logits with full trick-order
          awareness via card-to-history cross-attention.
+      5. Optional `pass_logits [B, 52]` per-card pass score head when `cfg.with_pass_head=True`.
     """
 
     def __init__(self, cfg: V4TeacherConfig | None = None):
         super().__init__()
         self.cfg = cfg if cfg is not None else V4TeacherConfig()
         D = self.cfg.d_model
+        self._n_global_tokens = self.cfg.n_global_tokens
+        self._n_reg_tokens = self._n_global_tokens - 1
 
-        # Constant card suit/rank indices
+        # Constant card suit/rank & history ordinal buffers (zero per-forward allocations)
         self.register_buffer("_card_ids", torch.arange(52, dtype=torch.long), persistent=False)
         self.register_buffer("_card_suits", torch.arange(52, dtype=torch.long) // 13, persistent=False)
         self.register_buffer("_card_ranks", torch.arange(52, dtype=torch.long) % 13, persistent=False)
+        self.register_buffer("_hist_ord_idx", torch.arange(self.cfg.max_history_len, dtype=torch.long), persistent=False)
 
         # Shared structured card identity embeddings (factorized suit + rank + exact card)
         self.suit_emb = nn.Embedding(5, D)   # 0..3 suits, 4=pad
@@ -514,6 +624,12 @@ class PlayBeliefTransformerV4(nn.Module):
         self.card_pos_emb = nn.Embedding(5, D)     # 0=unplayed, 1..4=pos
         # card_bin(7) + domain_mask(3) = 10 continuous/binary card features
         self.card_feat_proj = nn.Linear(10, D)
+
+        # Learned global register tokens (aligns S_c = 52 + n_global_tokens to multiple of 8/16!)
+        if self._n_reg_tokens > 0:
+            self.card_reg_tokens = nn.Parameter(torch.randn(1, self._n_reg_tokens, D) * 0.02)
+        else:
+            self.card_reg_tokens = None
 
         # Chronological history token embeddings
         self.hist_cls_token = nn.Parameter(torch.randn(1, 1, D) * 0.02)
@@ -577,10 +693,56 @@ class PlayBeliefTransformerV4(nn.Module):
             nn.Linear(D // 2, 3),
         )
 
-    def _encode_history(self, inp: V4TeacherInputs) -> tuple[torch.Tensor, torch.Tensor]:
+        # Head 5 (optional): Per-card Pass Head [B, 52]
+        self.pass_card_head = (
+            nn.Sequential(
+                nn.Linear(D, D // 2),
+                nn.SiLU(),
+                nn.Linear(D // 2, 1),
+            )
+            if self.cfg.with_pass_head
+            else None
+        )
+
+    def _encode_history(
+        self, inp: V4TeacherInputs
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         B, L = inp.hist_card.shape
         dev = inp.hist_card.device
-        dtype = self.hist_cls_token.dtype
+
+        if inp.hist_all_valid:
+            # Fast unmasked path (ply-bucketed batches): ZERO padding, attn_mask=None -> pure FlashAttention-2!
+            if L == 0:
+                comp_dtype = self.hist_flag_proj.weight.dtype
+                if torch.is_autocast_enabled():
+                    comp_dtype = torch.get_autocast_dtype(dev.type)
+                hist_seq = self.hist_cls_token.to(comp_dtype).expand(B, 1, -1)
+            else:
+                safe_card = inp.hist_card.clamp(0, 51)
+                safe_suit = safe_card // 13
+                safe_rank = safe_card % 13
+                safe_actor = inp.hist_actor.clamp(0, 3)
+                safe_trick = inp.hist_trick.clamp(0, 12)
+                safe_pos = inp.hist_pos.clamp(0, 3)
+                ord_idx = self._hist_ord_idx[:L].unsqueeze(0)
+                h_flag = self.hist_flag_proj(inp.hist_flags)
+                comp_dtype = h_flag.dtype
+                h_tok = (
+                    self.card_emb(safe_card).to(comp_dtype)
+                    + self.suit_emb(safe_suit).to(comp_dtype)
+                    + self.rank_emb(safe_rank).to(comp_dtype)
+                    + self.hist_actor_emb(safe_actor).to(comp_dtype)
+                    + self.hist_trick_emb(safe_trick).to(comp_dtype)
+                    + self.hist_pos_emb(safe_pos).to(comp_dtype)
+                    + self.hist_ord_emb(ord_idx).to(comp_dtype)
+                    + h_flag
+                )
+                cls_tok = self.hist_cls_token.to(comp_dtype).expand(B, 1, -1)
+                hist_seq = torch.cat([cls_tok, h_tok], dim=1)  # [B, 1 + L, D]
+            for blk in self.hist_blocks:
+                hist_seq = blk(hist_seq, None, None)
+            hist_seq = self.hist_norm_out(hist_seq)
+            return hist_seq, None
 
         valid = inp.hist_valid.to(dtype=torch.bool)
         # Sanitize padded indices so arbitrary garbage in padded slots has ZERO effect!
@@ -590,48 +752,67 @@ class PlayBeliefTransformerV4(nn.Module):
         safe_actor = torch.where(valid, inp.hist_actor.clamp(0, 3), 4)
         safe_trick = torch.where(valid, inp.hist_trick.clamp(0, 12), 13)
         safe_pos = torch.where(valid, inp.hist_pos.clamp(0, 3), 4)
-        safe_flags = torch.where(valid.unsqueeze(-1), inp.hist_flags.to(dtype), torch.zeros_like(inp.hist_flags, dtype=dtype))
 
-        ord_idx = torch.arange(L, device=dev, dtype=torch.long).unsqueeze(0)
+        ord_idx = self._hist_ord_idx[:L].unsqueeze(0)
+        h_flag = self.hist_flag_proj(inp.hist_flags)
+        comp_dtype = h_flag.dtype
+        h_flag = torch.where(valid.unsqueeze(-1), h_flag, torch.zeros_like(h_flag))
+
         h_tok = (
-            self.card_emb(safe_card)
-            + self.suit_emb(safe_suit)
-            + self.rank_emb(safe_rank)
-            + self.hist_actor_emb(safe_actor)
-            + self.hist_trick_emb(safe_trick)
-            + self.hist_pos_emb(safe_pos)
-            + self.hist_ord_emb(ord_idx)
-            + self.hist_flag_proj(safe_flags)
+            self.card_emb(safe_card).to(comp_dtype)
+            + self.suit_emb(safe_suit).to(comp_dtype)
+            + self.rank_emb(safe_rank).to(comp_dtype)
+            + self.hist_actor_emb(safe_actor).to(comp_dtype)
+            + self.hist_trick_emb(safe_trick).to(comp_dtype)
+            + self.hist_pos_emb(safe_pos).to(comp_dtype)
+            + self.hist_ord_emb(ord_idx).to(comp_dtype)
+            + h_flag
         )
-        h_tok = h_tok * valid.unsqueeze(-1).to(h_tok.dtype)
+        h_tok = h_tok * valid.unsqueeze(-1).to(comp_dtype)
 
-        cls_tok = self.hist_cls_token.expand(B, 1, -1).to(h_tok.dtype)
+        cls_tok = self.hist_cls_token.to(comp_dtype).expand(B, 1, -1)
         hist_seq = torch.cat([cls_tok, h_tok], dim=1)  # [B, 1 + L, D]
         cls_valid = torch.ones((B, 1), device=dev, dtype=torch.bool)
         hist_valid = torch.cat([cls_valid, valid], dim=1)  # [B, 1 + L]
 
+        # Pad history sequence length to multiple of pad_seq_multiple (e.g. 53 -> 56 or 64)
+        s_target = self.cfg.hist_seq_len(L)
+        pad_tail = s_target - (1 + L)
+        if pad_tail > 0:
+            hist_seq = F.pad(hist_seq, (0, 0, 0, pad_tail))
+            hist_valid = F.pad(hist_valid, (0, pad_tail), value=False)
+
+        valid_f = hist_valid.unsqueeze(-1).to(comp_dtype)
+        hist_attn_bias = build_additive_attn_mask(hist_valid, comp_dtype)
+
         for blk in self.hist_blocks:
-            hist_seq = blk(hist_seq, hist_valid)
-        hist_seq = self.hist_norm_out(hist_seq) * hist_valid.unsqueeze(-1).to(hist_seq.dtype)
-        return hist_seq, hist_valid
+            hist_seq = blk(hist_seq, valid_f, hist_attn_bias)
+        hist_seq = self.hist_norm_out(hist_seq) * valid_f
+        return hist_seq, hist_attn_bias
 
     def _encode_cards(self, inp: V4TeacherInputs) -> torch.Tensor:
         B = inp.card_bin.shape[0]
+        card_feats = torch.cat([inp.card_bin, inp.domain_mask.to(inp.card_bin.dtype)], dim=-1)
+        feat_proj = self.card_feat_proj(card_feats)
+        comp_dtype = feat_proj.dtype
+
         base_id = (
-            self.card_emb(self._card_ids)
-            + self.suit_emb(self._card_suits)
-            + self.rank_emb(self._card_ranks)
+            self.card_emb(self._card_ids).to(comp_dtype)
+            + self.suit_emb(self._card_suits).to(comp_dtype)
+            + self.rank_emb(self._card_ranks).to(comp_dtype)
         ).unsqueeze(0).expand(B, 52, -1)
 
-        card_feats = torch.cat([inp.card_bin.to(base_id.dtype), inp.domain_mask.to(base_id.dtype)], dim=-1)
         card_tok = (
             base_id
-            + self.card_actor_emb(inp.card_played_actor.clamp(0, 4))
-            + self.card_trick_emb(inp.card_played_trick.clamp(0, 13))
-            + self.card_pos_emb(inp.card_played_pos.clamp(0, 4))
-            + self.card_feat_proj(card_feats)
+            + self.card_actor_emb(inp.card_played_actor.clamp(0, 4)).to(comp_dtype)
+            + self.card_trick_emb(inp.card_played_trick.clamp(0, 13)).to(comp_dtype)
+            + self.card_pos_emb(inp.card_played_pos.clamp(0, 4)).to(comp_dtype)
+            + feat_proj
         )
-        global_tok = self.global_encoder(inp.global_feats.to(base_id.dtype)).unsqueeze(1)  # [B, 1, D]
+        global_tok = self.global_encoder(inp.global_feats).to(comp_dtype).unsqueeze(1)  # [B, 1, D]
+        if self.card_reg_tokens is not None:
+            reg_toks = self.card_reg_tokens.to(comp_dtype).expand(B, -1, -1)
+            return torch.cat([global_tok, reg_toks, card_tok], dim=1)  # [B, n_global + 52, D]
         return torch.cat([global_tok, card_tok], dim=1)  # [B, 53, D]
 
     def forward(
@@ -641,16 +822,17 @@ class PlayBeliefTransformerV4(nn.Module):
         policy_only: bool = False,
         return_dict: bool = False,
     ) -> V4ModelOutput | dict[str, torch.Tensor | None]:
-        hist_seq, hist_valid = self._encode_history(inp)
+        hist_seq, hist_attn_bias = self._encode_history(inp)
         card_seq = self._encode_cards(inp)
 
         for blk in self.card_blocks:
-            card_seq = blk(card_seq, hist_seq, hist_valid)
+            card_seq = blk(card_seq, hist_seq, hist_attn_bias)
         card_seq = self.card_norm_out(card_seq)
 
-        global_tok = card_seq[:, 0, :]       # [B, D]
-        card_toks = card_seq[:, 1:, :]       # [B, 52, D]
-        hist_cls = hist_seq[:, 0, :]         # [B, D]
+        n_g = self._n_global_tokens
+        global_tok = card_seq[:, :n_g, :].mean(dim=1)  # [B, D] (aggregates global + register tokens)
+        card_toks = card_seq[:, n_g:, :]               # [B, 52, D]
+        hist_cls = hist_seq[:, 0, :]                   # [B, D]
 
         # Masked means over own-hand cards and unseen cards give sharp hand-structure summaries
         in_hand_w = inp.card_bin[:, :, 0:1].to(card_toks.dtype)
@@ -675,6 +857,7 @@ class PlayBeliefTransformerV4(nn.Module):
                 utility_pred=None,
                 belief_logits=None,
                 masked_belief_logits=None,
+                pass_logits=None,
             )
             return out.__dict__ if return_dict else out
 
@@ -692,6 +875,9 @@ class PlayBeliefTransformerV4(nn.Module):
         belief_logits = self.belief_card_head(card_toks)
         masked_belief = mask_belief_logits(belief_logits, inp.domain_mask)
 
+        # Optional per-card Pass head [B, 52]
+        pass_logits = self.pass_card_head(card_toks).squeeze(-1) if self.pass_card_head is not None else None
+
         out = V4ModelOutput(
             policy_logits=policy_logits,
             masked_policy_logits=masked_policy,
@@ -700,6 +886,7 @@ class PlayBeliefTransformerV4(nn.Module):
             utility_pred=utility_pred,
             belief_logits=belief_logits,
             masked_belief_logits=masked_belief,
+            pass_logits=pass_logits,
         )
         return out.__dict__ if return_dict else out
 
@@ -1470,16 +1657,16 @@ def count_parameters(module: nn.Module, trainable_only: bool = False) -> int:
     return sum(p.numel() for p in module.parameters())
 
 
-def estimate_teacher_flops(cfg: V4TeacherConfig, hist_len: int = 26) -> dict[str, float]:
+def estimate_teacher_flops(cfg: V4TeacherConfig, hist_len: int = 52) -> dict[str, float]:
     """Exact theoretical forward FLOPs (2 * MACs) per position for `PlayBeliefTransformerV4`.
 
-    `hist_len=26` is the exact mid-hand average (uniform over plies `0..51`); pass `hist_len=51`
-    for worst-case trick-12 FLOPs.
+    `hist_len=52` matches the default fixed-shape `[B, 52]` history tensor (padded to `cfg.hist_seq_len(52)`).
+    Pass a smaller `hist_len` only when evaluating sliced short-history batches.
     """
     D = cfg.d_model
     F_dim = cfg.d_ff
-    S_h = 1 + hist_len
-    S_c = 53  # [GLOBAL] + 52 cards
+    S_h = cfg.hist_seq_len(hist_len)
+    S_c = cfg.card_seq_len
 
     # Linear projections: 2 * in * out * tokens
     # Attention QK^T + AV: 4 * S_q * S_k * D
@@ -1502,14 +1689,16 @@ def estimate_teacher_flops(cfg: V4TeacherConfig, hist_len: int = 26) -> dict[str
         + 2 * (D * NUM_VALUE_LOGITS)                  # value_factored_head
         + 2 * ((D + NUM_STUDENT_SCORE_CTX) * cfg.utility_hidden + cfg.utility_hidden * 4)
         + 2 * 52 * (D * (D // 2) + (D // 2) * 3)     # belief_card_head
+        + (2 * 52 * (D * (D // 2) + (D // 2) * 1) if cfg.with_pass_head else 0)
     )
     fwd_flops = float(hist_attn + hist_ffn + card_self + card_cross + card_ffn + enc_flops + head_flops)
     train_flops = 3.0 * fwd_flops  # forward + backward (activation + weight grads)
 
-    # H100 SXM5 BF16 peak = 989 TFLOPS; realistic short-seq FlashAttention MFU at B=1024..2048: 30-45%
     h100_peak_bf16 = 989e12
     return {
         "hist_len": float(hist_len),
+        "S_c": float(S_c),
+        "S_h": float(S_h),
         "fwd_mflops": fwd_flops / 1e6,
         "train_mflops": train_flops / 1e6,
         "h100_fwd_pos_per_sec_35pct_mfu": (0.35 * h100_peak_bf16) / fwd_flops,

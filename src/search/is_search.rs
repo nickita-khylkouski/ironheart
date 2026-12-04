@@ -963,6 +963,18 @@ impl BeliefMixtureConfig {
         }
     }
 
+    /// Smooth cosine schedule decaying from `lambda_early` at trick 0 to `0.0` at trick 6
+    /// (exact DD boundary), designed to pair with [`Self::adaptive_lambda`].
+    pub fn adaptive_cosine(lambda_early: f64) -> Self {
+        Self {
+            lambda_early: lambda_early.clamp(0.0, 1.0),
+            lambda_late: 0.0,
+            decay_start_trick: 0,
+            decay_end_trick: 6,
+            schedule: BeliefMixSchedule::Cosine,
+        }
+    }
+
     /// Compute the public/uniform mixing weight `lambda(trick_idx) in [0.0, 1.0]`.
     #[inline]
     pub fn lambda_for_trick(&self, trick_idx: u8) -> f64 {
@@ -989,6 +1001,112 @@ impl BeliefMixtureConfig {
             BeliefMixSchedule::Cosine => 0.5 * (1.0 + (std::f64::consts::PI * progress).cos()),
         };
         (late + (early - late) * decay).clamp(0.0, 1.0)
+    }
+
+    /// Sharpness- and ambiguity-adaptive mixing weight in `[0.0, 0.40]`.
+    ///
+    /// Boosts public/uniform smoothing when the neural belief is highly peaked (sharp) while
+    /// many unseen cards remain free (early tricks / off-policy opponents), and tapers cleanly
+    /// when public void constraints already dominate or beliefs are already well-calibrated.
+    #[inline]
+    pub fn adaptive_lambda(&self, private: &PreparedBelief, trick_idx: u8) -> f64 {
+        let base = self.lambda_for_trick(trick_idx);
+        if base <= 1e-9 || private.free_cards.is_empty() {
+            return 0.0;
+        }
+        let sharpness = belief_sharpness_u01(private);
+        let unseen_frac = (private.free_cards.len() as f64 / 39.0).clamp(0.0, 1.0);
+        let mult = 0.65 + 1.10 * sharpness * (0.40 + 0.60 * unseen_frac);
+        (base * mult).clamp(0.0, 0.40)
+    }
+}
+
+/// O(N) gauge-invariant normalized KL-from-uniform sharpness score in `[0.0, 1.0]` across all
+/// free cards with `>= 2` legally allowed opponents (`0.0` = perfectly uniform, `1.0` = maximally
+/// peaked).
+///
+/// Column-centers per-opponent logits across allowed free cards before computing row-wise KL
+/// because capacity-constrained Gibbs / Exact-DP / Sinkhorn beliefs are invariant to arbitrary
+/// column shifts `L[i][j] += b_j`.
+pub fn belief_sharpness_u01(private: &PreparedBelief) -> f64 {
+    let mut col_sum = [0.0_f64; 3];
+    let mut col_cnt = [0usize; 3];
+    for (i, &mask) in private.allowed_masks.iter().enumerate() {
+        if mask.count_ones() < 2 {
+            continue;
+        }
+        let row = private.logits[i];
+        for j in 0..3 {
+            if (mask & (1 << j)) != 0 {
+                let v = f64::from(row[j]);
+                if v.is_finite() {
+                    col_sum[j] += v;
+                    col_cnt[j] += 1;
+                }
+            }
+        }
+    }
+    let col_mean = std::array::from_fn::<f64, 3, _>(|j| {
+        if col_cnt[j] > 0 {
+            col_sum[j] / (col_cnt[j] as f64)
+        } else {
+            0.0
+        }
+    });
+
+    let mut sum_kl = 0.0_f64;
+    let mut count = 0usize;
+    for (i, &mask) in private.allowed_masks.iter().enumerate() {
+        let k = mask.count_ones() as usize;
+        if k < 2 {
+            continue;
+        }
+        let row = private.logits[i];
+        let mut centered = [0.0_f64; 3];
+        let mut max_l = f64::NEG_INFINITY;
+        for j in 0..3 {
+            if (mask & (1 << j)) != 0 {
+                let v = f64::from(row[j]) - col_mean[j];
+                centered[j] = v;
+                if v > max_l {
+                    max_l = v;
+                }
+            }
+        }
+        if !max_l.is_finite() {
+            continue;
+        }
+        let mut z = 0.0_f64;
+        let mut probs = [0.0_f64; 3];
+        for j in 0..3 {
+            if (mask & (1 << j)) != 0 {
+                let e = (centered[j] - max_l).exp();
+                probs[j] = e;
+                z += e;
+            }
+        }
+        if z <= 0.0 {
+            continue;
+        }
+        let inv_z = 1.0 / z;
+        let mut entropy = 0.0_f64;
+        for j in 0..3 {
+            if (mask & (1 << j)) != 0 {
+                let p = probs[j] * inv_z;
+                if p > 1e-12 {
+                    entropy -= p * p.ln();
+                }
+            }
+        }
+        let max_h = (k as f64).ln();
+        let kl_norm = ((max_h - entropy) / max_h).clamp(0.0, 1.0);
+        sum_kl += kl_norm;
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum_kl / (count as f64)
     }
 }
 
@@ -1143,7 +1261,15 @@ pub fn build_mixed_prepared_belief(
     trick_idx: u8,
     cfg: &BeliefMixtureConfig,
 ) -> Result<PreparedBelief, InconsistentObservation> {
-    let lambda = cfg.lambda_for_trick(trick_idx);
+    build_mixed_prepared_belief_with_lambda(private, cfg.lambda_for_trick(trick_idx))
+}
+
+/// Build a single logit-tempered [`PreparedBelief`] with an explicit mixing weight `lambda`.
+pub fn build_mixed_prepared_belief_with_lambda(
+    private: &PreparedBelief,
+    lambda: f64,
+) -> Result<PreparedBelief, InconsistentObservation> {
+    let lambda = lambda.clamp(0.0, 1.0);
     if lambda <= 1e-9 || private.free_cards.is_empty() {
         return Ok(private.clone());
     }
@@ -1167,6 +1293,12 @@ impl PreparedMixedBelief {
     /// Wrap a prepared private neural belief with its trick-dependent uniform smoothing component.
     pub fn from_private(private: PreparedBelief, trick_idx: u8, cfg: &BeliefMixtureConfig) -> Self {
         let lambda = cfg.lambda_for_trick(trick_idx);
+        Self::from_private_with_lambda(private, lambda)
+    }
+
+    /// Wrap a prepared private neural belief with an explicit uniform mixing weight `lambda`.
+    pub fn from_private_with_lambda(private: PreparedBelief, lambda: f64) -> Self {
+        let lambda = lambda.clamp(0.0, 1.0);
         if lambda <= 1e-9 || private.free_cards.is_empty() {
             return Self {
                 private,
@@ -1390,6 +1522,9 @@ pub struct AlphaMuConfig {
     pub ply2_min_worlds: usize,
     /// Maximum continuation rollouts allocated to ply-2 recursion per root (default: `36`).
     pub ply2_max_rollouts: usize,
+    /// When true (v2_simd), reserve rollouts for remaining root candidates before ply-2 recursion
+    /// and retain completed `[0, 1]` root evaluations if a 3rd candidate hits `max_rollouts`.
+    pub retain_completed_on_cap: bool,
 }
 
 impl Default for AlphaMuConfig {
@@ -1420,6 +1555,33 @@ impl AlphaMuConfig {
             max_rollouts: 144,
             ply2_min_worlds: 6,
             ply2_max_rollouts: 36,
+            retain_completed_on_cap: false,
+        }
+    }
+
+    /// SIMD-funded v11.5/v12 αμ configuration: 32 worlds, 320 rollout cap, 15 ms wall cap,
+    /// ply-2 rollout reservation, and graceful top-2 retention if candidate #3 hits cap.
+    pub const fn v2_simd() -> Self {
+        Self {
+            max_trick_idx: 5,
+            max_ply: 2,
+            max_root_candidates: 3,
+            max_worlds: 32,
+            max_followups: 3,
+            min_bucket_support: 3,
+            allow_coarse_fallback: true,
+            min_repeat_mass: 0.20,
+            close_gap_u01: 0.030,
+            close_gap_se: 1.65,
+            followup_margin_u01: 0.0025,
+            followup_margin_se: 0.70,
+            root_override_margin_u01: 0.002,
+            root_override_margin_se: 0.80,
+            budget_ms: 15,
+            max_rollouts: 320,
+            ply2_min_worlds: 6,
+            ply2_max_rollouts: 64,
+            retain_completed_on_cap: true,
         }
     }
 
@@ -1834,6 +1996,7 @@ fn eval_supported_bucket<O: AlphaMuOracle + ?Sized, T: Fn() -> Duration>(
     advanced_states: &[HandState],
     base_branches: &[AlphaMuBranch],
     remaining_ply: u8,
+    ply2_reserve: usize,
     rollouts_left: &mut usize,
     stats: &mut AlphaMuStats,
     is_ply2: bool,
@@ -1961,39 +2124,42 @@ fn eval_supported_bucket<O: AlphaMuOracle + ?Sized, T: Fn() -> Duration>(
                         world_idx: base_branches[idx].world_idx,
                     })
                     .collect();
+                let avail_for_ply2 = rollouts_left.saturating_sub(ply2_reserve);
                 let init_ply2 = env
                     .cfg
                     .ply2_max_rollouts
                     .saturating_sub(stats.ply2_rollouts_used)
-                    .min(*rollouts_left);
-                let mut ply2_left = init_ply2;
-                let sub_cands = [followups[m0], followups[m1]];
-                let ply2_res = eval_ply_states(
-                    env,
-                    &sub_branches,
-                    &sub_cands,
-                    1,
-                    &mut ply2_left,
-                    stats,
-                    true,
-                );
-                let consumed = init_ply2.saturating_sub(ply2_left);
-                *rollouts_left = rollouts_left.saturating_sub(consumed);
-                match ply2_res {
-                    Ok(ply2_evals) => {
-                        if ply2_evals
-                            .iter()
-                            .any(|e| e.supported_weight_frac >= env.cfg.min_repeat_mass)
-                        {
-                            q_mat[m0] = ply2_evals[0].shared_vals.clone();
-                            q_mat[m1] = ply2_evals[1].shared_vals.clone();
-                            stats.ply2_buckets_refined += 1;
+                    .min(avail_for_ply2);
+                if init_ply2 >= 2 * n {
+                    let mut ply2_left = init_ply2;
+                    let sub_cands = [followups[m0], followups[m1]];
+                    let ply2_res = eval_ply_states(
+                        env,
+                        &sub_branches,
+                        &sub_cands,
+                        1,
+                        &mut ply2_left,
+                        stats,
+                        true,
+                    );
+                    let consumed = init_ply2.saturating_sub(ply2_left);
+                    *rollouts_left = rollouts_left.saturating_sub(consumed);
+                    match ply2_res {
+                        Ok(ply2_evals) => {
+                            if ply2_evals
+                                .iter()
+                                .any(|e| e.supported_weight_frac >= env.cfg.min_repeat_mass)
+                            {
+                                q_mat[m0] = ply2_evals[0].shared_vals.clone();
+                                q_mat[m1] = ply2_evals[1].shared_vals.clone();
+                                stats.ply2_buckets_refined += 1;
+                            }
                         }
+                        Err(AlphaMuStop::RolloutCap) => {
+                            // Gracefully keep ply-1 evaluations when only the ply-2 rollout sub-cap fired.
+                        }
+                        Err(AlphaMuStop::Deadline) => return Err(AlphaMuStop::Deadline),
                     }
-                    Err(AlphaMuStop::RolloutCap) => {
-                        // Gracefully keep ply-1 evaluations when only the ply-2 rollout sub-cap fired.
-                    }
-                    Err(AlphaMuStop::Deadline) => return Err(AlphaMuStop::Deadline),
                 }
             }
         }
@@ -2088,80 +2254,53 @@ fn eval_ply_states<O: AlphaMuOracle + ?Sized, T: Fn() -> Duration>(
     let min_support = env.cfg.min_bucket_support.max(2);
     let mut results = Vec::with_capacity(candidates.len());
 
-    for &cand in candidates {
+    for (cand_pos, &cand) in candidates.iter().enumerate() {
         env.check_deadline()?;
-        let mut advanced_states = Vec::with_capacity(n);
-        let mut coarse_keys = Vec::with_capacity(n);
-        let mut exact_buckets: HashMap<BucketKey, Vec<usize>> = HashMap::new();
-        let mut shared_vals = vec![0.0_f64; n];
-        let mut fused_vals = vec![0.0_f64; n];
+        let remaining_cands = candidates.len().saturating_sub(cand_pos + 1);
+        let ply2_reserve = if env.cfg.retain_completed_on_cap && !is_ply2 {
+            remaining_cands.saturating_mul(n).saturating_mul(2)
+        } else {
+            0
+        };
+        let eval_cand = |rollouts_left: &mut usize,
+                         stats: &mut AlphaMuStats|
+         -> Result<PlyCandidateEval, AlphaMuStop> {
+            let mut advanced_states = Vec::with_capacity(n);
+            let mut coarse_keys = Vec::with_capacity(n);
+            let mut exact_buckets: HashMap<BucketKey, Vec<usize>> = HashMap::new();
+            let mut shared_vals = vec![0.0_f64; n];
+            let mut fused_vals = vec![0.0_f64; n];
 
-        for (i, b) in base_branches.iter().enumerate() {
-            let (exact_key, coarse_key, next_state) =
-                advance_alpha_mu(env, b.state, cand, b.world_idx)?;
-            if next_state.is_finished() {
-                let tv = f64::from(terminal(&next_state, env.root.seat));
-                shared_vals[i] = tv;
-                fused_vals[i] = tv;
-            } else {
-                exact_buckets.entry(exact_key).or_default().push(i);
-            }
-            advanced_states.push(next_state);
-            coarse_keys.push(coarse_key);
-        }
-
-        // Deterministic traversal order across exact buckets.
-        let mut exact_groups: Vec<(BucketKey, Vec<usize>)> = exact_buckets.into_iter().collect();
-        exact_groups
-            .sort_unstable_by_key(|(k, _)| (k.root_candidate, k.event_count, k.events));
-
-        let mut supported_weight = 0.0_f64;
-        let mut exact_supported = 0usize;
-        let mut coarse_supported = 0usize;
-        let mut changed_followups = 0usize;
-        let mut sparse_indices: Vec<usize> = Vec::new();
-
-        // Tier 1: Exact IS buckets with sufficient support.
-        for (_, members) in exact_groups {
-            if members.len() >= min_support {
-                exact_supported += 1;
-                supported_weight += members
-                    .iter()
-                    .map(|&idx| base_branches[idx].weight)
-                    .sum::<f64>();
-                let changed = eval_supported_bucket(
-                    env,
-                    &members,
-                    &advanced_states,
-                    base_branches,
-                    remaining_ply,
-                    rollouts_left,
-                    stats,
-                    is_ply2,
-                    &mut shared_vals,
-                    &mut fused_vals,
-                )?;
-                changed_followups += usize::from(changed);
-            } else {
-                sparse_indices.extend(members);
-            }
-        }
-
-        // Tier 2 (optional): Pool sparse exact buckets into public-observable CoarseIsKey buckets.
-        let mut unsupported_indices: Vec<usize> = Vec::new();
-        if env.cfg.allow_coarse_fallback && sparse_indices.len() >= min_support {
-            let mut coarse_buckets: HashMap<CoarseIsKey, Vec<usize>> = HashMap::new();
-            for idx in sparse_indices {
-                if let Some(ck) = coarse_keys[idx] {
-                    coarse_buckets.entry(ck).or_default().push(idx);
+            for (i, b) in base_branches.iter().enumerate() {
+                let (exact_key, coarse_key, next_state) =
+                    advance_alpha_mu(env, b.state, cand, b.world_idx)?;
+                if next_state.is_finished() {
+                    let tv = f64::from(terminal(&next_state, env.root.seat));
+                    shared_vals[i] = tv;
+                    fused_vals[i] = tv;
+                } else {
+                    exact_buckets.entry(exact_key).or_default().push(i);
                 }
+                advanced_states.push(next_state);
+                coarse_keys.push(coarse_key);
             }
-            let mut coarse_groups: Vec<(CoarseIsKey, Vec<usize>)> =
-                coarse_buckets.into_iter().collect();
-            coarse_groups.sort_unstable_by_key(|(k, _)| *k);
-            for (_, members) in coarse_groups {
+
+            // Deterministic traversal order across exact buckets.
+            let mut exact_groups: Vec<(BucketKey, Vec<usize>)> =
+                exact_buckets.into_iter().collect();
+            exact_groups
+                .sort_unstable_by_key(|(k, _)| (k.root_candidate, k.event_count, k.events));
+
+            let mut supported_weight = 0.0_f64;
+            let mut exact_supported = 0usize;
+            let mut coarse_supported = 0usize;
+            let mut changed_followups = 0usize;
+            let mut sparse_indices: Vec<usize> = Vec::new();
+
+            // Tier 1: Exact IS buckets with sufficient support.
+            for (_, members) in exact_groups {
                 if members.len() >= min_support {
-                    coarse_supported += 1;
+                    exact_supported += 1;
                     supported_weight += members
                         .iter()
                         .map(|&idx| base_branches[idx].weight)
@@ -2172,6 +2311,7 @@ fn eval_ply_states<O: AlphaMuOracle + ?Sized, T: Fn() -> Duration>(
                         &advanced_states,
                         base_branches,
                         remaining_ply,
+                        ply2_reserve,
                         rollouts_left,
                         stats,
                         is_ply2,
@@ -2180,48 +2320,98 @@ fn eval_ply_states<O: AlphaMuOracle + ?Sized, T: Fn() -> Duration>(
                     )?;
                     changed_followups += usize::from(changed);
                 } else {
-                    unsupported_indices.extend(members);
+                    sparse_indices.extend(members);
                 }
             }
-        } else {
-            unsupported_indices = sparse_indices;
-        }
 
-        // Tier 3: Unsupported singleton/tiny buckets strictly play baseline policy b_0 (zero fusion!).
-        unsupported_indices.sort_unstable();
-        for idx in unsupported_indices {
-            let v = observation(&advanced_states[idx], env.root.seat, env.root);
-            let b0 = env
-                .oracle
-                .rank_focal_followups(&v, 1)
-                .first()
-                .copied()
-                .unwrap_or_else(|| v.legal_moves().first().unwrap());
-            let q = env.eval_continuation(
-                &advanced_states[idx],
-                b0,
-                base_branches[idx].world_idx,
-                rollouts_left,
-                stats,
-                is_ply2,
-            )?;
-            shared_vals[idx] = q;
-            fused_vals[idx] = q;
-        }
+            // Tier 2 (optional): Pool sparse exact buckets into public-observable CoarseIsKey buckets.
+            let mut unsupported_indices: Vec<usize> = Vec::new();
+            if env.cfg.allow_coarse_fallback && sparse_indices.len() >= min_support {
+                let mut coarse_buckets: HashMap<CoarseIsKey, Vec<usize>> = HashMap::new();
+                for idx in sparse_indices {
+                    if let Some(ck) = coarse_keys[idx] {
+                        coarse_buckets.entry(ck).or_default().push(idx);
+                    }
+                }
+                let mut coarse_groups: Vec<(CoarseIsKey, Vec<usize>)> =
+                    coarse_buckets.into_iter().collect();
+                coarse_groups.sort_unstable_by_key(|(k, _)| *k);
+                for (_, members) in coarse_groups {
+                    if members.len() >= min_support {
+                        coarse_supported += 1;
+                        supported_weight += members
+                            .iter()
+                            .map(|&idx| base_branches[idx].weight)
+                            .sum::<f64>();
+                        let changed = eval_supported_bucket(
+                            env,
+                            &members,
+                            &advanced_states,
+                            base_branches,
+                            remaining_ply,
+                            ply2_reserve,
+                            rollouts_left,
+                            stats,
+                            is_ply2,
+                            &mut shared_vals,
+                            &mut fused_vals,
+                        )?;
+                        changed_followups += usize::from(changed);
+                    } else {
+                        unsupported_indices.extend(members);
+                    }
+                }
+            } else {
+                unsupported_indices = sparse_indices;
+            }
 
-        let supported_weight_frac = if total_weight > 0.0 {
-            (supported_weight / total_weight).clamp(0.0, 1.0)
-        } else {
-            0.0
+            // Tier 3: Unsupported singleton/tiny buckets strictly play baseline policy b_0 (zero fusion!).
+            unsupported_indices.sort_unstable();
+            for idx in unsupported_indices {
+                let v = observation(&advanced_states[idx], env.root.seat, env.root);
+                let b0 = env
+                    .oracle
+                    .rank_focal_followups(&v, 1)
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| v.legal_moves().first().unwrap());
+                let q = env.eval_continuation(
+                    &advanced_states[idx],
+                    b0,
+                    base_branches[idx].world_idx,
+                    rollouts_left,
+                    stats,
+                    is_ply2,
+                )?;
+                shared_vals[idx] = q;
+                fused_vals[idx] = q;
+            }
+
+            let supported_weight_frac = if total_weight > 0.0 {
+                (supported_weight / total_weight).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Ok(PlyCandidateEval {
+                shared_vals,
+                fused_vals,
+                supported_weight_frac,
+                exact_supported_buckets: exact_supported,
+                coarse_supported_buckets: coarse_supported,
+                changed_followups,
+            })
         };
-        results.push(PlyCandidateEval {
-            shared_vals,
-            fused_vals,
-            supported_weight_frac,
-            exact_supported_buckets: exact_supported,
-            coarse_supported_buckets: coarse_supported,
-            changed_followups,
-        });
+
+        match eval_cand(rollouts_left, stats) {
+            Ok(ev) => results.push(ev),
+            Err(AlphaMuStop::RolloutCap)
+                if env.cfg.retain_completed_on_cap && !is_ply2 && results.len() >= 2 =>
+            {
+                stats.rollout_cap_hit = true;
+                break;
+            }
+            Err(stop) => return Err(stop),
+        }
     }
 
     Ok(results)
@@ -3676,5 +3866,202 @@ mod tests {
         let late_mixed = PreparedMixedBelief::from_private(private, 7, &mix_cfg);
         assert_eq!(late_mixed.lambda(), 0.0);
         assert!(late_mixed.uniform().is_none());
+    }
+
+    #[test]
+    fn adaptive_belief_sharpness_and_cosine_lambda() {
+        let my_hand = CardSet::from_card(Card(0)).with(Card(1));
+        let base_hands = [my_hand, CardSet::EMPTY, CardSet::EMPTY, CardSet::EMPTY];
+        let free_cards = vec![2, 3, 4, 5, 6, 7];
+        let caps = [2, 2, 2];
+        let allowed = vec![[true, true, true]; 6];
+
+        let uniform_pb = PreparedBelief::from_parts(
+            0,
+            base_hands,
+            free_cards.clone(),
+            caps,
+            allowed.clone(),
+            vec![[0.0, 0.0, 0.0]; 6],
+        )
+        .unwrap();
+        let sharp_pb = PreparedBelief::from_parts(
+            0,
+            base_hands,
+            free_cards,
+            caps,
+            allowed,
+            vec![
+                [8.0, -8.0, -8.0],
+                [8.0, -8.0, -8.0],
+                [-8.0, 8.0, -8.0],
+                [-8.0, 8.0, -8.0],
+                [-8.0, -8.0, 8.0],
+                [-8.0, -8.0, 8.0],
+            ],
+        )
+        .unwrap();
+
+        let s_unif = belief_sharpness_u01(&uniform_pb);
+        let s_sharp = belief_sharpness_u01(&sharp_pb);
+        assert!(s_unif < 1e-6, "uniform sharpness should be ~0, got {s_unif}");
+        assert!(s_sharp > 0.85, "sharp belief sharpness should be high, got {s_sharp}");
+
+        let cfg = BeliefMixtureConfig::adaptive_cosine(0.20);
+        let lam_unif_t0 = cfg.adaptive_lambda(&uniform_pb, 0);
+        let lam_sharp_t0 = cfg.adaptive_lambda(&sharp_pb, 0);
+        assert!(
+            lam_sharp_t0 > lam_unif_t0 + 0.05,
+            "sharp belief should receive stronger early smoothing: sharp={lam_sharp_t0} vs unif={lam_unif_t0}"
+        );
+        assert!(lam_sharp_t0 <= 0.35 + 1e-9);
+        assert_eq!(cfg.adaptive_lambda(&sharp_pb, 7), 0.0);
+
+        let mut prev = lam_sharp_t0;
+        for t in 1..=7 {
+            let cur = cfg.adaptive_lambda(&sharp_pb, t);
+            assert!(cur <= prev + 1e-12);
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn alpha_mu_v2_retains_top2_on_candidate3_rollout_cap() {
+        let st = early_lead_state();
+        let root = st.view_for(st.current_player());
+        let legal: Vec<Card> = root.legal_moves().iter().collect();
+        assert!(legal.len() >= 3);
+        let cands = [legal[0], legal[1], legal[2]];
+
+        // 4 identical worlds give 1 exact supported bucket per candidate.
+        let worlds: Vec<SampledWorld> = (0..4)
+            .map(|_| SampledWorld {
+                hands: st.hands,
+                weight: 1.0,
+            })
+            .collect();
+        let policy = Wave1HeuristicProvider::default();
+        let oracle = PolicyValueAlphaMuOracle {
+            policy: &policy,
+            seed: 0xC0FFEE,
+        };
+
+        // Each candidate with 4 worlds and max_followups=2 needs 8 rollouts.
+        // Setting max_rollouts=18 allows candidates 0 & 1 (16 rollouts) to complete
+        // and forces candidate 2 to hit RolloutCap after 2 rollouts.
+        let base_cfg = AlphaMuConfig {
+            max_ply: 1,
+            max_root_candidates: 3,
+            max_worlds: 4,
+            max_followups: 2,
+            min_bucket_support: 2,
+            max_rollouts: 18,
+            budget_ms: 500,
+            retain_completed_on_cap: false,
+            ..AlphaMuConfig::production_default()
+        };
+        let v1_res = refine_root_alpha_mu(
+            &oracle,
+            &root,
+            &cands,
+            &worlds,
+            &base_cfg,
+            || Duration::ZERO,
+        );
+        assert!(v1_res.stats.rollout_cap_hit);
+        assert!(
+            v1_res.candidates.is_empty(),
+            "v1 production_default discards all candidates on RolloutCap"
+        );
+        assert!(!v1_res.overrode_leader);
+
+        let v2_cfg = AlphaMuConfig {
+            retain_completed_on_cap: true,
+            ..base_cfg
+        };
+        let v2_res = refine_root_alpha_mu(
+            &oracle,
+            &root,
+            &cands,
+            &worlds,
+            &v2_cfg,
+            || Duration::ZERO,
+        );
+        assert!(v2_res.stats.rollout_cap_hit);
+        assert_eq!(
+            v2_res.candidates.len(),
+            2,
+            "v2 retain_completed_on_cap should keep completed top-2 evaluations"
+        );
+        assert_eq!(v2_res.candidates[0].card, cands[0]);
+        assert_eq!(v2_res.candidates[1].card, cands[1]);
+        assert!(root.legal_moves().contains(v2_res.chosen_card));
+    }
+
+    #[test]
+    fn belief_sharpness_is_column_gauge_invariant() {
+        let my_hand = CardSet::from_card(Card(0)).with(Card(1));
+        let base_hands = [my_hand, CardSet::EMPTY, CardSet::EMPTY, CardSet::EMPTY];
+        let free_cards = vec![2, 3, 4, 5, 6, 7];
+        let caps = [2, 2, 2];
+        let allowed = vec![
+            [true, true, true],
+            [false, true, true],
+            [true, true, true],
+            [true, true, true],
+            [true, true, true],
+            [true, true, true],
+        ];
+        // Uniform belief with a large benign column gauge bias [+2.4, -1.1, -1.3]:
+        let biased_unif = vec![[2.4, -1.1, -1.3]; 6];
+        let pb_unif = PreparedBelief::from_parts(
+            0,
+            base_hands,
+            free_cards.clone(),
+            caps,
+            allowed.clone(),
+            biased_unif,
+        )
+        .unwrap();
+        assert!(
+            belief_sharpness_u01(&pb_unif) < 1e-12,
+            "uniform belief with column gauge offset must have ~0 sharpness, got {}",
+            belief_sharpness_u01(&pb_unif)
+        );
+
+        // Non-uniform belief: adding arbitrary column offsets b = [+3.25, -1.75, +0.9] must
+        // preserve sharpness identically.
+        let base_logits = vec![
+            [2.0, -0.5, -1.5],
+            [0.0, 0.8, -0.8],
+            [-1.0, 1.5, -0.5],
+            [0.3, -0.2, -0.1],
+            [-0.4, -0.4, 0.8],
+            [1.1, -0.9, -0.2],
+        ];
+        let shift = [3.25f32, -1.75f32, 0.90f32];
+        let shifted_logits: Vec<[f32; 3]> = base_logits
+            .iter()
+            .map(|r| [r[0] + shift[0], r[1] + shift[1], r[2] + shift[2]])
+            .collect();
+        let pb_base = PreparedBelief::from_parts(
+            0,
+            base_hands,
+            free_cards.clone(),
+            caps,
+            allowed.clone(),
+            base_logits,
+        )
+        .unwrap();
+        let pb_shifted =
+            PreparedBelief::from_parts(0, base_hands, free_cards, caps, allowed, shifted_logits)
+                .unwrap();
+        let s_base = belief_sharpness_u01(&pb_base);
+        let s_shifted = belief_sharpness_u01(&pb_shifted);
+        assert!(s_base > 0.15, "expected non-trivial sharpness, got {s_base}");
+        assert!(
+            (s_base - s_shifted).abs() < 1e-6,
+            "sharpness must be invariant to column gauge shift: base={s_base} vs shifted={s_shifted}"
+        );
     }
 }
