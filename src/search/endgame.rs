@@ -576,18 +576,19 @@ const PAIR_IDX: [[usize; 4]; 4] = [
 ];
 
 /// Memoized exact 4-seat `(ub[4], lb[4], pair_ub[6])` score-envelope entry
-/// (64 bytes = 1 CPU cache line), keyed by exact
-/// `(hand_points, rem_pts, qs_lump, moon_mask, bounds_gen)`.
+/// (128 bytes including four lexicographic ceilings), keyed by exact
+/// `(hand_points, rem_pts, qs_lump, queen_mask, moon_mask, bounds_gen)`.
 #[derive(Copy, Clone, Default)]
 #[repr(C, align(64))]
 struct BoundsCacheEntry {
     key: u64,
+    lex: [[f32; 4]; 4],
     ub: [f32; 4],
     lb: [f32; 4],
     pair_ub: [f32; 6],
 }
 
-const _: () = assert!(std::mem::size_of::<BoundsCacheEntry>() == 64);
+const _: () = assert!(std::mem::size_of::<BoundsCacheEntry>() == 128);
 
 /// splitmix64 finalizer: excellent avalanche in a few integer ops.
 #[inline(always)]
@@ -1147,12 +1148,8 @@ impl EndgameSolver {
         moon_mask: u8,
     ) -> BoundsCacheEntry {
         // Each hand total fits in five bits. Use spare bits in the first two
-        // bytes for recipient restrictions and keep the unrestricted cache key.
-        let restricted = if qs_lump && queen_mask != 15 {
-            u64::from(queen_mask)
-        } else {
-            0
-        };
+        // bytes for recipient restrictions.
+        let restricted = if qs_lump { u64::from(queen_mask) } else { 0 };
         let key: u64 = (hand_points[0] as u64)
             | ((hand_points[1] as u64) << 8)
             | ((hand_points[2] as u64) << 16)
@@ -1176,9 +1173,10 @@ impl EndgameSolver {
         {
             self.prof.bounds_miss += 1;
         }
-        let (ub, lb, pair_ub) = compute_bounds(ctx, hand_points, rem_pts, qs_lump, queen_mask, moon_mask);
+        let (ub, lb, pair_ub, lex) = compute_bounds(ctx, hand_points, rem_pts, qs_lump, queen_mask, moon_mask);
         let new_entry = BoundsCacheEntry {
             key,
+            lex,
             ub,
             lb,
             pair_ub,
@@ -1776,8 +1774,8 @@ impl EndgameSolver {
                     break;
                 }
 
-                // All four components must be optimal to skip possible primary ties.
-                if have_best && best == ub {
+                // Every reachable child payoff lies in this seat’s terminal envelope.
+                if have_best && best == bounds.lex[player] {
                     self.record_killer(cards_rem, player, card);
                     #[cfg(test)]
                     {
@@ -1946,7 +1944,7 @@ fn compute_bounds(
     qs_lump: bool,
     queen_mask: u8,
     moon_mask: u8,
-) -> ([f32; 4], [f32; 4], [f32; 6]) {
+) -> ([f32; 4], [f32; 4], [f32; 6], [[f32; 4]; 4]) {
     if rem_pts == 0 {
         let u = ctx.terminal(hand_points);
         let pair_ub = [
@@ -1957,9 +1955,10 @@ fn compute_bounds(
             u[1] + u[3],
             u[2] + u[3],
         ];
-        return (u, u, pair_ub);
+        return (u, u, pair_ub, [u; 4]);
     }
 
+    let mut lex = [[f32::NEG_INFINITY; 4]; 4];
     let mut ub = [0.0f32; 4];
     let mut lb = [MAX_UTILITY; 4];
     let mut pair_ub = [0.0f32; 6];
@@ -1979,6 +1978,7 @@ fn compute_bounds(
                 &mut ub,
                 &mut lb,
                 &mut pair_ub,
+                &mut lex,
             );
             q_seat += 1;
         }
@@ -1991,10 +1991,11 @@ fn compute_bounds(
             &mut ub,
             &mut lb,
             &mut pair_ub,
+            &mut lex,
         );
     }
 
-    (ub, lb, pair_ub)
+    (ub, lb, pair_ub, lex)
 }
 
 /// Exact enumeration of all 4-seat partitions of `rem` points added to `hp`,
@@ -2009,6 +2010,7 @@ fn enumerate_exact_bounds(
     ub: &mut [f32; 4],
     lb: &mut [f32; 4],
     pair_ub: &mut [f32; 6],
+    lex: &mut [[f32; 4]; 4],
 ) {
     let base = [
         ctx.match_scores[0].saturating_add(hp[0] as i16),
@@ -2084,6 +2086,9 @@ fn enumerate_exact_bounds(
                         ctx.objective,
                     )
                 };
+                for (seat, ceiling) in lex.iter_mut().enumerate() {
+                    if prefers(u, *ceiling, seat) { *ceiling = u; }
+                }
                 if u[0] > ub[0] { ub[0] = u[0]; }
                 if u[1] > ub[1] { ub[1] = u[1]; }
                 if u[2] > ub[2] { ub[2] = u[2]; }
@@ -3237,6 +3242,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_queen_envelope_has_no_attainable_ceiling() {
+        let ctx = SearchCtx::new_full([0; 4], 75, crate::core::rules::MatchObjective::PlayOkSharedFirst, true, true);
+        let mut solver = EndgameSolver::new();
+        let unrestricted = solver.get_bounds(&ctx, [13, 0, 0, 0], 13, true, 15, 1);
+        let empty = solver.get_bounds(&ctx, [13, 0, 0, 0], 13, true, 0, 1);
+        assert_ne!(empty.key, unrestricted.key);
+        assert_eq!(empty.lex, [[f32::NEG_INFINITY; 4]; 4]);
+        assert!(unrestricted.lex.iter().flatten().all(|u| u.is_finite()));
+    }
+
+    #[test]
     fn bounds_envelope_soundness_fuzz() {
         let mut rng = SmallRng::seed_from_u64(0x1234_5678_9ABC_DEF0);
         for case in 0..400 {
@@ -3275,11 +3291,12 @@ mod tests {
             let allow_minus = case % 4 == 0;
             let ctx = SearchCtx::new_full(ms, target, obj, allow_minus, allow_minus);
             let moon_mask = moon_mask_from_pts(hp, rem_pts);
-            let (ub, lb, pair_ub) = compute_bounds(&ctx, hp, rem_pts, qs_lump, 15, moon_mask);
+            let (ub, lb, pair_ub, lex) = compute_bounds(&ctx, hp, rem_pts, qs_lump, 15, moon_mask);
 
             // Independently verify over all feasible allocations via hand_outcome_utility_with_rules.
             let mut true_max = [0.0f32; 4];
             let mut true_min = [MAX_UTILITY; 4];
+            let mut allocations = Vec::new();
             let mut true_pair = [0.0f32; 6];
 
             let mut check_alloc = |final_hp: [u8; 4]| {
@@ -3290,6 +3307,7 @@ mod tests {
                     obj,
                     allow_minus,
                 );
+                allocations.push(u);
                 for p in 0..4 {
                     if u[p] > true_max[p] {
                         true_max[p] = u[p];
@@ -3339,6 +3357,10 @@ mod tests {
             }
 
             for p in 0..4 {
+                let maximum = allocations.iter().max_by_key(|u| {
+                    std::array::from_fn::<_, 4, _>(|i| u[(p + i) & 3].to_bits())
+                }).unwrap();
+                assert_eq!(lex[p], *maximum);
                 assert!(
                     (ub[p] - true_max[p]).abs() < 1e-5,
                     "case {case} ub[{p}]: got {} vs true {}",

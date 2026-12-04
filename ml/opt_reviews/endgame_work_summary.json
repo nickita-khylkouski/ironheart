@@ -1,0 +1,19 @@
+{
+  "baseline_e70": {
+    "completed": 32,
+    "cases": 32,
+    "total_nodes": 1238210,
+    "median_nodes": 1872.0,
+    "max_nodes": 348709
+  },
+  "corrected": {
+    "completed": 29,
+    "cases": 32,
+    "total_nodes": 2077653,
+    "median_nodes": 4867.5,
+    "max_nodes": 400006
+  },
+  "same_fixtures": true,
+  "node_ratio": 1.6779488132061604,
+  "notes": "400000-node cap, no deadline, 32 fixed hold positions with 3\u20136 tricks remaining; node-work diagnostic only. Other arena/build work overlapped timings; do not infer quiet-host latency or strength."
+}

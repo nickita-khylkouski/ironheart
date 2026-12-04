@@ -1,0 +1,42 @@
+{
+  "split": "selection; repeatedly inspected, not final evidence",
+  "candidate_sha256": "5a0724150a17976a35f918fa7d9895a730b5bb04d17bbafb4e8bf965f86d0976",
+  "paired_changes": {
+    "direction": "candidate minus incumbent; negative is lower error",
+    "all_seat_mse": {
+      "families": 165,
+      "family_mean_delta": -0.00019594200421124697,
+      "row_mean_delta": -9.235123434336856e-05,
+      "ci95": [
+        -0.0008212479151552543,
+        0.00038821056368760755
+      ],
+      "bootstrap_draws": 10000
+    },
+    "leaf_focal_mse": {
+      "families": 165,
+      "family_mean_delta": 0.0003794744552578777,
+      "row_mean_delta": 0.00023018658976070583,
+      "ci95": [
+        -0.00022995366525719872,
+        0.0010125459550181398
+      ],
+      "bootstrap_draws": 10000
+    },
+    "sibling_gap_mse": {
+      "families": 165,
+      "family_mean_delta": -0.0007683595758862793,
+      "row_mean_delta": -0.0005997358821332455,
+      "ci95": [
+        -0.001799808832583949,
+        5.146599130512052e-06
+      ],
+      "bootstrap_draws": 10000,
+      "roots": 418,
+      "pairs": 6008
+    }
+  },
+  "loaded": [
+    "selection"
+  ]
+}
