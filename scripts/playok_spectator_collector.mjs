@@ -237,6 +237,7 @@ function parseArgs(argv) {
     allowJack: false,
     minElo: 0,
     preferredRoom: "",
+    slot: 0,
     quiet: false,
     debug: false,
     statusIntervalSec: 15,
@@ -251,6 +252,7 @@ function parseArgs(argv) {
     else if (a === "--allow-jack") opts.allowJack = true;
     else if (a === "--min-elo" && argv[i + 1]) opts.minElo = parseInt(argv[++i], 10) || 0;
     else if (a === "--room" && argv[i + 1]) opts.preferredRoom = argv[++i];
+    else if (a === "--slot" && argv[i + 1]) opts.slot = Math.max(0, parseInt(argv[++i], 10) || 0);
     else if (a === "--status-interval" && argv[i + 1]) opts.statusIntervalSec = Math.max(5, parseInt(argv[++i], 10) || 15);
     else if (a === "--quiet") opts.quiet = true;
     else if (a === "--debug") opts.debug = true;
@@ -264,6 +266,7 @@ function parseArgs(argv) {
   --allow-jack         Also spectate Jack-of-Diamonds (-10) tables (default: standard Hearts only)
   --min-elo N          Minimum mean table Elo to prefer/filter (default: 0)
   --room NAME          Preferred PlayOK room name (e.g. "#100...", "amsterdam", "#200...")
+  --slot N             Table rank offset (0 = #1 table, 1 = #2 table, ...) for zero-overlap multi-IP fleets
   --status-interval S  Seconds between status log lines (default: 15)
   --quiet              Reduce per-hand verbose logging
   --debug              Log live trick-by-trick debug trace`);
@@ -1005,6 +1008,19 @@ class SpectatorWorker {
         }
       }
       if (parsed.length > 0) this.roomsList = parsed;
+      if (this.opts.preferredRoom) {
+        const want = this.opts.preferredRoom.trim().toLowerCase();
+        if (this.currentRoomName.toLowerCase() !== want) {
+          const target = this.roomsList.find(
+            (r) => !r.isTournament && r.name.toLowerCase() === want
+          );
+          if (target && now - this.lastRoomSwitchAt > 5000) {
+            this.lastRoomSwitchAt = now;
+            this.log(`Switching from ${this.currentRoomName || "?"} -> preferred room ${target.name} (${target.count})`);
+            this.sendPkt([20], ["/join " + target.name]).catch(() => {});
+          }
+        }
+      }
       return;
     }
 
@@ -1080,7 +1096,7 @@ class SpectatorWorker {
       this.coord.stats.tablesOpened++;
       const st = this.getTableEloStats(this.openTable.players);
       this.log(
-        `Spectating #${tid} (${this.openTable.tableDesc}, avgElo=${st.avgRating}, ` +
+        `Spectating #${tid} [${this.openTable.roomName || this.currentRoomName || "?"}] (${this.openTable.tableDesc}, avgElo=${st.avgRating}, ` +
           `rated=${st.ratedCount}/4) [${this.openTable.players.join(", ")}]`
       );
       return;
@@ -1340,8 +1356,7 @@ class SpectatorWorker {
 
   selectBestTableCandidate() {
     const now = Date.now();
-    let best = null;
-    let bestScore = -Infinity;
+    const ranked = [];
     for (const lt of this.lobbyTables.values()) {
       if (lt.filledCount < 4) continue;
       if (lt.ttype === 1 || lt.ttype === 2) continue; // private tables
@@ -1365,15 +1380,13 @@ class SpectatorWorker {
       if (lt.targetScore === 75) score += 40;
       // Mild preference to avoid watching nickitak's table (already logged by live bot!)
       if (lt.players.includes("nickitak")) score -= 350;
-      // Small deterministic worker tiebreak jitter so workers spread out cleanly
-      score += ((lt.tableId * 2654435761 + this.id * 97) % 31);
-
-      if (score > bestScore) {
-        bestScore = score;
-        best = lt;
-      }
+      // Deterministic tiebreak by tableId so every worker sorts the top-N list identically
+      ranked.push({ lt, score, tableId: lt.tableId });
     }
-    return best;
+    if (ranked.length === 0) return null;
+    ranked.sort((a, b) => (b.score - a.score) || (a.tableId - b.tableId));
+    const slotIdx = (this.opts.slot || 0) % ranked.length;
+    return ranked[slotIdx].lt;
   }
 
   maybePickTable() {
@@ -1381,6 +1394,21 @@ class SpectatorWorker {
     if (this.openTable || this.pendingOpenTableId !== null) return;
     const now = Date.now();
     if (now - this.lastTableSwitchAt < 3000) return;
+
+    if (this.opts.preferredRoom) {
+      const want = this.opts.preferredRoom.trim().toLowerCase();
+      if (!this.currentRoomName || this.currentRoomName.toLowerCase() !== want) {
+        const target = this.roomsList.find(
+          (r) => !r.isTournament && r.name.toLowerCase() === want
+        );
+        if (target && now - this.lastRoomSwitchAt > 5000) {
+          this.lastRoomSwitchAt = now;
+          this.log(`Joining preferred room ${target.name} (${target.count}) before picking table`);
+          this.sendPkt([20], ["/join " + target.name]).catch(() => {});
+        }
+        return;
+      }
+    }
 
     const cand = this.selectBestTableCandidate();
     if (cand) {

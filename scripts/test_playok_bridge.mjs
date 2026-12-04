@@ -1804,4 +1804,83 @@ const playState = {
   assert.equal(/avg 1200/.test(hG.latestState.auto_join_status), false, "must never display fake avg 1200 for all-guest table");
   console.log("PASS Test 43: Pre-game isUnrated clears cleanly and all-guest stats never fabricate avg 1200");
 }
-console.log("All 43 PlayOK simulation tests passed");
+{
+  // Test 44: Expected Elo/Hour table scoring — at 1520 Elo, a 2/4 strong 1680-avg 75pt/7m table
+  // must decisively beat a 3/4 weak 1340-avg 75pt/7m table, and fast 75pt/7m must beat slow 150pt/15m.
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h.serverSend({ i: [33, 1520] });
+  h.serverSend({ i: [32, 0], s: ["#100... (40)"] });
+  h.serverSend({
+    i: [27, 3, 0, 0, 601, 1340, 0, 601, 1330, 0, 601, 1350, 0, 602, 1680, 0, 602, 1690, 0, 603, 1560, 0, 603, 1560, 0, 603, 1560],
+    s: ["low1", "low2", "low3", "hi1", "hi2", "slow1", "slow2", "slow3"],
+  });
+  h.serverSend({ i: [70, 601, 0, 1, 1, 1, 0], s: ["75, 7m", "low1", "low2", "low3", ""] });
+  h.serverSend({ i: [70, 602, 0, 1, 1, 0, 0], s: ["75, 7m", "hi1", "hi2", "", ""] });
+  h.serverSend({ i: [70, 603, 0, 1, 1, 1, 0], s: ["150, 15m", "slow1", "slow2", "slow3", ""] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  const joinPkt = h.sentPackets.find((p) => p.i[0] === 72);
+  assert.ok(joinPkt, "must pick a table");
+  assert.equal(joinPkt.i[1], 602, "2/4 1685-avg 75pt/7m (#602) must beat 3/4 1340-avg (#601) and slow 150pt/15m (#603) on Elo/hour");
+  console.log("PASS Test 44: Expected Elo/Hour picks 2/4 strong 75pt/7m over 3/4 weak and slow 150pt/15m tables");
+}
+{
+  // Test 45: Dynamic host ttype 6..9 unlocking — at 1850 Elo with >=6 players >=1800 in room,
+  // configureHostTableForMaxElo unlocks ttype=7 (1800+) instead of capping at ttype=5!
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h.serverSend({ i: [33, 1850] });
+  h.serverSend({ i: [32, 0], s: ["#100... (30)"] });
+  h.serverSend({
+    i: [27, 3, 0, 0, 0, 1820, 0, 0, 1850, 0, 0, 1900, 0, 0, 1810, 0, 0, 1880, 0, 0, 1940],
+    s: ["gm1", "gm2", "gm3", "gm4", "gm5", "gm6"],
+  });
+  h.serverSend({ i: [71, -1, 0], s: [] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h.advance(3000);
+  h.clearSent();
+  h.serverSend({ i: [73, 701] });
+  h.serverSend({ i: [88, 701, 5, 4, 0] }); // host + seated waiting
+  const ttypePkt = h.sentPackets.find((p) => p.i[0] === 82 && p.i[1] === 701 && p.s && p.s[0] === "ttype");
+  assert.ok(ttypePkt, "host must send ttype option");
+  assert.equal(ttypePkt.i[2], 7, "at 1850 Elo with 6 players >=1800, host must unlock ttype=7 (1800+)");
+  console.log("PASS Test 45: Dynamic host rating gate unlocks ttype=7 (1800+) above 1800 Elo");
+}
+{
+  // Test 46: Proactive high-Elo room hunt — when in a weak room where only a 1310-avg table is open
+  // and a known strong room (#100..., avg 1820) exists, proactively hop to #100... instead of joining the weak table!
+  const shared = new Map();
+  const h1 = createHarness(shared);
+  h1.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h1.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h1.serverSend({ i: [33, 1550] });
+  h1.serverSend({ i: [32, 0], s: ["#100... (32)\n#300... (28)"] });
+  h1.serverSend({
+    i: [27, 3, 0, 0, 0, 1810, 0, 0, 1840, 0, 0, 1800, 0, 0, 1830],
+    s: ["g1", "g2", "g3", "g4"],
+  });
+  h1.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h1.advance(1000);
+
+  // Now start in #300... where only a weak 1310-avg table is open
+  const h2 = createHarness(shared);
+  h2.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h2.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h2.serverSend({ i: [33, 1550] });
+  h2.serverSend({ i: [32, 1], s: ["#100... (32)\n#300... (28)"] });
+  h2.serverSend({
+    i: [27, 3, 0, 0, 801, 1300, 0, 801, 1320, 0, 801, 1310],
+    s: ["w1", "w2", "w3"],
+  });
+  h2.serverSend({ i: [70, 801, 0, 1, 1, 1, 0], s: ["75, 7m", "w1", "w2", "w3", ""] });
+  h2.serverSend({ i: [71, -1, 0], s: [] });
+  h2.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h2.advance(4000);
+  const hopPkt = h2.sentPackets.find((p) => p.i[0] === 20 && p.s && p.s[0] === "/join #100...");
+  assert.ok(hopPkt, "must proactively hop from weak #300... (1310-avg table) to known strong room #100... (1820-avg)");
+  assert.equal(h2.sentPackets.some((p) => p.i[0] === 72 && p.i[1] === 801), false, "must NOT sit at weak #801 before hopping to #100...");
+  console.log("PASS Test 46: Proactive high-Elo room hunt leaves weak table for known stronger room #100...");
+}
+console.log("All 46 PlayOK simulation tests passed");

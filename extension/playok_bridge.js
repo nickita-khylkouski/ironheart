@@ -1795,6 +1795,79 @@
     return sendWsPacket([82, tableId, val], [key]);
   }
 
+  function estimatePairwiseEloEv(myRating, oppRating) {
+    // True strength lower bound while climbing so we hunt the optimal Elo/hr opponent sweet spot
+    // (against much weaker opponents PlayOK gives tiny upside & huge downside; against stronger
+    // rated opponents up to ~myRating+300 we maximize expected Elo gain per match).
+    const trueStrength = Math.max(myRating + 280, 1900);
+    const pTrue = 1 / (1 + Math.pow(10, (oppRating - trueStrength) / 400));
+    const pDisplayed = 1 / (1 + Math.pow(10, (oppRating - myRating) / 400));
+    return 16 * (pTrue - pDisplayed);
+  }
+
+  function estimateTableEloPerHour(lt, rating) {
+    const live = computeTableLiveStats(lt);
+    const curHist = currentRoomName ? roomHistory.get(currentRoomName) : null;
+    const roomAvg =
+      curHist && curHist.observedRatedPlayers > 0 && curHist.observedAvgElo
+        ? curHist.observedAvgElo
+        : Math.max(1250, rating - 40);
+    const roomRatedFrac =
+      curHist && curHist.observedRatedPlayers + (curHist.observedGuestPlayers || 0) > 0
+        ? curHist.observedRatedPlayers /
+          (curHist.observedRatedPlayers + (curHist.observedGuestPlayers || 0))
+        : 0.85;
+
+    let expectedMatchElo = 0;
+    const players = Array.isArray(lt.players) ? lt.players : [];
+    const seats = Array.isArray(lt.seats) ? lt.seats : null;
+    let countedRated = 0;
+    for (let i = 0; i < players.length; i++) {
+      if (seats && (!seats[i] || seats[i] <= 0)) continue;
+      const pName = players[i];
+      if (!pName || pName === myUsername) continue;
+      const meta = playerMeta.get(pName);
+      if (meta && meta.isGuest) continue;
+      if (playerRatings.has(pName)) {
+        expectedMatchElo += estimatePairwiseEloEv(rating, playerRatings.get(pName));
+        countedRated++;
+      }
+    }
+    // Fallback if per-seat ratings weren't matched individually but live.avgRating exists
+    if (countedRated === 0 && live.ratedCount > 0 && live.avgRating !== null) {
+      expectedMatchElo += live.ratedCount * estimatePairwiseEloEv(rating, live.avgRating);
+    }
+    // Guests award 0 PlayOK rating and dilute the match with noise/wait
+    expectedMatchElo -= live.guestCount * 2.2;
+
+    // Project unfilled seats (after we take 1 open seat) using rating gate or room average
+    const openAfterUs = Math.max(0, 3 - lt.filledCount);
+    if (openAfterUs > 0) {
+      const gateMin = lt.ttype >= 3 ? minRatingForTtype(lt.ttype) : 0;
+      const projectedOppR =
+        gateMin >= 1000 && gateMin < 99999 ? Math.max(gateMin + 40, roomAvg) : roomAvg;
+      const fillerRatedProb = lt.ttype >= 3 ? 1.0 : roomRatedFrac;
+      expectedMatchElo +=
+        openAfterUs * fillerRatedProb * estimatePairwiseEloEv(rating, projectedOppR) * 0.82;
+    }
+
+    // Expected total minutes = expected match duration + expected fill wait
+    const baseGameMin =
+      lt.targetScore <= 75 ? 7.5 : lt.targetScore <= 100 ? 10.5 : 15.5;
+    const clockFactor =
+      lt.timeMin <= 7 ? 0.92 : lt.timeMin <= 10 ? 1.0 : 1.18;
+    const busyScale = currentRoomCount >= 25 ? 0.85 : currentRoomCount >= 12 ? 1.0 : 1.25;
+    const baseWaitMin =
+      lt.filledCount >= 3 ? 0.35 : lt.filledCount === 2 ? 1.35 : 2.6;
+    const totalMin = baseGameMin * clockFactor + baseWaitMin * busyScale;
+    return {
+      eloPerHour: (expectedMatchElo / Math.max(1, totalMin)) * 60,
+      expectedMatchElo,
+      totalMin,
+      live,
+    };
+  }
+
   function configureHostTableForMaxElo(t) {
     if (!t) return;
     // Standard Hearts (jr=0), Rated (gtype=1), 75pt fast Elo grind (nop=75), fast 7m clock (tg=7)
@@ -1808,11 +1881,17 @@
     sendWsOption(t.tableId, "tg", fastTg);
     const rating = readMyRatingFromDom();
     getCurrentRoomQuality();
-    // Gate table only when our rating qualifies AND enough players meeting THAT gate exist in the room!
+    // Dynamically unlock full PlayOK rating gates (ttype 3..9) whenever our Elo qualifies
+    // AND enough players in the room meet that exact gate so the table actually fills fast.
     let targetTtype = 0;
-    if (rating >= minRatingForTtype(5) && countRoomRatedAtLeast(minRatingForTtype(5)) >= 6) targetTtype = 5;
-    else if (rating >= minRatingForTtype(4) && countRoomRatedAtLeast(minRatingForTtype(4)) >= 5) targetTtype = 4;
-    else if (rating >= minRatingForTtype(3) && countRoomRatedAtLeast(minRatingForTtype(3)) >= 5) targetTtype = 3;
+    for (let tt = 9; tt >= 3; tt--) {
+      const minR = minRatingForTtype(tt);
+      const minPool = tt >= 5 ? 6 : 5;
+      if (minR < 99999 && rating >= minR && countRoomRatedAtLeast(minR) >= minPool) {
+        targetTtype = tt;
+        break;
+      }
+    }
     t.hostTtype = targetTtype;
     t.hostGateRelaxed = false;
     sendWsOption(t.tableId, "ttype", targetTtype);
@@ -1836,38 +1915,26 @@
   }
 
   function scoreLobbyTableForMaxElo(lt, rating) {
-    const live = computeTableLiveStats(lt);
+    const est = estimateTableEloPerHour(lt, rating);
+    const live = est.live;
     lt.avgRating = live.avgRating;
-    let score = 0;
-    // Prefer faster-filling tables, without letting 3/4 weak/guest tables overpower strong 2/4 tables
-    score += lt.filledCount * 500;
-    // Strongly prefer REAL rated players over unrated guests ("X") so we play good opponents & gain real Elo!
-    score += live.ratedCount * 160 - live.guestCount * 180;
+    lt.estEloPerHour = Math.round(est.eloPerHour);
+    // Primary objective: Expected Elo / Hour (scaled into legacy ~0..3000 score range)
+    let score = est.eloPerHour * 14;
     // Heavily penalize all-guest tables so any rated table decisively outscores them
     if (live.ratedCount === 0 && live.guestCount > 0) {
-      score -= 1200;
+      score -= 1500;
     }
-    // Prefer higher-rated opponents (higher PlayOK winner-take-all Elo gain per win, lower downside!)
-    if (live.ratedCount > 0 && live.avgRating !== null) {
-      score += Math.min(1200, Math.max(-700, (live.avgRating - rating) * 2.5 + 220));
-      if (live.maxRating !== null && live.maxRating >= rating + 100) score += 120;
-      // Protect Elo against severe low-Elo anchors (e.g. 900-rated players at 1200+ Elo)
-      if (live.minRating !== null && live.minRating < rating - 200) score -= 250;
-      if (live.minRating !== null && live.minRating < rating - 300) score -= 200;
+    // Protect Elo against severe low-Elo anchors (e.g. 900-rated players at 1400+ Elo)
+    if (live.ratedCount > 0 && live.minRating !== null) {
+      if (live.minRating < rating - 220) score -= 200;
+      if (live.minRating < rating - 320) score -= 200;
     }
-    // Rating-gated tables guarantee zero guests & stronger competition
-    if (lt.ttype >= 3) score += 260 + (lt.ttype - 3) * 70;
-    // Prefer 75pt / 100pt over slow 150pt
-    if (lt.targetScore === 75) score += 180;
-    else if (lt.targetScore === 100) score += 130;
-    else if (lt.targetScore >= 150) score -= 80;
-    // Prefer 7m / 10m over slow 15m / 30m
-    if (lt.timeMin <= 7) score += 70;
-    else if (lt.timeMin <= 10) score += 45;
-    else if (lt.timeMin >= 15) score -= 40;
-    // Slight preference for pure standard Hearts even if allowJack is enabled
+    // Rating-gated tables guarantee zero guests & reliable fast-playing regulars
+    if (lt.ttype >= 3) score += 140 + (lt.ttype - 3) * 40;
+    // Preference for pure standard Hearts even if allowJack is enabled
     if (!lt.isJackMinus10) score += 300;
-    return score;
+    return Math.round(score);
   }
 
   function shouldSkipPostMatchRematch(t, rating) {
@@ -1878,21 +1945,22 @@
     const betterStats = better ? computeTableLiveStats(better) : null;
     const hasRatedAlternative = Boolean(better && betterStats && betterStats.ratedCount > 0);
     const roomHasRatedPool = currentRoomCount >= 4 || countRoomRatedAtLeast(Math.max(1000, rating - 150)) >= 3;
+    const strongerRoom = findStrongerAlternateRoom(rating, Date.now());
 
     // Never blindly rematch an all-guest or guest-contaminated table when rated alternatives exist
-    if (live.guestCount > 0 && (hasRatedAlternative || roomHasRatedPool || live.ratedCount === 0)) {
+    if (live.guestCount > 0 && (hasRatedAlternative || roomHasRatedPool || live.ratedCount === 0 || strongerRoom)) {
       return true;
     }
-    // Never blindly rematch a low-Elo table or severe low-Elo anchor when better tables or room pool exist
+    // Never blindly rematch a low-Elo table or severe low-Elo anchor when better tables or stronger rooms exist
     if (
       live.ratedCount > 0 &&
-      ((live.avgRating !== null && live.avgRating < rating - 100) ||
-        (live.minRating !== null && live.minRating < rating - 250)) &&
-      (hasRatedAlternative || roomHasRatedPool)
+      ((live.avgRating !== null && live.avgRating < rating - 80) ||
+        (live.minRating !== null && live.minRating < rating - 240)) &&
+      (hasRatedAlternative || roomHasRatedPool || strongerRoom)
     ) {
       return true;
     }
-    // If a clearly higher-EV table is already open in the lobby, hop instead of rematching
+    // If a clearly higher Elo/hr table is already open in the lobby, hop instead of rematching
     if (ltSelf && better) {
       const selfScore = scoreLobbyTableForMaxElo(ltSelf, rating);
       const betterScore = scoreLobbyTableForMaxElo(better, rating);
@@ -1941,16 +2009,63 @@
     else if (room.count >= 12) score += 80;
     else if (room.count < 4) score -= 260;
     if (hist && now - hist.lastVisitedAt < 1800000) {
-      if (hist.observedRatedPlayers > 0) {
+      if (hist.observedRatedPlayers > 0 && hist.observedAvgElo) {
+        // Score visited rooms by Expected Elo/hr + Elo differential
+        const roomEloEv = estimatePairwiseEloEv(myR, hist.observedAvgElo) * 3;
         score += Math.max(
-          -350,
-          Math.min(500, (hist.observedAvgElo - myR) * 1.5 + Math.min(20, hist.observedRatedPlayers) * 4)
+          -450,
+          Math.min(
+            900,
+            roomEloEv * 18 + (hist.observedAvgElo - myR) * 1.6 + Math.min(20, hist.observedRatedPlayers) * 4
+          )
         );
       }
       score += Math.min(120, hist.observedOpenTables * 40);
       score -= hist.emptyStrikes * 90;
+    } else if (room.count >= 14) {
+      // Proactive exploration bonus for active rooms we haven't scouted in the last 30 min
+      score += 220;
     }
     return score;
+  }
+
+  function findStrongerAlternateRoom(myR, now = Date.now()) {
+    syncRoomsFromDomFallback();
+    if (roomsList.length < 2) return null;
+    const curHist = currentRoomName ? roomHistory.get(currentRoomName) : null;
+    const curAvg =
+      curHist && curHist.observedRatedPlayers > 0 && curHist.observedAvgElo
+        ? curHist.observedAvgElo
+        : null;
+    let bestKnown = null;
+    let bestKnownScore = -Infinity;
+    let bestScout = null;
+    let bestScoutCount = 0;
+
+    for (const r of roomsList) {
+      if (r.isTournament || !r.name || r.name === currentRoomName) continue;
+      if (r.count < 12) continue;
+      const hist = roomHistory.get(r.name);
+      if (hist && hist.cooldownUntil > now) continue;
+      const isFresh = Boolean(hist && now - hist.lastVisitedAt < 1800000 && hist.observedRatedPlayers >= 3);
+      if (isFresh && hist.observedAvgElo) {
+        const clearlyStrongerThanCur = curAvg === null || hist.observedAvgElo >= curAvg + 100;
+        const nearOrAboveUs = hist.observedAvgElo >= myR - 20;
+        if (clearlyStrongerThanCur && nearOrAboveUs) {
+          const sc = scoreRoomCandidate(r, myR, now);
+          if (sc > bestKnownScore) {
+            bestKnownScore = sc;
+            bestKnown = r;
+          }
+        }
+      } else if (!isFresh && r.count >= 15) {
+        if (r.count > bestScoutCount) {
+          bestScoutCount = r.count;
+          bestScout = r;
+        }
+      }
+    }
+    return bestKnown || bestScout;
   }
 
   function findBestAlternateRoom(minPlayers = 4) {
@@ -2572,16 +2687,30 @@
     const best = findBestJoinableTable(autoJoinConfig.allowJack, 1, null);
     if (best) {
       const bestStats = computeTableLiveStats(best);
+      const canConsiderRoomHop =
+        (sawLobbySnapshotInRoom || timeInRoomMs >= 3500) &&
+        now - lastRoomSwitchAt >= 18000;
       // If only an all-guest table is open here while a stronger/busier room exists, hop to seek rated opponents!
       const onlyAllGuestTable =
         bestStats.ratedCount === 0 &&
         bestStats.guestCount > 0 &&
-        (sawLobbySnapshotInRoom || timeInRoomMs >= 3500) &&
-        now - lastRoomSwitchAt >= 18000;
+        canConsiderRoomHop;
       if (onlyAllGuestTable) {
         const altRoom = findBestAlternateRoom(Math.max(8, currentRoomCount));
         if (altRoom) {
           switchToRoom(altRoom, "seek_rated_opponents", 120000);
+          return;
+        }
+      }
+      // Proactive high-Elo room hunt: if the best table here is significantly below our rating
+      // (or diluted by guests) while a known stronger room or unscouted busy room exists, move up!
+      const bestIsLowEloForUs =
+        (bestStats.ratedCount > 0 && bestStats.avgRating !== null && bestStats.avgRating < rating - 80) ||
+        bestStats.guestCount > 0;
+      if (canConsiderRoomHop && bestIsLowEloForUs) {
+        const strongerRoom = findStrongerAlternateRoom(rating, now);
+        if (strongerRoom) {
+          switchToRoom(strongerRoom, "hunt_higher_elo_room", 120000);
           return;
         }
       }
@@ -2596,7 +2725,8 @@
           : bestStats.guestCount > 0
             ? `${bestStats.guestCount}g`
             : "open";
-      autoJoinStatus = `${roomTag}Joining #${best.tableId} (${best.filledCount}/4 · ${oppTag})`;
+      const ephTag = typeof best.estEloPerHour === "number" ? ` · ~${best.estEloPerHour >= 0 ? "+" : ""}${best.estEloPerHour}/h` : "";
+      autoJoinStatus = `${roomTag}Joining #${best.tableId} (${best.filledCount}/4 · ${oppTag}${ephTag})`;
       sendWsInts([72, best.tableId, 1]);
       publishState(false);
       return;
