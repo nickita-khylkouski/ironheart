@@ -32,7 +32,7 @@ thread_local! {
 /// thread-local `UtilityExpectationCache` keyed by `(match_scores, target_score, rules)`,
 /// scaled back to match utility units (`[0, 50]` for PlayOK pairwise, `[0, 100]` for WTA).
 #[inline]
-fn eval_neural_value_utility(net: &PlayPolicyValueNet, view: &PlayerView, my: usize) -> f64 {
+pub(crate) fn eval_neural_value_utility(net: &PlayPolicyValueNet, view: &PlayerView, my: usize) -> f64 {
     let obs = rollout_observation(view, net.rules);
     let v_u01 = TL_UTILITY_CACHE.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -84,7 +84,7 @@ fn exact_sweep_settlement(view: &PlayerView) -> Option<[f32; 4]> {
 
 /// Fast O(1) forced-sweep settlement directly on `&HandState` (zero `PlayerView` copy).
 #[inline]
-fn exact_sweep_settlement_state(st: &HandState) -> Option<[f32; 4]> {
+pub(crate) fn exact_sweep_settlement_state(st: &HandState) -> Option<[f32; 4]> {
     if st.trick_len != 0 {
         return None;
     }
@@ -194,6 +194,8 @@ pub struct PimcConfig {
     /// v12 opt-in: prefer `PlayPolicyValueNet::belief_logits_into` (`4.76us` V4Student unified
     /// belief head) over legacy `belief_net` when `root_transformer` is not attached.
     pub use_play_v4_belief: bool,
+    /// v13 Neon Top-K RootTF+PIMC Pass Search configuration.
+    pub pass_search: crate::search::pass_rollout::PassSearchConfig,
 }
 
 impl PimcConfig {
@@ -244,6 +246,7 @@ impl PimcConfig {
             root_transformer_prior_blend: 0.85,
             root_transformer_belief_temp: 1.0,
             use_play_v4_belief: false,
+            pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
         }
     }
 
@@ -282,6 +285,7 @@ impl PimcConfig {
             root_transformer_prior_blend: 0.85,
             root_transformer_belief_temp: 1.0,
             use_play_v4_belief: false,
+            pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
         }
     }
 
@@ -320,6 +324,7 @@ impl PimcConfig {
             root_transformer_prior_blend: 0.85,
             root_transformer_belief_temp: 1.0,
             use_play_v4_belief: false,
+            pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
         }
     }
 
@@ -360,6 +365,7 @@ impl PimcConfig {
                 root_transformer_prior_blend: 0.85,
                 root_transformer_belief_temp: 1.0,
                 use_play_v4_belief: false,
+                pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
             }
         }
         #[cfg(not(feature = "native"))]
@@ -397,6 +403,7 @@ impl PimcConfig {
                 root_transformer_prior_blend: 0.85,
                 root_transformer_belief_temp: 1.0,
                 use_play_v4_belief: false,
+                pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
             }
         }
     }
@@ -440,7 +447,7 @@ enum PreparedSampler {
 pub struct GrandmasterBot {
     pub label: String,
     pub rollout_bot: HeuristicBot,
-    opp_bots: [HeuristicBot; 4],
+    pub(crate) opp_bots: [HeuristicBot; 4],
     pub search_weights: SearchWeights,
     pub cfg: PimcConfig,
     pass_rules: (MatchObjective, bool),
@@ -571,14 +578,14 @@ impl GrandmasterBot {
     }
 
     #[inline]
-    fn count_leaf_first_query(&self) {
+    pub(crate) fn count_leaf_first_query(&self) {
         if let Some(c) = &self.leaf_first_queries {
             c.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     #[inline]
-    fn count_leaf_proof_match(&self) {
+    pub(crate) fn count_leaf_proof_match(&self) {
         if let Some(c) = &self.leaf_proof_matches {
             c.fetch_add(1, Ordering::Relaxed);
         }
@@ -588,7 +595,7 @@ impl GrandmasterBot {
     /// when the exact-sweep flag or a diagnostic counter asks for it. Returns
     /// the exact all-seat settlement utility when the proof holds.
     #[inline]
-    fn leaf_exact_sweep(&self, pv: &PlayerView) -> Option<[f32; 4]> {
+    pub(crate) fn leaf_exact_sweep(&self, pv: &PlayerView) -> Option<[f32; 4]> {
         if !(self.cfg.neural_value_exact_sweep || self.leaf_diagnostics_enabled()) {
             return None;
         }
@@ -894,7 +901,7 @@ impl GrandmasterBot {
     }
 
     #[inline]
-    fn decision_rng_for_pass(
+    pub(crate) fn decision_rng_for_pass(
         &self,
         seat: usize,
         hand: CardSet,
@@ -919,7 +926,7 @@ impl GrandmasterBot {
     /// Deterministic CRN-safe policy selection: `my` uses primary weights; opponents rotate
     /// across the 4-style ensemble keyed by `(world_idx + seat) & 3`.
     #[inline(always)]
-    fn bot_for_seat(&self, seat: usize, my: usize, world_idx: usize) -> &HeuristicBot {
+    pub(crate) fn bot_for_seat(&self, seat: usize, my: usize, world_idx: usize) -> &HeuristicBot {
         if seat == my {
             &self.rollout_bot
         } else {
@@ -957,7 +964,7 @@ impl GrandmasterBot {
     ///   against OUR (`my`) moon shoot, but avoids Co-Defender Perfection Delusion when an
     ///   OPPONENT is the moon threat (keeping realistic mixed neural/ensemble co-defenders).
     #[inline(always)]
-    fn opp_moon_alert_for(st: &HandState, p: usize, my: usize, moon_safe_def: bool) -> (bool, bool) {
+    pub(crate) fn opp_moon_alert_for(st: &HandState, p: usize, my: usize, moon_safe_def: bool) -> (bool, bool) {
         if !Self::opp_moon_alert(st, p) {
             return (false, false);
         }
@@ -994,7 +1001,7 @@ impl GrandmasterBot {
     }
 
     #[inline(always)]
-    fn has_active_moon_run_cfg(&self, st: &HandState) -> bool {
+    pub(crate) fn has_active_moon_run_cfg(&self, st: &HandState) -> bool {
         if self.cfg.v10_moon_and_pass_fixes {
             let mut scorers = 0u32;
             for s in 0..4 {
@@ -2426,6 +2433,14 @@ impl GrandmasterBot {
     }
 
     fn evaluate_pass_view(&self, view: PassView, extra_cand: Option<CardSet>) -> Vec<PassEval> {
+        if self.cfg.pass_search.enabled {
+            return crate::search::pass_rollout::evaluate_pass_topk(
+                self,
+                view,
+                &self.cfg.pass_search,
+                extra_cand,
+            );
+        }
         let PassView {
             seat,
             hand,
@@ -2818,12 +2833,12 @@ impl GrandmasterBot {
 }
 
 #[inline]
-fn descending_score_then_prior(a: f64, a_prior: f64, b: f64, b_prior: f64) -> std::cmp::Ordering {
+pub(crate) fn descending_score_then_prior(a: f64, a_prior: f64, b: f64, b_prior: f64) -> std::cmp::Ordering {
     b.total_cmp(&a).then_with(|| b_prior.total_cmp(&a_prior))
 }
 
 #[inline]
-fn cardset_to_triple(cs: CardSet) -> [Card; 3] {
+pub(crate) fn cardset_to_triple(cs: CardSet) -> [Card; 3] {
     let mut out = [Card::TWO_CLUBS; 3];
     let mut i = 0usize;
     for c in cs.iter() {
@@ -2880,7 +2895,7 @@ fn paired_se(a: &[f64], b: &[f64], weights: &[f64]) -> f64 {
 }
 
 #[inline]
-fn mean_unweighted(vals: &[f64]) -> f64 {
+pub(crate) fn mean_unweighted(vals: &[f64]) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }
@@ -2888,7 +2903,7 @@ fn mean_unweighted(vals: &[f64]) -> f64 {
 }
 
 #[inline]
-fn paired_se_unweighted(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn paired_se_unweighted(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     if n <= 1 {
         return f64::INFINITY;

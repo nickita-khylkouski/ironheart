@@ -57,7 +57,7 @@ pub struct WtaArgs {
     #[arg(long)]
     leaf_diagnostics: bool,
     /// Compare two independent baseline executions.
-    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","root_transformer","root_transformer_prior","root_transformer_belief_temp","use_play_v4_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards","alpha_mu","belief_mix","alpha_mu_v2","belief_mix_adaptive","belief_mix_linear","full_neural_opp_pass","pass_prior_blend","moon_safe_def"])]
+    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","root_transformer","root_transformer_prior","root_transformer_belief_temp","use_play_v4_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards","alpha_mu","belief_mix","alpha_mu_v2","belief_mix_adaptive","belief_mix_linear","full_neural_opp_pass","pass_prior_blend","moon_safe_def","topk_pass","legacy_pass_control","topk_pass_k","topk_pass_worlds","topk_pass_prior_w0","topk_pass_tf_worlds","topk_pass_tf_equiv","topk_pass_tf_trick","topk_pass_skip_margin","topk_pass_opp_neural_pct","topk_pass_t0_val","topk_pass_anchors","topk_pass_flat","topk_pass_tf_all","topk_pass_tf_finalists"])]
     aa: bool,
     /// Symmetric opponent mode: pit the focal bot against a diverse 3-seat Human-Zoo table
     /// (temperature-perturbed neural club human, noisy Gen6 tactical heuristic, and casual Gen2/greedy human)
@@ -151,6 +151,55 @@ pub struct WtaArgs {
     /// belief head on `--candidate-play`) over legacy `belief.ihbn`.
     #[arg(long)]
     use_play_v4_belief: bool,
+    /// Attach a `V4TransformerNet` (.ihbn) to BOTH control, defender, and candidate (apples-to-apples
+    /// v12 4-model production baseline when testing pass/search upgrades).
+    #[arg(long)]
+    baseline_root_transformer: Option<PathBuf>,
+    /// Candidate-only opt-in (v13): enable Neon Top-K RootTF+PIMC Pass Search.
+    #[arg(long)]
+    topk_pass: bool,
+    /// Candidate-only opt-in (v13): disable Top-K Pass Search on candidate (useful for A/B gating once promoted).
+    #[arg(long)]
+    legacy_pass_control: bool,
+    /// Candidate-only override for `PassSearchConfig::top_k`.
+    #[arg(long)]
+    topk_pass_k: Option<usize>,
+    /// Candidate-only override for `PassSearchConfig::rollout_worlds`.
+    #[arg(long)]
+    topk_pass_worlds: Option<usize>,
+    /// Candidate-only override for `PassSearchConfig::prior_pseudo_worlds`.
+    #[arg(long)]
+    topk_pass_prior_w0: Option<f64>,
+    /// Candidate-only override for `PassSearchConfig::root_tf_worlds`.
+    #[arg(long)]
+    topk_pass_tf_worlds: Option<usize>,
+    /// Candidate-only override for `PassSearchConfig::root_tf_equiv_worlds`.
+    #[arg(long)]
+    topk_pass_tf_equiv: Option<f64>,
+    /// Candidate-only override for `PassSearchConfig::root_tf_trick` (0 or 1).
+    #[arg(long)]
+    topk_pass_tf_trick: Option<u8>,
+    /// Candidate-only override for `PassSearchConfig::skip_logit_margin`.
+    #[arg(long)]
+    topk_pass_skip_margin: Option<f64>,
+    /// Candidate-only override for `PassSearchConfig::opp_neural_pass_pct` (0..=100).
+    #[arg(long)]
+    topk_pass_opp_neural_pct: Option<u8>,
+    /// Candidate-only override for `PassSearchConfig::t0_play_value_blend` (0.0..=1.0).
+    #[arg(long)]
+    topk_pass_t0_val: Option<f64>,
+    /// Candidate-only override for `PassSearchConfig::heuristic_anchors`.
+    #[arg(long)]
+    topk_pass_anchors: Option<usize>,
+    /// Candidate-only opt-in: disable 2-stage racing in Top-K pass search (use flat CRN).
+    #[arg(long)]
+    topk_pass_flat: bool,
+    /// Candidate-only opt-in: run RootTF on ALL shortlist candidates in Stage 1 (not finalists only).
+    #[arg(long)]
+    topk_pass_tf_all: bool,
+    /// Candidate-only opt-in: defer RootTF to close Stage-3 finalists only.
+    #[arg(long)]
+    topk_pass_tf_finalists: bool,
 }
 
 #[derive(Default)]
@@ -756,6 +805,55 @@ fn apply_options(candidate: &mut Arm, args: &WtaArgs) {
     if let Some(v) = args.pass_k {
         candidate.engine.cfg.pass_top_k = v;
     }
+    if args.topk_pass {
+        if !candidate.engine.cfg.pass_search.enabled {
+            candidate.engine.cfg.pass_search = if args.tier == "gm-ultra" {
+                crate::search::PassSearchConfig::ultra()
+            } else {
+                crate::search::PassSearchConfig::standard()
+            };
+        }
+        candidate.engine.cfg.pass_search.enabled = true;
+    }
+    if let Some(v) = args.topk_pass_k {
+        candidate.engine.cfg.pass_search.top_k = v;
+    }
+    if let Some(v) = args.topk_pass_worlds {
+        candidate.engine.cfg.pass_search.rollout_worlds = v;
+    }
+    if let Some(v) = args.topk_pass_prior_w0 {
+        candidate.engine.cfg.pass_search.prior_pseudo_worlds = v.max(0.0);
+    }
+    if let Some(v) = args.topk_pass_tf_worlds {
+        candidate.engine.cfg.pass_search.root_tf_worlds = v;
+    }
+    if let Some(v) = args.topk_pass_tf_equiv {
+        candidate.engine.cfg.pass_search.root_tf_equiv_worlds = v.max(0.0);
+    }
+    if let Some(v) = args.topk_pass_tf_trick {
+        candidate.engine.cfg.pass_search.root_tf_trick = v.min(3);
+    }
+    if let Some(v) = args.topk_pass_skip_margin {
+        candidate.engine.cfg.pass_search.skip_logit_margin = v;
+    }
+    if let Some(v) = args.topk_pass_opp_neural_pct {
+        candidate.engine.cfg.pass_search.opp_neural_pass_pct = v.min(100);
+    }
+    if let Some(v) = args.topk_pass_t0_val {
+        candidate.engine.cfg.pass_search.t0_play_value_blend = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = args.topk_pass_anchors {
+        candidate.engine.cfg.pass_search.heuristic_anchors = v;
+    }
+    if args.topk_pass_flat {
+        candidate.engine.cfg.pass_search.use_racing = false;
+    }
+    if args.topk_pass_tf_all {
+        candidate.engine.cfg.pass_search.root_tf_on_finalists = false;
+    }
+    if args.topk_pass_tf_finalists {
+        candidate.engine.cfg.pass_search.root_tf_on_finalists = true;
+    }
 }
 
 type Counts = [[usize; 5]; 2];
@@ -965,17 +1063,42 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     let belief_crc = load_path(&args.models.join("belief.ihbn"), load_belief_model)?;
     let pass_crc = load_path(&args.models.join("pass.ihbn"), load_pass_model)?;
     let play_crc = load_path(&args.models.join("play.ihbn"), load_play_model)?;
-    let checkpoints = json!({
+    let (base_root_tf, base_root_tf_crc) = match &args.baseline_root_transformer {
+        Some(p) => {
+            let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let crc = format!("{:08x}", crate::ml::ihbn::crc32_ieee(&bytes));
+            let net = crate::ml::V4TransformerNet::from_ihbn_bytes(&bytes)
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+            (Some(Arc::new(net)), Some(crc))
+        }
+        None => (None, None),
+    };
+    let mut checkpoints = json!({
         "belief": belief_crc,
         "pass": pass_crc,
         "play": play_crc,
     });
-    let baseline = || Arm {
-        engine: production_gm(&args.tier, WTA, true, true),
-        moon: choose_moon_option,
+    if let Some(crc) = &base_root_tf_crc {
+        checkpoints["root_transformer"] = json!(crc);
+    }
+    let baseline = || {
+        let mut engine = production_gm(&args.tier, WTA, true, true);
+        if let Some(tf) = &base_root_tf {
+            engine.set_root_transformer(Some(tf.clone()));
+        }
+        Arm {
+            engine,
+            moon: choose_moon_option,
+        }
     };
     let mut control = baseline();
-    let defender = baseline();
+    if args.legacy_pass_control {
+        control.engine.cfg.pass_search.enabled = false;
+    }
+    let mut defender = baseline();
+    if args.legacy_pass_control {
+        defender.engine.cfg.pass_search.enabled = false;
+    }
     let zoo_table = args.opp_zoo.then(|| {
         ZooOpponent::human_zoo_table(
             defender.engine.play_net.clone(),
@@ -1002,7 +1125,7 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
                 .map_err(|e| format!("{}: {e}", p.display()))?;
             (Some(Arc::new(net)), Some(crc))
         }
-        None => (None, None),
+        None => (None, base_root_tf_crc.clone()),
     };
     let mut candidate_checkpoints = json!({
         "belief": cand_belief_crc,
@@ -1061,6 +1184,18 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
             "root_transformer_prior_blend": arm.engine.cfg.root_transformer_prior_blend,
             "root_transformer_belief_temp": arm.engine.cfg.root_transformer_belief_temp,
             "use_play_v4_belief": arm.engine.cfg.use_play_v4_belief,
+            "pass_search": {
+                "enabled": arm.engine.cfg.pass_search.enabled,
+                "top_k": arm.engine.cfg.pass_search.top_k,
+                "anchors": arm.engine.cfg.pass_search.heuristic_anchors,
+                "worlds": arm.engine.cfg.pass_search.rollout_worlds,
+                "prior_w0": arm.engine.cfg.pass_search.prior_pseudo_worlds,
+                "tf_worlds": arm.engine.cfg.pass_search.root_tf_worlds,
+                "tf_equiv": arm.engine.cfg.pass_search.root_tf_equiv_worlds,
+                "tf_trick": arm.engine.cfg.pass_search.root_tf_trick,
+                "tf_on_finalists": arm.engine.cfg.pass_search.root_tf_on_finalists,
+                "opp_neural_pct": arm.engine.cfg.pass_search.opp_neural_pass_pct,
+            },
             "leaf_diagnostics": arm.engine.leaf_diagnostics().is_some(),
             "checkpoint_crc32": crc
         })
