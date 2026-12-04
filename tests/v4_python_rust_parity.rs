@@ -1801,6 +1801,479 @@ fn promoted_v12_models_production_gm_smoke() {
     println!("  Pass (gm, playok75_wta): ok=true, best_pass={best_pass:?}, cands={}, elapsed={pass_ms:.1} ms", pass_cands.len());
 }
 
+#[derive(Deserialize)]
+struct NativeV4cModelMeta {
+    filename: String,
+    bytes: usize,
+    crc32: String,
+    num_descriptors: usize,
+    params: usize,
+}
+
+#[derive(Deserialize)]
+struct NativeV4cRealMeta {
+    filename: String,
+    bytes: usize,
+    crc32: String,
+    arch_id: u32,
+    num_descriptors: usize,
+    params: usize,
+    d_model: usize,
+    n_heads: usize,
+    d_ff: usize,
+    n_stem_blocks: usize,
+    n_axial_layers: usize,
+    n_hist_layers: usize,
+    n_card_layers: usize,
+    n_reg_tokens: usize,
+    strict_cd_equivariance: bool,
+}
+
+#[derive(Deserialize)]
+struct ShippedV4aMeta {
+    bytes: usize,
+    crc32: String,
+    arch_id: u32,
+    num_descriptors: usize,
+}
+
+#[derive(Deserialize)]
+struct NativeV4cCase {
+    tag: String,
+    #[allow(dead_code)]
+    rules_id: u32,
+    played_count: usize,
+    cards: Vec<Vec<u8>>,
+    globals: Vec<u8>,
+    synth384_fp32: PlayHeadDump,
+    synth384_deq: PlayHeadDump,
+    synth512_fp32: PlayHeadDump,
+    synth512_deq: PlayHeadDump,
+    real384_fp32: Option<PlayHeadDump>,
+    real384_deq: Option<PlayHeadDump>,
+    shipped_v4a_deq: Option<PlayHeadDump>,
+}
+
+#[derive(Deserialize)]
+struct NativeV4cBundle {
+    seed: u64,
+    synth384_meta: NativeV4cModelMeta,
+    synth512_meta: NativeV4cModelMeta,
+    real384_meta: Option<NativeV4cRealMeta>,
+    shipped_v4a_meta: Option<ShippedV4aMeta>,
+    cases: Vec<NativeV4cCase>,
+}
+
+fn swap_cd_card_parity(c: usize) -> usize {
+    if c < 13 {
+        c + 13
+    } else if c < 26 {
+        c - 13
+    } else {
+        c
+    }
+}
+
+fn swap_cd_obs_parity(obs: &CanonicalObs) -> CanonicalObs {
+    let mut out = *obs;
+    for r in 0..13usize {
+        out.cards.swap(r, 13 + r);
+    }
+    for seat in 0..4usize {
+        let base = 10 + seat * 4;
+        out.globals.swap(base, base + 1);
+    }
+    out.globals.swap(38, 39);
+    out
+}
+
+#[test]
+#[ignore = "requires native V4C parity fixtures from ml/test_rust_v4_parity.py --native-v4c-suite"]
+fn native_v4c_axial_python_rust_parity_and_latency() {
+    use ironheart::api::{
+        clear_loaded_models, evaluate_json, has_root_transformer_model, load_belief_model,
+        load_pass_model, load_play_model, load_root_transformer_model,
+    };
+    use ironheart::bots::nnue::UtilityExpectationCache;
+    use ironheart::ml::obs::ModelRules;
+    use ironheart::ml::v4_infer::{V4TransformerArch, V4cAxialConfig};
+
+    let dir = std::env::var("IRONHEART_V4C_NATIVE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp/ironheart_v4c_native_parity"));
+    let json_text = std::fs::read_to_string(dir.join("native_v4c_parity.json"))
+        .unwrap_or_else(|e| panic!("failed to read {}/native_v4c_parity.json: {e}", dir.display()));
+    let bundle: NativeV4cBundle =
+        serde_json::from_str(&json_text).expect("valid native_v4c_parity.json");
+    assert_eq!(bundle.cases.len(), 19);
+
+    println!(
+        "\n=== Native V4C (SuitEquivariantAxialHybrid, Layout C 0x0001_0007) Python -> Rust Parity & Latency (seed={}) ===",
+        bundle.seed
+    );
+
+    // 1. Load synthetic D=384, synthetic D=512, real trained D=384, and shipped V4A teacher_v4.ihbn
+    let s384_bytes = std::fs::read(dir.join(&bundle.synth384_meta.filename)).unwrap();
+    let s512_bytes = std::fs::read(dir.join(&bundle.synth512_meta.filename)).unwrap();
+    assert_eq!(s384_bytes.len(), bundle.synth384_meta.bytes);
+    assert_eq!(s512_bytes.len(), bundle.synth512_meta.bytes);
+
+    let net_s384 = V4TransformerNet::from_ihbn_bytes(&s384_bytes).expect("load v4c_synth_d384.ihbn");
+    assert_eq!(net_s384.arch, V4TransformerArch::V4C);
+    assert_eq!(net_s384.cfg.d_model, 384);
+    assert_eq!(net_s384.cfg.n_heads, 6);
+    assert_eq!(net_s384.cfg.head_dim, 64);
+    assert_eq!(net_s384.cfg.d_ff, 960);
+    assert_eq!(
+        net_s384.v4c_cfg,
+        Some(V4cAxialConfig {
+            n_stem_blocks: 3,
+            n_axial_layers: 1,
+            strict_cd_equivariance: true
+        })
+    );
+
+    let net_s512 = V4TransformerNet::from_ihbn_bytes(&s512_bytes).expect("load v4c_synth_d512.ihbn");
+    assert_eq!(net_s512.arch, V4TransformerArch::V4C);
+    assert_eq!(net_s512.cfg.d_model, 512);
+    assert_eq!(net_s512.cfg.n_heads, 8);
+    assert_eq!(net_s512.cfg.head_dim, 64);
+    assert_eq!(net_s512.cfg.d_ff, 1280);
+
+    let net_real = bundle.real384_meta.as_ref().map(|rm| {
+        let bytes = std::fs::read(dir.join(&rm.filename)).expect("read v4c_real_d384.ihbn");
+        assert_eq!(bytes.len(), rm.bytes);
+        let net = V4TransformerNet::from_ihbn_bytes(&bytes).expect("load v4c_real_d384.ihbn");
+        assert_eq!(net.arch, V4TransformerArch::V4C);
+        assert_eq!(net.cfg.d_model, rm.d_model);
+        assert_eq!(net.cfg.n_heads, rm.n_heads);
+        assert_eq!(net.cfg.d_ff, rm.d_ff);
+        assert_eq!(net.cfg.n_hist_layers, rm.n_hist_layers);
+        assert_eq!(net.cfg.n_card_layers, rm.n_card_layers);
+        assert_eq!(net.cfg.n_reg_tokens, rm.n_reg_tokens);
+        assert_eq!(
+            net.v4c_cfg,
+            Some(V4cAxialConfig {
+                n_stem_blocks: rm.n_stem_blocks,
+                n_axial_layers: rm.n_axial_layers,
+                strict_cd_equivariance: rm.strict_cd_equivariance,
+            })
+        );
+        println!(
+            "  real V4C D=384 : {} ({:.2} MB, crc={}, arch=0x{:08x}, descs={}, params={})",
+            rm.filename,
+            rm.bytes as f64 / (1024.0 * 1024.0),
+            rm.crc32,
+            rm.arch_id,
+            rm.num_descriptors,
+            rm.params
+        );
+        (net, bytes)
+    });
+
+    let net_v4a = bundle.shipped_v4a_meta.as_ref().map(|vm| {
+        let path = std::env::var("IRONHEART_SHIPPED_V4A")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("models/teacher_v4.ihbn"));
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        assert_eq!(bytes.len(), vm.bytes);
+        let net = V4TransformerNet::from_ihbn_bytes(&bytes).expect("load shipped V4A teacher_v4.ihbn");
+        assert_eq!(net.arch, V4TransformerArch::V4A);
+        assert_eq!(net.v4c_cfg, None);
+        println!(
+            "  shipped V4A    : {} ({:.2} MB, crc={}, arch=0x{:08x}, descs={})",
+            path.display(),
+            vm.bytes as f64 / (1024.0 * 1024.0),
+            vm.crc32,
+            vm.arch_id,
+            vm.num_descriptors
+        );
+        net
+    });
+
+    println!(
+        "  synth V4C D=384: {} ({:.2} MB, crc={}, descs={}, params={})",
+        bundle.synth384_meta.filename,
+        bundle.synth384_meta.bytes as f64 / (1024.0 * 1024.0),
+        bundle.synth384_meta.crc32,
+        bundle.synth384_meta.num_descriptors,
+        bundle.synth384_meta.params
+    );
+    println!(
+        "  synth V4C D=512: {} ({:.2} MB, crc={}, descs={}, params={})",
+        bundle.synth512_meta.filename,
+        bundle.synth512_meta.bytes as f64 / (1024.0 * 1024.0),
+        bundle.synth512_meta.crc32,
+        bundle.synth512_meta.num_descriptors,
+        bundle.synth512_meta.params
+    );
+
+    // Helper to evaluate a model across all 19 states and collect HeadStats
+    let eval_suite = |label: &str,
+                      net: &V4TransformerNet,
+                      refs: Vec<&PlayHeadDump>,
+                      check_strict_cos: bool| {
+        let mut s_pol = HeadStats::default();
+        let mut s_val = HeadStats::default();
+        let mut s_ures = HeadStats::default();
+        let mut s_upred = HeadStats::default();
+        let mut s_bel = HeadStats::default();
+
+        let mut scratch = net.make_scratch();
+        let cap_before = scratch.bytes_allocated();
+
+        for (idx, (tc, rf)) in bundle.cases.iter().zip(refs.into_iter()).enumerate() {
+            let obs = obs_from_raw(&tc.cards, &tc.globals);
+            let legal_bool: Vec<bool> = (0..52).map(|c| obs.cards[c][5] != 0).collect();
+            let out = net.forward_with_scratch(&obs, None, 0, &mut scratch);
+            assert_eq!(scratch.bytes_allocated(), cap_before, "{label}: scratch grew at idx={idx}");
+            let bel = out.belief_logits.expect("belief_logits");
+            assert_all_finite(&out.policy_logits, &format!("{label}[{idx}].pol"));
+            assert_all_finite(&out.value_logits, &format!("{label}[{idx}].val"));
+            assert_all_finite(&out.utility_residual, &format!("{label}[{idx}].ures"));
+            assert_all_finite(&out.value_rel, &format!("{label}[{idx}].upred"));
+            assert_all_finite(&bel, &format!("{label}[{idx}].bel"));
+
+            s_pol.update(&out.policy_logits, &rf.policy_logits, Some(&legal_bool));
+            s_val.update(&out.value_logits, &rf.value_logits, None);
+            s_ures.update(&out.utility_residual, &rf.utility_residual, None);
+            s_upred.update(&out.value_rel, &rf.utility_pred, None);
+            s_bel.update(&bel, &rf.belief_logits, None);
+        }
+        println!("\n[{label}] (19 states, scratch={:.1} KB, zero-alloc verified)", cap_before as f64 / 1024.0);
+        println!("{}", s_pol.fmt_line("policy_logits (legal)"));
+        println!("{}", s_val.fmt_line("value_logits (149)"));
+        println!("{}", s_ures.fmt_line("utility_residual (4)"));
+        println!("{}", s_upred.fmt_line("utility_pred (4)"));
+        println!("{}", s_bel.fmt_line("belief_logits (156)"));
+
+        if check_strict_cos {
+            assert!(s_pol.mean_cos() > 0.999, "{label} pol cos={}", s_pol.mean_cos());
+            assert!(s_val.mean_cos() > 0.999, "{label} val cos={}", s_val.mean_cos());
+            assert!(s_ures.mean_cos() > 0.999, "{label} ures cos={}", s_ures.mean_cos());
+            assert!(s_upred.mean_cos() > 0.999, "{label} upred cos={}", s_upred.mean_cos());
+            assert!(s_bel.mean_cos() > 0.999, "{label} bel cos={}", s_bel.mean_cos());
+        }
+    };
+
+    eval_suite(
+        "1a. Synthetic V4C D=384 — Rust INT8 vs PyTorch FP32",
+        &net_s384,
+        bundle.cases.iter().map(|c| &c.synth384_fp32).collect(),
+        true,
+    );
+    eval_suite(
+        "1b. Synthetic V4C D=384 — Rust INT8 vs PyTorch dequantized .ihbn",
+        &net_s384,
+        bundle.cases.iter().map(|c| &c.synth384_deq).collect(),
+        true,
+    );
+    eval_suite(
+        "2a. Synthetic V4C D=512 — Rust INT8 vs PyTorch FP32",
+        &net_s512,
+        bundle.cases.iter().map(|c| &c.synth512_fp32).collect(),
+        true,
+    );
+    eval_suite(
+        "2b. Synthetic V4C D=512 — Rust INT8 vs PyTorch dequantized .ihbn",
+        &net_s512,
+        bundle.cases.iter().map(|c| &c.synth512_deq).collect(),
+        true,
+    );
+
+    if let Some((ref net_r, ref real_bytes)) = net_real {
+        eval_suite(
+            "3a. REAL Trained V4C D=384 (best_v12.pt) — Rust INT8 vs PyTorch FP32",
+            net_r,
+            bundle.cases.iter().map(|c| c.real384_fp32.as_ref().unwrap()).collect(),
+            true,
+        );
+        eval_suite(
+            "3b. REAL Trained V4C D=384 (best_v12.pt) — Rust INT8 vs PyTorch dequantized .ihbn",
+            net_r,
+            bundle.cases.iter().map(|c| c.real384_deq.as_ref().unwrap()).collect(),
+            true,
+        );
+
+        // Exact C <-> D equivariance check on REAL trained V4C D=384 across all 16 diverse states!
+        // Note: V4C math is strictly C<->D equivariant (Stages 1-3 are bit-exact via paired (C+D)+(S+H)
+        // summation); in Stage 4 56-token SDPA, IEEE-754 non-associativity (~1e-6) can occasionally cross
+        // a +/-0.5 INT8 dynamic-quantization bin boundary on trained large-magnitude logits, yielding
+        // O(1e-2) max_abs with >0.99995 cosine similarity and 16/16 top-1 agreement.
+        let mut s_pol_eq = HeadStats::default();
+        let mut s_bel_eq = HeadStats::default();
+        let mut s_val_eq = HeadStats::default();
+        let mut s_u_eq = HeadStats::default();
+        for tc in bundle.cases.iter().take(16) {
+            let obs = obs_from_raw(&tc.cards, &tc.globals);
+            let obs_sw = swap_cd_obs_parity(&obs);
+            let o1 = net_r.eval_root_tl(&obs, None, 0);
+            let o2 = net_r.eval_root_tl(&obs_sw, None, 0);
+            let b1 = o1.belief_logits.unwrap();
+            let b2 = o2.belief_logits.unwrap();
+            let mut p1 = Vec::with_capacity(52);
+            let mut p2 = Vec::with_capacity(52);
+            let mut bv1 = Vec::with_capacity(156);
+            let mut bv2 = Vec::with_capacity(156);
+            for c in 0..52usize {
+                let cs = swap_cd_card_parity(c);
+                p1.push(o1.policy_logits[c]);
+                p2.push(o2.policy_logits[cs]);
+                for k in 0..3 {
+                    bv1.push(b1[c * 3 + k]);
+                    bv2.push(b2[cs * 3 + k]);
+                }
+            }
+            s_pol_eq.update(&p2, &p1, None);
+            s_bel_eq.update(&bv2, &bv1, None);
+            s_val_eq.update(&o2.value_logits, &o1.value_logits, None);
+            s_u_eq.update(&o2.value_rel, &o1.value_rel, None);
+        }
+        println!("\n[4. C <-> D Equivariance on REAL Trained INT8 V4C D=384 (16 states)]");
+        println!("{}", s_pol_eq.fmt_line("policy_logits (52)"));
+        println!("{}", s_bel_eq.fmt_line("belief_logits (156)"));
+        println!("{}", s_val_eq.fmt_line("value_logits (149)"));
+        println!("{}", s_u_eq.fmt_line("utility_pred (4)"));
+        assert!(s_pol_eq.mean_cos() > 0.9999, "C<->D policy cos={}", s_pol_eq.mean_cos());
+        assert_eq!(s_pol_eq.top1_hits, s_pol_eq.top1_total, "C<->D policy top1 mismatch");
+        assert!(s_bel_eq.mean_cos() > 0.9999, "C<->D belief cos={}", s_bel_eq.mean_cos());
+        assert!(s_val_eq.mean_cos() > 0.9999, "C<->D value cos={}", s_val_eq.mean_cos());
+        assert!(s_u_eq.mean_cos() > 0.9999, "C<->D util cos={}", s_u_eq.mean_cos());
+        assert!(s_pol_eq.max_abs < 0.05, "C<->D policy max_abs={}", s_pol_eq.max_abs);
+        assert!(s_bel_eq.max_abs < 0.05, "C<->D belief max_abs={}", s_bel_eq.max_abs);
+        assert!(s_val_eq.max_abs < 0.10, "C<->D value max_abs={}", s_val_eq.max_abs);
+        assert!(s_u_eq.max_abs < 5e-3, "C<->D util max_abs={}", s_u_eq.max_abs);
+
+        // Live API smoke test loading native V4C D=384 directly through load_root_transformer_model!
+        if PathBuf::from("models/belief.ihbn").is_file()
+            && PathBuf::from("models/play.ihbn").is_file()
+            && PathBuf::from("models/pass.ihbn").is_file()
+        {
+            clear_loaded_models();
+            load_belief_model(&std::fs::read("models/belief.ihbn").unwrap()).unwrap();
+            load_play_model(&std::fs::read("models/play.ihbn").unwrap()).unwrap();
+            load_pass_model(&std::fs::read("models/pass.ihbn").unwrap()).unwrap();
+            let rt = load_root_transformer_model(real_bytes).expect("load native V4C via API");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&rt).unwrap()["ok"], true);
+            assert!(has_root_transformer_model());
+            let req = serde_json::json!({
+                "bot": "gm",
+                "mode": "play",
+                "match_scores": [18, 42, 55, 61],
+                "target_score": 75,
+                "pass_dir": "left",
+                "objective": "playok75_wta",
+                "allow_moon_minus_26": true,
+                "qs_breaks_hearts": true,
+                "hand": ["4C","9C","4D","8D","9D","KD","5S","7S","JS","3H","7H","QH"],
+                "passed_out": ["AS","KS","QS"],
+                "received": ["4C","8D","3H"],
+                "completed_tricks": [{"leader": 1, "cards": ["2C","5C","AC","3C"]}],
+                "current_trick": {"leader": 3, "cards": ["2S"]}
+            });
+            let resp_str = evaluate_json(&req.to_string());
+            let resp: serde_json::Value = serde_json::from_str(&resp_str).expect("valid API JSON");
+            assert_eq!(resp["ok"], true, "native V4C production_gm API smoke failed: {resp_str}");
+            assert!(resp["best_card"].is_string());
+            clear_loaded_models();
+            println!(
+                "\n[5. Live production_gm API Smoke (Native V4C D=384)] ok=true, best_card={}",
+                resp["best_card"]
+            );
+        }
+    }
+
+    if let Some(ref net_a) = net_v4a {
+        eval_suite(
+            "6. Backward Compat: Shipped models/teacher_v4.ihbn (V4A) — Rust INT8 vs PyTorch deq",
+            net_a,
+            bundle.cases.iter().map(|c| c.shipped_v4a_deq.as_ref().unwrap()).collect(),
+            true,
+        );
+    }
+
+    // Single-core latency comparison: Shipped V4A D=256 vs Native V4C D=384 vs Native V4C D=512
+    let cache = UtilityExpectationCache::new([25, 35, 45, 55], 75, ModelRules::PlayOk75Wta);
+    let mut obs_all = Vec::with_capacity(bundle.cases.len());
+    let mut ply0_obs = None;
+    let mut ply26_obs = None;
+    let mut ply48_obs = None;
+    for tc in &bundle.cases {
+        let obs = obs_from_raw(&tc.cards, &tc.globals);
+        if tc.tag == "bench_ply_0" {
+            assert_eq!(tc.played_count, 0);
+            ply0_obs = Some(obs);
+        } else if tc.tag == "bench_ply_26" {
+            assert_eq!(tc.played_count, 26);
+            ply26_obs = Some(obs);
+        } else if tc.tag == "bench_ply_48" {
+            assert_eq!(tc.played_count, 48);
+            ply48_obs = Some(obs);
+        }
+        obs_all.push(obs);
+    }
+    let p0 = ply0_obs.expect("bench_ply_0");
+    let p26 = ply26_obs.expect("bench_ply_26");
+    let p48 = ply48_obs.expect("bench_ply_48");
+
+    let bench_net = |title: &str, net: &V4TransformerNet, iters: usize| {
+        for obs in [&p0, &p26, &p48] {
+            for _ in 0..6 {
+                std::hint::black_box(net.eval_root_tl(obs, Some(&cache), 0));
+            }
+        }
+        let run_one = |obs: &CanonicalObs| -> (f64, f64, f64, f64) {
+            let mut v = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                std::hint::black_box(net.eval_root_tl(std::hint::black_box(obs), Some(&cache), 0));
+                v.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            summarize_us(&mut v)
+        };
+        let (m0, p50_0, p95_0, _) = run_one(&p0);
+        let (m26, p50_26, p95_26, _) = run_one(&p26);
+        let (m48, p50_48, p95_48, _) = run_one(&p48);
+        let mut t16 = Vec::with_capacity(iters);
+        for i in 0..iters {
+            let obs = &obs_all[i % 16];
+            let t0 = std::time::Instant::now();
+            std::hint::black_box(net.eval_root_tl(std::hint::black_box(obs), Some(&cache), 0));
+            t16.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        let (m16, p50_16, p95_16, p99_16) = summarize_us(&mut t16);
+        println!("  {title}:");
+        println!(
+            "    ply  0 : mean={:.3} ms | p50={:.3} ms | p95={:.3} ms",
+            m0 / 1000.0, p50_0 / 1000.0, p95_0 / 1000.0
+        );
+        println!(
+            "    ply 26 : mean={:.3} ms | p50={:.3} ms | p95={:.3} ms",
+            m26 / 1000.0, p50_26 / 1000.0, p95_26 / 1000.0
+        );
+        println!(
+            "    ply 48 : mean={:.3} ms | p50={:.3} ms | p95={:.3} ms",
+            m48 / 1000.0, p50_48 / 1000.0, p95_48 / 1000.0
+        );
+        println!(
+            "    16-mix : mean={:.3} ms | p50={:.3} ms | p95={:.3} ms | p99={:.3} ms",
+            m16 / 1000.0, p50_16 / 1000.0, p95_16 / 1000.0, p99_16 / 1000.0
+        );
+    };
+
+    println!("\n[7. Single-Core eval_root_tl Latency Comparison]");
+    if let Some(ref net_a) = net_v4a {
+        bench_net("Shipped V4A D=256 (H=4, F=768, Lh=2, Lc=4)", net_a, 96);
+    }
+    if let Some((ref net_r, _)) = net_real {
+        bench_net("Native V4C D=384 REAL (H=6, dh=64, F=960, S=3, A=1, Lh=1, Lc=3)", net_r, 64);
+    } else {
+        bench_net("Native V4C D=384 SYNTH (H=6, dh=64, F=960, S=3, A=1, Lh=1, Lc=3)", &net_s384, 64);
+    }
+    bench_net("Native V4C D=512 SYNTH (H=8, dh=64, F=1280, S=3, A=1, Lh=1, Lc=3)", &net_s512, 48);
+}
+
 
 
 

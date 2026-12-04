@@ -67,9 +67,12 @@ from arch_v4_transformer import (  # noqa: E402
     extract_trick_rel_sparse_from_history,
     extract_v4_teacher_inputs_from_state,
 )
+from arch_v4_variants import SuitEquivariantAxialHybrid, V4CConfig  # noqa: E402
 from export_v4_ihbn import (  # noqa: E402
     ARCH_ID_PLAY_V4_TRANSFORMER,
+    ARCH_ID_PLAY_V4C_AXIAL,
     MODEL_KIND_PLAY_TRANSFORMER,
+    OP_F32_TENSOR,
     OP_META_U32,
     OP_RMSNORM,
     load_v4_teacher_checkpoint,
@@ -192,12 +195,16 @@ def load_v4_student_from_ihbn(raw: bytes, device: torch.device) -> tuple[PlayNet
     return student, int(parsed["rules_id"])
 
 
-def load_v4_transformer_from_ihbn(raw: bytes, device: torch.device) -> tuple[PlayBeliefTransformerV4, int]:
-    """Load IHBN v4 Layout B (`ARCH_ID_PLAY_V4_TRANSFORMER = 0x0001_0006`) into `PlayBeliefTransformerV4`."""
+def load_v4_transformer_from_ihbn(
+    raw: bytes, device: torch.device
+) -> tuple[PlayBeliefTransformerV4 | SuitEquivariantAxialHybrid, int]:
+    """Load IHBN v4 Layout B (`0x0001_0006`) or Layout C (`0x0001_0007`) into PyTorch."""
     parsed = read_ihbn_v4(raw)
+    if parsed["arch_id"] == ARCH_ID_PLAY_V4C_AXIAL:
+        return load_v4c_axial_from_ihbn(raw, device)
     if parsed["arch_id"] != ARCH_ID_PLAY_V4_TRANSFORMER:
         raise ValueError(
-            f"Expected Layout B arch_id={ARCH_ID_PLAY_V4_TRANSFORMER:#x}, got {parsed['arch_id']:#x}"
+            f"Expected Layout B/C arch_id={ARCH_ID_PLAY_V4_TRANSFORMER:#x}/{ARCH_ID_PLAY_V4C_AXIAL:#x}, got {parsed['arch_id']:#x}"
         )
     ds = parsed["descriptors"]
     if ds[0]["op"] != OP_META_U32:
@@ -328,6 +335,188 @@ def load_v4_transformer_from_ihbn(raw: bytes, device: torch.device) -> tuple[Pla
     return teacher, int(parsed["rules_id"])
 
 
+def load_v4c_axial_from_ihbn(raw: bytes, device: torch.device) -> tuple[SuitEquivariantAxialHybrid, int]:
+    """Load IHBN v4 Layout C (`ARCH_ID_PLAY_V4C_AXIAL = 0x0001_0007`) into `SuitEquivariantAxialHybrid`."""
+    parsed = read_ihbn_v4(raw)
+    if parsed["arch_id"] != ARCH_ID_PLAY_V4C_AXIAL:
+        raise ValueError(
+            f"Expected Layout C arch_id={ARCH_ID_PLAY_V4C_AXIAL:#x}, got {parsed['arch_id']:#x}"
+        )
+    ds = parsed["descriptors"]
+    if ds[0]["op"] != OP_META_U32:
+        raise ValueError("Layout C descriptor 0 must be OP_META_U32")
+    mw = [int(x) for x in ds[0]["words"].tolist()]
+    (
+        _, D, H, F_dim, n_stem, n_axial, n_hist, n_card, L_max,
+        qk_norm, strict_cd, u_hid, u_mode, use_tac, has_bel, n_reg,
+    ) = mw[:16]
+
+    if n_reg == 0:
+        pad_mult = 1
+    elif n_reg == 3:
+        pad_mult = 8
+    elif n_reg == 11:
+        pad_mult = 16
+    else:
+        pad_mult = 53 + n_reg
+
+    cfg = V4CConfig(
+        d_model=D,
+        n_heads=H,
+        d_ff=F_dim,
+        n_stem_blocks=n_stem,
+        n_axial_layers=n_axial,
+        n_hist_layers=n_hist,
+        n_card_layers=n_card,
+        max_history_len=L_max,
+        qk_norm=bool(qk_norm),
+        strict_cd_equivariance=bool(strict_cd),
+        utility_hidden=u_hid,
+        utility_mode="simplex" if u_mode == 0 else "logit",
+        use_tactical_modulation=bool(use_tac),
+        with_pass_head=False,
+        pad_seq_multiple=pad_mult,
+    )
+    teacher = SuitEquivariantAxialHybrid(cfg)
+    cur = 1
+
+    def _take_emb() -> torch.Tensor:
+        nonlocal cur
+        w, _ = _dequant_embed(ds[cur])
+        cur += 1
+        return w
+
+    def _load_lin(lin: nn.Linear) -> None:
+        nonlocal cur
+        w, b = _dequant_affine(ds[cur])
+        cur += 1
+        lin.weight.copy_(w)
+        if lin.bias is not None:
+            lin.bias.copy_(b)
+
+    def _load_rms(norm_mod: nn.Module) -> None:
+        nonlocal cur
+        d = ds[cur]
+        cur += 1
+        if d["op"] != OP_RMSNORM:
+            raise ValueError(f"Expected OP_RMSNORM at descriptor {cur - 1}, got op={d['op']}")
+        norm_mod.weight.copy_(torch.from_numpy(d["weight"].astype(np.float32)))
+        if hasattr(norm_mod, "eps"):
+            norm_mod.eps = float(d["eps"])
+
+    def _take_f32() -> torch.Tensor:
+        nonlocal cur
+        d = ds[cur]
+        cur += 1
+        if d["op"] != OP_F32_TENSOR:
+            raise ValueError(f"Expected OP_F32_TENSOR at descriptor {cur - 1}, got op={d['op']}")
+        return torch.from_numpy(d["values"].astype(np.float32))
+
+    with torch.no_grad():
+        teacher.suit_role_emb.weight.copy_(_take_emb())
+        teacher.rank_emb.weight.copy_(_take_emb())
+        teacher.card_actor_emb.weight.copy_(_take_emb())
+        teacher.card_trick_emb.weight.copy_(_take_emb())
+        teacher.card_pos_emb.weight.copy_(_take_emb())
+        _load_lin(teacher.grid_in_proj)
+        _load_lin(teacher.global_inv_encoder[0])
+        _load_rms(teacher.global_inv_encoder[1])
+        _load_lin(teacher.global_inv_encoder[3])
+        if n_reg > 0 and teacher.card_reg_tokens is not None:
+            teacher.card_reg_tokens.copy_(_take_emb().reshape(1, n_reg, D))
+
+        for blk in teacher.stem_blocks:
+            _load_rms(blk.norm1)
+            _load_lin(blk.film)
+            _load_lin(blk.conv_rank)
+            _load_lin(blk.proj_local)
+            _load_lin(blk.proj_suit_mean)
+            _load_lin(blk.proj_rank_mean)
+            _load_rms(blk.norm2)
+            _load_lin(blk.out_proj)
+
+        for blk in teacher.axial_blocks:
+            blk.suit_reg_tokens.copy_(_take_emb().reshape(1, 3, D))
+            _load_rms(blk.norm_rank)
+            _load_lin(blk.rank_attn.qkv_proj)
+            if cfg.qk_norm:
+                _load_rms(blk.rank_attn.q_norm)
+                _load_rms(blk.rank_attn.k_norm)
+            _load_lin(blk.rank_attn.out_proj)
+            _load_rms(blk.norm_suit)
+            _load_lin(blk.suit_attn.qkv_proj)
+            if cfg.qk_norm:
+                _load_rms(blk.suit_attn.q_norm)
+                _load_rms(blk.suit_attn.k_norm)
+            _load_lin(blk.suit_attn.out_proj)
+            _load_rms(blk.norm_ffn)
+            _load_lin(blk.ffn.w_gate_up)
+            _load_lin(blk.ffn.w_down)
+
+        teacher.hist_cls_token.copy_(_take_emb().reshape(1, 1, D))
+        teacher.hist_lead_role_emb.weight.copy_(_take_emb())
+        teacher.hist_role_emb.weight.copy_(_take_emb())
+        teacher.hist_actor_emb.weight.copy_(_take_emb())
+        teacher.hist_trick_emb.weight.copy_(_take_emb())
+        teacher.hist_pos_emb.weight.copy_(_take_emb())
+        teacher.hist_ord_emb.weight.copy_(_take_emb())
+        _load_lin(teacher.hist_flag_proj)
+        teacher.hist_rel_suit_bias.copy_(_take_f32())
+        teacher.cross_rel_suit_bias.copy_(_take_f32())
+
+        for blk in teacher.hist_blocks:
+            _load_rms(blk.norm1)
+            _load_lin(blk.attn.qkv_proj)
+            if cfg.qk_norm:
+                _load_rms(blk.attn.q_norm)
+                _load_rms(blk.attn.k_norm)
+            _load_lin(blk.attn.out_proj)
+            _load_rms(blk.norm2)
+            _load_lin(blk.ffn.w_gate_up)
+            _load_lin(blk.ffn.w_down)
+        _load_rms(teacher.hist_norm_out)
+
+        for blk in teacher.card_blocks:
+            _load_rms(blk.norm_self)
+            _load_lin(blk.self_attn.qkv_proj)
+            if cfg.qk_norm:
+                _load_rms(blk.self_attn.q_norm)
+                _load_rms(blk.self_attn.k_norm)
+            _load_lin(blk.self_attn.out_proj)
+            _load_rms(blk.norm_cross_q)
+            _load_rms(blk.norm_cross_kv)
+            _load_lin(blk.cross_attn.q_proj)
+            _load_lin(blk.cross_attn.kv_proj)
+            if cfg.qk_norm:
+                _load_rms(blk.cross_attn.q_norm)
+                _load_rms(blk.cross_attn.k_norm)
+            _load_lin(blk.cross_attn.out_proj)
+            _load_rms(blk.norm_ffn)
+            _load_lin(blk.ffn.w_gate_up)
+            _load_lin(blk.ffn.w_down)
+        _load_rms(teacher.card_norm_out)
+
+        _load_lin(teacher.state_pool_proj[0])
+        _load_rms(teacher.state_pool_proj[1])
+        _load_lin(teacher.policy_card_head[0])
+        _load_lin(teacher.policy_card_head[2])
+        if use_tac and teacher.policy_tactical_head is not None:
+            _load_lin(teacher.policy_tactical_head)
+        _load_lin(teacher.value_factored_head)
+        _load_lin(teacher.utility_res_net[0])
+        _load_rms(teacher.utility_res_net[1])
+        _load_lin(teacher.utility_res_net[3])
+        if has_bel and getattr(teacher, "belief_card_head", None) is not None:
+            _load_lin(teacher.belief_card_head[0])
+            _load_lin(teacher.belief_card_head[2])
+
+    if cur != len(ds):
+        raise ValueError(f"Layout C loader descriptor count mismatch: consumed {cur} != {len(ds)}")
+    teacher.to(device).eval()
+    teacher.requires_grad_(False)
+    return teacher, int(parsed["rules_id"])
+
+
 @dataclass
 class LoadedModelBundle:
     name: str
@@ -368,6 +557,11 @@ def _attach_file(bundle: LoadedModelBundle, path: Path, device: torch.device) ->
             bundle.v4_teacher = teacher
             bundle.v4_teacher_rid = rid
             bundle.kind_tags.append(f"ihbn_v4_layoutB(descs={count})")
+        elif arch_id == ARCH_ID_PLAY_V4C_AXIAL and model_kind == MODEL_KIND_PLAY_TRANSFORMER:
+            teacher, rid = load_v4c_axial_from_ihbn(raw, device)
+            bundle.v4_teacher = teacher
+            bundle.v4_teacher_rid = rid
+            bundle.kind_tags.append(f"ihbn_v4c_layoutC(descs={count})")
         elif model_kind == ihbn_mod.MODEL_KIND_BELIEF:
             net = frozen_ihbn(raw, device)
             bundle.belief_v3 = net
