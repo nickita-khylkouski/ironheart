@@ -1,0 +1,582 @@
+{
+  "allow_moon_minus_26": true,
+  "candidate": {
+    "conceded_moons_per_100": 15.384615384615385,
+    "dd_seven_ms_p50_p95_p99": [
+      108.023833,
+      108.047959,
+      108.076625
+    ],
+    "dd_six_ms_p50_p95_p99": [
+      51.998041,
+      108.041167,
+      108.056292
+    ],
+    "deep_dd_ms_p50_p95_p99": [
+      108.01875,
+      108.045125,
+      108.076209
+    ],
+    "hands": 507,
+    "matches": 64,
+    "ordinary_hands": 401,
+    "ordinary_qs_takes": 107,
+    "own_moons_per_100": 5.522682445759369,
+    "p_first": 0.1953125,
+    "pass_ms_p50_p95_p99": [
+      62.971458,
+      74.303583,
+      91.582875
+    ],
+    "play_ms_p50_p95_p99": [
+      3.131667,
+      108.022542,
+      108.040458
+    ],
+    "qs_takes_per_100": 26.627218934911244,
+    "wins": 12.5
+  },
+  "candidate_checkpoint_crc32": {
+    "belief": "d10e550d",
+    "pass": "d8ba5ee5",
+    "play": "6732393e"
+  },
+  "checkpoint_crc32": {
+    "belief": "d10e550d",
+    "pass": "d8ba5ee5",
+    "play": "6732393e"
+  },
+  "control": {
+    "conceded_moons_per_100": 12.683823529411766,
+    "dd_seven_ms_p50_p95_p99": [
+      108.024584,
+      108.051292,
+      108.093
+    ],
+    "dd_six_ms_p50_p95_p99": [
+      51.975375,
+      108.042375,
+      108.075875
+    ],
+    "deep_dd_ms_p50_p95_p99": [
+      108.018875,
+      108.046542,
+      108.088875
+    ],
+    "hands": 544,
+    "matches": 64,
+    "ordinary_hands": 445,
+    "ordinary_qs_takes": 122,
+    "own_moons_per_100": 5.514705882352942,
+    "p_first": 0.20833333333333331,
+    "pass_ms_p50_p95_p99": [
+      66.988041,
+      79.181709,
+      111.776791
+    ],
+    "play_ms_p50_p95_p99": [
+      3.365416,
+      108.023042,
+      108.04175
+    ],
+    "qs_takes_per_100": 27.94117647058824,
+    "wins": 13.333333333333332
+  },
+  "control_configuration": "production",
+  "dd_blend": null,
+  "dd_budget_ms": 108,
+  "dd_lut": true,
+  "defenders": "three frozen production copies",
+  "effective_configurations": {
+    "candidate": {
+      "checkpoint_crc32": {
+        "belief": "d10e550d",
+        "pass": "d8ba5ee5",
+        "play": "6732393e"
+      },
+      "dd_blend": 1.0,
+      "dd_budget_ms": 108,
+      "dd_lut": true,
+      "pass_k": 16,
+      "profile": "production",
+      "value_leaf_blend": 0.0
+    },
+    "control": {
+      "checkpoint_crc32": {
+        "belief": "d10e550d",
+        "pass": "d8ba5ee5",
+        "play": "6732393e"
+      },
+      "dd_blend": 1.0,
+      "dd_budget_ms": 108,
+      "dd_lut": true,
+      "pass_k": 16,
+      "profile": "production",
+      "value_leaf_blend": 0.35
+    },
+    "defenders": {
+      "checkpoint_crc32": {
+        "belief": "d10e550d",
+        "pass": "d8ba5ee5",
+        "play": "6732393e"
+      },
+      "dd_blend": 1.0,
+      "dd_budget_ms": 108,
+      "dd_lut": true,
+      "pass_k": 16,
+      "profile": "production",
+      "value_leaf_blend": 0.35
+    }
+  },
+  "executable_crc32": "8cf4bfba",
+  "families": 16,
+  "family_count_fields": [
+    "hands",
+    "ordinary_hands",
+    "ordinary_qs_takes",
+    "own_moons",
+    "conceded_moons"
+  ],
+  "family_counts": [
+    {
+      "arms": [
+        [
+          28,
+          22,
+          8,
+          3,
+          3
+        ],
+        [
+          27,
+          18,
+          4,
+          2,
+          7
+        ]
+      ],
+      "family": "511358529080640342",
+      "index": 1004096
+    },
+    {
+      "arms": [
+        [
+          36,
+          29,
+          9,
+          1,
+          6
+        ],
+        [
+          35,
+          30,
+          9,
+          1,
+          4
+        ]
+      ],
+      "family": "3474084991035192390",
+      "index": 1004097
+    },
+    {
+      "arms": [
+        [
+          30,
+          26,
+          8,
+          2,
+          2
+        ],
+        [
+          41,
+          36,
+          13,
+          2,
+          3
+        ]
+      ],
+      "family": "7839847162264855565",
+      "index": 1004098
+    },
+    {
+      "arms": [
+        [
+          32,
+          26,
+          8,
+          2,
+          4
+        ],
+        [
+          34,
+          27,
+          6,
+          2,
+          5
+        ]
+      ],
+      "family": "10262543655912125335",
+      "index": 1004099
+    },
+    {
+      "arms": [
+        [
+          32,
+          23,
+          6,
+          1,
+          8
+        ],
+        [
+          37,
+          29,
+          8,
+          1,
+          7
+        ]
+      ],
+      "family": "7239281242336502528",
+      "index": 1004100
+    },
+    {
+      "arms": [
+        [
+          34,
+          31,
+          7,
+          1,
+          2
+        ],
+        [
+          39,
+          36,
+          11,
+          2,
+          1
+        ]
+      ],
+      "family": "15895903481172151548",
+      "index": 1004101
+    },
+    {
+      "arms": [
+        [
+          27,
+          18,
+          5,
+          2,
+          7
+        ],
+        [
+          32,
+          28,
+          8,
+          2,
+          2
+        ]
+      ],
+      "family": "13093333732556065980",
+      "index": 1004102
+    },
+    {
+      "arms": [
+        [
+          31,
+          24,
+          3,
+          1,
+          6
+        ],
+        [
+          33,
+          27,
+          6,
+          0,
+          6
+        ]
+      ],
+      "family": "6582492755715226289",
+      "index": 1004103
+    },
+    {
+      "arms": [
+        [
+          33,
+          32,
+          7,
+          0,
+          1
+        ],
+        [
+          36,
+          32,
+          7,
+          2,
+          2
+        ]
+      ],
+      "family": "6638745885117565813",
+      "index": 1004104
+    },
+    {
+      "arms": [
+        [
+          33,
+          28,
+          8,
+          1,
+          4
+        ],
+        [
+          35,
+          32,
+          9,
+          2,
+          1
+        ]
+      ],
+      "family": "3729039596822514675",
+      "index": 1004105
+    },
+    {
+      "arms": [
+        [
+          41,
+          31,
+          7,
+          3,
+          7
+        ],
+        [
+          36,
+          28,
+          8,
+          3,
+          5
+        ]
+      ],
+      "family": "5060821904308769381",
+      "index": 1004106
+    },
+    {
+      "arms": [
+        [
+          34,
+          25,
+          9,
+          3,
+          6
+        ],
+        [
+          28,
+          20,
+          6,
+          2,
+          6
+        ]
+      ],
+      "family": "5992356249045307956",
+      "index": 1004107
+    },
+    {
+      "arms": [
+        [
+          21,
+          15,
+          3,
+          1,
+          5
+        ],
+        [
+          30,
+          25,
+          7,
+          2,
+          3
+        ]
+      ],
+      "family": "1959319813038548399",
+      "index": 1004108
+    },
+    {
+      "arms": [
+        [
+          29,
+          22,
+          10,
+          3,
+          4
+        ],
+        [
+          43,
+          31,
+          9,
+          5,
+          7
+        ]
+      ],
+      "family": "7582827967835469486",
+      "index": 1004109
+    },
+    {
+      "arms": [
+        [
+          39,
+          28,
+          3,
+          2,
+          9
+        ],
+        [
+          27,
+          19,
+          5,
+          1,
+          7
+        ]
+      ],
+      "family": "11860920189018736252",
+      "index": 1004110
+    },
+    {
+      "arms": [
+        [
+          27,
+          21,
+          6,
+          2,
+          4
+        ],
+        [
+          31,
+          27,
+          6,
+          1,
+          3
+        ]
+      ],
+      "family": "17587098688976024992",
+      "index": 1004111
+    }
+  ],
+  "family_wins": [
+    [
+      2.0,
+      0.3333333333333333
+    ],
+    [
+      0.0,
+      0.0
+    ],
+    [
+      0.5,
+      0.0
+    ],
+    [
+      1.0,
+      1.0
+    ],
+    [
+      1.0,
+      0.0
+    ],
+    [
+      2.0,
+      1.0
+    ],
+    [
+      1.0,
+      1.5
+    ],
+    [
+      1.0,
+      0.0
+    ],
+    [
+      1.0,
+      2.0
+    ],
+    [
+      0.0,
+      2.0
+    ],
+    [
+      1.0,
+      2.0
+    ],
+    [
+      1.0,
+      0.5
+    ],
+    [
+      0.0,
+      1.0
+    ],
+    [
+      0.0,
+      2.0
+    ],
+    [
+      0.0,
+      0.0
+    ],
+    [
+      1.0,
+      0.0
+    ]
+  ],
+  "family_wins_order": [
+    "candidate",
+    "control"
+  ],
+  "first_family": 1004096,
+  "objective": "winner_take_all",
+  "paired": {
+    "bootstrap_replicates": 10000,
+    "delta_elo": -14.045447766529747,
+    "delta_elo_ci95": [
+      -156.18366128188964,
+      135.12768241383174
+    ],
+    "delta_p": -0.013020833333333315,
+    "delta_p_ci95": [
+      -0.1484375,
+      0.11458333333333333
+    ],
+    "undefined_elo_resamples": 0
+  },
+  "paired_rates": {
+    "conceded_moons_per_100_hands": {
+      "ci95": [
+        -0.5492424242424243,
+        5.984878826844298
+      ],
+      "delta_per_100": 2.7007918552036214,
+      "undefined_resamples": 0
+    },
+    "ordinary_qs_per_100_ordinary_hands": {
+      "ci95": [
+        -4.685115425480538,
+        3.361802994958235
+      ],
+      "delta_per_100": -0.7324385665050892,
+      "undefined_resamples": 0
+    },
+    "own_moons_per_100_hands": {
+      "ci95": [
+        -1.2540906926961783,
+        1.2492727644385742
+      ],
+      "delta_per_100": 0.007976563406427578,
+      "undefined_resamples": 0
+    }
+  },
+  "pass_k": null,
+  "pool": "Development",
+  "qs_breaks_hearts": true,
+  "target": 75,
+  "tie_at_target": "share_first",
+  "tier": "gm-ultra",
+  "value_leaf_blend": 0.0,
+  "workers": 4
+}
