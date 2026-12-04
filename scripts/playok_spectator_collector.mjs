@@ -224,6 +224,164 @@ function validateReconstructedHand(completedTricks) {
 }
 
 // ---------------------------------------------------------------------------
+// Deterministic Zero-Overlap Table Partitioning & Elo-Tiered Ranking
+// ---------------------------------------------------------------------------
+
+export function tablePrimarySlot(tableId, partitionTotal) {
+  const n = Math.max(1, partitionTotal | 0);
+  return ((tableId % n) + n) % n;
+}
+
+export function getEloTier(avgRating, minElo = 0) {
+  const highFloor = Math.max(1700, minElo || 0);
+  if (avgRating >= highFloor) return 3; // Premier GM tier (>=1700 or >=minElo)
+  if (minElo > 0 && avgRating >= minElo) return 2; // Configured minElo band (e.g. 1650-1699)
+  if (avgRating >= 1550) return 1; // Secondary strong-rated fallback (1550-1649)
+  return 0; // Low-Elo rated fallback (<1550)
+}
+
+export function computeTableScore(lt, st) {
+  // Quantize avgRating to 25-pt bands so tiny live rating ticks across IPs never flip bucket rankings.
+  const qElo = Math.floor((st.avgRating || 1200) / 25) * 25;
+  let score = 0;
+  score += lt.isUnrated ? -1000 : 1000;
+  score += st.ratedCount * 150 - st.guestCount * 60;
+  score += Math.min(1200, Math.max(-400, (qElo - 1100) * 0.8));
+  if (lt.ttype >= 3) score += 200; // rating-gated = strong humans!
+  if (lt.timeMin <= 7) score += 160; // faster time control = more hands/hr!
+  else if (lt.timeMin <= 10) score += 90;
+  else if (lt.timeMin >= 15) score -= 50;
+  if (lt.targetScore === 75) score += 40;
+  // Strong preference to avoid watching nickitak's table (already logged by live bot!)
+  if (Array.isArray(lt.players) && lt.players.includes("nickitak")) score -= 500;
+  return score;
+}
+
+function compareCandidates(a, b) {
+  return (b.eloTier - a.eloTier) || (b.score - a.score) || (a.tableId - b.tableId);
+}
+
+/**
+ * Deterministic zero-overlap assignment of lobby tables across `partitionTotal` independent workers.
+ *
+ * Every worker seeing the same lobby computes the exact same bijection:
+ *   - Pass 0 (if minElo > 0): eligible tables with avgRating >= minElo (preferring >=1700 first).
+ *   - Pass 1 (if minElo > 1550): remaining tables with avgRating >= 1550.
+ *   - Pass 2: remaining rated tables (only if fewer than `partitionTotal` strong tables exist).
+ * Within each pass:
+ *   - Phase 1 (Primary): slot `s` claims the #1 table in bucket `tableId % N === s`.
+ *     Consecutive table IDs (#101..#107) map 1-to-1 to slots 0..6 with mathematical zero collision.
+ *   - Phase 2 (Surplus fallback): any unassigned slot `s` scans neighbor buckets
+ *     `(tableId + d) % N === s` for `d = 1..N-1` and claims the best UNCLAIMED surplus table.
+ * If `mySlot`'s canonical table is locally blocked, `mySlot` picks the best remaining table NOT
+ * canonically assigned to any other slot so local cooldowns still preserve zero overlap.
+ */
+export function assignPartitionTables(candidates, partitionTotal, slot, minElo = 0, blockedIds = null) {
+  const n = Math.max(1, partitionTotal | 0);
+  const mySlot = (((slot || 0) % n) + n) % n;
+  const blocked = blockedIds instanceof Set ? blockedIds : null;
+
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return { assignment: null, allAssignments: new Array(n).fill(null) };
+  }
+
+  // Legacy single-partition mode (partitionTotal <= 1)
+  if (n <= 1) {
+    const usable = blocked ? candidates.filter((c) => !blocked.has(c.tableId)) : candidates.slice();
+    if (usable.length === 0) return { assignment: null, allAssignments: [null] };
+    const preferred = minElo > 0 ? usable.filter((c) => c.avgRating >= minElo) : usable;
+    const pool = preferred.length > 0 ? preferred : usable.filter((c) => c.avgRating >= 1550);
+    const finalPool = pool.length > 0 ? pool : usable;
+    finalPool.sort(compareCandidates);
+    const idx = Math.max(0, slot || 0) % finalPool.length;
+    const pick = { cand: finalPool[idx], mode: "rank", offset: 0, passTier: finalPool[idx].eloTier };
+    return { assignment: pick, allAssignments: [pick] };
+  }
+
+  const assigned = new Array(n).fill(null);
+  const usedIds = new Set();
+
+  const passes = [];
+  if (minElo > 0) {
+    passes.push({ name: "minElo", pred: (c) => c.avgRating >= minElo });
+  }
+  if (minElo > 1550) {
+    passes.push({ name: "elo1550", pred: (c) => c.avgRating >= 1550 });
+  }
+  passes.push({ name: "anyRated", pred: () => true });
+
+  for (let passIdx = 0; passIdx < passes.length; passIdx++) {
+    if (assigned.every((x) => x !== null)) break;
+    const { pred } = passes[passIdx];
+    const buckets = Array.from({ length: n }, () => []);
+    for (const c of candidates) {
+      if (usedIds.has(c.tableId)) continue;
+      if (!pred(c)) continue;
+      buckets[tablePrimarySlot(c.tableId, n)].push(c);
+    }
+    for (let b = 0; b < n; b++) {
+      if (buckets[b].length > 1) buckets[b].sort(compareCandidates);
+    }
+
+    // Phase 1: Primary bucket ownership (tableId % N === slot)
+    for (let s = 0; s < n; s++) {
+      if (assigned[s] !== null) continue;
+      if (buckets[s].length > 0) {
+        const cand = buckets[s].shift();
+        assigned[s] = { cand, mode: "primary", offset: 0, passIdx };
+        usedIds.add(cand.tableId);
+      }
+    }
+
+    // Phase 2: Surplus-only fallback to neighbor buckets (tableId + d) % N === slot
+    for (let d = 1; d < n; d++) {
+      for (let s = 0; s < n; s++) {
+        if (assigned[s] !== null) continue;
+        const src = (((s - d) % n) + n) % n;
+        if (buckets[src].length > 0) {
+          const cand = buckets[src].shift();
+          assigned[s] = { cand, mode: "fallback", offset: d, passIdx };
+          usedIds.add(cand.tableId);
+        }
+      }
+    }
+  }
+
+  let myPick = assigned[mySlot];
+
+  // If my canonical pick is locally blocked (e.g. stalled/unreachable), pick the best table
+  // NOT assigned to any other slot (preferring my primary bucket, then nearest fallback offset).
+  if (myPick && blocked && blocked.has(myPick.cand.tableId)) {
+    const otherUsed = new Set();
+    for (let s = 0; s < n; s++) {
+      if (s !== mySlot && assigned[s]) otherUsed.add(assigned[s].cand.tableId);
+    }
+    const free = candidates
+      .filter((c) => !blocked.has(c.tableId) && !otherUsed.has(c.tableId))
+      .sort(compareCandidates);
+    myPick = null;
+    for (let d = 0; d < n && !myPick; d++) {
+      const src = (((mySlot - d) % n) + n) % n;
+      const match = free.find((c) => tablePrimarySlot(c.tableId, n) === src);
+      if (match) {
+        myPick = { cand: match, mode: d === 0 ? "primary" : "fallback", offset: d, passIdx: 0 };
+      }
+    }
+  }
+
+  // Last resort ONLY when fewer than `partitionTotal` active eligible tables exist in the entire room
+  if (!myPick) {
+    const usable = blocked ? candidates.filter((c) => !blocked.has(c.tableId)) : candidates.slice();
+    if (usable.length > 0) {
+      usable.sort(compareCandidates);
+      myPick = { cand: usable[mySlot % usable.length], mode: "overflow", offset: n, passIdx: passes.length };
+    }
+  }
+
+  return { assignment: myPick, allAssignments: assigned };
+}
+
+// ---------------------------------------------------------------------------
 // CLI Parsing
 // ---------------------------------------------------------------------------
 
@@ -238,6 +396,7 @@ function parseArgs(argv) {
     minElo: 0,
     preferredRoom: "",
     slot: 0,
+    partitionTotal: 1,
     quiet: false,
     debug: false,
     statusIntervalSec: 15,
@@ -253,23 +412,27 @@ function parseArgs(argv) {
     else if (a === "--min-elo" && argv[i + 1]) opts.minElo = parseInt(argv[++i], 10) || 0;
     else if (a === "--room" && argv[i + 1]) opts.preferredRoom = argv[++i];
     else if (a === "--slot" && argv[i + 1]) opts.slot = Math.max(0, parseInt(argv[++i], 10) || 0);
+    else if (a === "--partition-total" && argv[i + 1]) {
+      opts.partitionTotal = Math.max(1, parseInt(argv[++i], 10) || 1);
+    }
     else if (a === "--status-interval" && argv[i + 1]) opts.statusIntervalSec = Math.max(5, parseInt(argv[++i], 10) || 15);
     else if (a === "--quiet") opts.quiet = true;
     else if (a === "--debug") opts.debug = true;
     else if (a === "--help" || a === "-h") {
       console.log(`Usage: node scripts/playok_spectator_collector.mjs [options]
-  --workers N          Number of polite anonymous guest sessions (default: 1; PlayOK limits 1 guest/IP)
-  --duration-sec S     Stop cleanly after S seconds (0 = run continuously, default: 0)
-  --max-hands N        Stop cleanly after capturing N new hands in this session (0 = unlimited)
-  --out PATH           Output JSONL path (default: ml/data/playok_spectated_hands.jsonl)
-  --include-unrated    Also spectate unrated tables (default: rated tables only)
-  --allow-jack         Also spectate Jack-of-Diamonds (-10) tables (default: standard Hearts only)
-  --min-elo N          Minimum mean table Elo to prefer/filter (default: 0)
-  --room NAME          Preferred PlayOK room name (e.g. "#100...", "amsterdam", "#200...")
-  --slot N             Table rank offset (0 = #1 table, 1 = #2 table, ...) for zero-overlap multi-IP fleets
-  --status-interval S  Seconds between status log lines (default: 15)
-  --quiet              Reduce per-hand verbose logging
-  --debug              Log live trick-by-trick debug trace`);
+  --workers N           Number of polite anonymous guest sessions (default: 1; PlayOK limits 1 guest/IP)
+  --duration-sec S      Stop cleanly after S seconds (0 = run continuously, default: 0)
+  --max-hands N         Stop cleanly after capturing N new hands in this session (0 = unlimited)
+  --out PATH            Output JSONL path (default: ml/data/playok_spectated_hands.jsonl)
+  --include-unrated     Also spectate unrated tables (default: rated tables only)
+  --allow-jack          Also spectate Jack-of-Diamonds (-10) tables (default: standard Hearts only)
+  --min-elo N           Preferred minimum mean table Elo (default: 0; prefers >=1700, falls back cleanly)
+  --room NAME           Preferred PlayOK room name (e.g. "#100...", "amsterdam", "#200...")
+  --slot K              Worker slot index (0..N-1) for zero-overlap multi-IP fleets
+  --partition-total N   Total fleet partitions for deterministic tableId % N partitioning (default: 1)
+  --status-interval S   Seconds between status log lines (default: 15)
+  --quiet               Reduce per-hand verbose logging
+  --debug               Log live trick-by-trick debug trace`);
       process.exit(0);
     }
   }
@@ -386,12 +549,13 @@ class CollectorCoordinator {
     const elapsedSec = Math.max(1, (Date.now() - this.startedAt) / 1000);
     const ratePerHr = (this.stats.handsCapturedSession / elapsedSec) * 3600;
     const avgElo = this.stats.eloCount > 0 ? Math.round(this.stats.eloSum / this.stats.eloCount) : 0;
+    const tables = [...this.claimedTables.keys()].join(",") || "-";
     console.log(
       `[${prefix}] elapsed=${elapsedSec.toFixed(0)}s | captured=${this.stats.handsCapturedSession} ` +
         `(${ratePerHr.toFixed(1)} hands/hr) | dup=${this.stats.handsDuplicateSkipped} | ` +
         `fail=${this.stats.handsValidationFailed} | players=${this.stats.uniquePlayers.size} | ` +
         `avgElo=${avgElo || "-"} | dirs=${JSON.stringify(this.stats.passDirCounts)} | ` +
-        `activeTables=${this.claimedTables.size}`
+        `activeTables=${this.claimedTables.size} [${tables}]`
     );
   }
 }
@@ -419,6 +583,8 @@ class SpectatorWorker {
     this.inTournamentMode = false;
     this.roomsList = [];
     this.currentRoomName = "";
+    this.roomJoinedAt = 0;
+    this.receivedRoomPlayers = false;
     this.roomPlayers = new Set();
     this.playerRatings = new Map();
     this.playerMeta = new Map();
@@ -429,8 +595,10 @@ class SpectatorWorker {
     this.openTable = null;
     this.lastTableSwitchAt = 0;
     this.lastRoomSwitchAt = 0;
+    this.lastReclaimCheckAt = 0;
     this.pendingOpenTableId = null;
     this.pendingOpenAt = 0;
+    this.pendingOpenMeta = null;
   }
 
   log(msg) {
@@ -523,6 +691,9 @@ class SpectatorWorker {
     this.blockedTables.clear();
     this.openTable = null;
     this.pendingOpenTableId = null;
+    this.pendingOpenMeta = null;
+    this.roomJoinedAt = Date.now();
+    this.receivedRoomPlayers = false;
   }
 
   parsePlayerStats(arr, startIdx, len) {
@@ -691,6 +862,8 @@ class SpectatorWorker {
       activeHand: null,
       pendingFlushHand: null,
       pendingFlushAt: 0,
+      assignmentMode: this.pendingOpenMeta ? this.pendingOpenMeta.mode : "primary",
+      assignmentOffset: this.pendingOpenMeta ? this.pendingOpenMeta.offset : 0,
     };
   }
 
@@ -887,18 +1060,18 @@ class SpectatorWorker {
 
   flushPendingHandIfReady(force = false) {
     const t = this.openTable;
-    if (!t || !t.pendingFlushHand || t.pendingFlushHand.flushed) return;
+    if (!t || !t.pendingFlushHand || t.pendingFlushHand.flushed) return false;
     const h = t.pendingFlushHand;
     const now = Date.now();
     // Wait up to 2.5s for op=92 score delta unless forced
-    if (!force && !h.handScoreDelta && now - t.pendingFlushAt < 2500) return;
+    if (!force && !h.handScoreDelta && now - t.pendingFlushAt < 2500) return false;
 
     h.flushed = true;
     t.pendingFlushHand = null;
 
     // Filter out Jack-10 or unrated if configured
-    if (t.jackMinus10 && !this.opts.allowJack) return;
-    if (t.isUnrated && this.opts.ratedOnly) return;
+    if (t.jackMinus10 && !this.opts.allowJack) return true;
+    if (t.isUnrated && this.opts.ratedOnly) return true;
 
     // Refresh player ratings in case op=25 arrived mid-hand
     const refreshedPlayers = this.buildPlayersArray(h.players.map((p) => p.username));
@@ -907,7 +1080,7 @@ class SpectatorWorker {
     if (!val.ok) {
       this.coord.recordValidationFailure(val.reason);
       this.log(`Dropped table #${t.tableId} hand: ${val.reason}`);
-      return;
+      return true;
     }
 
     const computedEndScores =
@@ -950,6 +1123,7 @@ class SpectatorWorker {
     };
 
     this.coord.recordHand(record);
+    return true;
   }
 
   handlePacket(pkt) {
@@ -1048,6 +1222,10 @@ class SpectatorWorker {
         g += d;
         h += 1 + e;
       }
+      this.receivedRoomPlayers = true;
+      if (!this.openTable && this.lobbyTables.size > 0) {
+        this.maybePickTable();
+      }
       return;
     }
 
@@ -1093,10 +1271,17 @@ class SpectatorWorker {
       if (b.length >= 3 && s.length >= 1) this.upsertLobbyTable(b, s);
       this.openTable = this.createOpenTableState(tid);
       this.pendingOpenTableId = null;
+      this.pendingOpenMeta = null;
       this.coord.stats.tablesOpened++;
       const st = this.getTableEloStats(this.openTable.players);
+      const partInfo =
+        this.opts.partitionTotal > 1
+          ? ` slot=${this.opts.slot % this.opts.partitionTotal}/${this.opts.partitionTotal} ` +
+            `bkt=${tablePrimarySlot(tid, this.opts.partitionTotal)} lane=${this.openTable.assignmentMode}` +
+            (this.openTable.assignmentOffset > 0 ? `+${this.openTable.assignmentOffset}` : "")
+          : "";
       this.log(
-        `Spectating #${tid} [${this.openTable.roomName || this.currentRoomName || "?"}] (${this.openTable.tableDesc}, avgElo=${st.avgRating}, ` +
+        `Spectating #${tid} [${this.openTable.roomName || this.currentRoomName || "?"}]${partInfo} (${this.openTable.tableDesc}, avgElo=${st.avgRating}, ` +
           `rated=${st.ratedCount}/4) [${this.openTable.players.join(", ")}]`
       );
       return;
@@ -1178,7 +1363,9 @@ class SpectatorWorker {
       if (t.pendingFlushHand && !t.pendingFlushHand.flushed && vals.length >= 4) {
         t.pendingFlushHand.handScoreDelta = vals.slice(vals.length - 4);
         t.pendingFlushHand.endScores = t.scores.slice();
-        this.flushPendingHandIfReady(true);
+        if (this.flushPendingHandIfReady(true)) {
+          this.maybeOptimizeTableBetweenHands("hand_finished");
+        }
       }
       return;
     }
@@ -1203,7 +1390,9 @@ class SpectatorWorker {
         if (t.pendingFlushHand && !t.pendingFlushHand.flushed && vals.length >= 4) {
           t.pendingFlushHand.handScoreDelta = vals.slice(vals.length - 4);
           t.pendingFlushHand.endScores = t.scores.slice();
-          this.flushPendingHandIfReady(true);
+          if (this.flushPendingHandIfReady(true)) {
+            this.maybeOptimizeTableBetweenHands("hand_finished");
+          }
         }
       }
       return;
@@ -1354,39 +1543,61 @@ class SpectatorWorker {
     }
   }
 
-  selectBestTableCandidate() {
+  isMidHand(t = this.openTable) {
+    if (!t) return false;
+    if (t.pendingFlushHand && !t.pendingFlushHand.flushed) return true;
+    if (t.activeHand && !t.activeHand.broken) return true;
+    return false;
+  }
+
+  buildEligibleCandidates() {
     const now = Date.now();
-    const ranked = [];
+    const candidates = [];
+    const blockedIds = new Set();
     for (const lt of this.lobbyTables.values()) {
       if (lt.filledCount < 4) continue;
       if (lt.ttype === 1 || lt.ttype === 2) continue; // private tables
       if (this.opts.ratedOnly && lt.isUnrated) continue;
       if (!this.opts.allowJack && lt.isJackMinus10) continue;
-      const blockedUntil = this.blockedTables.get(lt.tableId) || 0;
-      if (blockedUntil > now) continue;
       if (this.coord.isClaimedByOther(this.id, this.currentRoomName, lt.tableId)) continue;
 
-      const st = this.getTableEloStats(lt.players);
-      if (this.opts.minElo > 0 && st.avgRating < this.opts.minElo) continue;
+      const blockedUntil = this.blockedTables.get(lt.tableId) || 0;
+      if (blockedUntil > now) blockedIds.add(lt.tableId);
 
-      let score = 0;
-      score += lt.isUnrated ? -1000 : 1000;
-      score += st.ratedCount * 150 - st.guestCount * 60;
-      score += Math.min(800, (st.avgRating - 1100) * 0.8);
-      if (lt.ttype >= 3) score += 200; // rating-gated = strong humans!
-      if (lt.timeMin <= 7) score += 160; // faster time control = more hands/hr!
-      else if (lt.timeMin <= 10) score += 90;
-      else if (lt.timeMin >= 15) score -= 50;
-      if (lt.targetScore === 75) score += 40;
-      // Mild preference to avoid watching nickitak's table (already logged by live bot!)
-      if (lt.players.includes("nickitak")) score -= 350;
-      // Deterministic tiebreak by tableId so every worker sorts the top-N list identically
-      ranked.push({ lt, score, tableId: lt.tableId });
+      const st = this.getTableEloStats(lt.players);
+      const eloTier = getEloTier(st.avgRating, this.opts.minElo);
+      const score = computeTableScore(lt, st);
+      candidates.push({
+        lt,
+        tableId: lt.tableId,
+        avgRating: st.avgRating,
+        ratedCount: st.ratedCount,
+        eloTier,
+        score,
+      });
     }
-    if (ranked.length === 0) return null;
-    ranked.sort((a, b) => (b.score - a.score) || (a.tableId - b.tableId));
-    const slotIdx = (this.opts.slot || 0) % ranked.length;
-    return ranked[slotIdx].lt;
+    return { candidates, blockedIds };
+  }
+
+  selectBestTableCandidate({ ignoreBlocked = false } = {}) {
+    const { candidates, blockedIds } = this.buildEligibleCandidates();
+    if (candidates.length === 0) return null;
+    const { assignment } = assignPartitionTables(
+      candidates,
+      this.opts.partitionTotal || 1,
+      this.opts.slot || 0,
+      this.opts.minElo || 0,
+      ignoreBlocked ? null : blockedIds
+    );
+    if (!assignment || !assignment.cand) return null;
+    return {
+      lt: assignment.cand.lt,
+      tableId: assignment.cand.tableId,
+      avgRating: assignment.cand.avgRating,
+      eloTier: assignment.cand.eloTier,
+      mode: assignment.mode,
+      offset: assignment.offset,
+    };
   }
 
   maybePickTable() {
@@ -1410,16 +1621,25 @@ class SpectatorWorker {
       }
     }
 
-    const cand = this.selectBestTableCandidate();
-    if (cand) {
-      if (this.coord.tryClaimTable(this.id, this.currentRoomName, cand.tableId)) {
+    // Wait briefly after joining a room for op=27 player ratings so all fleet workers see identical Elos
+    if (!this.receivedRoomPlayers && this.roomJoinedAt > 0 && now - this.roomJoinedAt < 2500) {
+      return;
+    }
+
+    const pick = this.selectBestTableCandidate();
+    if (pick && pick.lt) {
+      if (this.coord.tryClaimTable(this.id, this.currentRoomName, pick.lt.tableId)) {
         this.lastTableSwitchAt = now;
-        this.pendingOpenTableId = cand.tableId;
+        this.pendingOpenTableId = pick.lt.tableId;
         this.pendingOpenAt = now;
-        this.sendPkt([72, cand.tableId]).catch(() => {});
+        this.pendingOpenMeta = { mode: pick.mode, offset: pick.offset };
+        this.sendPkt([72, pick.lt.tableId]).catch(() => {});
       }
       return;
     }
+
+    // If explicitly pinned to a preferred room (e.g. --room "#100..."), stay put and wait for tables
+    if (this.opts.preferredRoom) return;
 
     // No unclaimed active table in current room -> politely try busiest alternate room
     if (now - this.lastRoomSwitchAt > 30000 && this.roomsList.length >= 2) {
@@ -1432,6 +1652,84 @@ class SpectatorWorker {
         this.sendPkt([20], ["/join " + alt.name]).catch(() => {});
       }
     }
+  }
+
+  /**
+   * Between-hands (NEVER mid-hand!) zero-overlap lane reclaim & Elo upgrade check:
+   *   1. If currently on a fallback/overflow table (not our primary `tableId % N === slot` lane):
+   *      - Reclaim our exclusive primary bucket as soon as an eligible table is open there.
+   *      - Or yield immediately if our fallback table is no longer assigned to our slot (prevents drift overlap).
+   *   2. If currently on our primary bucket but avgElo is low (<1500, or <minElo) and a >=1750 table
+   *      is open in our primary bucket, upgrade cleanly between hands.
+   */
+  maybeOptimizeTableBetweenHands(trigger = "watchdog") {
+    if (this.stopped || !this.connected || !this.openTable) return false;
+    const n = this.opts.partitionTotal || 1;
+    if (n <= 1) return false;
+
+    const t = this.openTable;
+    if (this.isMidHand(t)) return false; // ZERO mid-hand drop guarantee!
+
+    const now = Date.now();
+    if (now - t.openedAt < 10000) return false;
+    const minIntervalMs =
+      trigger === "hand_finished"
+        ? 5000
+        : t.assignmentMode === "overflow"
+          ? 15000
+          : 60000;
+    if (now - this.lastReclaimCheckAt < minIntervalMs) return false;
+    this.lastReclaimCheckAt = now;
+
+    const ideal = this.selectBestTableCandidate({ ignoreBlocked: false });
+    if (!ideal || !ideal.lt) return false;
+
+    const mySlot = (((this.opts.slot || 0) % n) + n) % n;
+    const curIsPrimary = tablePrimarySlot(t.tableId, n) === mySlot;
+
+    if (ideal.tableId === t.tableId) {
+      // Refresh our stored mode/offset in case our table became primary or changed fallback offset
+      t.assignmentMode = ideal.mode;
+      t.assignmentOffset = ideal.offset;
+      return false;
+    }
+
+    const curStats = this.getTableEloStats(t.players);
+
+    if (!curIsPrimary) {
+      if (ideal.mode === "primary") {
+        this.leaveCurrentTable(
+          `reclaim_primary_#${ideal.tableId}_elo${ideal.avgRating}`,
+          10000
+        );
+        this.maybePickTable();
+        return true;
+      }
+      // Yield fallback/overflow table if canonical assignment moved us to a distinct non-overlapping table
+      if (ideal.mode === "fallback" || t.assignmentMode === "overflow") {
+        this.leaveCurrentTable(
+          `yield_${t.assignmentMode}_to_#${ideal.tableId}_${ideal.mode}+${ideal.offset}`,
+          15000
+        );
+        this.maybePickTable();
+        return true;
+      }
+      return false;
+    }
+
+    // Currently in our primary bucket: only upgrade if current table is low-Elo and primary bucket has >=1750
+    const upgradeTarget = Math.max(1750, this.opts.minElo || 0);
+    const curIsLowElo = curStats.avgRating < 1500 || (this.opts.minElo > 0 && curStats.avgRating < this.opts.minElo);
+    if (curIsLowElo && ideal.mode === "primary" && ideal.avgRating >= upgradeTarget) {
+      this.leaveCurrentTable(
+        `upgrade_elo_${curStats.avgRating}_to_#${ideal.tableId}_elo${ideal.avgRating}`,
+        30000
+      );
+      this.maybePickTable();
+      return true;
+    }
+
+    return false;
   }
 
   leaveCurrentTable(reason, cooldownMs = 45000) {
@@ -1448,12 +1746,16 @@ class SpectatorWorker {
   watchdogTick() {
     if (this.stopped || !this.connected) return;
     const now = Date.now();
-    this.flushPendingHandIfReady(false);
+    const flushed = this.flushPendingHandIfReady(false);
+    if (flushed && this.openTable) {
+      if (this.maybeOptimizeTableBetweenHands("hand_finished")) return;
+    }
 
     if (this.pendingOpenTableId !== null && now - this.pendingOpenAt > 10000) {
       this.blockedTables.set(this.pendingOpenTableId, now + 30000);
       this.coord.releaseWorkerClaims(this.id);
       this.pendingOpenTableId = null;
+      this.pendingOpenMeta = null;
     }
 
     if (this.openTable) {
@@ -1468,6 +1770,8 @@ class SpectatorWorker {
         this.leaveCurrentTable("underfilled", 45000);
       } else if (noCardMs > 75000) {
         this.leaveCurrentTable("stalled_75s", 60000);
+      } else if (!this.isMidHand(t)) {
+        this.maybeOptimizeTableBetweenHands("watchdog");
       }
     } else {
       this.maybePickTable();
@@ -1599,7 +1903,8 @@ async function main() {
 
   console.log(
     `[START] PlayOK Passive Spectator Collector | workers=${opts.workers} | ` +
-      `duration=${opts.durationSec ? opts.durationSec + "s" : "continuous"} | ` +
+      `room=${opts.preferredRoom || "auto"} | slot=${opts.slot}/${opts.partitionTotal} | ` +
+      `minElo=${opts.minElo} | duration=${opts.durationSec ? opts.durationSec + "s" : "continuous"} | ` +
       `ratedOnly=${opts.ratedOnly} | allowJack=${opts.allowJack} | ` +
       `out=${opts.outPath} (preexisting=${coord.stats.handsPreexisting})`
   );
@@ -1642,7 +1947,12 @@ async function main() {
   coord.printSummary("FINAL");
 }
 
-main().catch((err) => {
-  console.error("[FATAL]", err);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error("[FATAL]", err);
+    process.exit(1);
+  });
+}
