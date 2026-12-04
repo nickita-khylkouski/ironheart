@@ -499,9 +499,8 @@ def configure_sdpa_for_device(
     cap = torch.cuda.get_device_capability(device)
     max_b = max(int(minibatch_size), int(batch_games))
     force_math = os.environ.get("IRONHEART_FORCE_MATH_SDP", "0") == "1"
-    is_v4c_large_axial = arch.lower().startswith("v4c") and (max_b * 13 > 65535)
 
-    if force_math or is_v4c_large_axial:
+    if force_math:
         if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
             torch.backends.cuda.enable_cudnn_sdp(False)
         if hasattr(torch.backends.cuda, "enable_flash_sdp"):
@@ -511,18 +510,16 @@ def configure_sdpa_for_device(
         if hasattr(torch.backends.cuda, "enable_math_sdp"):
             torch.backends.cuda.enable_math_sdp(True)
         if is_main:
-            reason = (
-                "IRONHEART_FORCE_MATH_SDP=1"
-                if force_math
-                else f"v4c max_B*13={max_b * 13}>65535 (16-bit CUDA gridDim.z overflow)"
-            )
             print(
-                f"[v12] SDPA guard (sm_{cap[0]}{cap[1]}, {reason}): "
+                f"[v12] SDPA guard (sm_{cap[0]}{cap[1]}, IRONHEART_FORCE_MATH_SDP=1): "
                 f"disabled cudnn/flash/mem_efficient_sdp -> Inductor math_sdp",
                 flush=True,
             )
     elif cap >= (10, 0):
-        use_flash = os.environ.get("IRONHEART_DISABLE_FLASH_SDP", "0") != "1"
+        # On Blackwell sm_100 (torch 2.11+cu128), FlashAttention-2 backward triggers Xid 31
+        # on short/high-batch tensors and is slower than CUTLASS mem_efficient_sdp at S<=64;
+        # axial S=4/16 attention now runs direct BF16 matmul so F.sdpa only sees B<=max_b.
+        use_flash = os.environ.get("IRONHEART_ENABLE_FLASH_SDP", "0") == "1"
         use_mem = os.environ.get("IRONHEART_DISABLE_MEM_EFFICIENT_SDP", "0") != "1"
         if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
             torch.backends.cuda.enable_cudnn_sdp(False)
@@ -534,7 +531,7 @@ def configure_sdpa_for_device(
             torch.backends.cuda.enable_math_sdp(True)
         if is_main:
             print(
-                f"[v12] SDPA guard (sm_{cap[0]}{cap[1]}, max_B*13={max_b * 13}<=65535): "
+                f"[v12] SDPA guard (sm_{cap[0]}{cap[1]}, max_B={max_b}): "
                 f"cudnn_sdp=False flash_sdp={use_flash} mem_efficient_sdp={use_mem} math_sdp=True",
                 flush=True,
             )

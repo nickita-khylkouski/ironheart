@@ -476,12 +476,16 @@ class _MultiHeadAttentionSDPA(nn.Module):
             attn_mask = attn_mask.to(dtype=q.dtype)
 
         drop_p = self.dropout if self.training else 0.0
-        if S_q <= 4 and k.shape[2] <= 4 and attn_mask is None and drop_p == 0.0:
-            # Tiny sequences (e.g. 4-suit axial mixing): direct BF16 matmul avoids FMHA 64x64 tile waste
-            # (measured 5.05 ms vs 7.16 ms EFFICIENT vs 22.86 ms FLASH on H100).
+        if S_q <= 16 and k.shape[2] <= 16 and attn_mask is None:
+            # Tiny sequences (4-suit and 16-rank axial mixing): direct BF16 matmul avoids FMHA
+            # 64x64 tile waste (measured 5.05 ms vs 7.16 ms EFFICIENT vs 22.86 ms FLASH on H100),
+            # eliminates CUDA 16-bit gridDim.z overflow at B*13 > 65535 (MB=8192), and bypasses
+            # PyTorch 2.11+cu128 sm_100 FlashAttention-2 backward Xid 31 FAULT_PDE on S=4.
             scale = 1.0 / math.sqrt(Dh)
             scores = torch.matmul(q, k.transpose(-2, -1)) * scale
             weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+            if drop_p > 0.0:
+                weights = F.dropout(weights, p=drop_p, training=True)
             out = torch.matmul(weights, v)
         else:
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop_p)

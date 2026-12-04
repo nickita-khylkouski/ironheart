@@ -1967,10 +1967,10 @@ def make_inp(B):
         hist_actor=torch.randint(0, 5, (B, 52), device=device, dtype=torch.long),
         hist_trick=torch.randint(0, 14, (B, 52), device=device, dtype=torch.long),
         hist_pos=torch.randint(0, 5, (B, 52), device=device, dtype=torch.long),
-        hist_flags=torch.zeros((B, 52, 3), device=device, dtype=torch.float32),
+        hist_flags=torch.zeros((B, 52, 4), device=device, dtype=torch.float32),
         hist_valid=torch.ones((B, 52), device=device, dtype=torch.bool),
         global_feats=torch.randn((B, 66), device=device, dtype=torch.float32),
-        score_ctx=torch.randn((B, 14), device=device, dtype=torch.float32),
+        score_ctx=torch.randn((B, 16), device=device, dtype=torch.float32),
         legal_mask=torch.ones((B, 52), device=device, dtype=torch.bool),
         tactical_24=torch.randn((B, 52, 24), device=device, dtype=torch.float32),
         base_u=torch.full((B, 4), 0.25, device=device, dtype=torch.float32),
@@ -2031,27 +2031,13 @@ print("PROBE_JSON=" + json.dumps({"mode": mode, "B": B, "compile": do_compile, "
 
     results: dict[str, Any] = {}
     for name, extra in [
-        ("eager_flash_mem_anom", {"PROBE_MODE": "flash_mem", "PROBE_B": "4096", "PROBE_COMPILE": "0", "PROBE_ANOM": "1", "PROBE_STEPS": "2"}),
-        ("eager_flash_only", {"PROBE_MODE": "flash_only", "PROBE_B": "4096", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
-        ("eager_mem_only", {"PROBE_MODE": "mem_only", "PROBE_B": "4096", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
-        ("eager_math_only", {"PROBE_MODE": "math_only", "PROBE_B": "4096", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
-        ("eager_flash_mem_B2048", {"PROBE_MODE": "flash_mem", "PROBE_B": "2048", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
+        ("eager_mem_only_B4096", {"PROBE_MODE": "mem_only", "PROBE_B": "4096", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
+        ("eager_mem_only_B8192", {"PROBE_MODE": "mem_only", "PROBE_B": "8192", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
+        ("eager_flash_mem_B4096", {"PROBE_MODE": "flash_mem", "PROBE_B": "4096", "PROBE_COMPILE": "0", "PROBE_STEPS": "3"}),
+        ("compiled_mem_only_B4096", {"PROBE_MODE": "mem_only", "PROBE_B": "4096", "PROBE_COMPILE": "1", "PROBE_STEPS": "8", "CUDA_LAUNCH_BLOCKING": "0"}),
+        ("compiled_mem_only_B8192", {"PROBE_MODE": "mem_only", "PROBE_B": "8192", "PROBE_COMPILE": "1", "PROBE_STEPS": "8", "CUDA_LAUNCH_BLOCKING": "0"}),
     ]:
-        results[name] = _run_probe(name, extra)
-
-    # Test compiled mode with whichever SDPA mode succeeded cleanly in eager!
-    for win_name, win_mode, win_b in [
-        ("compiled_math_B4096", "math_only", "4096"),
-        ("compiled_flash_only_B4096", "flash_only", "4096"),
-        ("compiled_mem_only_B4096", "mem_only", "4096"),
-    ]:
-        eager_key = f"eager_{win_mode}"
-        if results.get(eager_key, {}).get("parsed", {}) and results[eager_key]["parsed"].get("ok"):
-            results[win_name] = _run_probe(
-                win_name,
-                {"PROBE_MODE": win_mode, "PROBE_B": win_b, "PROBE_COMPILE": "1", "PROBE_STEPS": "8", "CUDA_LAUNCH_BLOCKING": "0"},
-                timeout_s=150,
-            )
+        results[name] = _run_probe(name, extra, timeout_s=150)
 
     vol.commit()
     return json.loads(json.dumps(results, default=str))
