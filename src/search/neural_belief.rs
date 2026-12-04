@@ -15,7 +15,6 @@ use crate::core::PlayerView;
 use crate::core::card::{Card, CardSet, FULL_DECK_BITS, PassDirection, Suit, TWO_CLUBS_INDEX};
 use crate::core::rules::resolve_trick;
 use crate::ml::ihbn::IhbnModel;
-use crate::ml::obs::sparse_indices_play;
 use crate::search::sampler::SampledWorld;
 
 /// Neural belief network: a canonical `.ihbn` belief model
@@ -145,15 +144,13 @@ impl PreparedBelief {
                 hold || view.passed_out.len() == 3,
                 hold || view.received.len() == 3,
             );
-            let mut indices = Vec::new();
-            sparse_indices_play(&obs, &mut indices);
-            let logits_vec = model
-                .belief_logits(&indices)
+            let mut idx_buf = [0usize; crate::ml::obs::MAX_PLAY_SPARSE_INDICES];
+            let idx_len = crate::ml::obs::sparse_indices_play_buf(&obs, &mut idx_buf);
+            let mut logits_arr = [0.0f32; 156];
+            model
+                .belief_logits_into(&idx_buf[..idx_len], &mut logits_arr)
                 .map_err(|e| InconsistentObservation(e.0))?;
-            if logits_vec.len() != 156 {
-                return ierr("belief model did not return 156 logits");
-            }
-            Ok(std::array::from_fn(|card| std::array::from_fn(|j| logits_vec[card * 3 + j])))
+            Ok(std::array::from_fn(|card| std::array::from_fn(|j| logits_arr[card * 3 + j])))
         }, None)
     }
     /// Like [`Self::prepare`] but reuses a caller-owned scratch buffer for the
@@ -383,8 +380,10 @@ impl PreparedBelief {
                 }
             }
         }
-        if view.pass_dir == PassDirection::Hold && !view.passed_out.is_empty() {
-            return ierr("hold hand with outgoing cards");
+        if view.pass_dir == PassDirection::Hold
+            && (!view.passed_out.is_empty() || !view.received.is_empty())
+        {
+            return ierr("hold hand with pass cards");
         }
         // Card locking.
         let opps: [usize; 3] = [(my + 1) & 3, (my + 2) & 3, (my + 3) & 3];
@@ -578,14 +577,18 @@ impl PreparedBelief {
         let sb = c1 + 1;
         let sa = (c0 + 1) * sb;
         let total = (n + 1) * sa;
-        // Compute the DP once; the caller scratch (when supplied) is used as
-        // the workspace and retains its allocation for the next preparation.
-        let mut dp = vec![f32::NEG_INFINITY; total];
-        compute_dp_into(&mut dp, &lg, &allowed, caps, n, sb, sa);
-        if let Some(s) = scratch {
+        // Compute the DP directly in the caller's scratch when supplied so
+        // repeated calls avoid workspace churn, then snapshot the owned DP table.
+        let dp = if let Some(s) = scratch {
             s.clear();
-            s.extend_from_slice(&dp);
-        }
+            s.resize(total, f32::NEG_INFINITY);
+            compute_dp_into(s, &lg, &allowed, caps, n, sb, sa);
+            s.clone()
+        } else {
+            let mut dp = vec![f32::NEG_INFINITY; total];
+            compute_dp_into(&mut dp, &lg, &allowed, caps, n, sb, sa);
+            dp
+        };
         let log_z = dp[n * ((c0 + 1) * sb) + c0 * sb + c1];
         if !log_z.is_finite() {
             return ierr("infeasible: no assignment satisfies all hard constraints");

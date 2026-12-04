@@ -166,6 +166,10 @@ pub struct PimcConfig {
     /// v10 opt-in: use `play_net` for 100% of opponent rollout moves when `!moon_alert`
     /// (instead of 50% Gen8 heuristic).
     pub full_neural_opp_rollout: bool,
+    /// v11 opt-in: 1-to-2-ply αμ / shared-followup root refinement on close early tricks (0..=5).
+    pub alpha_mu: bool,
+    /// v11 opt-in: Arjonilla et al. early-trick public/private belief mixture weight (`0.0` = disabled).
+    pub belief_mix_lambda: f64,
 }
 
 impl PimcConfig {
@@ -205,10 +209,12 @@ impl PimcConfig {
             v10_moon_and_pass_fixes: false,
             dd_clean_prior: false,
             full_neural_opp_rollout: false,
+            alpha_mu: false,
+            belief_mix_lambda: 0.0,
         }
     }
 
-    /// Standard Grandmaster strength (v10 promoted stack — crushes human experts).
+    /// Standard Grandmaster strength (v11 promoted stack: v10 + αμ root refinement + 0.15 public/private belief mixture).
     pub fn standard() -> Self {
         Self {
             play_worlds: 96,
@@ -232,6 +238,8 @@ impl PimcConfig {
             v10_moon_and_pass_fixes: true,
             dd_clean_prior: true,
             full_neural_opp_rollout: true,
+            alpha_mu: true,
+            belief_mix_lambda: 0.15,
         }
     }
 
@@ -259,6 +267,8 @@ impl PimcConfig {
             v10_moon_and_pass_fixes: true,
             dd_clean_prior: true,
             full_neural_opp_rollout: true,
+            alpha_mu: true,
+            belief_mix_lambda: 0.15,
         }
     }
 
@@ -288,6 +298,8 @@ impl PimcConfig {
                 v10_moon_and_pass_fixes: true,
                 dd_clean_prior: true,
                 full_neural_opp_rollout: true,
+                alpha_mu: true,
+                belief_mix_lambda: 0.15,
             }
         }
         #[cfg(not(feature = "native"))]
@@ -314,6 +326,8 @@ impl PimcConfig {
                 v10_moon_and_pass_fixes: true,
                 dd_clean_prior: true,
                 full_neural_opp_rollout: true,
+                alpha_mu: true,
+                belief_mix_lambda: 0.15,
             }
         }
     }
@@ -555,7 +569,20 @@ impl GrandmasterBot {
     pub fn prepare_belief_for_view(&self, view: &PlayerView) -> Option<PreparedBelief> {
         let net = self.belief_net.as_ref()?;
         let rules = crate::ml::obs::ModelRules::from_u32(net.rules_id)?;
-        PreparedBelief::prepare_with_model(view, net, rules).ok()
+        let pb = PreparedBelief::prepare_with_model(view, net, rules).ok()?;
+        if self.cfg.belief_mix_lambda > 0.0 && view.trick_idx < 7 {
+            let mix_cfg = crate::search::is_search::BeliefMixtureConfig::with_early_lambda(
+                self.cfg.belief_mix_lambda,
+            );
+            if let Ok(mixed) = crate::search::is_search::build_mixed_prepared_belief(
+                &pb,
+                view.trick_idx,
+                &mix_cfg,
+            ) {
+                return Some(mixed);
+            }
+        }
+        Some(pb)
     }
 
     /// Sample posterior worlds for `view`: neural exact-DP sampler when a
@@ -1045,6 +1072,17 @@ impl GrandmasterBot {
         let deadline = self
             .dd_budget_ms
             .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+        self.evaluate_plays_with_deadline(view, deadline.is_some(), || {
+            deadline.is_some_and(|t| std::time::Instant::now() >= t)
+        })
+    }
+
+    fn evaluate_plays_with_deadline(
+        &self,
+        view: &PlayerView,
+        has_deadline: bool,
+        dd_expired: impl Fn() -> bool + Sync,
+    ) -> Vec<MoveEval> {
         let legal = view.legal_moves();
         if legal.len() == 1 {
             let c = legal.first().unwrap();
@@ -1090,7 +1128,7 @@ impl GrandmasterBot {
 
         let mut rep_ev = [0.0f64; 52];
         let eff_worlds_used: f64;
-        let method_tag: String;
+        let mut method_tag: String;
         let mut is_pure_exact_dd = false;
 
         if use_exact {
@@ -1104,21 +1142,24 @@ impl GrandmasterBot {
                 return fb;
             }
 
-            let dd_expired = || deadline.is_some_and(|t| std::time::Instant::now() >= t);
-
             // Pre-screen large move sets in deep endgames (6+ tricks, > 4 moves) on UNBIASED
             // pre-deduplication random draws (never on a lexicographic bitboard prefix!).
             let mut active_indices: Vec<usize> = (0..num_moves).collect();
             let mut screen_ev: Option<Vec<f64>> = None;
+            let mut screen_worlds_used = 0usize;
             let mut screen_leader_idx = 0usize;
 
-            if cards_left >= 21 && num_moves > 4 && !dd_expired() {
+            if cards_left >= 21 && num_moves > 4 && (!has_deadline || !dd_expired()) {
                 let screen_n = raw_worlds.len().min(12);
                 let mut screen_scores = vec![Vec::with_capacity(screen_n); num_moves];
                 let mut screen_weights = Vec::with_capacity(screen_n);
-                let screen_chunk = if self.cfg.parallel_worlds { 4 } else { 1 };
+                let screen_chunk = if !has_deadline && self.cfg.parallel_worlds {
+                    screen_n.max(1)
+                } else {
+                    1
+                };
                 for chunk in raw_worlds[..screen_n].chunks(screen_chunk) {
-                    if dd_expired() {
+                    if has_deadline && dd_expired() {
                         break;
                     }
                     let chunk_scores = self.rollout_moves_on_worlds(
@@ -1160,6 +1201,7 @@ impl GrandmasterBot {
                         }
                     }
                     active_indices = survivors;
+                    screen_worlds_used = screen_weights.len();
                     screen_ev = Some(means);
                 }
             }
@@ -1178,7 +1220,7 @@ impl GrandmasterBot {
                     || matches!(mode, PlayMode::ShootMoon | PlayMode::StopMoon(_)));
             let dd_alpha = self.search_weights.dd_uncertain_blend.clamp(0.0, 1.0);
 
-            let lut = (self.dd_lut && cards_left >= 17 && !dd_expired()).then(|| {
+            let lut = (self.dd_lut && cards_left >= 17 && (!has_deadline || !dd_expired())).then(|| {
                 super::endgame::TerminalLut::new(
                     view.match_scores,
                     view.target_score,
@@ -1188,16 +1230,15 @@ impl GrandmasterBot {
             });
             let solve_one_world =
                 |w_idx: usize, w: &SampledWorld| -> Option<([f64; 52], f64, usize)> {
-                    let expired = || deadline.is_some_and(|t| std::time::Instant::now() >= t);
-                    if expired() {
+                    if has_deadline && dd_expired() {
                         return None;
                     }
                     let eg = EndgameState::from_determinized(view, w.hands);
-                    // Important: drop thread-local solver borrow BEFORE any fallback/blend rollout_move!
+                    // Important: drop thread-local solver borrow BEFORE any fallback/blend rollout!
                     let dd_res = with_thread_local_solver(self.cfg.endgame_node_limit, |solver| {
                         solver.reset_nodes();
-                        if deadline.is_some() {
-                            solver.solve_root_with_lut(&eg, active_moves, lut.as_ref(), &expired)
+                        if has_deadline {
+                            solver.solve_root_with_lut(&eg, active_moves, lut.as_ref(), &dd_expired)
                         } else {
                             solver.solve_root_with_lut(&eg, active_moves, lut.as_ref(), &|| false)
                         }
@@ -1207,13 +1248,17 @@ impl GrandmasterBot {
                     Some(match dd_res {
                         Some(dd_vals) => {
                             if blend_rollout && dd_alpha < 0.999 {
+                                if has_deadline && dd_expired() {
+                                    return None;
+                                }
                                 let base_state = Self::build_determinized_state(view, w.hands);
                                 for &m_idx in &active_indices {
                                     let c = moves[m_idx];
-                                    if expired() {
-                                        return None;
-                                    }
-                                    let r_val = self.rollout_move(&base_state, my, c, w_idx);
+                                    let r_val = if has_deadline {
+                                        self.rollout_until(&base_state, my, c, w_idx, &dd_expired)?
+                                    } else {
+                                        self.rollout_move(&base_state, my, c, w_idx)
+                                    };
                                     let blended = dd_alpha * (dd_vals[c.index()] as f64)
                                         + (1.0 - dd_alpha) * r_val;
                                     local[c.index()] = blended * w.weight;
@@ -1227,14 +1272,18 @@ impl GrandmasterBot {
                             (local, w.weight, 1usize)
                         }
                         None => {
+                            if has_deadline && dd_expired() {
+                                return None;
+                            }
                             let base_state = Self::build_determinized_state(view, w.hands);
                             for &m_idx in &active_indices {
                                 let c = moves[m_idx];
-                                if expired() {
-                                    return None;
-                                }
-                                local[c.index()] =
-                                    self.rollout_move(&base_state, my, c, w_idx) * w.weight;
+                                let r_val = if has_deadline {
+                                    self.rollout_until(&base_state, my, c, w_idx, &dd_expired)?
+                                } else {
+                                    self.rollout_move(&base_state, my, c, w_idx)
+                                };
+                                local[c.index()] = r_val * w.weight;
                             }
                             (local, w.weight, 0usize)
                         }
@@ -1246,20 +1295,20 @@ impl GrandmasterBot {
             let mut exact_worlds_count = 0usize;
 
             let mut order: Vec<_> = (0..worlds.len()).collect();
-            if deadline.is_some() {
+            if has_deadline {
                 // Dedup sorts worlds by bitboard. A timed prefix of that order is biased.
                 use rand::seq::SliceRandom;
                 order.shuffle(&mut rng);
             }
-            let block_size = if deadline.is_none() {
+            let block_size = if !has_deadline {
                 order.len()
-            } else if self.cfg.parallel_worlds {
+            } else if self.cfg.parallel_worlds && worlds.len() >= 8 {
                 4
             } else {
                 1
             };
             let mut completed = 0;
-            if !dd_expired() {
+            if !has_deadline || !dd_expired() {
                 for block in order.chunks(block_size.max(1)) {
                     #[cfg(feature = "native")]
                     let results: Vec<Option<_>> = if self.cfg.parallel_worlds && worlds.len() >= 8 {
@@ -1315,79 +1364,81 @@ impl GrandmasterBot {
             if completed == 0 {
                 if self.cfg.dd_partial_and_shrink {
                     if let Some(ref s_ev) = screen_ev {
-                        let mut out: Vec<MoveEval> = moves
-                            .iter()
-                            .enumerate()
-                            .map(|(m_idx, &c)| MoveEval {
-                                card: c,
-                                score: s_ev[m_idx],
-                                reason: "DD deadline (pre-screen rollout)".to_string(),
-                            })
-                            .collect();
-                        out.sort_by(|a, b| b.score.total_cmp(&a.score));
-                        return out;
+                        for (m_idx, &c) in moves.iter().enumerate() {
+                            rep_ev[c.index()] = s_ev[m_idx];
+                        }
+                        eff_worlds_used = (screen_worlds_used as f64).max(1.0);
+                        method_tag =
+                            format!("DD deadline (pre-screen rollout, {}w)", screen_worlds_used);
+                    } else {
+                        let mut fallback = self.rollout_bot.explain_play(view);
+                        for m in &mut fallback {
+                            m.reason.push_str(" | DD deadline (0 complete blocks)");
+                        }
+                        return fallback;
                     }
-                }
-                let mut fallback = self.rollout_bot.explain_play(view);
-                for m in &mut fallback {
-                    m.reason.push_str(" | DD deadline (0 complete blocks)");
-                }
-                return fallback;
-            }
-
-            let inv_w = if total_w > 0.0 { 1.0 / total_w } else { 1.0 };
-            let mut active_best_ev = f64::NEG_INFINITY;
-            // Thin-root Bayesian shrinkage: when a deadline stops deep DD at <12 worlds,
-            // blend with the unbiased 12-world pre-screen EV to prevent 4-world variance blowups.
-            let thin_dd_w = if self.cfg.dd_partial_and_shrink && completed < 12 && screen_ev.is_some() {
-                (completed as f64) / ((completed as f64) + 6.0)
-            } else {
-                1.0
-            };
-            for &m_idx in &active_indices {
-                let idx = moves[m_idx].index();
-                let dd_ev = rep_sum[idx] * inv_w;
-                let ev = if let Some(ref s_ev) = screen_ev {
-                    thin_dd_w * dd_ev + (1.0 - thin_dd_w) * s_ev[m_idx]
                 } else {
-                    dd_ev
-                };
-                rep_ev[idx] = ev;
-                if ev > active_best_ev {
-                    active_best_ev = ev;
+                    let mut fallback = self.rollout_bot.explain_play(view);
+                    for m in &mut fallback {
+                        m.reason.push_str(" | DD deadline (0 complete blocks)");
+                    }
+                    return fallback;
                 }
-            }
-
-            // CRN-calibrate any pre-screened-out moves below the active moves
-            if let Some(ref s_ev) = screen_ev {
-                let leader_dd_ev = rep_ev[moves[screen_leader_idx].index()];
-                let leader_s_ev = s_ev[screen_leader_idx];
-                for m_idx in 0..num_moves {
-                    if !active_moves.contains(moves[m_idx]) {
-                        let diff = (s_ev[m_idx] - leader_s_ev).min(-1e-3);
-                        rep_ev[moves[m_idx].index()] =
-                            (leader_dd_ev + diff).min(active_best_ev - 1e-3);
+            } else {
+                let inv_w = if total_w > 0.0 { 1.0 / total_w } else { 1.0 };
+                let mut active_best_ev = f64::NEG_INFINITY;
+                // Thin-root Bayesian shrinkage: when a deadline stops deep DD at <12 worlds,
+                // blend with the unbiased 12-world pre-screen EV to prevent 4-world variance blowups.
+                let thin_dd_w = if self.cfg.dd_partial_and_shrink && completed < 12 && screen_ev.is_some() {
+                    (completed as f64) / ((completed as f64) + 6.0)
+                } else {
+                    1.0
+                };
+                for &m_idx in &active_indices {
+                    let idx = moves[m_idx].index();
+                    let dd_ev = rep_sum[idx] * inv_w;
+                    let ev = if let Some(ref s_ev) = screen_ev {
+                        thin_dd_w * dd_ev + (1.0 - thin_dd_w) * s_ev[m_idx]
+                    } else {
+                        dd_ev
+                    };
+                    rep_ev[idx] = ev;
+                    if ev > active_best_ev {
+                        active_best_ev = ev;
                     }
                 }
-            }
 
-            let uses_rollout = blend_rollout && dd_alpha < 0.999;
-            is_pure_exact_dd = if self.cfg.dd_clean_prior {
-                exact_worlds_count == completed && completed >= 12 && !uses_rollout
-            } else {
-                exact_worlds_count == uniq_count
-                    && !uses_rollout
-                    && active_indices.len() == num_moves
-            };
-            eff_worlds_used = if completed == uniq_count { raw_count } else { completed } as f64;
-            let method = if is_pure_exact_dd {
-                "DD-Exact"
-            } else if uses_rollout {
-                "DD-Blend"
-            } else {
-                "DD-Mixed"
-            };
-            method_tag = format!("{method} ({exact_worlds_count}/{completed}u, {eff_worlds_used}w)");
+                // CRN-calibrate any pre-screened-out moves below the active moves
+                if let Some(ref s_ev) = screen_ev {
+                    let leader_dd_ev = rep_ev[moves[screen_leader_idx].index()];
+                    let leader_s_ev = s_ev[screen_leader_idx];
+                    for m_idx in 0..num_moves {
+                        if !active_moves.contains(moves[m_idx]) {
+                            let diff = (s_ev[m_idx] - leader_s_ev).min(-1e-3);
+                            rep_ev[moves[m_idx].index()] =
+                                (leader_dd_ev + diff).min(active_best_ev - 1e-3);
+                        }
+                    }
+                }
+
+                let uses_rollout = blend_rollout && dd_alpha < 0.999;
+                is_pure_exact_dd = if self.cfg.dd_clean_prior {
+                    exact_worlds_count == completed && completed >= 12 && !uses_rollout
+                } else {
+                    exact_worlds_count == uniq_count
+                        && !uses_rollout
+                        && active_indices.len() == num_moves
+                };
+                eff_worlds_used = if completed == uniq_count { raw_count } else { completed } as f64;
+                let method = if is_pure_exact_dd {
+                    "DD-Exact"
+                } else if uses_rollout {
+                    "DD-Blend"
+                } else {
+                    "DD-Mixed"
+                };
+                method_tag = format!("{method} ({exact_worlds_count}/{completed}u, {eff_worlds_used}w)");
+            }
         } else {
             // 3-Stage CRN Paired Racing (Successive Halving) PIMC
             let prepared_belief = self.prepare_belief_for_view(view);
@@ -1523,6 +1574,7 @@ impl GrandmasterBot {
             }
 
             // --- Round 3 (Finals): Focus remaining rollout budget on the 2-3 finalists ---
+            let mut amu_worlds: Option<Vec<SampledWorld>> = None;
             if !done {
                 let rem_budget = total_rollout_budget.saturating_sub(spent_rollouts);
                 let w3 = (rem_budget / active.len().max(1)).max(8).min(adaptive_worlds.saturating_mul(2));
@@ -1542,6 +1594,9 @@ impl GrandmasterBot {
                     world_weights.push(w.weight);
                 }
                 total_worlds_used += n3;
+                if self.cfg.alpha_mu {
+                    amu_worlds = Some(worlds3);
+                }
 
                 active.sort_by(|&a, &b| {
                     let ma = weighted_mean(&world_scores[a], &world_weights);
@@ -1571,6 +1626,67 @@ impl GrandmasterBot {
 
             eff_worlds_used = (total_worlds_used as f64).max(1.0);
             method_tag = format!("PIMC-Race ({}w)", total_worlds_used);
+
+            // Optional v11 αμ / shared-followup root refinement on close early tricks (0..=5)
+            if self.cfg.alpha_mu && active.len() >= 2 && view.trick_idx <= 5 {
+                let amu_cfg = crate::search::is_search::AlphaMuConfig::default();
+                let l_idx = active[0];
+                let r_idx = active[1];
+                if crate::search::is_search::should_trigger_alpha_mu(
+                    view.trick_idx,
+                    &world_scores[l_idx],
+                    &world_scores[r_idx],
+                    &world_weights,
+                    view.objective,
+                    &amu_cfg,
+                ) {
+                    let cand_cards: Vec<Card> = active
+                        .iter()
+                        .take(amu_cfg.max_root_candidates)
+                        .map(|&m_idx| moves[m_idx])
+                        .collect();
+                    let eval_worlds = amu_worlds.unwrap_or_else(|| {
+                        self.sample_worlds_with_prepared(
+                            prepared_belief.as_ref(),
+                            view,
+                            amu_cfg.max_worlds,
+                            &mut rng,
+                        )
+                    });
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let res = {
+                        let t0 = std::time::Instant::now();
+                        crate::search::is_search::refine_root_alpha_mu_gm_with_clock(
+                            self,
+                            view,
+                            &cand_cards,
+                            &eval_worlds,
+                            &amu_cfg,
+                            || t0.elapsed(),
+                        )
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    let res = crate::search::is_search::refine_root_alpha_mu_gm_with_clock(
+                        self,
+                        view,
+                        &cand_cards,
+                        &eval_worlds,
+                        &amu_cfg,
+                        || std::time::Duration::ZERO,
+                    );
+                    if res.overrode_leader {
+                        if let Some(lead_cand) =
+                            res.candidates.iter().find(|c| c.card == res.pimc_leader)
+                        {
+                            let anchor = leader_final_ev - lead_cand.shared_ev_utility;
+                            for cand in &res.candidates {
+                                rep_ev[cand.card.index()] = anchor + cand.shared_ev_utility;
+                            }
+                        }
+                        method_tag = format!("PIMC-Race+AlphaMu ({}w)", total_worlds_used);
+                    }
+                }
+            }
         }
 
         // Calibrated heuristic prior shrinkage for noisy PIMC rollouts; skipped on pure exact DD
@@ -3066,5 +3182,152 @@ mod pass_tests {
         // No default-profile proof work: without flag or counters the query is skipped.
         let plain = GrandmasterBot::new("plain", HeuristicWeights::default(), PimcConfig::fast());
         assert!(plain.leaf_diagnostics().is_none());
+    }
+
+    #[test]
+    fn bug7_prescreen_deadline_expands_equivalents_and_applies_tiebreak() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut found_view = None;
+        for seed in 0..200u64 {
+            let mut rng = SmallRng::seed_from_u64(0xB067 + seed);
+            let mut s = HandState::new(Deal::random(&mut rng), PassDirection::Hold, [0; 4], 100);
+            while s.trick_idx < 6 && !s.is_finished() {
+                let mv = s.legal_moves_for_current().first().unwrap();
+                s.play_card(mv);
+            }
+            if s.is_finished() || s.trick_len != 0 {
+                continue;
+            }
+            let v = s.view_for(s.current_player());
+            let legal = v.legal_moves();
+            let blockers = GrandmasterBot::root_equivalence_blockers(&v);
+            let pruned = prune_equivalent_moves(legal, blockers);
+            if v.hand_sizes.iter().sum::<u8>() >= 21
+                && v.remaining_points_in_deck() > 0
+                && pruned.len() > 4
+                && legal.len() > pruned.len()
+            {
+                found_view = Some((v, legal, blockers));
+                break;
+            }
+        }
+        let (v, legal, blockers) = found_view.expect("expected 7-trick state with equivalent moves");
+
+        let mut cfg = PimcConfig::fast();
+        cfg.endgame_exact_cards = 28;
+        cfg.endgame_worlds = 8;
+        cfg.dd_partial_and_shrink = true;
+        cfg.neural_rollout_policy = false;
+        cfg.neural_opp_rollout = false;
+        let bot = GrandmasterBot::new("bug7", HeuristicWeights::default(), cfg);
+
+        let calls = AtomicUsize::new(0);
+        let evals = bot.evaluate_plays_with_deadline(&v, true, || {
+            calls.fetch_add(1, Ordering::Relaxed) >= 5
+        });
+
+        assert_eq!(evals.len(), legal.len() as usize, "must expand all legal moves");
+        assert!(
+            evals[0].reason.contains("DD deadline (pre-screen rollout"),
+            "unexpected reason: {}",
+            evals[0].reason
+        );
+        for c in legal.iter() {
+            assert!(
+                evals.iter().any(|m| m.card == c && m.score.is_finite()),
+                "missing legal card {c:?}"
+            );
+        }
+
+        let (_, priors) = bot.rollout_bot.root_priors(&v);
+        for (i, a) in evals.iter().enumerate() {
+            let rep_a = equivalent_representative(a.card, legal, blockers);
+            for b in evals.iter().skip(i + 1) {
+                let rep_b = equivalent_representative(b.card, legal, blockers);
+                if rep_a == rep_b {
+                    assert!(
+                        a.score > b.score
+                            || (a.score == b.score
+                                && priors[a.card.index()].0 >= priors[b.card.index()].0),
+                        "equivalent moves {:?} and {:?} out of heuristic tie-break order",
+                        a.card,
+                        b.card
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dd_partial_and_shrink_retains_partial_parallel_block() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut rng = SmallRng::seed_from_u64(0xDD04);
+        let mut found = None;
+        for _ in 0..100 {
+            let mut s = HandState::new(Deal::random(&mut rng), PassDirection::Hold, [0; 4], 100);
+            while s.trick_idx < 11 && !s.is_finished() {
+                let mv = s.legal_moves_for_current().first().unwrap();
+                s.play_card(mv);
+            }
+            if s.is_finished() || s.trick_len != 0 {
+                continue;
+            }
+            let v = s.view_for(s.current_player());
+            if v.remaining_points_in_deck() == 0 {
+                continue;
+            }
+            let legal = v.legal_moves();
+            let blockers = GrandmasterBot::root_equivalence_blockers(&v);
+            if prune_equivalent_moves(legal, blockers).len() == 2 {
+                let bot_probe = GrandmasterBot::new(
+                    "probe",
+                    HeuristicWeights::default(),
+                    PimcConfig::fast(),
+                );
+                let mut drng = bot_probe.decision_rng_for_view(&v);
+                let raw = bot_probe.sample_worlds_for_view(&v, 16, &mut drng);
+                if deduplicate_worlds(raw).len() >= 8 {
+                    found = Some(v);
+                    break;
+                }
+            }
+        }
+        let v = found.expect("expected 2-trick state with 2 pruned moves and >=8 unique worlds");
+
+        let mut cfg = PimcConfig::fast();
+        cfg.endgame_exact_cards = 20;
+        cfg.endgame_worlds = 16;
+        cfg.parallel_worlds = true;
+        cfg.dd_partial_and_shrink = true;
+        let bot_retain = GrandmasterBot::new("retain", HeuristicWeights::default(), cfg.clone());
+        let calls = AtomicUsize::new(0);
+        // 1 pre-loop check + 9 checks in the 4-world block (3 checks/world for 2 pruned moves):
+        // guarantees 1..=3 worlds complete and at least 1 aborts under any thread interleaving.
+        let evals = bot_retain.evaluate_plays_with_deadline(&v, true, || {
+            calls.fetch_add(1, Ordering::Relaxed) >= 10
+        });
+        assert_eq!(evals.len(), v.legal_moves().len() as usize);
+        assert!(
+            !evals[0].reason.contains("DD deadline (0 complete blocks)"),
+            "expected partial parallel block to retain completed worlds, got: {}",
+            evals[0].reason
+        );
+        assert!(
+            (1..=3).any(|k| evals[0].reason.contains(&format!("({k}/{k}u, {k}w)"))),
+            "expected 1..=3 retained worlds in reason, got: {}",
+            evals[0].reason
+        );
+
+        cfg.dd_partial_and_shrink = false;
+        let bot_discard = GrandmasterBot::new("discard", HeuristicWeights::default(), cfg);
+        let calls_discard = AtomicUsize::new(0);
+        let fb = bot_discard.evaluate_plays_with_deadline(&v, true, || {
+            calls_discard.fetch_add(1, Ordering::Relaxed) >= 10
+        });
+        assert!(
+            fb[0].reason.contains("DD deadline (0 complete blocks)"),
+            "expected discard when dd_partial_and_shrink=false, got: {}",
+            fb[0].reason
+        );
     }
 }

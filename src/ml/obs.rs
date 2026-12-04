@@ -1048,38 +1048,64 @@ fn push_globals(obs: &CanonicalObs, base: usize, out: &mut Vec<usize>) {
     }
 }
 
-/// Sparse indices into the shared canonical bag ([`PLAY_BAG_ROWS`] rows),
-/// in exact table order: binary planes 0,1,2,5; domain; joint history
-/// (ascending joint index); globals in offset order. Replaces `out`.
-pub fn sparse_indices_play(obs: &CanonicalObs, out: &mut Vec<usize>) {
-    out.clear();
+/// Upper bound on indices emitted by [`sparse_indices_play_buf`] (4*52 + 52 + 52 + 54 = 366).
+pub const MAX_PLAY_SPARSE_INDICES: usize = 384;
+
+/// Zero-allocation stack-buffer version of [`sparse_indices_play`].
+/// Writes indices into `out[..len]` in exact canonical order and returns `len`.
+pub fn sparse_indices_play_buf(obs: &CanonicalObs, out: &mut [usize; MAX_PLAY_SPARSE_INDICES]) -> usize {
+    let mut len = 0usize;
     let planes = [0usize, 1, 2, 5];
     for (pi, &plane) in planes.iter().enumerate() {
+        let base = BIN_PLANE_OFFSETS[pi];
         for card in 0..52usize {
             if obs.cards[card][plane] != 0 {
-                out.push(BIN_PLANE_OFFSETS[pi] + card);
+                out[len] = base + card;
+                len += 1;
             }
         }
     }
     for card in 0..52usize {
         let mask = obs.cards[card][6];
         if mask != 0 {
-            out.push(DOMAIN_OFFSET + card * 7 + (mask as usize - 1));
+            out[len] = DOMAIN_OFFSET + card * 7 + (mask as usize - 1);
+            len += 1;
         }
     }
-    let mut joint = [0usize; 52];
-    let mut nj = 0usize;
+    let joint_start = len;
     for card in 0..52usize {
         let ord = obs.cards[card][3];
         if ord != 0 {
             let actor_rel = obs.cards[card][4] as usize - 1;
-            joint[nj] = JOINT_OFFSET + (card * 52 + (ord as usize - 1)) * 4 + actor_rel;
-            nj += 1;
+            out[len] = JOINT_OFFSET + (card * 52 + (ord as usize - 1)) * 4 + actor_rel;
+            len += 1;
         }
     }
-    joint[..nj].sort_unstable();
-    out.extend_from_slice(&joint[..nj]);
-    push_globals(obs, GLOBAL_BASE, out);
+    debug_assert!(out[joint_start..len].windows(2).all(|w| w[0] < w[1]));
+    for g in 0..54usize {
+        let v = if g == 50 && obs.globals[g] == ModelRules::PlayOk75Wta as u8 {
+            0
+        } else {
+            obs.globals[g] as usize
+        };
+        assert!(
+            v < GLOBAL_TABLE_SIZES[g],
+            "global {g} value {v} out of table range"
+        );
+        out[len] = GLOBAL_BASE + GLOBAL_OFFSETS[g] + v;
+        len += 1;
+    }
+    len
+}
+
+/// Sparse indices into the shared canonical bag ([`PLAY_BAG_ROWS`] rows),
+/// in exact table order: binary planes 0,1,2,5; domain; joint history
+/// (ascending joint index); globals in offset order. Replaces `out`.
+pub fn sparse_indices_play(obs: &CanonicalObs, out: &mut Vec<usize>) {
+    let mut buf = [0usize; MAX_PLAY_SPARSE_INDICES];
+    let len = sparse_indices_play_buf(obs, &mut buf);
+    out.clear();
+    out.extend_from_slice(&buf[..len]);
 }
 
 /// Alias: belief uses the same canonical bag layout as play.

@@ -402,7 +402,7 @@ pub(crate) fn production_gm(
     tier: &str,
     objective: MatchObjective,
     minus: bool,
-    qs_breaks_hearts: bool,
+    _qs_breaks_hearts: bool,
 ) -> GrandmasterBot {
     let (label, cfg) = match tier {
         "gm-fast" => ("gm-fast", PimcConfig::fast()),
@@ -419,10 +419,7 @@ pub(crate) fn production_gm(
     .with_pass_rules(objective, minus);
     if cfg!(feature = "native")
         && !cfg!(target_arch = "wasm32")
-        && matches!(label, "gm" | "gm-ultra")
-        && objective != MatchObjective::PlayOkPairwise
-        && minus
-        && qs_breaks_hearts
+        && matches!(label, "gm" | "gm-deep" | "gm-ultra")
     {
         bot.dd_lut = true;
         bot.dd_budget_ms = Some(108);
@@ -609,13 +606,21 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         return EvalResponse::err(mode, bot_name, "Hand is empty");
     }
 
-    let passed_out = match parse_card_set(&req.passed_out) {
-        Ok(cs) => cs,
-        Err(e) => return EvalResponse::err(mode, bot_name, e),
-    };
-    let received = match parse_card_set(&req.received) {
-        Ok(cs) => cs,
-        Err(e) => return EvalResponse::err(mode, bot_name, e),
+    let (passed_out, received) = if pass_dir == PassDirection::Hold {
+        // Unobserved/Hold pass direction: never carry stale pass memory cards
+        // without a recipient/sender, which would fail PreparedBelief validation
+        // and produce OOD Hold+pass features for PlayNet.
+        (CardSet::EMPTY, CardSet::EMPTY)
+    } else {
+        let passed_out = match parse_card_set(&req.passed_out) {
+            Ok(cs) => cs,
+            Err(e) => return EvalResponse::err(mode, bot_name, e),
+        };
+        let received = match parse_card_set(&req.received) {
+            Ok(cs) => cs,
+            Err(e) => return EvalResponse::err(mode, bot_name, e),
+        };
+        (passed_out, received)
     };
 
     // Reconstruct strictly legal imperfect-information PlayerView from public trick history.
@@ -993,17 +998,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clocked_gm_requires_the_native_playok_rules() {
-        for (objective, minus, queen, playok) in [
-            (MatchObjective::WinnerTakeAll, true, true, true),
-            (MatchObjective::WinnerTakeAll, false, true, false),
-            (MatchObjective::WinnerTakeAll, true, false, false),
-            (MatchObjective::PlayOkPairwise, true, true, false),
+    fn clocked_gm_enables_dd_budget_and_lut_on_native_high_tiers() {
+        for (objective, minus, queen) in [
+            (MatchObjective::WinnerTakeAll, true, true),
+            (MatchObjective::WinnerTakeAll, false, true),
+            (MatchObjective::WinnerTakeAll, true, false),
+            (MatchObjective::PlayOkPairwise, true, true),
         ] {
             for tier in ["gm", "gm-ultra", "gm-fast", "gm-deep"] {
                 let bot = production_gm(tier, objective, minus, queen);
-                let enabled = playok && matches!(tier, "gm" | "gm-ultra")
-                    && cfg!(feature = "native") && !cfg!(target_arch = "wasm32");
+                let enabled = matches!(tier, "gm" | "gm-deep" | "gm-ultra")
+                    && cfg!(feature = "native")
+                    && !cfg!(target_arch = "wasm32");
                 assert_eq!(bot.dd_budget_ms, enabled.then_some(108));
                 assert_eq!(bot.dd_lut, enabled);
             }

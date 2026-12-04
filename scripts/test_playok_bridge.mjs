@@ -81,16 +81,19 @@ function createHarness(storageMap = new Map(), opts = {}) {
   };
   const cancel = (id) => timers.delete(id);
 
+  const cookiesSet = [];
+  const replaceStateCalls = [];
   const locationObj = {
     origin: "https://www.playok.com",
     pathname: "/en/hearts/",
-    hash: "",
+    search: opts.search || "",
+    hash: opts.hash || "",
     reload() {
       reloadCount++;
     },
   };
   Object.defineProperty(locationObj, "href", {
-    get: () => `${locationObj.origin}${locationObj.pathname}${locationObj.hash}`,
+    get: () => `${locationObj.origin}${locationObj.pathname}${locationObj.search}${locationObj.hash}`,
     set: (v) => {
       hrefAssigned = v;
     },
@@ -99,6 +102,14 @@ function createHarness(storageMap = new Map(), opts = {}) {
   const windowObj = {
     WebSocket: FakeWebSocket,
     location: locationObj,
+    history: {
+      replaceState(_st, _title, url) {
+        replaceStateCalls.push(url);
+        const hashIdx = String(url).indexOf("#");
+        locationObj.hash = hashIdx >= 0 ? String(url).slice(hashIdx) : "";
+      },
+    },
+    name: "",
     sessionStorage: {
       getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
       setItem: (k, v) => storageMap.set(k, String(v)),
@@ -125,8 +136,18 @@ function createHarness(storageMap = new Map(), opts = {}) {
 
   const documentObj = {
     querySelector: () => null,
-    querySelectorAll: (sel) => (sel === "button" && Array.isArray(opts.buttons) ? opts.buttons : []),
+    querySelectorAll: (sel) => {
+      if (sel === "button" && Array.isArray(opts.buttons)) return opts.buttons;
+      if (Array.isArray(opts.domNodes)) return opts.domNodes;
+      return [];
+    },
   };
+  Object.defineProperty(documentObj, "cookie", {
+    get: () => cookiesSet.join("; "),
+    set: (v) => {
+      cookiesSet.push(String(v));
+    },
+  });
 
   const sandbox = {
     window: windowObj,
@@ -158,9 +179,12 @@ function createHarness(storageMap = new Map(), opts = {}) {
 
   vm.runInNewContext(bridgeSrc, sandbox, { filename: "playok_bridge.js" });
 
-  // Simulate hr.js opening a PlayOK WebSocket
-  const ws = new sandbox.window.WebSocket("wss://p.playok.com:443/ws/");
-  ws.emit("open", {});
+  // Simulate hr.js opening a PlayOK WebSocket (unless testing landing page with no WS yet)
+  let ws = null;
+  if (!opts.skipWsOpen) {
+    ws = new sandbox.window.WebSocket("wss://p.playok.com:443/ws/");
+    ws.emit("open", {});
+  }
 
   function serverSend(pkt) {
     ws.emit("message", { data: JSON.stringify(pkt) + "\n" });
@@ -220,6 +244,11 @@ function createHarness(storageMap = new Map(), opts = {}) {
     sentPackets,
     postedStates,
     postedEvents,
+    cookiesSet,
+    replaceStateCalls,
+    get windowName() {
+      return windowObj.name;
+    },
     get reloadCount() {
       return reloadCount;
     },
@@ -1390,4 +1419,97 @@ const playState = {
   assert.equal(h.latestState.pass_dir, "hold", "Match 2 Hand 1 must NOT infer 'right' from Match 1's cleared pass cycle");
   console.log("PASS Test 33: Match 1 pass cycle cleared on match end so Match 2 op=90 never leaks stale pass_dir");
 }
-console.log("All 33 PlayOK simulation tests passed");
+{
+  // Test 34: Leading QS before hearts are broken must be treated as legal by prefixLegal
+  // (matches src/core/rules.rs:96-101 where non_hearts includes QS when non-penalty cards exist).
+  // PlayOK suits: 0=H, 1=D, 2=C, 3=S; ranks 2..14.
+  const shared = new Map();
+  const h = createHarness(shared);
+  const tid = 216;
+  const scoreRow = [1, 1, 10, 20, 30, 40];
+  function identify(send) {
+    seat(send, tid);
+    send({ i: [89, tid, 75], s: ["nop"] });
+  }
+  function withScores(tlv, active = 0) {
+    return { i: [90, tid, tlv.length + 2, active, 8, ...tlv, ...scoreRow] };
+  }
+  const raw = encodeCardRaw;
+  const c2 = raw(2, 2); // 2C
+  const qs = raw(12, 3); // QS
+  const h2 = raw(2, 0); // 2H
+  const rest = [
+    raw(3, 2), raw(4, 2), raw(5, 2), raw(6, 2), raw(7, 2),
+    raw(8, 2), raw(9, 2), raw(10, 2), raw(11, 2), raw(12, 2),
+  ];
+  const full13 = [c2, qs, h2, ...rest];
+  const later12 = [qs, h2, ...rest];
+  // Rule type 1 (header = 1*128 + 1 = 129): allow suits [1=D, 2=C, 3=S] (exclude 0=Hearts) -> QS & clubs legal, 2H not!
+  const leadNoHearts = [14, 0, 0, 0, 7, 1, 0, 1, 129, 3, 1, 2, 3];
+  identify(h.serverSend);
+  h.serverSend(withScores([...rack(full13), ...turn]));
+  // Trick 0: seat 0 leads 2C, others play off-suit diamonds (no points) -> seat 0 wins trick 0, hearts NOT broken!
+  const first = [c2, 128 + raw(3, 1), 256 + raw(4, 1), 384 + raw(5, 1)];
+  h.serverSend(withScores([...rack(later12), 11, 4, ...first, ...leadNoHearts], 0));
+  assert.equal(h.latestState.history_complete, true);
+  assert.ok(h.latestState.legal_moves.includes("QS"), "server leadNoHearts mask must include QS");
+  assert.ok(!h.latestState.legal_moves.includes("2H"), "server leadNoHearts mask must exclude 2H");
+  // Reconnect on fresh harness sharing sessionStorage -> restoreHand checks sameRack(prefixLegal(copy, false), legalCodes)
+  const hRec = createHarness(new Map(shared));
+  identify(hRec.serverSend);
+  hRec.serverSend(withScores([...rack(later12), ...leadNoHearts], 0));
+  assert.equal(
+    hRec.latestState.history_complete,
+    true,
+    "prefixLegal must allow leading QS before hearts are broken so reconnect restores full history",
+  );
+  console.log("PASS Test 34: Leading QS before hearts are broken is legal in prefixLegal (matches rules.rs)");
+}
+{
+  // Test 35: recoverToLobby() primes kbeta=hr + kbexp=0 cookies, strips #tableId via replaceState,
+  // and calls location.reload() (so PlayOK re-enters the live Hearts client instead of kicking back
+  // to the main "Start Hearts" landing screen or hanging on a no-op hash navigation).
+  const h = createHarness(new Map(), { hash: "#118" });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h.socket.readyState = 3; // CLOSED
+  h.socket.emit("close", { code: 1006, reason: "network" });
+  h.advance(49000); // >45s WS disconnect -> triggers recoverToLobby() + 450ms timer
+  assert.equal(h.reloadCount, 1, "recoverToLobby must call location.reload() even when #hash was set");
+  assert.ok(h.cookiesSet.includes("kbexp=0;path=/;"), "must prime kbexp=0 cookie before reload");
+  assert.ok(h.cookiesSet.includes("kbeta=hr;path=/;"), "must prime kbeta=hr cookie before reload");
+  assert.equal(h.windowName, "hr", "must set window.name='hr'");
+  assert.deepEqual(h.replaceStateCalls, ["https://www.playok.com/en/hearts/"], "must strip #hash via replaceState");
+  console.log("PASS Test 35: recoverToLobby primes kbeta=hr, strips #hash via replaceState, and reloads cleanly");
+}
+{
+  // Test 36: Logged-in PlayOK main landing screen auto-enters Hearts client when Auto-Join is ON,
+  // with a 20s anti-loop cooldown in sessionStorage.
+  const startBtn = {
+    offsetParent: {},
+    getAttribute: (name) => (name === "onclick" ? "gstart('hr',0); return false;" : null),
+  };
+  const shared = new Map();
+  const h = createHarness(shared, { skipWsOpen: true, domNodes: [startBtn] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h.advance(5000);
+  assert.equal(h.reloadCount, 1, "logged-in landing screen must auto-enter Hearts lobby via reload");
+  assert.ok(h.cookiesSet.includes("kbeta=hr;path=/;"), "landing auto-enter must set kbeta=hr cookie");
+  assert.ok(h.postedEvents.some((e) => e.event === "landing_autostart"), "must emit landing_autostart event");
+  // Within 20s cooldown, must NOT reload again
+  h.advance(10000);
+  assert.equal(h.reloadCount, 1, "20s anti-loop cooldown must prevent rapid reload loops");
+  console.log("PASS Test 36: Logged-in PlayOK landing screen auto-enters Hearts lobby with anti-loop cooldown");
+}
+{
+  // Test 37: Logged-out PlayOK main landing screen (only guest kguest=1 button) NEVER auto-enters or reloads!
+  const guestBtn = {
+    offsetParent: {},
+    getAttribute: (name) => (name === "onclick" ? "document.cookie='kguest=1;path=/'; gstart('hr',0); return false;" : null),
+  };
+  const h = createHarness(new Map(), { skipWsOpen: true, domNodes: [guestBtn] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h.advance(30000);
+  assert.equal(h.reloadCount, 0, "logged-out landing screen must NEVER auto-click guest or reload");
+  console.log("PASS Test 37: Logged-out landing screen (kguest=1) never auto-reloads");
+}
+console.log("All 37 PlayOK simulation tests passed");

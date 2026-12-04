@@ -3599,6 +3599,131 @@ mod tests {
             "1-club+1-diamond solo state must NOT alias 2-club+0-diamond solo state in TT"
         );
     }
+
+    #[test]
+    fn forced_sweep_matches_unpruned_oracle() {
+        let cases = [
+            // 3-trick non-moon sweep: leader 1 holds KC, KH, AH >= all opp clubs/hearts.
+            (
+                [
+                    cs(&["2C", "2D", "2S"]),
+                    cs(&["KC", "KH", "AH"]),
+                    cs(&["3C", "3D", "QS"]),
+                    cs(&["2H", "3H", "4D"]),
+                ],
+                1u8,
+                10u8,
+                [5u8, 4, 0, 0],
+            ),
+            // 3-trick live moon sweep: leader 2 holds KS, AS, AH and takes all remaining 17 pts -> 26.
+            (
+                [
+                    cs(&["2S", "2D", "2H"]),
+                    cs(&["3S", "3D", "3H"]),
+                    cs(&["KS", "AS", "AH"]),
+                    cs(&["QS", "4D", "4H"]),
+                ],
+                2u8,
+                10u8,
+                [0u8, 0, 9, 0],
+            ),
+            // 2-trick only-hearts moon sweep: leader 0 holds KH, AH >= 2H, 3H.
+            (
+                [
+                    cs(&["KH", "AH"]),
+                    cs(&["2H", "2C"]),
+                    cs(&["3H", "3C"]),
+                    cs(&["QS", "4C"]),
+                ],
+                0u8,
+                11u8,
+                [9u8, 0, 0, 0],
+            ),
+            // 2-trick non-moon sweep with only hearts in leader's hand.
+            (
+                [
+                    cs(&["KH", "AH"]),
+                    cs(&["2H", "2C"]),
+                    cs(&["3H", "3C"]),
+                    cs(&["QS", "4C"]),
+                ],
+                0u8,
+                11u8,
+                [0u8, 9, 0, 0],
+            ),
+        ];
+
+        let mut solver = EndgameSolver::new();
+        for (case_idx, (hands, leader, trick_idx, hand_points)) in cases.into_iter().enumerate() {
+            for obj in [
+                MatchObjective::WinnerTakeAll,
+                MatchObjective::PlayOkPairwise,
+                MatchObjective::PlayOkSharedFirst,
+            ] {
+                for allow_minus in [false, true] {
+                    for hb in [false, true] {
+                        let mut st = state(
+                            hands,
+                            leader,
+                            0,
+                            dummy_trick(),
+                            trick_idx,
+                            hb,
+                            hand_points,
+                            [60, 48, 55, 70],
+                        );
+                        st.target_score = 75;
+                        st.objective = obj;
+                        st.allow_moon_minus_26 = allow_minus;
+                        st.qs_breaks_hearts = allow_minus;
+
+                        let (oracle_v, _) = oracle_search(&st);
+                        solver.clear();
+                        let (fast_v, exact) = solver.search(&st);
+                        assert!(exact, "case {case_idx} must finish exact");
+                        assert_eq!(
+                            solver.node_count, 1,
+                            "case {case_idx} must hit O(1) forced-sweep short-circuit"
+                        );
+                        assert_eq!(
+                            fast_v, oracle_v,
+                            "case {case_idx} obj={obj:?} minus={allow_minus} hb={hb}"
+                        );
+
+                        solver.clear();
+                        let lut_v = solver
+                            .solve_value_fast(&st, 10)
+                            .expect("forced sweep must finish within 10 nodes");
+                        assert_eq!(solver.node_count, 1);
+                        assert_eq!(lut_v, oracle_v);
+                    }
+                }
+            }
+        }
+
+        // Negative control: seat 0 holds AC > leader 1's KC, so short-circuit must NOT fire.
+        let non_sweep = state(
+            [
+                cs(&["AC", "2D", "2S"]),
+                cs(&["KC", "KH", "AH"]),
+                cs(&["3C", "3D", "QS"]),
+                cs(&["2H", "3H", "4D"]),
+            ],
+            1,
+            0,
+            dummy_trick(),
+            10,
+            false,
+            [5, 4, 0, 0],
+            [60, 48, 55, 70],
+        );
+        let (oracle_ns, _) = oracle_search(&non_sweep);
+        solver.clear();
+        let (fast_ns, exact_ns) = solver.search(&non_sweep);
+        assert!(exact_ns);
+        assert!(solver.node_count > 1, "non-sweep must not short-circuit at root");
+        assert_eq!(fast_ns, oracle_ns);
+    }
 }
 
 

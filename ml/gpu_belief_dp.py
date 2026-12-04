@@ -237,6 +237,7 @@ def sinkhorn_belief_loss_gpu(
     qs_weight: float = 3.0,
     brier_weight: float = 1.0,
     diagnostics: bool = True,
+    return_marginals: bool = False,
 ) -> tuple[torch.Tensor, dict]:
     """Differentiable capacity-calibrated belief loss (drop-in training loss).
 
@@ -274,6 +275,13 @@ def sinkhorn_belief_loss_gpu(
     qs_brier = (brier * qs_free).sum() / qs_free.sum().clamp_min(1)
     loss = nll + float(brier_weight) * qs_brier
     if not diagnostics:
+        if return_marginals:
+            return loss, {
+                "marginals": p,
+                "allowed_free": allowed_free,
+                "caps": caps_d,
+                "free": free,
+            }
         return loss, {}
     with torch.no_grad():
         col_sums = (p * free[:, :, None].float()).sum(dim=1)
@@ -284,6 +292,7 @@ def sinkhorn_belief_loss_gpu(
         "col_sums": col_sums,
         "caps": caps_d,
         "free": free,
+        "allowed_free": allowed_free,
         "nll": nll.detach(),
         "qs_brier": qs_brier.detach(),
         "max_col_err": max_col_err,
@@ -389,14 +398,15 @@ def exact_dp_bucket_loss(
     free_owner: torch.Tensor,
     caps_tuple: tuple[int, int, int],
     qs_weight: float = 3.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact joint NLL + forward-backward marginals for ONE uniform bucket.
+    return_marginals: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Exact joint NLL (+ optional forward-backward marginals) for ONE uniform bucket.
 
     Mirrors ``train_belief.py::constrained_nll`` + ``exact_marginals``.
     ``free_logits`` [Bb,N,3], ``free_allowed`` [Bb,N,3] bool,
     ``free_owner`` [Bb,N] long, ``caps_tuple`` ``(c0,c1,c2)`` with sum ``N``.
 
-    Returns ``(loss_mean, logz [Bb], marginals [Bb,N,3])``.
+    Returns ``(loss_mean, logz [Bb], marginals [Bb,N,3] | None)``.
     """
     A, C, D = (int(caps_tuple[0]), int(caps_tuple[1]), int(caps_tuple[2]))
     fl = free_logits.float()
@@ -404,11 +414,13 @@ def exact_dp_bucket_loss(
     dev = fl.device
     if N == 0:
         z = torch.zeros((Bb,), device=dev)
-        return z.mean(), z, torch.zeros((Bb, 0, 3), device=dev)
+        return z.mean(), z, (torch.zeros((Bb, 0, 3), device=dev) if return_marginals else None)
     fwd = _dp_forward(fl, free_allowed, A, C, D)  # [Bb,N+1,A+1,C+1]
     logz = fwd[:, N, A, C]  # [Bb]
     truth = fl.gather(2, free_owner.unsqueeze(-1)).sum((1, 2))
     loss = (logz - truth).mean()
+    if not return_marginals:
+        return loss, logz, None
     # Backward pass (mirrors train_belief.exact_marginals).
     h = fl.new_full((Bb, A + 1, C + 1), float("-inf"))
     h[:, A, C] = 0.0
@@ -456,17 +468,19 @@ def exact_dp_belief_loss_gpu(
     dom_mask: torch.Tensor,
     caps: torch.Tensor | None = None,
     qs_weight: float = 3.0,
+    return_marginals: bool = True,
 ) -> tuple[torch.Tensor, dict]:
     """Exact bucketed capacity-constrained DP loss on GPU.
 
     Buckets batch rows by ``(caps, N_free)`` (same bucketing as
-    ``MmapBeliefDataset``) and runs the exact forward-backward DP per bucket.
-    For validation / small batches only (DP grid is ``O(N*A*C)`` per row).
+    ``MmapBeliefDataset``) and runs the exact forward(-backward) DP per bucket.
+    Pass ``return_marginals=False`` during training to skip the backward DP and
+    save >2x compute & VRAM.
 
-    Returns ``(loss_mean_over_rows, info)`` with full-size ``marginals``
-    ``[B,52,3]``, ``logz`` ``[B]``, ``per_card_nll``, ``qs_brier`` (exact Qs
-    Brier under exact marginals, matching ``train_belief.evaluate``) and
-    ``bucket_keys``.
+    Returns ``(loss_mean_over_rows, info)`` with ``marginals`` ``[B,52,3]``
+    (None when ``return_marginals=False``), ``logz`` ``[B]``, ``per_card_nll``,
+    ``per_card_nll_tensor`` (differentiable), ``total_cards``, ``qs_brier``,
+    ``qs_n``, ``bucket_keys``, and ``num_buckets``.
     """
     logits = _as_52_3(logits_156)
     B = logits.shape[0]
@@ -476,7 +490,7 @@ def exact_dp_belief_loss_gpu(
     caps_d = None if caps is None else caps.to(dev).long()
     free, caps_d = _free_and_caps(owner_d, allowed, caps_d)
     n_free = free.sum(dim=1)
-    marg_full = torch.zeros((B, 52, 3), device=dev)
+    marg_full = torch.zeros((B, 52, 3), device=dev) if return_marginals else None
     logz_full = torch.zeros((B,), device=dev)
     joint = torch.zeros((B,), device=dev)  # per-row joint NLL (logZ - truth)
     # Static bucket loop over unique (caps, N) keys (CPU-side grouping only;
@@ -520,23 +534,26 @@ def exact_dp_belief_loss_gpu(
             1, rank, (owner_d[idx].clamp_min(0) * free[idx].long()).long()
         )
         loss_b, logz_b, marg_b = exact_dp_bucket_loss(
-            fl, al, own_sc, (c0, c1, c2), qs_weight=qs_weight
+            fl, al, own_sc, (c0, c1, c2), qs_weight=qs_weight, return_marginals=return_marginals
         )
         _ = loss_b
-        # Marginal scatter-back to card positions (static-shape only):
-        # back[b,c,:] = marg_b[b, rank[b,c], :] on free cards, else 0.
-        back = marg_b.gather(1, rank.unsqueeze(-1).expand(Bb, 52, 3))
-        back = back * fmask.unsqueeze(-1)
-        marg_full[idx] = back
+        if return_marginals and marg_b is not None:
+            # Marginal scatter-back to card positions (static-shape only):
+            # back[b,c,:] = marg_b[b, rank[b,c], :] on free cards, else 0.
+            back = marg_b.gather(1, rank.unsqueeze(-1).expand(Bb, 52, 3))
+            back = back * fmask.unsqueeze(-1)
+            marg_full[idx] = back
         logz_full[idx] = logz_b
         truth_b = fl.gather(2, own_sc.unsqueeze(-1)).sum((1, 2))
         joint[idx] = logz_b - truth_b
     loss = joint.mean()
+    total_cards_t = n_free.sum().clamp_min(1)
     total_cards = int(n_free.sum())
-    per_card = float(joint.sum()) / max(1, total_cards)
+    per_card_t = joint.sum() / total_cards_t.float()
+    per_card = float(per_card_t.detach())
     # Exact Q-spades Brier (matches train_belief.evaluate semantics).
     qs_free = free[:, QS_INDEX]
-    if bool(qs_free.any()):
+    if return_marginals and marg_full is not None and bool(qs_free.any()):
         p_qs = marg_full[qs_free][:, QS_INDEX, :]
         y = torch.zeros_like(p_qs)
         own_qs = owner_d[qs_free, QS_INDEX].clamp(0, 2)
@@ -544,12 +561,14 @@ def exact_dp_belief_loss_gpu(
         qs_brier = float(((p_qs - y) ** 2).sum(dim=1).mean())
         qs_n = int(qs_free.sum())
     else:
-        qs_brier, qs_n = 0.0, 0
+        qs_brier, qs_n = 0.0, int(qs_free.sum())
     info = {
         "marginals": marg_full,
         "logz": logz_full,
         "joint_nll": joint.detach(),
         "per_card_nll": per_card,
+        "per_card_nll_tensor": per_card_t,
+        "total_cards": total_cards,
         "qs_brier": qs_brier,
         "qs_n": qs_n,
         "bucket_keys": bucket_keys,

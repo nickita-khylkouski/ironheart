@@ -422,6 +422,32 @@ pub fn moon_choice_utilities(
     )
 }
 
+/// Break exact (or saturated `R_AXIS=100`) moon utility ties consistently:
+/// when the shooter is leading or tied for first (`match_scores[shooter] <= min_opp`),
+/// shorten the match (`+26` to opponents); when strictly trailing, lengthen the
+/// match (`-26` from self) for more hands to overtake.
+#[inline]
+fn prefer_plus_26(
+    match_scores: [i16; 4],
+    shooter: usize,
+    minus_u: [f32; 4],
+    plus_u: [f32; 4],
+) -> bool {
+    let diff = plus_u[shooter] - minus_u[shooter];
+    if diff > 1e-6 {
+        return true;
+    }
+    if diff < -1e-6 {
+        return false;
+    }
+    let min_opp = (0..4)
+        .filter(|&i| i != shooter)
+        .map(|i| match_scores[i])
+        .min()
+        .unwrap_or(match_scores[shooter]);
+    match_scores[shooter] <= min_opp
+}
+
 /// Optimal PlayOK moon option for `shooter`: `-1` = `-26` from self,
 /// `+1` = `+26` to opponents, whichever maximises the shooter's own
 /// post-hand continuation utility.
@@ -433,7 +459,7 @@ pub fn choose_moon_option(
     objective: MatchObjective,
 ) -> i8 {
     let (minus_u, plus_u) = moon_choice_utilities(match_scores, shooter, target_score, objective);
-    if plus_u[shooter] >= minus_u[shooter] {
+    if prefer_plus_26(match_scores, shooter, minus_u, plus_u) {
         1
     } else {
         -1
@@ -456,7 +482,7 @@ pub fn hand_outcome_utility_with_rules(
         if let Some(shooter) = moon_shooter_of(raw_hand_points) {
             let (minus_u, plus_u) =
                 moon_choice_utilities(match_scores, shooter, target_score, objective);
-            return if plus_u[shooter] >= minus_u[shooter] {
+            return if prefer_plus_26(match_scores, shooter, minus_u, plus_u) {
                 plus_u
             } else {
                 minus_u

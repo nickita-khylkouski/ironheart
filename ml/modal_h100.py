@@ -148,6 +148,8 @@ def train_h100(
     widen_mode: str = "block_zero",
     resume: str = "auto",
     compile_models: bool = True,
+    rollout_compile_mode: str = "reduce-overhead",
+    cd_symmetry_aug: bool = True,
     bf16: bool = True,
     profile_only: bool = False,
     max_wall_minutes: float = 75.0,
@@ -261,6 +263,8 @@ def train_h100(
         widen_mode=widen_mode,
         out_dir=out_dir,
         compile_models=compile_models,
+        rollout_compile_mode=rollout_compile_mode,
+        cd_symmetry_aug=cd_symmetry_aug,
         bf16=bf16,
         resume=resume,
         profile_only=profile_only,
@@ -471,6 +475,8 @@ def main(
     widen_mode: str = "block_zero",
     resume: str = "auto",
     compile_models: bool = True,
+    rollout_compile_mode: str = "reduce-overhead",
+    cd_symmetry_aug: bool = True,
     bf16: bool = True,
     profile_only: bool = False,
     max_wall_minutes: float = 75.0,
@@ -552,6 +558,8 @@ def main(
             widen_mode=widen_mode,
             resume=resume,
             compile_models=compile_models,
+            rollout_compile_mode=rollout_compile_mode,
+            cd_symmetry_aug=cd_symmetry_aug,
             bf16=bf16,
             profile_only=profile_only,
             max_wall_minutes=max_wall_minutes,
@@ -619,8 +627,15 @@ def main(
         search_every, pass_every, eval_every, ckpt_every, gate_every = 2, 2, 2, 1, 1
         pass_deals, pass_candidates, eval_games, belief_eval_rows, gate_games = 16, 4, 64, 16, 12
         compile_models = False
-    v5 = subprocess.check_output(["git", "show", "713050afc4ad806d1177add36783202b5571a9b2:models/play.ihbn"], cwd=REPO_ROOT)
-    v6 = subprocess.check_output(["git", "show", "c27e89dbe51bb315e306e11e0e60e7ed7d67df4d:models/play.ihbn"], cwd=REPO_ROOT) if v8 else b""
+    v5 = (REPO_ROOT / "models_v5_play.ihbn").read_bytes() if (REPO_ROOT / "models_v5_play.ihbn").is_file() else subprocess.check_output(
+        ["git", "show", "713050afc4ad806d1177add36783202b5571a9b2:models/play.ihbn"], cwd=REPO_ROOT
+    )
+    if v8:
+        v6 = (REPO_ROOT / "models_v6_play.ihbn").read_bytes() if (REPO_ROOT / "models_v6_play.ihbn").is_file() else subprocess.check_output(
+            ["git", "show", "c27e89dbe51bb315e306e11e0e60e7ed7d67df4d:models/play.ihbn"], cwd=REPO_ROOT
+        )
+    else:
+        v6 = b""
     res = train_h100.remote(
         v8=v8, qat_frac=qat_frac, v6_anchor=v6, human_frac=human_frac, pass_worlds=pass_worlds,
         v5_anchor=v5, gate_every=gate_every, gate_games=gate_games,
@@ -654,6 +669,8 @@ def main(
         widen_mode=widen_mode,
         resume=resume,
         compile_models=compile_models,
+        rollout_compile_mode=rollout_compile_mode,
+        cd_symmetry_aug=cd_symmetry_aug,
         bf16=bf16,
         profile_only=profile_only,
         max_wall_minutes=max_wall_minutes,

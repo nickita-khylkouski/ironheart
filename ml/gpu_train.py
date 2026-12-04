@@ -17,6 +17,7 @@ import signal
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -35,6 +36,8 @@ from gpu_env import (  # noqa: E402
     ORACLE_DIM,
     QS_INDEX,
     _EnvTables,
+    _encode_rollout_step_core,
+    _heuristic_play_core,
     _step_core,
     apply_passes_gpu,
     deal_hands_gpu,
@@ -50,6 +53,7 @@ from gpu_env import (  # noqa: E402
     precompute_oracle_hand_baselines,
     sparse_for_rules_id,
     step_gpu,
+    swap_cd_obs_gpu,
     unpack_tactical_bits_gpu,
 )
 from gpu_models import (  # noqa: E402
@@ -137,6 +141,8 @@ class TrainConfig:
     fixed_eval_seed: bool = True      # CRN-paired validation deals across iters
     qat_frac: float = 0.10            # final 10% of iters OR wall budget enable exact QAT
     compile_models: bool = True
+    rollout_compile_mode: str = "reduce-overhead"  # "reduce-overhead" (CUDA graphs) | "default" | "none"
+    cd_symmetry_aug: bool = True      # zero-cost Clubs<->Diamonds augmentation for trick_idx >= 1
     bf16: bool = True
     warm_start_dir: str = str(Path(__file__).resolve().parent.parent / "models")
     widen_mode: str = "block_zero"    # "block_zero" | "net2wider" for v2 -> v3 warm-start
@@ -167,6 +173,55 @@ def _amp_dtype(device: torch.device, use_bf16: bool):
 
 def _unwrap_mod(m: nn.Module) -> nn.Module:
     return m._orig_mod if hasattr(m, "_orig_mod") else m
+
+
+@contextmanager
+def _static_cached_play_qat(*models):
+    """CUDAGraph-safe static-buffer drop-in for `cached_play_qat`.
+
+    Allocates persistent `(w._ihbn_q_buf, w._ihbn_scale_buf)` once per weight tensor and
+    updates them in-place via `.copy_()` on entry so `torch.compile(mode="reduce-overhead")`
+    CUDA Graphs see constant tensor addresses across iterations instead of thrashing/re-recording
+    every iteration, while still removing `ihbn_q`/`ihbn_scale` on exit for live STE training.
+    """
+    attached: list[torch.Tensor] = []
+    try:
+        with torch.no_grad():
+            for wrapped in models:
+                net = _unwrap_mod(wrapped)
+                if not isinstance(net, PlayNetGPU) or not net.qat:
+                    continue
+                for layer in (net.bag, net.l1, net.l2, net.policy, net.policy_tactical, net.value):
+                    w = layer.weight
+                    if hasattr(w, "ihbn_q"):
+                        continue  # Frozen export or already covered by an outer scope.
+                    maximum = w.float().abs().amax(dim=0 if layer is net.bag else 1, keepdim=True)
+                    scale = torch.where(maximum > 1e-30, maximum / 127, torch.ones_like(maximum))
+                    q = (w.float() / scale).round().clamp_(-127, 127)
+                    sc = scale.flatten()
+                    q_buf = getattr(w, "_ihbn_q_buf", None)
+                    sc_buf = getattr(w, "_ihbn_scale_buf", None)
+                    if (
+                        q_buf is None
+                        or sc_buf is None
+                        or q_buf.shape != q.shape
+                        or q_buf.device != q.device
+                        or q_buf.dtype != q.dtype
+                    ):
+                        q_buf = q.clone()
+                        sc_buf = sc.clone()
+                        w._ihbn_q_buf = q_buf
+                        w._ihbn_scale_buf = sc_buf
+                    else:
+                        q_buf.copy_(q)
+                        sc_buf.copy_(sc)
+                    w.ihbn_q = q_buf
+                    w.ihbn_scale = sc_buf
+                    attached.append(w)
+            yield
+    finally:
+        for w in attached:
+            del w.ihbn_q, w.ihbn_scale
 
 
 def _timestamp(device):
@@ -273,12 +328,150 @@ def choose_passes_net(
     return chosen
 
 
+def _try_compile(fn, *, fullgraph: bool = True, dynamic: bool = False, mode: str | None = None, name: str = ""):
+    """Compile `fn` with TorchInductor, safely falling back from reduce-overhead -> default -> eager."""
+    if mode == "none":
+        return fn
+    attempts: list[str | None] = [mode] if mode not in (None, "default") else []
+    attempts.append(None)
+    for m in attempts:
+        try:
+            kw: dict = {"fullgraph": fullgraph, "dynamic": dynamic}
+            if m is not None:
+                kw["mode"] = m
+            return torch.compile(fn, **kw)
+        except Exception as exc:
+            tag = f" ({name})" if name else ""
+            print(f"[gpu_train] torch.compile{tag} mode={m} failed ({exc}); falling back...", flush=True)
+    return fn
+
+
 def _learner_policy(net, dense, sparse, tactical):
+    return net(dense, sparse, tactical, policy_only=True)[0]
+
+
+def _rollout_policy(net, dense, sparse, tactical):
+    """Static-shape rollout policy forward (isolated code object for CUDA Graph capture)."""
+    return net(dense, sparse, tactical, policy_only=True)[0]
+
+
+def _reg_policy(net, dense, sparse, tactical):
+    return net(dense, sparse, tactical, policy_only=True)[0]
+
+
+def _reg_policy_remap(net, dense, sparse, tactical, tok_t):
+    s = sparse.clone()
+    s[:, 102] = tok_t
+    return net(dense, s, tactical, policy_only=True)[0]
+
+
+def _hist_policy(net, dense, sparse, tactical):
     return net(dense, sparse, tactical, policy_only=True)[0]
 
 
 def _play_update(net, dense, sparse, tactical, freeze_trunk):
     return net(dense, sparse, tactical, return_aux=True, freeze_trunk=freeze_trunk)
+
+
+def _sample_and_anchor_core(
+    pol_cur: torch.Tensor,
+    pol_reg: torch.Tensor | None,
+    legal: torch.Tensor,
+    is_learner: torch.Tensor,
+    t_explore: float,
+    use_reg: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    act_cur, logp_cur, _ = _sample_categorical_gumbel(pol_cur, legal, temp=t_explore)
+    anc_h = (
+        _masked_log_softmax(pol_reg, legal, temp=t_explore).masked_fill(~legal, 0.0).half()
+        if (use_reg and pol_reg is not None)
+        else None
+    )
+    is_lrn_dec = is_learner & (legal.sum(dim=1) > 1)
+    return act_cur, logp_cur, anc_h, is_lrn_dec
+
+
+def _sample_hist_core(
+    pol_h: torch.Tensor,
+    legal_h: torch.Tensor,
+    is_lrn_h: torch.Tensor,
+    act_cur_h: torch.Tensor,
+) -> torch.Tensor:
+    act_h, _, _ = _sample_categorical_gumbel(pol_h, legal_h, temp=1.0)
+    return torch.where(is_lrn_h, act_cur_h, act_h)
+
+
+def _champ_select_core(
+    pol_reg_c: torch.Tensor,
+    legal_c: torch.Tensor,
+    is_lrn_c: torch.Tensor,
+    act_cur_c: torch.Tensor,
+) -> torch.Tensor:
+    champ_act = pol_reg_c.masked_fill(~legal_c, -torch.inf).argmax(dim=1)
+    return torch.where(is_lrn_c, act_cur_c, champ_act)
+
+
+def _u01_live_core(
+    util_table: GPUUtilityTable,
+    match_scores: torch.Tensor,
+    hand_points: torch.Tensor,
+    target_score: int | torch.Tensor,
+    rules_id: int,
+) -> torch.Tensor:
+    return util_table.u01_from_scores(
+        match_scores.to(torch.int32) + hand_points.to(torch.int32),
+        target_score,
+        rules_id,
+    )
+
+
+def _finalize_rollout_gae_core(
+    buf_v_oracle: torch.Tensor,
+    buf_actor: torch.Tensor,
+    u_end: torch.Tensor,
+    hearts_taken: torch.Tensor,
+    hand_points: torch.Tensor,
+    queen_captor: torch.Tensor,
+    b_idx: torch.Tensor,
+    arange4: torch.Tensor,
+    gae_lambda: float,
+):
+    B = b_idx.shape[0]
+    device = b_idx.device
+    fut_ret_abs = u_end.unsqueeze(0).expand(52, -1, -1)
+
+    actors_13x4 = buf_actor.view(13, 4, B)
+    step_vals = torch.arange(52, device=device, dtype=torch.long).view(13, 4, 1).expand(13, 4, B)
+    step_of_seat = torch.empty((13, 4, B), device=device, dtype=torch.long)
+    step_of_seat.scatter_(1, actors_13x4, step_vals)
+
+    buf_adv = torch.zeros((52, B), device=device, dtype=torch.float32)
+    b_grid = b_idx[None, :].expand(4, B)
+    gae = torch.zeros((4, B), device=device, dtype=torch.float32)
+    next_v = u_end.t().contiguous()
+    for k in range(12, -1, -1):
+        st_k = step_of_seat[k]
+        v_k = buf_v_oracle[st_k, b_grid]
+        delta = next_v - v_k
+        gae = delta + gae_lambda * gae
+        buf_adv[st_k, b_grid] = gae
+        next_v = v_k
+
+    abs_of_rel_all = (buf_actor.unsqueeze(2) + arange4.view(1, 1, 4)) & 3
+    buf_oracle_target = fut_ret_abs.gather(2, abs_of_rel_all)
+    final_hearts = hearts_taken.to(torch.uint8).unsqueeze(0).expand(52, B, 4)
+    final_pts = hand_points.to(torch.uint8).unsqueeze(0).expand(52, B, 4)
+    buf_hearts_rel = final_hearts.gather(2, abs_of_rel_all)
+    buf_pts_rel = final_pts.gather(2, abs_of_rel_all)
+    final_queen = queen_captor.clamp(0, 3)
+    buf_queen_rel = (final_queen.unsqueeze(0) - buf_actor) & 3
+
+    moon_rate = (hand_points == 26).any(dim=1).float().mean()
+    learner_u = u_end.mean()
+    return buf_adv, buf_oracle_target, buf_hearts_rel, buf_pts_rel, buf_queen_rel, moon_rate, learner_u
+
+
+_CG_MARK_STEP_BEGIN = getattr(getattr(torch, "compiler", None), "cudagraph_mark_step_begin", None)
 
 
 @torch.no_grad()
@@ -300,10 +493,23 @@ def collect_selfplay_rollout(
     policy_forward=_learner_policy,
     champ_pass=None,
     device_metrics=False,
+    encode_core=_encode_rollout_step_core,
+    heur_core=_heuristic_play_core,
+    reg_forward=_reg_policy,
+    reg_remap_forward=_reg_policy_remap,
+    hist_forward=_hist_policy,
+    sample_anchor_core=_sample_and_anchor_core,
+    sample_hist_core=_sample_hist_core,
+    champ_select_core=_champ_select_core,
+    u01_live_core=_u01_live_core,
+    finalize_gae_core=_finalize_rollout_gae_core,
+    use_cudagraphs: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Run `cfg.batch_games` full 52-card Hearts hands on GPU with:
     - Stratified contiguous league cohorts (only runs hist/heuristic on their slices!)
-    - Single-pass fused `encode_rollout_step_gpu` + 12x smaller `tac_bits` buffer
+    - Single-pass compiled `encode_rollout_step_gpu` + 12x smaller `tac_bits` buffer
+    - Trick-cached `u_live_abs` (12 DP lookups per hand instead of 52)
+    - Optional CUDA-Graph-friendly static-shape rollout cores (zero CPU-GPU syncs)
     - Frozen legal policy distributions for the differentiable KL in PPO
     - Batched 528-dim PerfectDou Oracle Critic inference + exact four-seat WTA return targets
     - Optional KataGo Playout Cap Randomization + Gumbel MuZero ExIt search targets
@@ -349,19 +555,24 @@ def collect_selfplay_rollout(
     precomputed_u = precompute_oracle_hand_baselines(
         state.match_scores, util_table, target_score=cfg.target_score, rules_id=cfg.rules_id
     )
+    # hand_points only changes at trick boundaries -> update u_live_buf 12x per hand instead of 52x!
+    u_live_buf = precomputed_u[0].clone()
 
     # Compact GPU trajectory buffers [52, B, ...] (tac_bits is 12x smaller than fp16 tactical!)
+    oracle_buf_dtype = amp_dtype if amp_dtype is not None else torch.float16
+    sparse_dtype = torch.int32 if device.type == "cuda" else torch.long
+    tactical_dtype = amp_dtype if amp_dtype is not None else torch.float32
+
     buf_dense = torch.empty((52, B, 208), device=device, dtype=torch.uint8)
     buf_sparse = torch.empty((52, B, 106), device=device, dtype=torch.int16)
     buf_tac_bits = torch.empty((52, B, 52), device=device, dtype=torch.int32)
-    buf_oracle_x = torch.empty((52, B, ORACLE_DIM), device=device, dtype=torch.float16)
+    buf_oracle_x = torch.empty((52, B, ORACLE_DIM), device=device, dtype=oracle_buf_dtype)
     buf_action = torch.empty((52, B), device=device, dtype=torch.long)
     buf_actor = torch.empty((52, B), device=device, dtype=torch.long)
     buf_is_learner = torch.empty((52, B), device=device, dtype=torch.bool)
     buf_logp_old = torch.empty((52, B), device=device, dtype=torch.float32)
     # Anchor distribution is fixed throughout PPO epochs. Store it once at collection.
     anchor_logp = torch.empty((52, B, 52), device=device, dtype=torch.float16) if cfg.rnad_eta else None
-
 
     # Outcome context buffers for 149-dim value NLL
     buf_ctx_h = torch.empty((52, B, 4), device=device, dtype=torch.uint8)
@@ -399,6 +610,7 @@ def collect_selfplay_rollout(
         else torch.no_grad()
     )
     use_reg = cfg.rnad_eta > 0.0
+    need_reg_pol = use_reg or (champ_end > hist_end)
     t_explore = max(1e-4, float(cfg.explore_temp))
 
     opponent_views = []
@@ -406,17 +618,38 @@ def collect_selfplay_rollout(
         if stop > start:
             sl = slice(start, stop)
             opponent_views.append((sl, state.batch_view(sl), human))
+
     reg_rid = getattr(_unwrap_mod(reg_exec), "ihbn_rules_id", None)
+    reg_remap_tok: torch.Tensor | None = None
+    if reg_rid is not None and int(reg_rid) != int(state.rules_id):
+        rid_i = int(reg_rid)
+        reg_remap_tok = (tb.global_base_offsets[50] + (0 if rid_i == 3 else rid_i)).to(sparse_dtype)
+
+    mark_cg = _CG_MARK_STEP_BEGIN if (use_cudagraphs and _CG_MARK_STEP_BEGIN is not None) else None
+    target_u01 = state.target_score if state.rules_id == 2 else tb.get_target_tensors(state.target_score)[2]
+
     for step in range(52):
+        if mark_cg is not None:
+            mark_cg()
+        if step > 0 and (step & 3) == 0:
+            u_live_buf.copy_(
+                u01_live_core(util_table, state.match_scores, state.hand_points, target_u01, state.rules_id)
+            )
         actor = state.current_actor
         forced = step == 0 or step >= 48
         is_learner = is_self_game | (actor == learner_seat)
         legal, dense_208, sparse_106, tactical_24, tac_bits, oracle_x, octx, owner_lbl, dom_val = encode_rollout_step_gpu(
             state,
-            tactical_dtype=amp_dtype if amp_dtype is not None else torch.float32,
-            return_tactical_bits=True, unpack_tactical=not forced,
+            tactical_dtype=tactical_dtype,
+            return_tactical_bits=True,
+            unpack_tactical=not forced,
             util_table=util_table,
-            precomputed_u=precomputed_u, pass_features=pass_features,
+            precomputed_u=precomputed_u,
+            pass_features=pass_features,
+            u_live_abs=u_live_buf,
+            oracle_dtype=oracle_buf_dtype,
+            sparse_dtype=sparse_dtype,
+            core=encode_core,
         )
 
         if forced:
@@ -425,43 +658,50 @@ def collect_selfplay_rollout(
             torch.rand((B, 52), dtype=torch.float32, device=device)
             if n_hist:
                 torch.rand((n_hist, 52), dtype=torch.float32, device=device)
-            action = legal.long().argmax(1)
-            logp_cur = torch.zeros(B, device=device)
+            buf_action[step].copy_(legal.long().argmax(1))
+            buf_logp_old[step].zero_()
+            buf_is_learner[step].zero_()
             if use_reg:
                 anchor_logp[step].zero_()
         else:
             with ac_ctx:
                 pol_cur = policy_forward(play_exec, dense_208, sparse_106, tactical_24)
-                if use_reg or champ_end > hist_end:
-                    sparse_reg = sparse_for_rules_id(sparse_106, reg_rid, state.rules_id)
-                    pol_reg = reg_exec(dense_208, sparse_reg, tactical_24, policy_only=True)[0]
+                if need_reg_pol:
+                    if reg_remap_tok is not None:
+                        pol_reg = reg_remap_forward(reg_exec, dense_208, sparse_106, tactical_24, reg_remap_tok)
+                    else:
+                        pol_reg = reg_forward(reg_exec, dense_208, sparse_106, tactical_24)
                 else:
                     pol_reg = None
 
-            act_cur, logp_cur, _ = _sample_categorical_gumbel(pol_cur, legal, temp=t_explore)
+            act_cur, logp_cur, anc_h, is_lrn_dec = sample_anchor_core(
+                pol_cur, pol_reg, legal, is_learner, t_explore, use_reg
+            )
+            buf_action[step].copy_(act_cur)
+            buf_logp_old[step].copy_(logp_cur)
+            buf_is_learner[step].copy_(is_lrn_dec)
+            if use_reg and anc_h is not None:
+                anchor_logp[step].copy_(anc_h)
 
-            if use_reg:
-                anchor_logp[step] = _masked_log_softmax(pol_reg, legal, t_explore).masked_fill(~legal, 0).half()
-
-            action = act_cur
-
-            # Run hist_exec ONLY on its contiguous 20% slice (saves 80% of hist compute!)
+            # Run hist_exec ONLY on its contiguous league slice
             if n_hist > 0:
                 with ac_ctx:
-                    pol_h, _ = hist_exec(
-                        dense_208[hist_slice], sparse_106[hist_slice], tactical_24[hist_slice], policy_only=True
+                    pol_h = hist_forward(
+                        hist_exec, dense_208[hist_slice], sparse_106[hist_slice], tactical_24[hist_slice]
                     )
-                act_h, _, _ = _sample_categorical_gumbel(pol_h, legal[hist_slice], temp=1.0)
-                action[hist_slice] = torch.where(is_learner[hist_slice], act_cur[hist_slice], act_h)
+                act_h_m = sample_hist_core(pol_h, legal[hist_slice], is_learner[hist_slice], act_cur[hist_slice])
+                buf_action[step, hist_slice].copy_(act_h_m)
 
             if champ_end > hist_end:
-                champ_action = pol_reg[champ_slice].masked_fill(~legal[champ_slice], -torch.inf).argmax(1)
-                action[champ_slice] = torch.where(is_learner[champ_slice], act_cur[champ_slice], champ_action)
+                act_c_m = champ_select_core(
+                    pol_reg[champ_slice], legal[champ_slice], is_learner[champ_slice], act_cur[champ_slice]
+                )
+                buf_action[step, champ_slice].copy_(act_c_m)
 
             for sl, view, human in opponent_views:
                 view.step_idx = step
-                other = heuristic_play_gpu(view, legal[sl], human_meta=human)
-                action[sl] = torch.where(is_learner[sl], act_cur[sl], other)
+                other = heuristic_play_gpu(view, legal[sl], human_meta=human, core=heur_core)
+                buf_action[step, sl].copy_(torch.where(is_learner[sl], act_cur[sl], other))
 
         # Optional KataGo Playout Cap Randomization + Gumbel MuZero root search (uses eager nets!)
         if run_search and not forced:
@@ -485,10 +725,7 @@ def collect_selfplay_rollout(
         buf_sparse[step] = sparse_106
         buf_tac_bits[step] = tac_bits
         buf_oracle_x[step] = oracle_x
-        buf_action[step] = action
         buf_actor[step] = actor
-        buf_is_learner[step] = is_learner & (legal.sum(1) > 1)
-        buf_logp_old[step] = logp_cur
 
         buf_ctx_h[step] = octx["h"]
         buf_ctx_th[step] = octx["table_hearts"]
@@ -498,54 +735,34 @@ def collect_selfplay_rollout(
         buf_owner[step] = owner_lbl
         buf_dom_mask[step] = dom_val
 
-        step_gpu(state, action, core=step_core)
+        step_gpu(state, buf_action[step], core=step_core)
 
-    # Batched frozen Oracle Critic inference in 4 large chunks (13x fewer kernel launches than 52 calls!)
+    # Batched frozen Oracle Critic inference in large static chunks (4 chunks for B<=16384, 13 for B>16384)
     buf_v_oracle = torch.empty((52, B), device=device, dtype=torch.float32)
-    for c0 in range(0, 52, 13):
-        x_chunk = buf_oracle_x[c0 : c0 + 13].reshape(-1, ORACLE_DIM)
+    c_step = 13 if B <= 16384 else 4
+    for c0 in range(0, 52, c_step):
+        x_chunk = buf_oracle_x[c0 : c0 + c_step].reshape(-1, ORACLE_DIM)
         with ac_ctx:
-            v_chunk = oracle_exec(x_chunk.to(amp_dtype) if amp_dtype is not None else x_chunk.float()).float()
-        buf_v_oracle[c0 : c0 + 13] = v_chunk[:, 0].view(13, B)
+            v_chunk = oracle_exec(x_chunk if amp_dtype is not None else x_chunk.float()).float()
+        buf_v_oracle[c0 : c0 + c_step] = v_chunk[:, 0].view(c_step, B)
 
     # Exact terminal PlayOK75 / CardGames100 utilities [B, 4]
     u_end = util_table.u01_hand_outcome(
         state.match_scores, state.hand_points, target_score=cfg.target_score, rules_id=cfg.rules_id
     )  # [B, 4] float32 in [0, 1]
 
-    fut_ret_abs = u_end.unsqueeze(0).expand(52, -1, -1)
+    buf_adv, buf_oracle_target, buf_hearts_rel, buf_pts_rel, buf_queen_rel, moon_rate, learner_u = finalize_gae_core(
+        buf_v_oracle,
+        buf_actor,
+        u_end,
+        state.hearts_taken,
+        state.hand_points,
+        state.queen_captor,
+        b_idx,
+        tb.arange4,
+        float(cfg.gae_lambda),
+    )
 
-    # Vectorized step_of_seat [13, 4, B] (zero nested Python scatter loops!)
-    actors_13x4 = buf_actor.view(13, 4, B)
-    step_vals = torch.arange(52, device=device, dtype=torch.long).view(13, 4, 1).expand(13, 4, B)
-    step_of_seat = torch.empty((13, 4, B), device=device, dtype=torch.long)
-    step_of_seat.scatter_(1, actors_13x4, step_vals)
-
-    # Exact 13-trick backward GAE vectorized over (4, B) on the unregularized WTA return
-    buf_adv = torch.zeros((52, B), device=device, dtype=torch.float32)
-    b_grid = b_idx[None, :].expand(4, B)
-    gae = torch.zeros((4, B), device=device, dtype=torch.float32)
-    next_v = u_end.t().contiguous()  # [4, B]
-    for k in range(12, -1, -1):
-        st_k = step_of_seat[k]
-        v_k = buf_v_oracle[st_k, b_grid]
-        delta = next_v - v_k
-        gae = delta + cfg.gae_lambda * gae
-        buf_adv[st_k, b_grid] = gae
-        next_v = v_k
-
-    # Vectorized relative-seat labels for OracleCritic (four-seat terminal utility), ValueHead, & Aux
-    abs_of_rel_all = (buf_actor.unsqueeze(2) + tb.arange4.view(1, 1, 4)) & 3   # [52, B, 4]
-    buf_oracle_target = fut_ret_abs.gather(2, abs_of_rel_all)                  # [52, B, 4]
-    final_hearts = state.hearts_taken.to(torch.uint8).unsqueeze(0).expand(52, B, 4)
-    final_pts = state.hand_points.to(torch.uint8).unsqueeze(0).expand(52, B, 4)
-    buf_hearts_rel = final_hearts.gather(2, abs_of_rel_all)                    # [52, B, 4]
-    buf_pts_rel = final_pts.gather(2, abs_of_rel_all)                          # [52, B, 4]
-    final_queen = state.queen_captor.clamp(0, 3)
-    buf_queen_rel = (final_queen.unsqueeze(0) - buf_actor) & 3                 # [52, B]
-
-    moon_rate = (state.hand_points == 26).any(dim=1).float().mean()
-    learner_u = u_end.mean()
     if not device_metrics:
         moon_rate, learner_u = torch.stack((moon_rate, learner_u)).tolist()
 
@@ -600,6 +817,338 @@ def belief_constrained_loss_gpu(
     return (nll * w_free).sum() / w_free.sum().clamp_min(1.0)
 
 
+def _prepare_mb_core(
+    dense_u8: torch.Tensor,
+    sparse_i16: torch.Tensor,
+    tac_bits: torch.Tensor,
+    oracle_x: torch.Tensor,
+    action: torch.Tensor,
+    anchor_logp_mb: torch.Tensor | None,
+    owner: torch.Tensor,
+    dom_mask: torch.Tensor,
+    sparse_dtype: torch.dtype,
+    tac_dtype: torch.dtype,
+    oracle_in_dtype: torch.dtype,
+    cd_aug: bool,
+    tb: _EnvTables,
+):
+    """Fused minibatch cast + unpack + optional zero-cost C<->D suit-isomorphism augmentation (trick_idx >= 1)."""
+    applied_swap: torch.Tensor | None = None
+    if cd_aug:
+        swap_mask = torch.rand((dense_u8.shape[0],), device=dense_u8.device) < 0.5
+        applied_swap = swap_mask & (sparse_i16[:, 97] > tb.trick_idx_sparse_base)
+        (
+            dense_u8,
+            sparse_i16,
+            tac_bits,
+            oracle_x,
+            action,
+            anchor_logp_mb,
+            _,
+            owner,
+            dom_mask,
+        ) = swap_cd_obs_gpu(
+            dense_u8,
+            sparse_i16,
+            tac_bits,
+            oracle_x=oracle_x,
+            action=action,
+            anchor_logp=anchor_logp_mb,
+            pi_search=None,
+            owner=owner,
+            dom_mask=dom_mask,
+            mask=applied_swap,
+            enforce_post_trick0=False,
+            tb=tb,
+        )
+    dense = dense_u8.float()
+    sparse = sparse_i16.to(sparse_dtype)
+    tactical = unpack_tactical_bits_gpu(tac_bits, tb=tb, out_dtype=tac_dtype)
+    legal = dense_u8[:, 156:208] != 0
+    oracle_x_out = oracle_x if oracle_x.dtype == oracle_in_dtype else oracle_x.to(oracle_in_dtype)
+    return dense, sparse, tactical, legal, oracle_x_out, action, anchor_logp_mb, owner, dom_mask, applied_swap
+
+
+def _exit_kl_core(
+    pi_search_mb: torch.Tensor,
+    pol_logits: torch.Tensor,
+    legal: torch.Tensor,
+    has_search_mb: torch.Tensor,
+    is_lrn: torch.Tensor,
+    applied_swap: torch.Tensor | None,
+    tb: _EnvTables,
+) -> torch.Tensor:
+    """Standalone ExIt distillation KL core (keeps _prepare_mb_core & _play_loss_core invariant across search iters)."""
+    if applied_swap is not None:
+        pi_search_mb = torch.where(applied_swap[:, None], pi_search_mb[:, tb.cd_card_perm], pi_search_mb)
+    has_s = has_search_mb.float() * is_lrn
+    kl_per = policy_distill_kl(pi_search_mb.float(), pol_logits.float(), legal)
+    return (kl_per * has_s).sum() / has_s.sum().clamp_min(1.0)
+
+
+def _play_loss_core(
+    pol_logits: torch.Tensor,
+    val_logits: torch.Tensor,
+    aux_own: torch.Tensor,
+    aux_pts: torch.Tensor,
+    aux_qs: torch.Tensor,
+    aux_moon: torch.Tensor,
+    legal: torch.Tensor,
+    action: torch.Tensor,
+    is_lrn: torch.Tensor,
+    logp_old: torch.Tensor,
+    adv: torch.Tensor,
+    ctx_h: torch.Tensor,
+    ctx_th: torch.Tensor,
+    ctx_cw: torch.Tensor,
+    ctx_qc: torch.Tensor,
+    ctx_qb: torch.Tensor,
+    hearts_rel: torch.Tensor,
+    pts_rel: torch.Tensor,
+    queen_rel: torch.Tensor,
+    owner: torch.Tensor,
+    dom_mask: torch.Tensor,
+    anchor_logp_mb: torch.Tensor | None,
+    value_loss_fn: ValueLossGPU,
+    t_explore: float,
+    clip_eps: float,
+    rnad_eta: float,
+    anchor_kl_target: float,
+    entropy_coef: float,
+    value_coef: float,
+    value_event_coef: float,
+    aux_coef: float,
+    policy_active: bool,
+):
+    """Fused PlayNet PPO + Anchor KL + ValueLossGPU + KataGo Aux loss (invariant across search/non-search iters)."""
+    log_probs = _masked_log_softmax(pol_logits, legal, temp=t_explore)
+    probs = log_probs.exp().masked_fill(~legal, 0.0)
+    logp_new = log_probs.gather(1, action.unsqueeze(1)).squeeze(1)
+
+    ratio = torch.exp((logp_new - logp_old).clamp(-10.0, 10.0))
+    surr1 = ratio * adv
+    surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv
+    lrn_denom = is_lrn.sum().clamp_min(1.0)
+    pol_loss = -(torch.minimum(surr1, surr2) * is_lrn).sum() / lrn_denom
+
+    multi_legal = (legal.sum(dim=1) > 1).float() * is_lrn
+    ent_per = -(probs * log_probs.clamp_min(-100.0)).sum(dim=1)
+    entropy = (ent_per * multi_legal).sum() / multi_legal.sum().clamp_min(1.0)
+
+    use_ev = value_event_coef > 0.0
+    value_result = value_loss_fn(
+        val_logits,
+        h=ctx_h.float(),
+        table_hearts=ctx_th.float(),
+        candidate_w=ctx_cw,
+        queen_completed=ctx_qc.long(),
+        queen_bundled=ctx_qb,
+        target_hearts=hearts_rel,
+        target_queen=queen_rel,
+        return_event_brier=use_ev,
+    )
+    if use_ev:
+        nll, event_brier = value_result
+        val_loss = nll.mean() + value_event_coef * event_brier.mean()
+        ev_mean = event_brier.detach().mean()
+    else:
+        nll = value_result
+        val_loss = nll.mean()
+        ev_mean = nll.new_zeros(())
+
+    aux_own_loss = belief_constrained_loss_gpu(aux_own.reshape(-1, 156), owner, dom_mask)
+    aux_pts_loss = F.smooth_l1_loss(aux_pts.float(), pts_rel * (1.0 / 26.0))
+    aux_qs_loss = F.cross_entropy(aux_qs.float(), queen_rel)
+    is_moon = (pts_rel == 26.0).any(dim=1)
+    moon_nll_s = (nll.detach() * is_moon).sum()
+    normal_nll_s = (nll.detach() * (~is_moon)).sum()
+    moon_cnt = is_moon.sum().float()
+    moon_cls = torch.where(is_moon, pts_rel.argmax(dim=1) + 1, torch.zeros_like(queen_rel))
+    aux_moon_loss = F.cross_entropy(aux_moon.float(), moon_cls)
+    aux_loss = aux_own_loss + aux_pts_loss + 0.5 * aux_qs_loss + 0.5 * aux_moon_loss
+
+    if policy_active and rnad_eta > 0.0 and anchor_logp_mb is not None:
+        anchor = _masked_log_softmax(anchor_logp_mb, legal)
+        kl = ((probs * (log_probs - anchor)).sum(dim=1) * is_lrn).sum() / lrn_denom
+    else:
+        kl = pol_logits.new_zeros(())
+
+    if policy_active:
+        total_play_loss = (
+            pol_loss + rnad_eta * kl + F.relu(kl - anchor_kl_target).square()
+            - entropy_coef * entropy
+            + value_coef * val_loss
+            + aux_coef * aux_loss
+        )
+    else:
+        total_play_loss = value_coef * val_loss + aux_coef * aux_loss
+
+    return (
+        total_play_loss,
+        pol_loss.detach(),
+        nll.detach().mean(),
+        aux_loss.detach(),
+        entropy.detach(),
+        kl.detach(),
+        ev_mean,
+        moon_nll_s,
+        normal_nll_s,
+        moon_cnt,
+    )
+
+
+def _sinkhorn_init_core(
+    logits_156: torch.Tensor,
+    owner: torch.Tensor,
+    dom_mask: torch.Tensor,
+):
+    logits = logits_156.float().view(-1, 52, 3)
+    d = dom_mask.long()
+    allowed = torch.stack([(d & 1) != 0, (d & 2) != 0, (d & 4) != 0], dim=2)
+    owner_d = owner.long()
+    free = (owner_d >= 0) & (allowed.sum(dim=2) >= 2)
+    own_pos = owner_d.clamp_min(0)
+    c0 = ((own_pos == 0) & free).sum(dim=1)
+    c1 = ((own_pos == 1) & free).sum(dim=1)
+    c2 = ((own_pos == 2) & free).sum(dim=1)
+    c = torch.stack([c0, c1, c2], dim=1).float()
+
+    allowed_free = allowed & free[:, :, None]
+    allowed_eff = allowed_free & (c[:, None, :] > 0.0)
+    free_rows = allowed_eff.any(dim=2)
+    active = free_rows.any(dim=1)
+    n_free = free_rows.float().sum(dim=1, keepdim=True).clamp_min(1.0)
+    lam = torch.where(c > 0.0, torch.log((c / n_free).clamp_min(1e-12)), -20.0)
+    row_weights = free_rows[:, :, None].float()
+    live = (c > 0.0).float()
+    live_count = live.sum(dim=1, keepdim=True).clamp_min(1.0)
+    return logits, allowed_eff, row_weights, c, active, live, live_count, free, owner_d, lam
+
+
+def _sinkhorn_step2_core(
+    logits: torch.Tensor,
+    lam: torch.Tensor,
+    allowed_eff: torch.Tensor,
+    row_weights: torch.Tensor,
+    c: torch.Tensor,
+    active: torch.Tensor,
+) -> torch.Tensor:
+    """Two fused multiplicative Sinkhorn dual updates (exact mirror of gpu_belief_dp.sinkhorn_marginals)."""
+    for _ in range(2):
+        adj = torch.where(allowed_eff, logits + lam[:, None, :], -1e9)
+        log_p = adj - torch.logsumexp(adj, dim=2, keepdim=True)
+        p = torch.exp(log_p) * row_weights
+        col = p.sum(dim=1)
+        step = torch.log((c / col.clamp_min(1e-12)).clamp_min(1e-12))
+        step = torch.where(c > 0.0, step, 0.0).clamp(-10.0, 10.0)
+        lam = (lam + torch.where(active[:, None], step, 0.0)).clamp(-20.0, 20.0)
+    return lam
+
+
+def _newton_step_core(
+    logits: torch.Tensor,
+    lam: torch.Tensor,
+    allowed_eff: torch.Tensor,
+    row_weights: torch.Tensor,
+    c: torch.Tensor,
+    active: torch.Tensor,
+    live: torch.Tensor,
+    live_count: torch.Tensor,
+) -> torch.Tensor:
+    """One fused 3x3 symmetric Newton dual update (zero einsum/diag_embed; exact mirror of sinkhorn_marginals)."""
+    adj = torch.where(allowed_eff, logits + lam[:, None, :], -1e9)
+    p = torch.softmax(adj, dim=2) * row_weights
+    p0, p1, p2 = p[:, :, 0], p[:, :, 1], p[:, :, 2]
+    c0, c1, c2 = p0.sum(dim=1), p1.sum(dim=1), p2.sum(dim=1)
+    g0, g1, g2 = c0 - c[:, 0], c1 - c[:, 1], c2 - c[:, 2]
+    gmax = torch.maximum(torch.maximum(g0.abs(), g1.abs()), g2.abs()).clamp_min(1.0)
+    damp = 1e-6 + 1e-2 * gmax
+    # Symmetric 3x3 covariance Hessian H = diag(col) - P^T P + damp * I
+    a = c0 - (p0 * p0).sum(dim=1) + damp
+    bb = -(p0 * p1).sum(dim=1)
+    cc = -(p0 * p2).sum(dim=1)
+    e = c1 - (p1 * p1).sum(dim=1) + damp
+    f = -(p1 * p2).sum(dim=1)
+    i = c2 - (p2 * p2).sum(dim=1) + damp
+    # Explicit symmetric 3x3 adjugate solve H * step = -g
+    A11 = e * i - f * f
+    A12 = cc * f - bb * i
+    A13 = bb * f - cc * e
+    A22 = a * i - cc * cc
+    A23 = cc * bb - a * f
+    A33 = a * e - bb * bb
+    det = (a * A11 + bb * A12 + cc * A13).clamp_min(1e-18)
+    s0 = -(A11 * g0 + A12 * g1 + A13 * g2) / det
+    s1 = -(A12 * g0 + A22 * g1 + A23 * g2) / det
+    s2 = -(A13 * g0 + A23 * g1 + A33 * g2) / det
+    step = torch.stack([s0, s1, s2], dim=1)
+    step = (step - (step * live).sum(dim=1, keepdim=True) / live_count) * live
+    step = step.clamp(-5.0, 5.0)
+    return (lam + torch.where(active[:, None], step, 0.0)).clamp(-20.0, 20.0)
+
+
+def _sinkhorn_loss_tail_core(
+    logits: torch.Tensor,
+    lam: torch.Tensor,
+    allowed_eff: torch.Tensor,
+    row_weights: torch.Tensor,
+    free: torch.Tensor,
+    owner_d: torch.Tensor,
+) -> torch.Tensor:
+    adj = torch.where(allowed_eff, logits + lam[:, None, :], -1e9)
+    log_p_raw = adj - torch.logsumexp(adj, dim=2, keepdim=True)
+    p = torch.where(allowed_eff, torch.exp(log_p_raw) * row_weights, 0.0)
+    own_safe = owner_d.clamp(0, 2)
+    log_p = torch.log(p.clamp_min(1e-12))
+    nll_cell = -log_p.gather(2, own_safe.unsqueeze(2)).squeeze(2)
+    w = torch.ones((1, 52), device=logits.device, dtype=torch.float32)
+    w[0, QS_INDEX] = 1.5
+    w_free = free.float() * w
+    nll = (nll_cell * w_free).sum() / w_free.sum().clamp_min(1.0)
+    qs_free = free[:, QS_INDEX]
+    p_qs = p[:, QS_INDEX]
+    truth_prob = p_qs.gather(1, own_safe[:, QS_INDEX, None]).squeeze(1)
+    brier = 1.0 + p_qs.square().sum(dim=1) - 2.0 * truth_prob
+    qs_brier = (brier * qs_free).sum() / qs_free.sum().clamp_min(1)
+    return nll + 0.15 * qs_brier
+
+
+class _SinkhornBeliefLossRunner:
+    """Fast per-step compiled Sinkhorn+Newton belief loss (exact parity, ~2s compile instead of >5m)."""
+
+    def __init__(self, compile_fn=None):
+        wrap = (lambda fn, name: fn) if compile_fn is None else compile_fn
+        self.init_core = wrap(_sinkhorn_init_core, "sinkhorn_init")
+        self.sink_step2 = wrap(_sinkhorn_step2_core, "sinkhorn_step2")
+        self.newton_step = wrap(_newton_step_core, "sinkhorn_newton")
+        self.tail_core = wrap(_sinkhorn_loss_tail_core, "sinkhorn_tail")
+
+    def __call__(self, bel_logits: torch.Tensor, owner: torch.Tensor, dom_mask: torch.Tensor) -> torch.Tensor:
+        logits, allowed_eff, row_weights, c, active, live, live_count, free, owner_d, lam = self.init_core(
+            bel_logits, owner, dom_mask
+        )
+        for _ in range(4):  # 4 * 2 = 8 Sinkhorn steps
+            lam = self.sink_step2(logits, lam, allowed_eff, row_weights, c, active)
+        for _ in range(5):  # 5 Newton steps
+            lam = self.newton_step(logits, lam, allowed_eff, row_weights, c, active, live, live_count)
+        return self.tail_core(logits, lam, allowed_eff, row_weights, free, owner_d)
+
+
+def _sinkhorn_belief_loss_core(
+    bel_logits: torch.Tensor,
+    owner: torch.Tensor,
+    dom_mask: torch.Tensor,
+) -> torch.Tensor:
+    loss, _ = sinkhorn_belief_loss_gpu(
+        bel_logits, owner, dom_mask,
+        num_iters=8, newton_steps=5, qs_weight=1.5, brier_weight=0.15, diagnostics=False,
+    )
+    return loss
+
+
+_OOM_ERRORS = (getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError), torch.cuda.OutOfMemoryError)
+
+
 def train_play_and_belief_step(
     play_exec: nn.Module,
     oracle_exec: nn.Module,
@@ -615,10 +1164,19 @@ def train_play_and_belief_step(
     policy_active: bool = True,
     update_forward=_play_update,
     device_metrics=False,
+    prepare_mb_core=_prepare_mb_core,
+    play_loss_core=_play_loss_core,
+    exit_kl_core=_exit_kl_core,
+    belief_loss_core=None,
 ) -> dict[str, float]:
-    """Run anchored PPO + ExIt + Value NLL + KataGo Aux + Oracle Critic + Sinkhorn Belief."""
+    """Run anchored PPO + ExIt + Value NLL + KataGo Aux + Oracle Critic + Sinkhorn Belief.
+
+    Supports compiled fused loss/prep cores, zero-cost C<->D suit-isomorphism augmentation
+    (strictly post-trick-0), and OOM-safe automatic microbatch gradient accumulation.
+    """
     N = rollout["action"].shape[0]
     mb = min(cfg.minibatch_size, N)
+    micro_mb = mb
     tb = _EnvTables.get(device)
     t_explore = max(1e-4, float(cfg.explore_temp))
 
@@ -631,10 +1189,16 @@ def train_play_and_belief_step(
     adv_var = (((adv_all - adv_mean) ** 2) * lrn_f).sum() / lrn_cnt
     adv_norm = (adv_all - adv_mean) / adv_var.clamp_min(1e-10).sqrt()
 
+    anchor_logp_buf = rollout.get("anchor_logp")
     has_search_buf = rollout.get("has_search")
     pi_search_buf = rollout.get("pi_search")
     sparse_dtype = torch.int32 if device.type == "cuda" else torch.long
     tac_dtype = amp_dtype if amp_dtype is not None else torch.float32
+    oracle_in_dtype = amp_dtype if amp_dtype is not None else torch.float32
+    cd_aug = bool(cfg.cd_symmetry_aug)
+
+    if belief_loss_core is None:
+        belief_loss_core = _sinkhorn_belief_loss_core if cfg.use_sinkhorn_belief else belief_constrained_loss_gpu
 
     # Accumulate all scalar metrics on device -> ONE sync at the end!
     acc_pol = torch.zeros((), device=device, dtype=torch.float32)
@@ -657,140 +1221,185 @@ def train_play_and_belief_step(
         if amp_dtype is not None
         else (lambda: torch.enable_grad())
     )
+    use_ev = bool(cfg.value_event_coef)
 
     for _epoch in range(cfg.ppo_epochs):
         perm = torch.randperm(N, device=device)
+        do_bel = (_epoch == 0) and (cfg.lr_belief > 0)
         for start in range(0, N, mb):
             idx = perm[start : start + mb]
-            dense = rollout["dense"][idx].float()
-            sparse = rollout["sparse"][idx].to(sparse_dtype)
-            tactical = unpack_tactical_bits_gpu(rollout["tac_bits"][idx], tb=tb, out_dtype=tac_dtype)
-            legal = dense[:, 156:208] > 0.5  # eliminates redundant 21 MiB legal buffer!
-            oracle_x = rollout["oracle_x"][idx].float()
-            action = rollout["action"][idx]
-            is_lrn = is_lrn_all[idx].float()
-            logp_old = rollout["logp_old"][idx]
-            adv = adv_norm[idx]
-            oracle_target = rollout["oracle_target"][idx]
-            hearts_rel = rollout["hearts_rel"][idx].float()
-            pts_rel = rollout["pts_rel"][idx].float()
-            queen_rel = rollout["queen_rel"][idx]
-            owner = rollout["owner"][idx]
-            dom_mask = rollout["dom_mask"][idx]
+            M = int(idx.shape[0])
 
-            # ---- 1. PlayNet (Anchored PPO + ExIt + 149-dim Value NLL + KataGo Aux) ----
-            opt_play.zero_grad(set_to_none=True)
-            with ac_ctx_fn():
-                pol_logits, val_logits, aux = update_forward(play_exec, dense, sparse, tactical, not policy_active)
+            while True:
+                opt_play.zero_grad(set_to_none=True)
+                opt_oracle.zero_grad(set_to_none=True)
+                if do_bel:
+                    opt_belief.zero_grad(set_to_none=True)
 
-            log_probs = _masked_log_softmax(pol_logits, legal, temp=t_explore)
-            probs = log_probs.exp().masked_fill(~legal, 0.0)
-            logp_new = log_probs.gather(1, action.unsqueeze(1)).squeeze(1)
+                mb_pol = torch.zeros((), device=device, dtype=torch.float32)
+                mb_val = torch.zeros((), device=device, dtype=torch.float32)
+                mb_aux = torch.zeros((), device=device, dtype=torch.float32)
+                mb_ent = torch.zeros((), device=device, dtype=torch.float32)
+                mb_orc = torch.zeros((), device=device, dtype=torch.float32)
+                mb_bel = torch.zeros((), device=device, dtype=torch.float32)
+                mb_exit = torch.zeros((), device=device, dtype=torch.float32)
+                mb_kl = torch.zeros((), device=device, dtype=torch.float32)
+                mb_ev = torch.zeros((), device=device, dtype=torch.float32)
+                mb_moon_nll = torch.zeros((), device=device, dtype=torch.float32)
+                mb_norm_nll = torch.zeros((), device=device, dtype=torch.float32)
+                mb_moon_cnt = torch.zeros((), device=device, dtype=torch.float32)
 
-            ratio = torch.exp((logp_new - logp_old).clamp(-10.0, 10.0))
-            surr1 = ratio * adv
-            surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv
-            lrn_denom = is_lrn.sum().clamp_min(1.0)
-            pol_loss = -(torch.minimum(surr1, surr2) * is_lrn).sum() / lrn_denom
+                try:
+                    for s0 in range(0, M, micro_mb):
+                        sub_idx = idx[s0 : s0 + micro_mb]
+                        sub_m = int(sub_idx.shape[0])
+                        w = sub_m / M
 
-            multi_legal = (legal.sum(dim=1) > 1).float() * is_lrn
-            ent_per = -(probs * log_probs.clamp_min(-100.0)).sum(dim=1)
-            entropy = (ent_per * multi_legal).sum() / multi_legal.sum().clamp_min(1.0)
+                        (
+                            dense, sparse, tactical, legal, oracle_x,
+                            action, anc_mb, owner, dom_mask, applied_swap,
+                        ) = prepare_mb_core(
+                            rollout["dense"][sub_idx],
+                            rollout["sparse"][sub_idx],
+                            rollout["tac_bits"][sub_idx],
+                            rollout["oracle_x"][sub_idx],
+                            rollout["action"][sub_idx],
+                            anchor_logp_buf[sub_idx] if anchor_logp_buf is not None else None,
+                            rollout["owner"][sub_idx],
+                            rollout["dom_mask"][sub_idx],
+                            sparse_dtype,
+                            tac_dtype,
+                            oracle_in_dtype,
+                            cd_aug,
+                            tb,
+                        )
 
-            # Optional Gumbel MuZero ExIt distillation KL (zero sync via masked weighted mean!)
-            if policy_active and has_search_buf is not None:
-                has_s = (has_search_buf[idx] & is_lrn_all[idx]).float()
-                pi_t = pi_search_buf[idx].float()
-                kl_per = policy_distill_kl(pi_t, pol_logits.float(), legal)
-                exit_kl = (kl_per * has_s).sum() / has_s.sum().clamp_min(1.0)
-            else:
-                exit_kl = pol_logits.sum() * 0.0
+                        is_lrn = is_lrn_all[sub_idx].float()
+                        logp_old = rollout["logp_old"][sub_idx]
+                        adv = adv_norm[sub_idx]
+                        oracle_target = rollout["oracle_target"][sub_idx]
+                        hearts_rel = rollout["hearts_rel"][sub_idx].float()
+                        pts_rel = rollout["pts_rel"][sub_idx].float()
+                        queen_rel = rollout["queen_rel"][sub_idx]
 
-            value_result = value_loss_fn(
-                val_logits,
-                h=rollout["ctx_h"][idx].float(),
-                table_hearts=rollout["ctx_th"][idx].float(),
-                candidate_w=rollout["ctx_cw"][idx],
-                queen_completed=rollout["ctx_qc"][idx].long(),
-                queen_bundled=rollout["ctx_qb"][idx],
-                target_hearts=hearts_rel,
-                target_queen=queen_rel,
-                return_event_brier=bool(cfg.value_event_coef),
-            )
-            if cfg.value_event_coef:
-                nll, event_brier = value_result
-                val_loss = nll.mean() + cfg.value_event_coef * event_brier.mean()
-                acc_events += event_brier.detach().mean()
-            else:
-                nll = value_result
-                val_loss = nll.mean()
+                        # ---- 1. PlayNet (Anchored PPO + ExIt + 149-dim Value NLL + KataGo Aux) ----
+                        with ac_ctx_fn():
+                            pol_logits, val_logits, aux = update_forward(
+                                play_exec, dense, sparse, tactical, not policy_active
+                            )
+                        (
+                            total_play_loss, pol_l, val_l, aux_l, ent_l,
+                            kl_l, ev_l, moon_s, norm_s, moon_c,
+                        ) = play_loss_core(
+                            pol_logits, val_logits,
+                            aux["ownership"], aux["points"], aux["qs"], aux["moon"],
+                            legal, action, is_lrn, logp_old, adv,
+                            rollout["ctx_h"][sub_idx], rollout["ctx_th"][sub_idx],
+                            rollout["ctx_cw"][sub_idx], rollout["ctx_qc"][sub_idx],
+                            rollout["ctx_qb"][sub_idx],
+                            hearts_rel, pts_rel, queen_rel, owner, dom_mask,
+                            anc_mb,
+                            value_loss_fn,
+                            t_explore, float(cfg.clip_eps), float(cfg.rnad_eta),
+                            float(cfg.anchor_kl_target), float(cfg.entropy_coef),
+                            float(cfg.value_coef), float(cfg.value_event_coef),
+                            float(cfg.aux_coef),
+                            policy_active,
+                        )
+                        if policy_active and has_search_buf is not None and pi_search_buf is not None:
+                            exit_kl = exit_kl_core(
+                                pi_search_buf[sub_idx], pol_logits, legal,
+                                has_search_buf[sub_idx], is_lrn, applied_swap, tb,
+                            )
+                            total_play_loss = total_play_loss + float(cfg.search_coef) * exit_kl
+                            exit_l = exit_kl.detach()
+                        else:
+                            exit_l = pol_logits.new_zeros(())
+                        (total_play_loss if sub_m == M else total_play_loss * w).backward()
+                        del pol_logits, val_logits, aux, total_play_loss, tactical, legal, applied_swap
 
-            aux_own_loss = belief_constrained_loss_gpu(aux["ownership"].reshape(-1, 156), owner, dom_mask)
-            aux_pts_loss = F.smooth_l1_loss(aux["points"].float(), pts_rel / 26.0)
-            aux_qs_loss = F.cross_entropy(aux["qs"].float(), queen_rel)
-            is_moon = (pts_rel == 26.0).any(dim=1)
-            if cfg.value_event_coef:
-                moon_nll_sum += (nll.detach() * is_moon).sum()
-                normal_nll_sum += (nll.detach() * ~is_moon).sum()
-                moon_count += is_moon.sum()
-            moon_cls = torch.where(is_moon, pts_rel.argmax(dim=1) + 1, torch.zeros_like(queen_rel))
-            aux_moon_loss = F.cross_entropy(aux["moon"].float(), moon_cls)
-            aux_loss = aux_own_loss + aux_pts_loss + 0.5 * aux_qs_loss + 0.5 * aux_moon_loss
+                        # ---- 2. PerfectDou Oracle Critic (four-seat terminal utility MSE) ----
+                        with ac_ctx_fn():
+                            v_pred = oracle_exec(oracle_x)
+                        orc_loss = F.mse_loss(v_pred.float(), oracle_target)
+                        (orc_loss if sub_m == M else orc_loss * w).backward()
+                        orc_l = orc_loss.detach()
+                        del v_pred, orc_loss, oracle_x
 
-            kl = torch.zeros((), device=device)
-            if policy_active and cfg.rnad_eta > 0:
-                anchor = _masked_log_softmax(rollout["anchor_logp"][idx], legal)
-                kl = ((probs * (log_probs - anchor)).sum(1) * is_lrn).sum() / lrn_denom
-            if policy_active:
-                total_play_loss = (
-                    pol_loss + cfg.rnad_eta * kl + F.relu(kl - cfg.anchor_kl_target).square()
-                    - cfg.entropy_coef * entropy
-                    + cfg.value_coef * val_loss
-                    + cfg.aux_coef * aux_loss
-                    + cfg.search_coef * exit_kl
-                )
-            else:
-                # Oracle warmup phase: train Value + Aux heads without noisy policy gradient!
-                total_play_loss = cfg.value_coef * val_loss + cfg.aux_coef * aux_loss
+                        # ---- 3. Live Capacity-Constrained Sinkhorn BeliefNet (epoch 0 only) ----
+                        if do_bel:
+                            with ac_ctx_fn():
+                                bel_logits = belief_exec(dense, sparse)
+                            bel_loss = belief_loss_core(bel_logits, owner, dom_mask)
+                            (bel_loss if sub_m == M else bel_loss * w).backward()
+                            bel_l = bel_loss.detach()
+                            del bel_logits, bel_loss
+                            mb_bel = mb_bel + (bel_l if sub_m == M else bel_l * w)
 
-            total_play_loss.backward()
+                        del dense, sparse, owner, dom_mask
+
+                        if sub_m == M:
+                            mb_pol, mb_val, mb_aux, mb_ent = pol_l, val_l, aux_l, ent_l
+                            mb_exit, mb_kl, mb_ev, mb_orc = exit_l, kl_l, ev_l, orc_l
+                            mb_moon_nll, mb_norm_nll, mb_moon_cnt = moon_s, norm_s, moon_c
+                        else:
+                            mb_pol = mb_pol + pol_l * w
+                            mb_val = mb_val + val_l * w
+                            mb_aux = mb_aux + aux_l * w
+                            mb_ent = mb_ent + ent_l * w
+                            mb_exit = mb_exit + exit_l * w
+                            mb_kl = mb_kl + kl_l * w
+                            mb_ev = mb_ev + ev_l * w
+                            mb_orc = mb_orc + orc_l * w
+                            mb_moon_nll = mb_moon_nll + moon_s
+                            mb_norm_nll = mb_norm_nll + norm_s
+                            mb_moon_cnt = mb_moon_cnt + moon_c
+
+                    break
+                except _OOM_ERRORS:
+                    opt_play.zero_grad(set_to_none=True)
+                    opt_oracle.zero_grad(set_to_none=True)
+                    if do_bel:
+                        opt_belief.zero_grad(set_to_none=True)
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    if micro_mb <= 1024:
+                        raise
+                    next_micro = max(1024, micro_mb // 2)
+                    print(
+                        f"[gpu_train] OOM at micro_mb={micro_mb}; retrying logical mb={M} "
+                        f"with micro_mb={next_micro} (gradient accumulation)",
+                        flush=True,
+                    )
+                    micro_mb = next_micro
+
             nn.utils.clip_grad_norm_(play_exec.parameters(), 1.0)
             opt_play.step()
-
-            # ---- 2. PerfectDou Oracle Critic (four-seat terminal utility MSE) ----
-            opt_oracle.zero_grad(set_to_none=True)
-            with ac_ctx_fn():
-                v_pred = oracle_exec(oracle_x)
-            orc_loss = F.mse_loss(v_pred.float(), oracle_target)
-            orc_loss.backward()
             nn.utils.clip_grad_norm_(oracle_exec.parameters(), 1.0)
             opt_oracle.step()
-
-            # ---- 3. Live Capacity-Constrained Sinkhorn BeliefNet (epoch 0 only) ----
-            if _epoch == 0 and cfg.lr_belief > 0:
-                opt_belief.zero_grad(set_to_none=True)
-                with ac_ctx_fn():
-                    bel_logits = belief_exec(dense, sparse)
-                if cfg.use_sinkhorn_belief:
-                    bel_loss, _ = sinkhorn_belief_loss_gpu(
-                        bel_logits, owner, dom_mask, num_iters=8, newton_steps=5, qs_weight=1.5, brier_weight=0.15, diagnostics=False
-                    )
-                else:
-                    bel_loss = belief_constrained_loss_gpu(bel_logits, owner, dom_mask)
-                bel_loss.backward()
+            if do_bel:
                 nn.utils.clip_grad_norm_(belief_exec.parameters(), 1.0)
                 opt_belief.step()
-                acc_bel += bel_loss.detach()
+                acc_bel += mb_bel
                 n_bel_steps += 1
 
-            acc_kl += kl.detach()
-            acc_pol += pol_loss.detach()
-            acc_val += nll.detach().mean()
-            acc_aux += aux_loss.detach()
-            acc_ent += entropy.detach()
-            acc_orc += orc_loss.detach()
-            acc_exit += exit_kl.detach()
+            acc_kl += mb_kl
+            acc_pol += mb_pol
+            acc_val += mb_val
+            acc_aux += mb_aux
+            acc_ent += mb_ent
+            acc_orc += mb_orc
+            acc_exit += mb_exit
+            if use_ev:
+                acc_events += mb_ev
+                moon_nll_sum += mb_moon_nll
+                normal_nll_sum += mb_norm_nll
+                moon_count += mb_moon_cnt
             n_steps += 1
+
+    opt_play.zero_grad(set_to_none=True)
+    opt_oracle.zero_grad(set_to_none=True)
+    opt_belief.zero_grad(set_to_none=True)
 
     n_st = max(1, n_steps)
     n_bel = max(1, n_bel_steps)
@@ -863,7 +1472,7 @@ def train_pass_dmc_step(
         else torch.no_grad()
     )
 
-    with cached_play_qat(play_exec):
+    with _static_cached_play_qat(play_exec):
         with ac_ctx:
             pred_scores = pass_exec(hand_52, glob_54, hc13, pass_dir).float()  # [P, 286]
 
@@ -1175,7 +1784,7 @@ def evaluate_gpu_arena(
             moon_suffer0 = (state.hand_points[:, 1:] == 26).any(dim=1).float().mean()
         return u[:, 0], qs_seat0, moon_shot0, moon_suffer0
 
-    with cached_play_qat(cand_play, opp_play):
+    with _static_cached_play_qat(cand_play, opp_play):
         u_c0_vec, qs_c, mshot_c, msuf_c = run_half(True)
         u_o0_vec, qs_o, _, _ = run_half(False)
     diff_vec = u_c0_vec - u_o0_vec
@@ -1598,17 +2207,79 @@ def run_training(
     reference_brier = None
     incumbent_play_raw = incumbent_brier = None
     step_core = _step_core
+    encode_core = _encode_rollout_step_core
+    heur_core = _heuristic_play_core
     policy_forward = _learner_policy
+    rollout_policy_forward = _learner_policy
+    reg_forward = _reg_policy
+    reg_remap_forward = _reg_policy_remap
+    hist_forward = _hist_policy
+    sample_anchor_core = _sample_and_anchor_core
+    sample_hist_core = _sample_hist_core
+    champ_select_core = _champ_select_core
+    u01_live_core = _u01_live_core
+    finalize_gae_core = _finalize_rollout_gae_core
     update_forward = _play_update
+    prepare_mb_core = _prepare_mb_core
+    play_loss_core = _play_loss_core
+    belief_loss_core = _sinkhorn_belief_loss_core if cfg.use_sinkhorn_belief else belief_constrained_loss_gpu
+    use_cudagraphs = False
     if cfg.compile_models and device.type == "cuda":
-        step_core = torch.compile(_step_core, fullgraph=True, dynamic=False)
-        print("[gpu_train] compiling models with torch.compile (Inductor)...", flush=True)
-        # Dynamo budgets variants per Python code object. Keep learner inference
-        # and autograd on independent entry points across the QAT transition.
+        ro_mode = cfg.rollout_compile_mode
+        use_cudagraphs = ro_mode == "reduce-overhead"
+        print(
+            f"[gpu_train] compiling models & kernels with torch.compile "
+            f"(rollout_mode={ro_mode}, cd_aug={cfg.cd_symmetry_aug})...",
+            flush=True,
+        )
+        # Step core mutates state in-place -> standard Inductor fusion (no CUDA graphs on mutated inputs)
+        step_core = _try_compile(_step_core, fullgraph=True, dynamic=False, mode=None, name="step_core")
+        # Dynamo budgets variants per Python code object. Keep Pass DMC inference,
+        # static rollout inference, and training autograd on independent entry points.
         policy_forward = torch.compile(_learner_policy, dynamic=True, fullgraph=True)
         update_forward = torch.compile(_play_update, dynamic=False, fullgraph=True)
-        reg_exec = torch.compile(reg_exec)
-        hist_exec = torch.compile(hist_net)
+        if ro_mode != "none":
+            encode_core = _try_compile(
+                _encode_rollout_step_core, fullgraph=True, dynamic=False, mode=ro_mode, name="encode_core"
+            )
+            heur_core = _try_compile(
+                _heuristic_play_core, fullgraph=True, dynamic=False, mode=ro_mode, name="heur_core"
+            )
+            rollout_policy_forward = _try_compile(
+                _rollout_policy, fullgraph=True, dynamic=False, mode=ro_mode, name="rollout_policy"
+            )
+            reg_forward = _try_compile(_reg_policy, fullgraph=True, dynamic=False, mode=ro_mode, name="reg_policy")
+            reg_remap_forward = _try_compile(
+                _reg_policy_remap, fullgraph=True, dynamic=False, mode=ro_mode, name="reg_policy_remap"
+            )
+            hist_forward = _try_compile(_hist_policy, fullgraph=True, dynamic=False, mode=ro_mode, name="hist_policy")
+            sample_anchor_core = _try_compile(
+                _sample_and_anchor_core, fullgraph=True, dynamic=False, mode=ro_mode, name="sample_anchor"
+            )
+            sample_hist_core = _try_compile(
+                _sample_hist_core, fullgraph=True, dynamic=False, mode=ro_mode, name="sample_hist"
+            )
+            champ_select_core = _try_compile(
+                _champ_select_core, fullgraph=True, dynamic=False, mode=ro_mode, name="champ_select"
+            )
+            u01_live_core = _try_compile(_u01_live_core, fullgraph=True, dynamic=False, mode=ro_mode, name="u01_live")
+            finalize_gae_core = _try_compile(
+                _finalize_rollout_gae_core, fullgraph=True, dynamic=False, mode=None, name="finalize_gae"
+            )
+        else:
+            rollout_policy_forward = policy_forward
+            reg_exec = torch.compile(reg_exec)
+            hist_exec = torch.compile(hist_net)
+        prepare_mb_core = _try_compile(_prepare_mb_core, fullgraph=True, dynamic=False, mode=None, name="prepare_mb")
+        play_loss_core = _try_compile(_play_loss_core, fullgraph=True, dynamic=False, mode=None, name="play_loss")
+        if cfg.use_sinkhorn_belief:
+            belief_loss_core = _SinkhornBeliefLossRunner(
+                compile_fn=lambda fn, name: _try_compile(fn, fullgraph=True, dynamic=False, mode=None, name=name)
+            )
+        else:
+            belief_loss_core = _try_compile(
+                belief_constrained_loss_gpu, fullgraph=True, dynamic=False, mode=None, name="belief_loss"
+            )
         oracle_exec = torch.compile(oracle_net)
         belief_exec = torch.compile(belief_net)
         pass_exec = torch.compile(pass_net, dynamic=True)
@@ -1689,12 +2360,18 @@ def run_training(
             if cfg.rules_id == 3 and cfg.mixed_targets:
                 target = int(np.random.default_rng([cfg.seed, it]).choice([75, 100, 150], p=[.64, .29, .07]))
             batch_cfg = replace(cfg, target_score=target)
-            with cached_play_qat(play_exec, reg_exec, hist_exec):
+            with _static_cached_play_qat(play_exec, reg_exec, hist_exec):
                 rollout = collect_selfplay_rollout(
                     play_exec, reg_exec, hist_exec, oracle_exec, pass_exec,
                     util_table, batch_cfg, device, amp_dtype=amp_dtype,
                     device_metrics=True, champ_pass=fixed_nets["pass"] if v5_raw is not None else base_pass,
-                    policy_forward=policy_forward, step_core=step_core, belief_eager=belief_net, run_search=do_search, play_eager=play_net, oracle_eager=oracle_net,
+                    policy_forward=rollout_policy_forward, step_core=step_core, belief_eager=belief_net,
+                    run_search=do_search, play_eager=play_net, oracle_eager=oracle_net,
+                    encode_core=encode_core, heur_core=heur_core,
+                    reg_forward=reg_forward, reg_remap_forward=reg_remap_forward, hist_forward=hist_forward,
+                    sample_anchor_core=sample_anchor_core, sample_hist_core=sample_hist_core,
+                    champ_select_core=champ_select_core, u01_live_core=u01_live_core,
+                    finalize_gae_core=finalize_gae_core, use_cudagraphs=use_cudagraphs,
                 )
             ro_end = _timestamp(device)
 
@@ -1720,6 +2397,7 @@ def run_training(
                 play_exec, oracle_exec, belief_exec, value_loss_fn,
                 opt_play, opt_oracle, opt_belief, rollout, cfg, device,
                 amp_dtype=amp_dtype, policy_active=policy_active, update_forward=update_forward, device_metrics=True,
+                prepare_mb_core=prepare_mb_core, play_loss_core=play_loss_core, belief_loss_core=belief_loss_core,
             )
             if cfg.exact_belief_every > 0 and cfg.lr_belief > 0 and it % cfg.exact_belief_every == 0:
                 opt_belief.zero_grad(set_to_none=True)
@@ -1993,12 +2671,16 @@ def run_training(
 
         if cfg.profile_only:
             timed = [r for r in history if not r["warmup"]]
+            non_search = [r for r in timed if not r["searched"]]
             avg_ro = float(np.mean([r["t_rollout"] for r in timed]))
+            avg_ro_ns = float(np.mean([r["t_rollout"] for r in non_search])) if non_search else avg_ro
             avg_tr = float(np.mean([r["t_train"] for r in timed]))
             avg_ps = float(np.mean([r["t_pass"] for r in timed]))
             eval_s = history[-1]["t_eval"]
             est_iter_s = avg_ro + avg_tr + (avg_ps / max(1, cfg.pass_every)) + (eval_s / max(1, cfg.eval_every))
             proj_600_min = (est_iter_s * 600.0) / 60.0
+            est_hps = cfg.batch_games / max(1e-6, avg_ro + avg_tr)
+            ns_hps = cfg.batch_games / max(1e-6, avg_ro_ns + avg_tr)
             prof_paths = export_all_ihbn(play_net, pass_net, belief_net, out_dir / "profile_export", cfg.rules_id)
             summary = {
                 "mode": "profile_only",
@@ -2006,12 +2688,19 @@ def run_training(
                 "arch": cfg.arch,
                 "play_dims": [play_net.bag_d, play_net.h1_dim, play_net.h2_dim],
                 "batch_games": cfg.batch_games,
+                "minibatch_size": cfg.minibatch_size,
+                "cd_symmetry_aug": cfg.cd_symmetry_aug,
+                "rollout_compile_mode": cfg.rollout_compile_mode,
                 "warmup_sec": history[0]["dt"] if history else 0.0,
                 "avg_rollout_sec": round(avg_ro, 3),
+                "non_search_rollout_sec": round(avg_ro_ns, 3),
                 "avg_train_sec": round(avg_tr, 3),
                 "avg_pass_dmc_sec": round(avg_ps, 3),
                 "eval_sec": round(eval_s, 3),
-                "est_hands_per_sec": round(cfg.batch_games / max(1e-6, avg_ro + avg_tr), 1),
+                "est_hands_per_sec": round(est_hps, 1),
+                "est_transitions_per_sec": round(est_hps * 52.0, 1),
+                "non_search_hands_per_sec": round(ns_hps, 1),
+                "non_search_transitions_per_sec": round(ns_hps * 52.0, 1),
                 "est_600_iters_minutes": round(proj_600_min, 1),
                 "est_600_iters_h100_usd": round((proj_600_min / 60.0) * 3.95, 2),
                 "vram_peak_gb": max(r["vram_peak_gb"] for r in history),
@@ -2103,6 +2792,8 @@ def main():
     p.add_argument("--resume", default="auto")
     p.add_argument("--profile-only", action="store_true")
     p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--rollout-compile-mode", default="reduce-overhead", choices=["reduce-overhead", "default", "none"])
+    p.add_argument("--no-cd-aug", action="store_true")
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--max-wall-minutes", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=42)
@@ -2144,6 +2835,8 @@ def main():
         resume=args.resume,
         profile_only=args.profile_only,
         compile_models=not args.no_compile,
+        rollout_compile_mode=args.rollout_compile_mode,
+        cd_symmetry_aug=not args.no_cd_aug,
         bf16=not args.no_bf16,
         max_wall_minutes=args.max_wall_minutes,
         seed=args.seed,

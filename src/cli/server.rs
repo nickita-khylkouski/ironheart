@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Env vars (override) and default paths for the optional neural `.ihbn`
 /// models auto-loaded by [`run_local_server`]. Drop trained files at the
@@ -251,22 +251,29 @@ pub fn run_local_server(port: u16) {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                rayon::spawn(move || {
-                    if let Err(err) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            handle_client(stream);
-                        }))
-                    {
-                        let msg = if let Some(s) = err.downcast_ref::<&str>() {
-                            *s
-                        } else if let Some(s) = err.downcast_ref::<String>() {
-                            s.as_str()
-                        } else {
-                            "unknown panic"
-                        };
-                        eprintln!("  ERROR: caught panic in HTTP worker: {}", msg);
-                    }
-                });
+                // Never run blocking TCP socket I/O on the global Rayon compute pool:
+                // idle Chrome preconnects would occupy Rayon workers and deadlock `par_iter()`.
+                let spawn_res = std::thread::Builder::new()
+                    .name("http-worker".to_string())
+                    .spawn(move || {
+                        if let Err(err) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                handle_client(stream);
+                            }))
+                        {
+                            let msg = if let Some(s) = err.downcast_ref::<&str>() {
+                                *s
+                            } else if let Some(s) = err.downcast_ref::<String>() {
+                                s.as_str()
+                            } else {
+                                "unknown panic"
+                            };
+                            eprintln!("  ERROR: caught panic in HTTP worker: {}", msg);
+                        }
+                    });
+                if let Err(e) = spawn_res {
+                    eprintln!("  ERROR: failed to spawn HTTP worker thread: {}", e);
+                }
             }
             Err(e) => eprintln!("Accept error: {}", e),
         }
@@ -292,6 +299,9 @@ fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body
 }
 
 fn handle_client(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_nodelay(true);
     let mut reader = match stream.try_clone() {
         Ok(s) => BufReader::new(s),
         Err(_) => return,

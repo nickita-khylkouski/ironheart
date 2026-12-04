@@ -1217,6 +1217,167 @@ pub fn play_card_tactical_features(obs: &CanonicalObs) -> [[f32; NUM_PLAY_TACTIC
     out
 }
 
+/// Fast hot-path variant of [`play_card_tactical_features`] that computes `dot(g, f(c))`
+/// directly into `logits[c]` for cards in `legal_mask`, avoiding the 5 KB `[[f32; 24]; 52]`
+/// zero-initialized table on every rollout ply. Bit-exact with `play_card_tactical_features`.
+pub(crate) fn add_tactical_dots_into(
+    obs: &CanonicalObs,
+    g: &[f32; NUM_PLAY_TACTICAL_FEATURES],
+    legal_mask: u64,
+    logits: &mut [f32; 52],
+) {
+    if legal_mask == 0 {
+        return;
+    }
+    let mut hand_mask = 0u64;
+    let mut played_mask = 0u64;
+    let trick_idx = obs.globals[45];
+    let trick_len = obs.globals[46].min(3);
+    let trick_pts = obs.globals[53];
+    let start_ord = trick_idx.saturating_mul(4).saturating_add(1);
+    let end_ord = trick_idx.saturating_mul(4).saturating_add(trick_len);
+    let mut lead_suit: Option<usize> = None;
+    let mut trick_cards = [0usize; 3];
+    let mut trick_cnt = 0usize;
+    let mut trick_has_qs = false;
+
+    for c in 0..52usize {
+        let bit = 1u64 << c;
+        let row = &obs.cards[c];
+        if row[0] > 0 {
+            hand_mask |= bit;
+        }
+        let ord = row[3];
+        if ord > 0 {
+            played_mask |= bit;
+            if trick_len > 0 && ord >= start_ord && ord <= end_ord {
+                if ord == start_ord {
+                    lead_suit = Some(c / 13);
+                }
+                if c == 36 {
+                    trick_has_qs = true;
+                }
+                if trick_cnt < 3 {
+                    trick_cards[trick_cnt] = c;
+                    trick_cnt += 1;
+                }
+            }
+        }
+    }
+    let mut cur_win_rank = 0usize;
+    if let Some(ls) = lead_suit {
+        for &c in &trick_cards[..trick_cnt] {
+            if c / 13 == ls {
+                let r = c % 13;
+                if r > cur_win_rank {
+                    cur_win_rank = r;
+                }
+            }
+        }
+    }
+    let full_deck = (1u64 << 52) - 1;
+    let unseen_mask = full_deck & !hand_mask & !played_mask;
+
+    let mut hand_suit_cnt = [0u32; 4];
+    let mut legal_suit_ranks = [0u16; 4];
+    let mut unseen_suit_ranks = [0u16; 4];
+    let mut opp_behind_void = [false; 4];
+    for s in 0..4usize {
+        let shift = s * 13;
+        let smask = 0x1FFF_u64 << shift;
+        hand_suit_cnt[s] = (hand_mask & smask).count_ones();
+        legal_suit_ranks[s] = ((legal_mask >> shift) & 0x1FFF) as u16;
+        unseen_suit_ranks[s] = ((unseen_mask >> shift) & 0x1FFF) as u16;
+        if trick_len < 3 {
+            let max_r = (3 - trick_len) as usize;
+            for rel in 1..=max_r {
+                if obs.globals[10 + rel * 4 + s] > 0 {
+                    opp_behind_void[s] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let qs_live_elsewhere = (unseen_mask & (1u64 << 36)) != 0;
+    let hp = [
+        obs.globals[34],
+        obs.globals[35],
+        obs.globals[36],
+        obs.globals[37],
+    ];
+    let hp_sum: u16 = hp.iter().map(|&x| x as u16).sum();
+    let moon_alert = hp.iter().any(|&x| x >= 10 && x as u16 == hp_sum);
+
+    let is_leading = trick_len == 0;
+    let f_trick_pts = if trick_pts > 0 { 1.0f32 } else { 0.0 };
+    let f_trick_qs = if trick_has_qs { 1.0f32 } else { 0.0 };
+    let f_4th = if trick_len == 3 { 1.0f32 } else { 0.0 };
+    let f_3rd = if trick_len == 2 { 1.0f32 } else { 0.0 };
+    let f_2nd = if trick_len == 1 { 1.0f32 } else { 0.0 };
+    let f_qs_live = if qs_live_elsewhere { 1.0f32 } else { 0.0 };
+    let f_moon = if moon_alert { 1.0f32 } else { 0.0 };
+
+    let mut m = legal_mask;
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let s = c / 13;
+        let r = c % 13;
+        let leg_s = legal_suit_ranks[s];
+        let uns_s = unseen_suit_ranks[s];
+        let below_r = (1u16 << r) - 1;
+        let above_r = (!((1u16 << (r + 1)) - 1)) & 0x1FFF;
+        let is_follow = !is_leading && lead_suit == Some(s);
+        let is_slough = !is_leading && lead_suit != Some(s);
+        let beats = is_follow && r > cur_win_rank;
+        let lowest_winner = if beats {
+            let between_mask = below_r & (!((1u16 << (cur_win_rank + 1)) - 1));
+            (leg_s & between_mask) == 0
+        } else {
+            false
+        };
+        let highest_ducker = if is_follow && !beats {
+            let below_win = (1u16 << cur_win_rank) - 1;
+            let between_mask = above_r & below_win;
+            (leg_s & between_mask) == 0
+        } else {
+            false
+        };
+        let f = [
+            if is_leading { 1.0 } else { 0.0 },
+            if is_follow { 1.0 } else { 0.0 },
+            if is_slough { 1.0 } else { 0.0 },
+            if beats { 1.0 } else { 0.0 },
+            if lowest_winner { 1.0 } else { 0.0 },
+            if highest_ducker { 1.0 } else { 0.0 },
+            if (leg_s & below_r) == 0 { 1.0 } else { 0.0 },
+            if (leg_s & above_r) == 0 { 1.0 } else { 0.0 },
+            (r as f32) / 12.0,
+            if c == 36 { 1.0 } else { 0.0 },
+            if c == 37 || c == 38 { 1.0 } else { 0.0 },
+            if s == 3 { 1.0 } else { 0.0 },
+            f_trick_pts,
+            f_trick_qs,
+            f_4th,
+            f_3rd,
+            f_2nd,
+            if (uns_s & above_r) == 0 { 1.0 } else { 0.0 },
+            if uns_s != 0 && (uns_s & below_r) == 0 { 1.0 } else { 0.0 },
+            if hand_suit_cnt[s] == 1 { 1.0 } else { 0.0 },
+            if hand_suit_cnt[s] == 2 { 1.0 } else { 0.0 },
+            f_qs_live,
+            if opp_behind_void[s] { 1.0 } else { 0.0 },
+            f_moon,
+        ];
+        let mut dot = 0.0f32;
+        for k in 0..NUM_PLAY_TACTICAL_FEATURES {
+            dot += g[k] * f[k];
+        }
+        logits[c] += dot;
+    }
+}
+
 /// Play policy + factored value network backed by the canonical
 /// `crate::ml::ihbn::IhbnModel`.
 /// Supports v1 (5 descriptors: bag, linear1, linear2, policy, value),
@@ -1326,8 +1487,9 @@ impl PlayNet {
     fn eval_trunk_q(&self, obs: &CanonicalObs, q_z_out: &mut [i8]) {
         let (bag_d, h1_d, h2_d) = self.widths();
         debug_assert_eq!(q_z_out.len(), h2_d);
-        let mut rows = Vec::with_capacity(128);
-        sparse_indices_play(obs, &mut rows);
+        let mut rows_buf = [0usize; crate::ml::obs::MAX_PLAY_SPARSE_INDICES];
+        let rows_len = crate::ml::obs::sparse_indices_play_buf(obs, &mut rows_buf);
+        let rows = &rows_buf[..rows_len];
         let mut acc = [0i32; 512];
         let mut q_bag = [0i8; 512];
         let mut q_h1 = [0i8; 512];
@@ -1335,7 +1497,7 @@ impl PlayNet {
             self.model
                 .embedding_bag_crelu_quantized_into(
                     0,
-                    &rows,
+                    rows,
                     &mut acc[..bag_d],
                     &mut q_bag[..bag_d],
                 )
@@ -1364,18 +1526,7 @@ impl PlayNet {
             self.model
                 .affine_q_into(5, q_z, &mut g)
                 .expect("play tactical head");
-            let feats = play_card_tactical_features(obs);
-            let mut m = obs.legal_mask();
-            while m != 0 {
-                let c = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let fc = &feats[c];
-                let mut dot = 0.0f32;
-                for k in 0..NUM_PLAY_TACTICAL_FEATURES {
-                    dot += g[k] * fc[k];
-                }
-                out[c] += dot;
-            }
+            add_tactical_dots_into(obs, &g, obs.legal_mask(), &mut out);
         }
         out
     }
@@ -1426,6 +1577,43 @@ impl PlayNet {
 
     /// Hot path for opponent rollouts: policy head only, no value head and no
     /// outcome composition (§2.1).
+    #[inline]
+    fn masked_softmax_52(logits: &[f32; 52], mask: u64) -> ([f32; 52], Option<usize>) {
+        let mut probs = [0.0f32; 52];
+        let mut m = f32::NEG_INFINITY;
+        let mut best: Option<usize> = None;
+        let mut bits = mask;
+        while bits != 0 {
+            let c = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if best.is_none() || logits[c] > m {
+                m = logits[c];
+                best = Some(c);
+            }
+        }
+        if m.is_finite() {
+            let mut s = 0.0f32;
+            let mut bits = mask;
+            while bits != 0 {
+                let c = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let e = (logits[c] - m).exp();
+                probs[c] = e;
+                s += e;
+            }
+            if s > 0.0 {
+                let inv = 1.0 / s;
+                let mut bits = mask;
+                while bits != 0 {
+                    let c = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    probs[c] *= inv;
+                }
+            }
+        }
+        (probs, best)
+    }
+
     pub fn policy_only(&self, obs: &CanonicalObs) -> PolicyOutput {
         let h2_d = self.widths().2;
         let mut qz_stack = [0i8; 512];
@@ -1438,55 +1626,37 @@ impl PlayNet {
         };
         self.eval_trunk_q(obs, q_z);
         let logits = self.policy_logits_from_qz(obs, q_z);
-        let mask = obs.legal_mask();
-        let allowed: [bool; 52] = std::array::from_fn(|c| mask & (1u64 << c) != 0);
-        let mut probs = [0.0f32; 52];
-        let mut m = f32::NEG_INFINITY;
-        let mut best: Option<usize> = None;
-        for c in 0..52 {
-            if allowed[c] && (best.is_none() || logits[c] > m) {
-                m = logits[c];
-                best = Some(c);
-            }
-        }
-        if m.is_finite() {
-            let mut s = 0.0f32;
-            for c in 0..52 {
-                if allowed[c] {
-                    let e = (logits[c] - m).exp();
-                    probs[c] = e;
-                    s += e;
-                }
-            }
-            if s > 0.0 {
-                let inv = 1.0 / s;
-                for p in probs.iter_mut() {
-                    *p *= inv;
-                }
-            }
-        }
+        let (probs, best_card) = Self::masked_softmax_52(&logits, obs.legal_mask());
         PolicyOutput {
             logits,
             probs,
-            best_card: best,
+            best_card,
         }
     }
 
-    /// Full path: policy + composed value (relative seats).
+    /// Full path: policy + composed value (relative seats), zero-alloc quantized trunk.
     pub fn policy_value(
         &self,
         obs: &CanonicalObs,
         cache: &UtilityExpectationCache,
         my_seat: usize,
     ) -> PlayValueOutput {
-        let z = self.trunk(obs);
-        let logits = self.policy_logits_for_obs(obs, &z);
-        let mask = obs.legal_mask();
-        let allowed: Vec<bool> = (0..52).map(|c| mask & (1u64 << c) != 0).collect();
-        let probs = softmax_masked(&logits, &allowed);
-        let mut p = [0f32; 52];
-        p.copy_from_slice(&probs);
-        let vlogits = self.value_logits_from_trunk(&z);
+        let h2_d = self.widths().2;
+        let mut qz_stack = [0i8; 512];
+        let mut qz_heap = Vec::new();
+        let q_z: &mut [i8] = if h2_d <= 512 {
+            &mut qz_stack[..h2_d]
+        } else {
+            qz_heap.resize(h2_d, 0);
+            &mut qz_heap
+        };
+        self.eval_trunk_q(obs, q_z);
+        let logits = self.policy_logits_from_qz(obs, q_z);
+        let (p, _) = Self::masked_softmax_52(&logits, obs.legal_mask());
+        let mut vlogits = [0.0f32; 149];
+        self.model
+            .affine_q_into(4, q_z, &mut vlogits)
+            .expect("play value head");
         let mut class = [0f32; 5];
         class.copy_from_slice(&vlogits[..5]);
         let mut comp = [0f32; 144];
@@ -1530,18 +1700,7 @@ impl PlayNet {
             self.model
                 .affine_q_into(5, q_z, &mut g)
                 .expect("play tactical head");
-            let feats = play_card_tactical_features(obs);
-            let mut m = mask;
-            while m != 0 {
-                let c = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let fc = &feats[c];
-                let mut dot = 0.0f32;
-                for k in 0..NUM_PLAY_TACTICAL_FEATURES {
-                    dot += g[k] * fc[k];
-                }
-                logits[c] += dot;
-            }
+            add_tactical_dots_into(obs, &g, mask, &mut logits);
         }
         let mut best_c = None;
         let mut best_v = f32::NEG_INFINITY;

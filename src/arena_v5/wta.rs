@@ -53,7 +53,7 @@ pub struct WtaArgs {
     #[arg(long)]
     leaf_diagnostics: bool,
     /// Compare two independent baseline executions.
-    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards"])]
+    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards","alpha_mu","belief_mix"])]
     aa: bool,
     /// Evaluate the compact terminal LUT and current-trick queen bounds.
     #[arg(long)]
@@ -93,6 +93,12 @@ pub struct WtaArgs {
     /// Candidate-only opt-in: use neural policy for 100% of opponent rollout moves (when not moon_alert).
     #[arg(long)]
     full_neural_opp: bool,
+    /// Candidate-only opt-in (v11): enable 1-to-2-ply αμ / shared-followup root refinement on close early tricks.
+    #[arg(long)]
+    alpha_mu: bool,
+    /// Candidate-only opt-in (v11): early-trick public/private belief mixture weight (e.g. 0.15 or 0.25).
+    #[arg(long)]
+    belief_mix: Option<f64>,
     /// Optional candidate play model (.ihbn) to benchmark against --models under identical production GM settings.
     #[arg(long)]
     candidate_play: Option<PathBuf>,
@@ -342,6 +348,12 @@ fn apply_options(candidate: &mut Arm, args: &WtaArgs) {
     if args.full_neural_opp {
         candidate.engine.cfg.full_neural_opp_rollout = true;
     }
+    if args.alpha_mu {
+        candidate.engine.cfg.alpha_mu = true;
+    }
+    if let Some(v) = args.belief_mix {
+        candidate.engine.cfg.belief_mix_lambda = v.clamp(0.0, 1.0);
+    }
     if let Some(v) = args.pass_k {
         candidate.engine.cfg.pass_top_k = v;
     }
@@ -587,6 +599,8 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
             "v10_moon_and_pass_fixes": arm.engine.cfg.v10_moon_and_pass_fixes,
             "dd_clean_prior": arm.engine.cfg.dd_clean_prior,
             "full_neural_opp_rollout": arm.engine.cfg.full_neural_opp_rollout,
+            "alpha_mu": arm.engine.cfg.alpha_mu,
+            "belief_mix_lambda": arm.engine.cfg.belief_mix_lambda,
             "leaf_diagnostics": arm.engine.leaf_diagnostics().is_some(),
             "checkpoint_crc32": crc
         })

@@ -153,6 +153,57 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     dot_i8_scalar(a, b)
 }
 
+/// Fast dot product when every element of `b` is non-negative (`0..=127`, e.g. CReLU).
+/// Bit-exact with [`dot_i8_scalar`].
+#[inline]
+pub fn dot_i8_nonneg_rhs(a: &[i8], b: &[i8]) -> i32 {
+    debug_assert!(b.iter().all(|&v| v >= 0));
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(a.len(), b.len());
+        simd::dot_nonneg_rhs(a, b)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    dot_i8(a, b)
+}
+
+/// 4-row register-blocked dot product against shared `b`. Bit-exact with [`dot_i8_scalar`].
+#[inline]
+pub fn dot4_i8(w0: &[i8], w1: &[i8], w2: &[i8], w3: &[i8], b: &[i8]) -> [i32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert_eq!(w0.len(), b.len());
+        assert_eq!(w1.len(), b.len());
+        assert_eq!(w2.len(), b.len());
+        assert_eq!(w3.len(), b.len());
+        simd::dot4(w0, w1, w2, w3, b)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    [
+        dot_i8(w0, b),
+        dot_i8(w1, b),
+        dot_i8(w2, b),
+        dot_i8(w3, b),
+    ]
+}
+
+/// 4-row register-blocked dot product against shared non-negative `b` (`0..=127`).
+/// Bit-exact with [`dot_i8_scalar`].
+#[inline]
+pub fn dot4_i8_nonneg_rhs(w0: &[i8], w1: &[i8], w2: &[i8], w3: &[i8], b: &[i8]) -> [i32; 4] {
+    debug_assert!(b.iter().all(|&v| v >= 0));
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(w0.len(), b.len());
+        assert_eq!(w1.len(), b.len());
+        assert_eq!(w2.len(), b.len());
+        assert_eq!(w3.len(), b.len());
+        simd::dot4_nonneg_rhs(w0, w1, w2, w3, b)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    dot4_i8(w0, w1, w2, w3, b)
+}
+
 /// Add a row with the same semantics as [`bag_sum_scalar`].
 #[inline]
 pub fn bag_accumulate_i32(acc: &mut [i32], row: &[i8]) {
@@ -237,6 +288,114 @@ mod simd {
         bag_sum_scalar(acc_tail, row_tail);
     }
 
+    /// Fast AVX2 dot product when `b` elements are all non-negative (`0..=127`, e.g. CReLU).
+    /// `_mm256_maddubs_epi16(u8_b, i8_a)` processes 32 products/instruction with zero saturation
+    /// because `127 * (-128) * 2 = -32512 >= i16::MIN` and `127 * 127 * 2 = 32258 <= i16::MAX`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn dot_avx2_nonneg_rhs(a: &[i8], b: &[i8]) -> i32 {
+        let (a64, a_rem) = a.as_chunks::<64>();
+        let (b64, b_rem) = b.as_chunks::<64>();
+        let ones = _mm256_set1_epi16(1);
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        for (ac, bc) in a64.iter().zip(b64) {
+            let ap = ac.as_ptr();
+            let bp = bc.as_ptr();
+            // SAFETY: Each 64-byte chunk covers ap[0..64] and bp[0..64].
+            unsafe {
+                let p0 = _mm256_maddubs_epi16(
+                    _mm256_loadu_si256(bp.cast()),
+                    _mm256_loadu_si256(ap.cast()),
+                );
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ones));
+                let p1 = _mm256_maddubs_epi16(
+                    _mm256_loadu_si256(bp.add(32).cast()),
+                    _mm256_loadu_si256(ap.add(32).cast()),
+                );
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ones));
+            }
+        }
+        let (a32, a_tail) = a_rem.as_chunks::<32>();
+        let (b32, b_tail) = b_rem.as_chunks::<32>();
+        for (ac, bc) in a32.iter().zip(b32) {
+            unsafe {
+                let p = _mm256_maddubs_epi16(
+                    _mm256_loadu_si256(bc.as_ptr().cast()),
+                    _mm256_loadu_si256(ac.as_ptr().cast()),
+                );
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p, ones));
+            }
+        }
+        let sum256 = _mm256_add_epi32(acc0, acc1);
+        let lo = _mm256_castsi256_si128(sum256);
+        let hi = _mm256_extracti128_si256::<1>(sum256);
+        let s4 = _mm_add_epi32(lo, hi);
+        let s2 = _mm_add_epi32(s4, _mm_shuffle_epi32::<0x4E>(s4));
+        let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0xB1>(s2));
+        _mm_cvtsi128_si32(s1).wrapping_add(dot_i8_scalar(a_tail, b_tail))
+    }
+
+    /// 4-row register-blocked AVX2 dot product sharing one `b` load per 32 bytes.
+    /// Reduces all 4 `i32` sums jointly via `_mm256_hadd_epi32`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn dot4_avx2_nonneg_rhs(
+        w0: &[i8],
+        w1: &[i8],
+        w2: &[i8],
+        w3: &[i8],
+        b: &[i8],
+    ) -> [i32; 4] {
+        let len = b.len();
+        let chunks = len / 32;
+        let ones = _mm256_set1_epi16(1);
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+        let p0 = w0.as_ptr();
+        let p1 = w1.as_ptr();
+        let p2 = w2.as_ptr();
+        let p3 = w3.as_ptr();
+        let pb = b.as_ptr();
+        for c in 0..chunks {
+            let off = c * 32;
+            // SAFETY: off + 32 <= len for all 5 equal-length slices.
+            unsafe {
+                let vb = _mm256_loadu_si256(pb.add(off).cast());
+                let m0 = _mm256_maddubs_epi16(vb, _mm256_loadu_si256(p0.add(off).cast()));
+                let m1 = _mm256_maddubs_epi16(vb, _mm256_loadu_si256(p1.add(off).cast()));
+                let m2 = _mm256_maddubs_epi16(vb, _mm256_loadu_si256(p2.add(off).cast()));
+                let m3 = _mm256_maddubs_epi16(vb, _mm256_loadu_si256(p3.add(off).cast()));
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(m0, ones));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(m1, ones));
+                acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(m2, ones));
+                acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(m3, ones));
+            }
+        }
+        let s01 = _mm256_hadd_epi32(acc0, acc1);
+        let s23 = _mm256_hadd_epi32(acc2, acc3);
+        let s0123 = _mm256_hadd_epi32(s01, s23);
+        let sum128 = _mm_add_epi32(
+            _mm256_castsi256_si128(s0123),
+            _mm256_extracti128_si256::<1>(s0123),
+        );
+        let mut out = [0i32; 4];
+        // SAFETY: out has 4 i32s (16 bytes).
+        unsafe {
+            _mm_storeu_si128(out.as_mut_ptr().cast(), sum128);
+        }
+        let tail = chunks * 32;
+        if tail < len {
+            out[0] = out[0].wrapping_add(dot_i8_scalar(&w0[tail..], &b[tail..]));
+            out[1] = out[1].wrapping_add(dot_i8_scalar(&w1[tail..], &b[tail..]));
+            out[2] = out[2].wrapping_add(dot_i8_scalar(&w2[tail..], &b[tail..]));
+            out[3] = out[3].wrapping_add(dot_i8_scalar(&w3[tail..], &b[tail..]));
+        }
+        out
+    }
+
     #[inline]
     pub(super) fn dot(a: &[i8], b: &[i8]) -> i32 {
         #[cfg(target_feature = "avx2")]
@@ -249,6 +408,49 @@ mod simd {
                 unsafe { dot_avx2(a, b) }
             } else {
                 dot_i8_scalar(a, b)
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn dot_nonneg_rhs(a: &[i8], b: &[i8]) -> i32 {
+        #[cfg(target_feature = "avx2")]
+        {
+            unsafe { dot_avx2_nonneg_rhs(a, b) }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe { dot_avx2_nonneg_rhs(a, b) }
+            } else {
+                dot_i8_scalar(a, b)
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn dot4_nonneg_rhs(
+        w0: &[i8],
+        w1: &[i8],
+        w2: &[i8],
+        w3: &[i8],
+        b: &[i8],
+    ) -> [i32; 4] {
+        #[cfg(target_feature = "avx2")]
+        {
+            unsafe { dot4_avx2_nonneg_rhs(w0, w1, w2, w3, b) }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe { dot4_avx2_nonneg_rhs(w0, w1, w2, w3, b) }
+            } else {
+                [
+                    dot_i8_scalar(w0, b),
+                    dot_i8_scalar(w1, b),
+                    dot_i8_scalar(w2, b),
+                    dot_i8_scalar(w3, b),
+                ]
             }
         }
     }
@@ -321,6 +523,54 @@ mod simd {
         sum.wrapping_add(dot_i8_scalar(a_tail, b_tail))
     }
 
+    /// 4-row register-blocked NEON `sdot` kernel sharing one `b` load per 16 bytes.
+    #[target_feature(enable = "dotprod")]
+    #[inline]
+    unsafe fn dot4_dotprod(
+        w0: &[i8],
+        w1: &[i8],
+        w2: &[i8],
+        w3: &[i8],
+        b: &[i8],
+    ) -> [i32; 4] {
+        let len = b.len();
+        let chunks = len / 16;
+        let mut acc0 = vdupq_n_s32(0);
+        let mut acc1 = vdupq_n_s32(0);
+        let mut acc2 = vdupq_n_s32(0);
+        let mut acc3 = vdupq_n_s32(0);
+        let p0 = w0.as_ptr();
+        let p1 = w1.as_ptr();
+        let p2 = w2.as_ptr();
+        let p3 = w3.as_ptr();
+        let pb = b.as_ptr();
+        for c in 0..chunks {
+            let off = c * 16;
+            // SAFETY: off + 16 <= len for all 5 equal-length slices.
+            unsafe {
+                let vb = vld1q_s8(pb.add(off));
+                acc0 = neon_sdot(acc0, vld1q_s8(p0.add(off)), vb);
+                acc1 = neon_sdot(acc1, vld1q_s8(p1.add(off)), vb);
+                acc2 = neon_sdot(acc2, vld1q_s8(p2.add(off)), vb);
+                acc3 = neon_sdot(acc3, vld1q_s8(p3.add(off)), vb);
+            }
+        }
+        let res = vpaddq_s32(vpaddq_s32(acc0, acc1), vpaddq_s32(acc2, acc3));
+        let mut out = [0i32; 4];
+        // SAFETY: out has 4 i32s (16 bytes).
+        unsafe {
+            vst1q_s32(out.as_mut_ptr(), res);
+        }
+        let tail = chunks * 16;
+        if tail < len {
+            out[0] = out[0].wrapping_add(dot_i8_scalar(&w0[tail..], &b[tail..]));
+            out[1] = out[1].wrapping_add(dot_i8_scalar(&w1[tail..], &b[tail..]));
+            out[2] = out[2].wrapping_add(dot_i8_scalar(&w2[tail..], &b[tail..]));
+            out[3] = out[3].wrapping_add(dot_i8_scalar(&w3[tail..], &b[tail..]));
+        }
+        out
+    }
+
     #[cfg(not(target_feature = "dotprod"))]
     #[inline]
     fn dot_neon_baseline(a: &[i8], b: &[i8]) -> i32 {
@@ -358,6 +608,27 @@ mod simd {
                 unsafe { dot_dotprod(a, b) }
             } else {
                 dot_neon_baseline(a, b)
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn dot4(w0: &[i8], w1: &[i8], w2: &[i8], w3: &[i8], b: &[i8]) -> [i32; 4] {
+        #[cfg(target_feature = "dotprod")]
+        {
+            unsafe { dot4_dotprod(w0, w1, w2, w3, b) }
+        }
+        #[cfg(not(target_feature = "dotprod"))]
+        {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                unsafe { dot4_dotprod(w0, w1, w2, w3, b) }
+            } else {
+                [
+                    dot_neon_baseline(w0, b),
+                    dot_neon_baseline(w1, b),
+                    dot_neon_baseline(w2, b),
+                    dot_neon_baseline(w3, b),
+                ]
             }
         }
     }
@@ -793,6 +1064,21 @@ impl IhbnModel {
         Ok(())
     }
 
+    #[inline]
+    fn affine_row_nonneg(&self, d: &Descriptor, row: usize, qx: &[i8]) -> f32 {
+        const MAX_DOT_COLS: usize = (i32::MAX / (128 * 128)) as usize;
+        let dot: i64 = if qx.len() <= MAX_DOT_COLS {
+            i64::from(dot_i8_nonneg_rhs(self.q_row(d, row), qx))
+        } else {
+            self.q_row(d, row)
+                .chunks(MAX_DOT_COLS)
+                .zip(qx.chunks(MAX_DOT_COLS))
+                .map(|(w, x)| i64::from(dot_i8_nonneg_rhs(w, x)))
+                .sum()
+        };
+        self.bias(d, row) + dot as f32 * self.scale(d, row) / 127.0
+    }
+
     /// Zero-allocation pre-quantized affine -> CReLU -> `i8` quantized output.
     pub fn affine_crelu_quantized_into(
         &self,
@@ -800,25 +1086,110 @@ impl IhbnModel {
         qx: &[i8],
         q_out: &mut [i8],
     ) -> IhbnResult<()> {
+        const MAX_DOT_COLS: usize = (i32::MAX / (128 * 128)) as usize;
         let d = self.descriptor(desc_id)?.clone();
         if d.op != OP_AFFINE || qx.len() != d.cols || q_out.len() != d.rows {
             return err("affine buffer mismatch");
         }
-        for row in 0..d.rows {
-            let act = crelu(self.affine_row(&d, row, qx));
-            q_out[row] = quantize_activation(act) as i8;
+        let nonneg = qx.iter().all(|&v| v >= 0);
+        if qx.len() <= MAX_DOT_COLS {
+            let mut row = 0;
+            while row + 4 <= d.rows {
+                let dots = if nonneg {
+                    dot4_i8_nonneg_rhs(
+                        self.q_row(&d, row),
+                        self.q_row(&d, row + 1),
+                        self.q_row(&d, row + 2),
+                        self.q_row(&d, row + 3),
+                        qx,
+                    )
+                } else {
+                    dot4_i8(
+                        self.q_row(&d, row),
+                        self.q_row(&d, row + 1),
+                        self.q_row(&d, row + 2),
+                        self.q_row(&d, row + 3),
+                        qx,
+                    )
+                };
+                for k in 0..4 {
+                    let r = row + k;
+                    let val = self.bias(&d, r) + dots[k] as f32 * self.scale(&d, r) / 127.0;
+                    q_out[r] = quantize_activation(crelu(val)) as i8;
+                }
+                row += 4;
+            }
+            for r in row..d.rows {
+                let act = crelu(if nonneg {
+                    self.affine_row_nonneg(&d, r, qx)
+                } else {
+                    self.affine_row(&d, r, qx)
+                });
+                q_out[r] = quantize_activation(act) as i8;
+            }
+        } else if nonneg {
+            for row in 0..d.rows {
+                let act = crelu(self.affine_row_nonneg(&d, row, qx));
+                q_out[row] = quantize_activation(act) as i8;
+            }
+        } else {
+            for row in 0..d.rows {
+                let act = crelu(self.affine_row(&d, row, qx));
+                q_out[row] = quantize_activation(act) as i8;
+            }
         }
         Ok(())
     }
 
     /// Zero-allocation pre-quantized affine into caller-provided `f32` slice.
     pub fn affine_q_into(&self, desc_id: usize, qx: &[i8], out: &mut [f32]) -> IhbnResult<()> {
+        const MAX_DOT_COLS: usize = (i32::MAX / (128 * 128)) as usize;
         let d = self.descriptor(desc_id)?.clone();
         if d.op != OP_AFFINE || qx.len() != d.cols || out.len() != d.rows {
             return err("affine output buffer mismatch");
         }
-        for (row, slot) in out.iter_mut().enumerate() {
-            *slot = self.affine_row(&d, row, qx);
+        let nonneg = qx.iter().all(|&v| v >= 0);
+        if qx.len() <= MAX_DOT_COLS {
+            let mut row = 0;
+            while row + 4 <= d.rows {
+                let dots = if nonneg {
+                    dot4_i8_nonneg_rhs(
+                        self.q_row(&d, row),
+                        self.q_row(&d, row + 1),
+                        self.q_row(&d, row + 2),
+                        self.q_row(&d, row + 3),
+                        qx,
+                    )
+                } else {
+                    dot4_i8(
+                        self.q_row(&d, row),
+                        self.q_row(&d, row + 1),
+                        self.q_row(&d, row + 2),
+                        self.q_row(&d, row + 3),
+                        qx,
+                    )
+                };
+                for k in 0..4 {
+                    let r = row + k;
+                    out[r] = self.bias(&d, r) + dots[k] as f32 * self.scale(&d, r) / 127.0;
+                }
+                row += 4;
+            }
+            for r in row..d.rows {
+                out[r] = if nonneg {
+                    self.affine_row_nonneg(&d, r, qx)
+                } else {
+                    self.affine_row(&d, r, qx)
+                };
+            }
+        } else if nonneg {
+            for (row, slot) in out.iter_mut().enumerate() {
+                *slot = self.affine_row_nonneg(&d, row, qx);
+            }
+        } else {
+            for (row, slot) in out.iter_mut().enumerate() {
+                *slot = self.affine_row(&d, row, qx);
+            }
         }
         Ok(())
     }
@@ -834,12 +1205,17 @@ impl IhbnModel {
         if d.op != OP_AFFINE || qx.len() != d.cols || out.len() != d.rows {
             return err("affine output buffer mismatch");
         }
+        let nonneg = qx.iter().all(|&v| v >= 0);
         let mut m = row_mask;
         while m != 0 {
             let row = m.trailing_zeros() as usize;
             m &= m - 1;
             if row < d.rows {
-                out[row] = self.affine_row(&d, row, qx);
+                out[row] = if nonneg {
+                    self.affine_row_nonneg(&d, row, qx)
+                } else {
+                    self.affine_row(&d, row, qx)
+                };
             }
         }
         Ok(())
@@ -899,9 +1275,48 @@ impl IhbnModel {
         Ok(())
     }
 
+    /// Zero-allocation 156 finite log-potentials in card-major, relative-opponent order.
+    pub fn belief_logits_into(&self, indices: &[usize], out: &mut [f32; 156]) -> IhbnResult<()> {
+        if self.model_kind != MODEL_KIND_BELIEF {
+            return err("model is not a belief model");
+        }
+        let bag = self.descriptor(0)?;
+        let l1 = self.descriptor(1)?;
+        let l2 = self.descriptor(2)?;
+        let head = self.descriptor(3)?;
+        if bag.op != OP_EMBED_BAG
+            || bag.cols != 64
+            || l1.op != OP_AFFINE
+            || l1.rows != 192
+            || l1.cols != 64
+            || l2.op != OP_AFFINE
+            || l2.rows != 128
+            || l2.cols != 192
+            || head.op != OP_AFFINE
+            || head.rows != 156
+            || head.cols != 128
+        {
+            return err("belief descriptor shape mismatch");
+        }
+        let mut acc = [0i32; 64];
+        let mut q1 = [0i8; 64];
+        let mut q2 = [0i8; 192];
+        let mut q3 = [0i8; 128];
+        self.embedding_bag_crelu_quantized_into(0, indices, &mut acc, &mut q1)?;
+        self.affine_crelu_quantized_into(1, &q1, &mut q2)?;
+        self.affine_crelu_quantized_into(2, &q2, &mut q3)?;
+        self.affine_q_into(3, &q3, out)?;
+        if out.iter().any(|x| !x.is_finite()) {
+            return err("belief logits contained non-finite values");
+        }
+        Ok(())
+    }
+
     /// Compute 156 finite log-potentials in card-major, relative-opponent order.
     pub fn belief_logits(&self, indices: &[usize]) -> IhbnResult<Vec<f32>> {
-        Ok(self.belief_forward(indices)?.logits)
+        let mut out = [0.0f32; 156];
+        self.belief_logits_into(indices, &mut out)?;
+        Ok(out.to_vec())
     }
     pub fn belief_forward(&self, indices: &[usize]) -> IhbnResult<BeliefForward> {
         if self.model_kind != MODEL_KIND_BELIEF {
@@ -1169,9 +1584,15 @@ mod tests {
                 dot_i8_scalar(&a, &b),
                 "random mismatch at len={len}"
             );
+            let b_nn: Vec<i8> = b.iter().map(|&v| (v as u8 & 0x7F) as i8).collect();
+            assert_eq!(
+                dot_i8_nonneg_rhs(&a, &b_nn),
+                dot_i8_scalar(&a, &b_nn),
+                "nonneg_rhs random mismatch at len={len}"
+            );
         }
         // Extremal i8::MIN * i8::MIN (+16384), i8::MIN * i8::MAX (-16256), i8::MAX * i8::MAX (+16129)
-        for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 256, 512] {
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 256, 512] {
             for (va, vb) in [
                 (i8::MIN, i8::MIN),
                 (i8::MIN, i8::MAX),
@@ -1187,6 +1608,13 @@ mod tests {
                     dot_i8_scalar(&a, &b),
                     "extremal ({va},{vb}) mismatch at len={len}"
                 );
+                if vb >= 0 {
+                    assert_eq!(
+                        dot_i8_nonneg_rhs(&a, &b),
+                        dot_i8_scalar(&a, &b),
+                        "nonneg_rhs extremal ({va},{vb}) mismatch at len={len}"
+                    );
+                }
             }
         }
     }
@@ -1292,5 +1720,44 @@ mod tests {
         let crc = crc32_ieee(&bad_scale[32..]);
         bad_scale[28..32].copy_from_slice(&crc.to_le_bytes());
         assert!(IhbnModel::load(&bad_scale).is_err());
+    }
+
+    #[test]
+    fn dot4_matches_scalar_across_lengths_and_extremes() {
+        for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 256, 384, 512] {
+            let b_nonneg: Vec<i8> = (0..len).map(|i| ((i * 37 + 11) % 128) as i8).collect();
+            let b_signed: Vec<i8> = (0..len).map(|i| (((i * 53 + 7) % 256) as i32 - 128) as i8).collect();
+            let w0: Vec<i8> = (0..len).map(|i| (((i * 19 + 3) % 256) as i32 - 128) as i8).collect();
+            let w1: Vec<i8> = (0..len).map(|i| (((i * 29 + 17) % 256) as i32 - 128) as i8).collect();
+            let w2: Vec<i8> = (0..len).map(|i| (((i * 41 + 23) % 256) as i32 - 128) as i8).collect();
+            let w3: Vec<i8> = (0..len).map(|i| (((i * 61 + 31) % 256) as i32 - 128) as i8).collect();
+            let expected_nn = [
+                dot_i8_scalar(&w0, &b_nonneg),
+                dot_i8_scalar(&w1, &b_nonneg),
+                dot_i8_scalar(&w2, &b_nonneg),
+                dot_i8_scalar(&w3, &b_nonneg),
+            ];
+            assert_eq!(dot4_i8_nonneg_rhs(&w0, &w1, &w2, &w3, &b_nonneg), expected_nn, "len={len}");
+            let expected_s = [
+                dot_i8_scalar(&w0, &b_signed),
+                dot_i8_scalar(&w1, &b_signed),
+                dot_i8_scalar(&w2, &b_signed),
+                dot_i8_scalar(&w3, &b_signed),
+            ];
+            assert_eq!(dot4_i8(&w0, &w1, &w2, &w3, &b_signed), expected_s, "len={len}");
+        }
+        // Extremal (-128 * 127) saturation check across 512 lanes.
+        let w_min = vec![-128i8; 512];
+        let w_max = vec![127i8; 512];
+        let b_max = vec![127i8; 512];
+        assert_eq!(
+            dot4_i8_nonneg_rhs(&w_min, &w_max, &w_min, &w_max, &b_max),
+            [
+                -128 * 127 * 512,
+                127 * 127 * 512,
+                -128 * 127 * 512,
+                127 * 127 * 512,
+            ]
+        );
     }
 }

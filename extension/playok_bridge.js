@@ -116,6 +116,7 @@
   const roomHistory = new Map(); // roomName -> { lastVisitedAt, cooldownUntil, observedOpenTables, observedRatedPlayers, observedAvgElo, emptyStrikes }
 
   const ROOM_HISTORY_STORAGE_KEY = "ironheart_playok_room_history_v1";
+  const LANDING_AUTOSTART_KEY = "ironheart_playok_landing_autostart_v1";
   const TAB_LEASE_STORAGE_KEY = "ironheart.playok.tab-lease.v1";
   const TAB_LEASE_CHANNEL_NAME = "ironheart.playok.tab-lease.v1";
   const TAB_LEASE_TTL_MS = 11000;
@@ -135,6 +136,7 @@
   let wsConnectedEver = false;
   let wsDisconnectedAt = 0;
   let lastRecoveryAt = 0;
+  const bridgeLoadedAt = Date.now();
   let myUsername = "";
   let myRating = 1200;
   let lastSig = "";
@@ -738,8 +740,8 @@
     } else {
       if (!t.completedTricks.length) return hand.includes("2C") ? ["2C"] : [];
       if (!broken) {
-        const nonPenalty = hand.filter(c => c[1] !== "H" && c !== "QS");
-        if (nonPenalty.length) return nonPenalty;
+        const nonHearts = hand.filter(c => c[1] !== "H");
+        if (nonHearts.length && hand.some(c => c[1] !== "H" && c !== "QS")) return nonHearts;
       }
     }
     return hand;
@@ -1910,6 +1912,47 @@
 
   const recentLeaveAttempts = new Map(); // tableId -> firstLeaveAttemptTs
 
+  function primePlayOkHeartsClientCookie() {
+    try {
+      document.cookie = "kbexp=0;path=/;";
+      document.cookie = "kbeta=hr;path=/;";
+    } catch (_) {
+      // ignore in non-browser env
+    }
+    try {
+      window.name = "hr";
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  function reloadIntoPlayOkHeartsClient() {
+    primePlayOkHeartsClientCookie();
+    const cleanUrl = `${window.location.origin}${window.location.pathname}${window.location.search || ""}`;
+    if (window.location.hash && window.history && typeof window.history.replaceState === "function") {
+      try {
+        window.history.replaceState(null, "", cleanUrl);
+      } catch (_) {
+        // ignore
+      }
+    }
+    window.location.reload();
+  }
+
+  function findLoggedInStartTrigger() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return null;
+    // PlayOK's logged-in Hearts landing screen has a visible start control calling gstart('hr', ...)
+    // WITHOUT setting kguest=1 (the logged-out page only exposes "log in" + "guest" with kguest=1).
+    const nodes = document.querySelectorAll("button, a, input[type='button'], input[type='submit']");
+    for (const el of nodes) {
+      const oc = (el && typeof el.getAttribute === "function" && el.getAttribute("onclick")) || "";
+      if (/gstart\s*\(\s*['"]hr['"]/i.test(oc) && !/kguest/i.test(oc)) {
+        if (el.offsetParent !== null) return el;
+      }
+    }
+    return null;
+  }
+
   function recoverToLobby(reason, detail = {}) {
     const now = Date.now();
     if (now - lastRecoveryAt < 30000) return;
@@ -1923,12 +1966,11 @@
       const cur = selectActiveTable();
       if (cur && cur.mySeat >= 0 && (cur.ja & 1) !== 0 && cur.gameOutcome === 8) return;
       try {
-        const cleanUrl = `${window.location.origin}${window.location.pathname}`;
-        if (window.location.hash) {
-          window.location.href = cleanUrl;
-        } else {
-          window.location.reload();
-        }
+        // PlayOK serves BOTH the main landing screen and the live Hearts game client at /en/hearts/.
+        // Priming the one-shot kbeta=hr cookie (matching PlayOK's gstart('hr', 0)) + stripping #hash
+        // via replaceState ensures reload() re-enters the live Hearts lobby instead of dumping back
+        // to the main "Start Hearts" landing screen or stalling on a hash-only navigation.
+        reloadIntoPlayOkHeartsClient();
       } catch (_) {
         // ignore in non-browser env
       }
@@ -2096,7 +2138,8 @@
       return;
     }
 
-    // Watchdog 0: WebSocket closed / dropped unexpectedly (e.g. post-abandonment kick or network drop)
+    // Watchdog 0: WebSocket closed / dropped unexpectedly (e.g. post-abandonment kick or network drop),
+    // OR we landed on the logged-in PlayOK Hearts main screen (no WebSocket opened yet).
     if (!activeWs || activeWs.readyState !== WebSocket.OPEN) {
       if (wsConnectedEver) {
         if (leaseState.paused) {
@@ -2114,6 +2157,41 @@
           });
         } else {
           publishState(false);
+        }
+      } else {
+        if (leaseState.paused) {
+          autoJoinStatus = leaseState.reason;
+          publishState(false);
+          return;
+        }
+        const startTrigger = findLoggedInStartTrigger();
+        if (startTrigger) {
+          const pageAgeMs = now - bridgeLoadedAt;
+          let lastAutoStartAt = 0;
+          try {
+            lastAutoStartAt =
+              Number(window.sessionStorage && window.sessionStorage.getItem(LANDING_AUTOSTART_KEY)) || 0;
+          } catch (_) {
+            lastAutoStartAt = 0;
+          }
+          if (pageAgeMs >= 2200 && now - lastAutoStartAt >= 20000) {
+            try {
+              if (window.sessionStorage) {
+                window.sessionStorage.setItem(LANDING_AUTOSTART_KEY, String(now));
+              }
+            } catch (_) {}
+            autoJoinStatus = "On PlayOK main screen → entering Hearts lobby…";
+            emitBridgeEvent("landing_autostart", { pageAgeMs });
+            publishState(true);
+            try {
+              reloadIntoPlayOkHeartsClient();
+            } catch (_) {
+              // ignore in non-browser env
+            }
+          } else {
+            autoJoinStatus = "On PlayOK main screen — entering Hearts…";
+            publishState(false);
+          }
         }
       }
       return;
@@ -2796,6 +2874,9 @@
         const downMs = wasDisconnected ? Date.now() - wsDisconnectedAt : 0;
         wsConnectedEver = true;
         wsDisconnectedAt = 0;
+        try {
+          if (window.sessionStorage) window.sessionStorage.removeItem(LANDING_AUTOSTART_KEY);
+        } catch (_) {}
         if (wasDisconnected) {
           emitBridgeEvent("ws_reconnected", { downMs, tableId: activeTableId });
         }

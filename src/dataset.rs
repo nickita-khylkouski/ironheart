@@ -613,13 +613,16 @@ impl Continuation {
                 if legal.len() == 1 {
                     return legal.first().unwrap();
                 }
-                // Match production Rust PIMC rollouts: focal uses neural argmax,
-                // opponents alternate 50% neural argmax / 50% Gen8 per (world, seat).
-                let use_neural = seat == focal || (((seed ^ seat as u64) & 1) == 0);
+                // Match v10 production Rust PIMC rollouts (`full_neural_opp_rollout`):
+                // focal always uses neural argmax; opponents use 100% neural argmax
+                // unless an active moon run is underway (50/50 neural/Gen8 defense).
+                let scorers = state.hand_points.iter().filter(|&&p| p > 0).count();
+                let max_pts = state.hand_points.iter().copied().max().unwrap_or(0);
+                let moon_alert = scorers == 1 && max_pts >= 8;
+                let use_neural = seat == focal || !moon_alert || (((seed ^ seat as u64) & 1) == 0);
                 if use_neural {
                     let obs = rollout_observation(&view, net.rules);
-                    let policy = net.policy_only(&obs);
-                    Card(policy.best_card.unwrap() as u8)
+                    Card(net.best_legal_card(&obs).unwrap() as u8)
                 } else {
                     heur.choose_play_from_state(state, seat)
                 }
@@ -757,7 +760,7 @@ fn sample_posterior_worlds(
         if let Some(prepared) = ModelRules::from_u32(net.rules_id)
             .and_then(|rules| PreparedBelief::prepare_with_model(view, net, rules).ok())
         {
-            return prepared.sample_worlds(n, rng);
+            return prepared.sample_worlds_stratified(n, rng);
         }
     }
     sample_worlds_with_weights(view, n, &SearchWeights::default(), rng)
@@ -808,11 +811,14 @@ fn prepass_worlds(
 fn make_bots(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Box<dyn Bot>> {
     if cfg.teacher.eq_ignore_ascii_case("gm-wta") {
         let mut bots: Vec<Box<dyn Bot>> = Vec::with_capacity(4);
+        let mut pcfg = PimcConfig::fast();
+        pcfg.enable_v10_search();
         for i in 0..4 {
-            let mut gm = GrandmasterBot::new(
+            let mut gm = GrandmasterBot::with_search_weights(
                 if i == 0 { "gm-wta-0" } else { "gm-wta" },
-                HeuristicWeights::default(),
-                PimcConfig::fast(),
+                HeuristicWeights::gen8_champion(),
+                SearchWeights::v4_champion(),
+                pcfg.clone(),
             );
             gm = gm.with_neural_models(
                 models.belief.clone(),
@@ -1568,7 +1574,7 @@ mod tests {
         };
         let expected = PreparedBelief::prepare_with_model(&state.view_for(pov), &net, rules)
             .unwrap()
-            .sample_worlds(2, &mut rng_for(4, 1, STREAM_PLAY_WORLD));
+            .sample_worlds_stratified(2, &mut rng_for(4, 1, STREAM_PLAY_WORLD));
         for ((a, b), direct) in sample(&state).iter().zip(sample(&other)).zip(expected) {
             assert_eq!(a.hands, direct.hands);
             assert_eq!(a.hands, b.hands);
