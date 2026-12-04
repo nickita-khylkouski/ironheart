@@ -116,6 +116,18 @@
   const roomHistory = new Map(); // roomName -> { lastVisitedAt, cooldownUntil, observedOpenTables, observedRatedPlayers, observedAvgElo, emptyStrikes }
 
   const ROOM_HISTORY_STORAGE_KEY = "ironheart_playok_room_history_v1";
+  const TAB_LEASE_STORAGE_KEY = "ironheart.playok.tab-lease.v1";
+  const TAB_LEASE_CHANNEL_NAME = "ironheart.playok.tab-lease.v1";
+  const TAB_LEASE_TTL_MS = 11000;
+  const TAB_LEASE_HEARTBEAT_MS = 3000;
+  const TAB_ID = (() => {
+    try {
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID();
+      }
+    } catch (_) {}
+    return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  })();
 
   let activeTableId = null;
   let currentOpenTableId = null;
@@ -128,9 +140,160 @@
   let lastSig = "";
   let autoJoinConfig = { enabled: false, allowJack: false };
   let autoJoinStatus = "";
+  let autoJoinPausedByTab = "";
   let lastJoinActionAt = 0;
   let createdByUsTableId = null;
   let pendingCreateTableAt = 0;
+  const peerTabLeases = new Map(); // tabId -> { tabId, username, mode, tableId, updatedAt, expiresAt }
+  let lastLeaseWriteAt = 0;
+  let lastWrittenLeaseSig = "";
+  let tabLeaseChannel = null;
+
+  function leasePriority(mode) {
+    if (mode === "active_game") return 3;
+    if (mode === "seated") return 2;
+    if (mode === "auto_join") return 1;
+    return 0;
+  }
+
+  function isSameAccountLease(lease) {
+    if (!lease || !lease.tabId || lease.tabId === TAB_ID) return false;
+    if (lease.username && myUsername && lease.username !== myUsername) return false;
+    return true;
+  }
+
+  function isLeaseFresh(lease, now = Date.now()) {
+    if (!lease || typeof lease !== "object" || !lease.tabId || !lease.mode) return false;
+    const updatedAt = Number(lease.updatedAt) || 0;
+    if (now - updatedAt > TAB_LEASE_TTL_MS) return false;
+    if (typeof lease.expiresAt === "number" && now >= lease.expiresAt) return false;
+    return true;
+  }
+
+  function readStoredTabLease() {
+    try {
+      const ls = window.localStorage;
+      if (!ls || typeof ls.getItem !== "function") return null;
+      const raw = ls.getItem(TAB_LEASE_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function writeStoredTabLease(lease) {
+    try {
+      const ls = window.localStorage;
+      if (!ls || typeof ls.setItem !== "function") return false;
+      ls.setItem(TAB_LEASE_STORAGE_KEY, JSON.stringify(lease));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function removeOwnStoredTabLease() {
+    try {
+      const ls = window.localStorage;
+      if (!ls || typeof ls.getItem !== "function" || typeof ls.removeItem !== "function") return;
+      const cur = readStoredTabLease();
+      if (cur && cur.tabId === TAB_ID) {
+        ls.removeItem(TAB_LEASE_STORAGE_KEY);
+      }
+    } catch (_) {}
+  }
+
+  function postTabLeaseMessage(msg) {
+    try {
+      if (tabLeaseChannel) tabLeaseChannel.postMessage(msg);
+    } catch (_) {}
+  }
+
+  function releaseTabLease() {
+    removeOwnStoredTabLease();
+    if (lastWrittenLeaseSig) {
+      lastWrittenLeaseSig = "";
+      lastLeaseWriteAt = 0;
+      postTabLeaseMessage({ type: "release", tabId: TAB_ID });
+    }
+  }
+
+  function formatTabPauseReason(lease) {
+    if (!lease) return "Paused: active in another tab";
+    if (lease.mode === "active_game") {
+      return lease.tableId
+        ? `Paused: playing #${lease.tableId} in another tab`
+        : "Paused: active game in another tab";
+    }
+    if (lease.mode === "seated") {
+      return lease.tableId
+        ? `Paused: seated #${lease.tableId} in another tab`
+        : "Paused: seated in another tab";
+    }
+    return "Paused: Auto-Join active in another tab";
+  }
+
+  function initTabLeaseChannel() {
+    const onPeerLeaseEvent = () => {
+      const wasPaused = Boolean(autoJoinPausedByTab);
+      const st = syncTabLease();
+      if (autoJoinConfig.enabled) {
+        if (st.paused) autoJoinStatus = st.reason;
+        else if (wasPaused) autoJoinStatus = "Resuming Auto-Join…";
+      }
+      publishState(false);
+    };
+    try {
+      if (typeof BroadcastChannel === "function") {
+        tabLeaseChannel = new BroadcastChannel(TAB_LEASE_CHANNEL_NAME);
+        tabLeaseChannel.onmessage = (ev) => {
+          const msg = ev && ev.data;
+          if (!msg || msg.tabId === TAB_ID) return;
+          if (msg.type === "claim" && msg.lease && isLeaseFresh(msg.lease)) {
+            peerTabLeases.set(msg.tabId, { ...msg.lease, _fromStorage: false });
+            onPeerLeaseEvent();
+          } else if (msg.type === "release" && msg.tabId) {
+            peerTabLeases.delete(msg.tabId);
+            onPeerLeaseEvent();
+          }
+        };
+      }
+    } catch (_) {
+      tabLeaseChannel = null;
+    }
+    try {
+      if (typeof window.addEventListener === "function") {
+        window.addEventListener("storage", (ev) => {
+          if (!ev || ev.key !== TAB_LEASE_STORAGE_KEY) return;
+          if (!ev.newValue) {
+            if (ev.oldValue) {
+              try {
+                const prev = JSON.parse(ev.oldValue);
+                if (prev && prev.tabId && prev.tabId !== TAB_ID) {
+                  peerTabLeases.delete(prev.tabId);
+                }
+              } catch (_) {}
+            }
+            onPeerLeaseEvent();
+            return;
+          }
+          try {
+            const next = JSON.parse(ev.newValue);
+            if (next && next.tabId && next.tabId !== TAB_ID && isLeaseFresh(next)) {
+              peerTabLeases.set(next.tabId, { ...next, _fromStorage: true });
+              onPeerLeaseEvent();
+            }
+          } catch (_) {}
+        });
+        window.addEventListener("beforeunload", releaseTabLease);
+        window.addEventListener("pagehide", releaseTabLease);
+      }
+    } catch (_) {}
+  }
+
+  initTabLeaseChannel();
 
   // PlayOK dynamic server config (from op=30/31)
   let playerColsMask = 0; // hr.js this.Wc (Re=1 tableNum, Ed=2 stat2, U=4 rating)
@@ -1049,6 +1212,7 @@
         upsertLobbyTable(b, s);
       }
       getOrCreateTable(tid);
+      syncTabLease();
       publishState(false);
       return;
     }
@@ -1063,6 +1227,7 @@
       if (activeTableId === tid) activeTableId = null;
       if (cachedHand?.tableId === tid) storeHand(null);
       tables.delete(tid);
+      syncTabLease();
       publishState(false);
       return;
     }
@@ -1123,17 +1288,24 @@
               saveRoomHistory();
             }
           }
+          t.matchEndedAt = 0;
+          t.startClickedAt = 0;
+          t.leaveAttemptedAt = 0;
+        } else {
+          if (t.gameOutcome === 8) t.matchEndedAt = 0;
+          if ((t.ja & 8) === 0 && (t.Ka & 8) === 0) t.startClickedAt = 0;
         }
         t.wasInGame = true;
-        t.matchEndedAt = 0;
-        t.startClickedAt = 0;
-        t.leaveAttemptedAt = 0;
       } else if (prevInGame && !nowInGame) {
         forgetHand(t);
-        // Match just ended!
+        // Match just ended! Clear previous match's pass cycle and Hand-13 marker.
         t.matchEndedAt = Date.now();
         t.joinedAt = t.matchEndedAt;
         t.startClickedAt = 0;
+        t.lastHand13At = 0;
+        t.lastPassDir = null;
+        t.lastPassHandSerial = 0;
+        t.unknownPassLoggedSerial = -1;
       } else if (!nowInGame && (t.ja & 8) === 0 && (t.Ka & 8) === 0) {
         t.startClickedAt = 0;
       }
@@ -1146,6 +1318,7 @@
         resetHandState(t);
         t.myHandRaw = [];
         t.myHandCodes = [];
+        t.lastHand13At = 0;
       }
       if (prevSeat !== t.mySeat && t.mySeat >= 0) {
         if (prevSeat >= 0) forgetHand(t);
@@ -1154,6 +1327,7 @@
         t.myHandRaw = [];
         t.myHandCodes = [];
         t.activeSeat = -1;
+        t.lastHand13At = 0;
         t.lastPassDir = null;
         t.lastPassHandSerial = 0;
         t.unknownPassLoggedSerial = -1;
@@ -1173,6 +1347,7 @@
         configureHostTableForMaxElo(t);
       }
 
+      syncTabLease();
       publishState(false);
       return;
     }
@@ -1368,8 +1543,13 @@
       }
       if (b[2] > 1) {
         t.gameOutcome = b[4];
-        if (t.gameOutcome !== 8 && t.matchEndedAt === 0 && t.wasInGame) {
-          t.matchEndedAt = Date.now();
+        if (t.gameOutcome !== 8) {
+          if (t.matchEndedAt === 0 && t.wasInGame) {
+            t.matchEndedAt = Date.now();
+          }
+          t.lastPassDir = null;
+          t.lastPassHandSerial = 0;
+          t.unknownPassLoggedSerial = -1;
         }
       }
 
@@ -1737,7 +1917,8 @@
     setTimeout(() => {
       if (!autoJoinConfig.enabled) return;
       if (reason === "ws_disconnected" && activeWs?.readyState === WebSocket.OPEN) return;
-      if (selectActiveTable()?.ja & 1) return;
+      const cur = selectActiveTable();
+      if (cur && cur.mySeat >= 0 && (cur.ja & 1) !== 0 && cur.gameOutcome === 8) return;
       try {
         const cleanUrl = `${window.location.origin}${window.location.pathname}`;
         if (window.location.hash) {
@@ -1754,8 +1935,9 @@
   function leaveTable(tableId, cooldownMs = 35000, retryUiClose = false) {
     if (!tableId) return;
     const t = tables.get(tableId);
-    // Never leave an active live match; only allow post-game / non-game / stuck terminal exits.
-    if (t && (t.ja & 1) !== 0 && t.gameOutcome === 8) return;
+    // Never leave an active live match we are seated in; only allow spectator exits,
+    // post-game exits, non-game exits, or stuck terminal exits.
+    if (t && t.mySeat >= 0 && (t.ja & 1) !== 0 && t.gameOutcome === 8) return;
     const now = Date.now();
     if (!recentLeaveAttempts.has(tableId)) {
       recentLeaveAttempts.set(tableId, now);
@@ -1779,17 +1961,146 @@
     }
   }
 
+  function syncTabLease(now = Date.now(), forceWrite = false) {
+    for (const [tid, lease] of peerTabLeases.entries()) {
+      if (!isLeaseFresh(lease, now) || lease._fromStorage) {
+        peerTabLeases.delete(tid);
+      }
+    }
+
+    const stored = readStoredTabLease();
+    if (stored && isLeaseFresh(stored, now) && isSameAccountLease(stored)) {
+      const existing = peerTabLeases.get(stored.tabId);
+      if (!existing || (stored.updatedAt || 0) >= (existing.updatedAt || 0)) {
+        peerTabLeases.set(stored.tabId, { ...stored, _fromStorage: !existing });
+      }
+    }
+
+    const t = selectActiveTable();
+    let desiredMode = null;
+    let desiredTableId = null;
+    if (t && t.mySeat >= 0 && (t.ja & 1) !== 0) {
+      desiredMode = "active_game";
+      desiredTableId = t.tableId;
+    } else if (t && t.mySeat >= 0) {
+      desiredMode = "seated";
+      desiredTableId = t.tableId;
+    } else if (autoJoinConfig.enabled) {
+      desiredMode = "auto_join";
+      desiredTableId = t ? t.tableId : null;
+    }
+
+    let blockingPeer = null;
+    const desiredPrio = leasePriority(desiredMode);
+    for (const lease of peerTabLeases.values()) {
+      if (!isLeaseFresh(lease, now) || !isSameAccountLease(lease)) continue;
+      const peerPrio = leasePriority(lease.mode);
+      if (desiredMode === "active_game") {
+        continue;
+      }
+      if (desiredMode === "seated") {
+        if (peerPrio > desiredPrio) {
+          if (!blockingPeer || peerPrio > leasePriority(blockingPeer.mode)) {
+            blockingPeer = lease;
+          }
+        } else if (peerPrio === desiredPrio) {
+          const storedWins = stored && isLeaseFresh(stored, now) && stored.tabId === lease.tabId;
+          const idWins = !stored && lease.tabId < TAB_ID;
+          if ((storedWins || idWins) && (!blockingPeer || peerPrio > leasePriority(blockingPeer.mode))) {
+            blockingPeer = lease;
+          }
+        }
+      } else if (desiredMode === "auto_join") {
+        if (peerPrio > 1) {
+          if (!blockingPeer || peerPrio > leasePriority(blockingPeer.mode)) {
+            blockingPeer = lease;
+          }
+        } else if (peerPrio === 1) {
+          if (stored && isLeaseFresh(stored, now)) {
+            if (isSameAccountLease(stored) && (!blockingPeer || leasePriority(blockingPeer.mode) < 1)) {
+              blockingPeer = stored;
+            }
+          } else if (lease.tabId < TAB_ID && (!blockingPeer || leasePriority(blockingPeer.mode) < 1)) {
+            blockingPeer = lease;
+          }
+        }
+      }
+    }
+
+    if (!desiredMode) {
+      releaseTabLease();
+      autoJoinPausedByTab = "";
+      return { paused: false, reason: "", blockingPeer: null };
+    }
+
+    if (blockingPeer) {
+      if (desiredMode === "auto_join") {
+        releaseTabLease();
+      }
+      autoJoinPausedByTab = formatTabPauseReason(blockingPeer);
+      return { paused: true, reason: autoJoinPausedByTab, blockingPeer };
+    }
+
+    autoJoinPausedByTab = "";
+    const sig = `${desiredMode}:${desiredTableId || ""}:${myUsername || ""}`;
+    const storedIsOursOrStaleOrLower =
+      !stored ||
+      !isLeaseFresh(stored, now) ||
+      stored.tabId === TAB_ID ||
+      !isSameAccountLease(stored) ||
+      leasePriority(desiredMode) > leasePriority(stored.mode);
+    const needHeartbeat =
+      forceWrite ||
+      sig !== lastWrittenLeaseSig ||
+      now - lastLeaseWriteAt >= TAB_LEASE_HEARTBEAT_MS ||
+      storedIsOursOrStaleOrLower;
+
+    if (needHeartbeat && storedIsOursOrStaleOrLower) {
+      const lease = {
+        tabId: TAB_ID,
+        username: myUsername || "",
+        mode: desiredMode,
+        tableId: desiredTableId,
+        updatedAt: now,
+        expiresAt: now + TAB_LEASE_TTL_MS,
+      };
+      writeStoredTabLease(lease);
+      const afterWrite = readStoredTabLease();
+      if (
+        desiredMode === "auto_join" &&
+        afterWrite &&
+        isLeaseFresh(afterWrite, now) &&
+        isSameAccountLease(afterWrite)
+      ) {
+        peerTabLeases.set(afterWrite.tabId, { ...afterWrite, _fromStorage: true });
+        autoJoinPausedByTab = formatTabPauseReason(afterWrite);
+        return { paused: true, reason: autoJoinPausedByTab, blockingPeer: afterWrite };
+      }
+      lastWrittenLeaseSig = sig;
+      lastLeaseWriteAt = now;
+      postTabLeaseMessage({ type: "claim", tabId: TAB_ID, lease });
+    }
+
+    return { paused: false, reason: "", blockingPeer: null };
+  }
+
   function autoJoinTick() {
+    const now = Date.now();
+    const leaseState = syncTabLease(now);
+
     if (!autoJoinConfig.enabled) {
       autoJoinStatus = "";
       return;
     }
 
-    const now = Date.now();
-
     // Watchdog 0: WebSocket closed / dropped unexpectedly (e.g. post-abandonment kick or network drop)
     if (!activeWs || activeWs.readyState !== WebSocket.OPEN) {
       if (wsConnectedEver) {
+        if (leaseState.paused) {
+          autoJoinStatus = leaseState.reason;
+          publishState(false);
+          return;
+        }
         if (!wsDisconnectedAt) wsDisconnectedAt = now;
         const downSec = Math.round((now - wsDisconnectedAt) / 1000);
         autoJoinStatus = `WS disconnected (${downSec}s) — waiting…`;
@@ -1805,10 +2116,6 @@
       return;
     }
 
-    if (now - lastJoinActionAt < 1800) return;
-    if (pendingCreateTableAt && now - pendingCreateTableAt < 10000) return;
-    pendingCreateTableAt = 0;
-
     const t = selectActiveTable();
     const rating = readMyRatingFromDom();
     const roomTag = currentRoomName ? `${currentRoomName} · ` : "";
@@ -1817,6 +2124,24 @@
     if (t && t.mySeat >= 0 && (t.ja & 1) !== 0) {
       // Watchdog 1a: Terminal gameOutcome reported (e.g. abandonment/finish) but table stayed stuck > 45s
       if (t.gameOutcome !== 8 && t.matchEndedAt > 0 && now - t.matchEndedAt > 45000) {
+        const firstLeaveAt = recentLeaveAttempts.get(t.tableId) || 0;
+        if (firstLeaveAt > 0 && now - firstLeaveAt > 30000) {
+          recoverToLobby("post_match_stuck", {
+            tableId: t.tableId,
+            gameOutcome: t.gameOutcome,
+            stuckMs: now - t.matchEndedAt,
+          });
+          return;
+        }
+        if (now - lastJoinActionAt < 1800) return;
+        if (t.leaveAttemptedAt > 0) {
+          if (now - t.leaveAttemptedAt >= 4000) {
+            lastJoinActionAt = now;
+            leaveTable(t.tableId, 45000, true);
+            publishState(false);
+          }
+          return;
+        }
         autoJoinStatus = `Post-match stuck #${t.tableId} → recovering`;
         lastJoinActionAt = now;
         emitBridgeEvent("watchdog_recovery", {
@@ -1833,6 +2158,18 @@
       autoJoinStatus = `${roomTag}Playing #${t.tableId} (Elo ${rating})`;
       return;
     }
+
+    // Multi-tab guard: pause Auto-Join while another tab holds an active-game, seated, or leader lease
+    // (still allow in-flight leaveTable retries below to complete cleanly).
+    if (leaseState.paused && !(t && t.leaveAttemptedAt > 0)) {
+      autoJoinStatus = leaseState.reason;
+      publishState(false);
+      return;
+    }
+
+    if (now - lastJoinActionAt < 1800) return;
+    if (pendingCreateTableAt && now - pendingCreateTableAt < 10000) return;
+    pendingCreateTableAt = 0;
 
     // Case 2: Currently seated at a table waiting (pre-game or post-game)
     if (t && t.mySeat >= 0) {
@@ -1912,7 +2249,7 @@
       }
 
       // 2d. Clicked start, waiting on others > 15s -> leave & find fresh game!
-      if (alreadyClickedStart && t.startClickedAt > 0 && now - t.startClickedAt > 15000) {
+      if ((alreadyClickedStart || (t.ja & 8) !== 0) && t.startClickedAt > 0 && now - t.startClickedAt > 15000) {
         autoJoinStatus = `Start stalled #${t.tableId} → next table`;
         lastJoinActionAt = now;
         leaveTable(t.tableId, 30000);
@@ -1924,7 +2261,7 @@
       const ltSelf = lobbyTables.get(t.tableId);
       const myFilled = ltSelf ? ltSelf.filledCount : 1;
       const waitedMs = now - (t.joinedAt || now);
-      if (waitedMs > 6000 && myFilled < 4) {
+      if (waitedMs > 6000 && myFilled < 4 && !alreadyClickedStart && !recentlyClickedStart) {
         const better = findBestJoinableTable(autoJoinConfig.allowJack, myFilled + 1, t.tableId);
         if (better) {
           autoJoinStatus = `Hopping #${t.tableId} (${myFilled}/4) → #${better.tableId} (${better.filledCount}/4)`;
@@ -2005,7 +2342,7 @@
       if (t.leaveAttemptedAt > 0) {
         if (now - t.leaveAttemptedAt >= 4000) {
           lastJoinActionAt = now;
-          leaveTable(t.tableId, 35000);
+          leaveTable(t.tableId, 35000, true);
           publishState(false);
         }
         return;
@@ -2144,6 +2481,7 @@
         ws_connected: wsConnected,
         lobby_std_open: openStdCount,
         auto_join_status: autoJoinStatus,
+        auto_join_paused: Boolean(autoJoinPausedByTab),
         hand: [],
         legal_moves: [],
         passed_out: [],
@@ -2277,6 +2615,7 @@
       ws_connected: wsConnected,
       lobby_std_open: openStdCount,
       auto_join_status: autoJoinStatus,
+      auto_join_paused: Boolean(autoJoinPausedByTab),
       hand: t.myHandCodes.slice(),
       legal_moves: legalMoves,
       passed_out: t.passedOut.slice(),
@@ -2388,7 +2727,7 @@
     const snap = snapshotState();
     if (snap.phase !== "deal" && snap.phase !== "hand_over") return;
     t.busyUntil = Date.now() + 400;
-    t.startClickedAt = Date.now();
+    if (!t.startClickedAt) t.startClickedAt = Date.now();
     emitBridgeEvent("ready_send", { tableId: t.tableId, sent: sendWsInts([85, t.tableId]) });
   }
 
@@ -2419,6 +2758,7 @@
       ws: snap.ws_connected,
       lo: snap.lobby_std_open,
       aj: snap.auto_join_status,
+      ajp: snap.auto_join_paused,
     });
     if (force || sig !== lastSig) {
       lastSig = sig;
@@ -2456,6 +2796,7 @@
         if (wasDisconnected) {
           emitBridgeEvent("ws_reconnected", { downMs, tableId: activeTableId });
         }
+        syncTabLease();
         publishState(true);
       });
       ws.addEventListener("close", (ev) => {
@@ -2522,6 +2863,8 @@
         autoJoinTick();
       } else {
         autoJoinStatus = "";
+        autoJoinPausedByTab = "";
+        syncTabLease();
       }
       publishState(true);
     } else if (msg.type === "JOIN_NOW") {
@@ -2530,6 +2873,7 @@
       autoJoinConfig.enabled = true;
       autoJoinTick();
       autoJoinConfig.enabled = prev;
+      if (!prev && !selectActiveTable()) releaseTabLease();
       publishState(true);
     } else if (msg.type === "FORCE_SYNC") {
       publishState(true);

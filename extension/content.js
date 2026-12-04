@@ -592,8 +592,9 @@
       const pts = latestState.tableId ? ` · ${latestState.target_score || 75}pt` : "";
       const jw = latestState.jack_minus_10 ? " ⚠J♦" : "";
       const wsTag = latestState.ws_connected === false ? " · WS OFF" : "";
+      const tabTag = latestState.auto_join_paused ? " · ⏸Tab" : "";
       const rmPrefix = rm ? ` · ${rm}` : "";
-      extraTag = `${rmPrefix}${elo ? ` · ${elo}` : ""}${pts}${jw}${wsTag}`;
+      extraTag = `${rmPrefix}${elo ? ` · ${elo}` : ""}${pts}${jw}${wsTag}${tabTag}`;
     }
     const usingNative = settings.engine !== "wasm" && nativeOnline;
     if (el) {
@@ -849,7 +850,7 @@
       const stillSameKey = expectedKey === null || lastEvalKey === expectedKey;
       if (!stillSamePhase || !stillSameKey) return;
 
-      const wantDeal = settings.autoDeal && (expectedPhase === "deal" || expectedPhase === "hand_over");
+      const wantDeal = settings.autoDeal && !latestState.auto_join_paused && (expectedPhase === "deal" || expectedPhase === "hand_over");
       const wantPlay =
         settings.autoPlay &&
         (expectedPhase === "pass" ||
@@ -874,9 +875,10 @@
     const phase = latestState.phase;
 
     if (settings.autoDeal && (phase === "deal" || phase === "hand_over")) {
+      if (latestState.auto_join_paused) return;
       autoTimer = setTimeout(() => {
         autoTimer = null;
-        if (!settings.autoDeal || !latestState || latestState.phase !== phase) return;
+        if (!settings.autoDeal || !latestState || latestState.phase !== phase || latestState.auto_join_paused) return;
         sendToPage("DEAL_OR_NEXT");
         scheduleAutoRetry(phase, null);
       }, Math.max(400, settings.delayMs));
@@ -887,13 +889,14 @@
 
     if (phase === "confirm_ok" || phase === "moon_choice") {
       const jitter = Math.floor(Math.random() * 100);
+      const moonObj = latestState.site === "playok" ? "winner_take_all" : latestState.objective;
       autoTimer = setTimeout(() => {
         autoTimer = null;
         if (!settings.autoPlay || !latestState || latestState.phase !== phase) return;
         executeRecommended();
         scheduleAutoRetry(phase, null);
       }, Math.max(phase === "moon_choice" && getOptimalMoonDecision(
-        latestState.match_scores, latestState.target_score, latestState.objective
+        latestState.match_scores, latestState.target_score, moonObj
       ).source === "js_fallback" ? 1200 : 220, settings.delayMs) + jitter);
       return;
     }
@@ -1539,7 +1542,20 @@
             : "Hand Complete";
       }
       if (candsEl) {
-        candsEl.innerHTML = `<div class="ih-label" style="font-size:11px;">Scores: You ${state.match_scores[0]} · L ${state.match_scores[1]} · T ${state.match_scores[2]} · R ${state.match_scores[3]}</div>`;
+        const scoreLine = `Scores: You ${state.match_scores[0]} · L ${state.match_scores[1]} · T ${state.match_scores[2]} · R ${state.match_scores[3]}`;
+        candsEl.innerHTML = "";
+        if (state.auto_join_paused && state.auto_join_status) {
+          const pauseDiv = document.createElement("div");
+          pauseDiv.className = "ih-label";
+          pauseDiv.style.fontSize = "11px";
+          pauseDiv.textContent = state.auto_join_status;
+          candsEl.appendChild(pauseDiv);
+        }
+        const scoreDiv = document.createElement("div");
+        scoreDiv.className = "ih-label";
+        scoreDiv.style.fontSize = "11px";
+        scoreDiv.textContent = scoreLine;
+        candsEl.appendChild(scoreDiv);
       }
       if (playBtn) {
         playBtn.textContent =

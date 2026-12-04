@@ -8,8 +8,8 @@ import vm from "node:vm";
 const bridgePath = path.resolve("extension/playok_bridge.js");
 const bridgeSrc = fs.readFileSync(bridgePath, "utf8");
 
-function createHarness(storageMap = new Map()) {
-  let now = 1_700_000_000_000;
+function createHarness(storageMap = new Map(), opts = {}) {
+  const clock = opts.clock || { now: 1_700_000_000_000 };
   let nextTimerId = 1;
   const timers = new Map();
   const sentPackets = [];
@@ -46,18 +46,37 @@ function createHarness(storageMap = new Map()) {
     }
   }
 
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      if (opts.bcPeers) opts.bcPeers.add(this);
+    }
+    postMessage(data) {
+      if (!opts.bcPeers) return;
+      for (const peer of opts.bcPeers) {
+        if (peer !== this && peer.name === this.name && typeof peer.onmessage === "function") {
+          peer.onmessage({ data });
+        }
+      }
+    }
+    close() {
+      if (opts.bcPeers) opts.bcPeers.delete(this);
+    }
+  }
+
   const fakeDate = function (...args) {
-    if (args.length === 0) return new Date(now);
+    if (args.length === 0) return new Date(clock.now);
     return new Date(...args);
   };
-  fakeDate.now = () => now;
+  fakeDate.now = () => clock.now;
   fakeDate.UTC = Date.UTC;
   fakeDate.parse = Date.parse;
   fakeDate.prototype = Date.prototype;
 
   const schedule = (fn, delay, recurring) => {
     const id = nextTimerId++;
-    timers.set(id, { id, fn, at: now + Math.max(0, Number(delay) || 0), delay: Math.max(1, Number(delay) || 1), recurring });
+    timers.set(id, { id, fn, at: clock.now + Math.max(0, Number(delay) || 0), delay: Math.max(1, Number(delay) || 1), recurring });
     return id;
   };
   const cancel = (id) => timers.delete(id);
@@ -96,10 +115,17 @@ function createHarness(storageMap = new Map()) {
       }
     },
   };
+  if (opts.localStorageMap) {
+    windowObj.localStorage = {
+      getItem: (k) => (opts.localStorageMap.has(k) ? opts.localStorageMap.get(k) : null),
+      setItem: (k, v) => opts.localStorageMap.set(k, String(v)),
+      removeItem: (k) => opts.localStorageMap.delete(k),
+    };
+  }
 
   const documentObj = {
     querySelector: () => null,
-    querySelectorAll: () => [],
+    querySelectorAll: (sel) => (sel === "button" && Array.isArray(opts.buttons) ? opts.buttons : []),
   };
 
   const sandbox = {
@@ -126,6 +152,9 @@ function createHarness(storageMap = new Map()) {
     parseFloat,
     isNaN,
   };
+  if (opts.bcPeers) {
+    sandbox.BroadcastChannel = FakeBroadcastChannel;
+  }
 
   vm.runInNewContext(bridgeSrc, sandbox, { filename: "playok_bridge.js" });
 
@@ -143,8 +172,11 @@ function createHarness(storageMap = new Map()) {
     }
   }
 
-  function advance(ms) {
-    const target = now + ms;
+  function emitWindow(type, ev = {}) {
+    for (const fn of windowListeners.get(type) || []) fn(ev);
+  }
+
+  function runTimersUntil(target) {
     while (true) {
       let next = null;
       for (const t of timers.values()) {
@@ -153,15 +185,19 @@ function createHarness(storageMap = new Map()) {
         }
       }
       if (!next) break;
-      now = next.at;
+      clock.now = next.at;
       if (next.recurring) {
-        next.at = now + next.delay;
+        next.at = clock.now + next.delay;
       } else {
         timers.delete(next.id);
       }
       next.fn();
     }
-    now = target;
+    clock.now = target;
+  }
+
+  function advance(ms) {
+    runTimersUntil(clock.now + ms);
   }
 
   function clearSent() {
@@ -177,6 +213,8 @@ function createHarness(storageMap = new Map()) {
     },
     serverSend,
     hudSend,
+    emitWindow,
+    runTimersUntil,
     advance,
     clearSent,
     sentPackets,
@@ -1143,4 +1181,213 @@ const playState = {
   assert.equal(h.latestState.hand.length, 13, "op=88 must not wipe freshly dealt 13-card rack");
   console.log("PASS Test 27: rematch op=90 arriving before op=88 preserves Hand 1 rack and prompt");
 }
-console.log("All 27 PlayOK simulation tests passed");
+{
+  // Test 28: Multi-tab Auto-Join guard — active game in Tab A (even with Auto-Join OFF) pauses Tab B;
+  // leader lock prevents simultaneous lobby joins; closing table or pagehide releases lock cleanly.
+  const sharedLs = new Map();
+  const bcPeers = new Set();
+  const clock = { now: 1_700_000_000_000 };
+  const advanceTabs = (tabs, totalMs, stepMs = 500) => {
+    const end = clock.now + totalMs;
+    while (clock.now < end) {
+      const target = Math.min(end, clock.now + stepMs);
+      for (const tab of tabs) tab.runTimersUntil(target);
+    }
+  };
+
+  const tabA = createHarness(new Map(), { localStorageMap: sharedLs, bcPeers, clock });
+  const tabB = createHarness(new Map(), { localStorageMap: sharedLs, bcPeers, clock });
+
+  for (const tab of [tabA, tabB]) {
+    tab.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+    tab.serverSend({ i: [32, 0], s: ["amsterdam (40)"] });
+    tab.serverSend({ i: [70, 224, 0, 1, 1, 1, 0], s: ["75, 7m", "a", "b", "c", ""] });
+  }
+
+  // Tab A enters active game #201 with Auto-Join OFF
+  tabA.serverSend({ i: [73, 201] });
+  tabA.serverSend({ i: [88, 201, 4, 1, 0] });
+
+  // Tab B turns Auto-Join ON in lobby: must pause and NOT join #224
+  tabB.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.equal(tabB.latestState.auto_join_paused, true, "Tab B must pause while Tab A is playing #201");
+  assert.match(tabB.latestState.auto_join_status, /201/, "pause status must identify active table #201");
+  advanceTabs([tabA, tabB], 8000);
+  assert.equal(tabB.sentPackets.some(p => p.i[0] === 72 || p.i[0] === 71 || p.i[0] === 20), false, "paused Tab B must not join/create/switch");
+
+  // Tab A closes #201 (op=74): Tab B resumes Auto-Join and joins #224!
+  tabA.serverSend({ i: [74, 201] });
+  advanceTabs([tabA, tabB], 2500);
+  assert.equal(tabB.latestState.auto_join_paused, false, "Tab B must resume after Tab A closes #201");
+  assert.ok(tabB.sentPackets.some(p => p.i[0] === 72 && p.i[1] === 224), "Tab B must join #224 once Tab A releases");
+
+  // Tab C opens in lobby while Tab B holds leader lock -> Tab C pauses until Tab B unloads (pagehide)
+  const tabC = createHarness(new Map(), { localStorageMap: sharedLs, bcPeers, clock });
+  tabC.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  tabC.serverSend({ i: [32, 0], s: ["amsterdam (40)"] });
+  tabC.serverSend({ i: [70, 225, 0, 1, 1, 1, 0], s: ["75, 7m", "d", "e", "f", ""] });
+  tabC.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.equal(tabC.latestState.auto_join_paused, true, "Tab C must pause while Tab B holds leader lease");
+  assert.equal(tabC.sentPackets.some(p => p.i[0] === 72), false);
+
+  tabB.emitWindow("pagehide");
+  advanceTabs([tabC], 2500);
+  assert.equal(tabC.latestState.auto_join_paused, false, "Tab C must resume immediately after Tab B pagehide");
+  assert.ok(tabC.sentPackets.some(p => p.i[0] === 72 && p.i[1] === 225), "Tab C must join #225 after Tab B unloads");
+  console.log("PASS Test 28: multi-tab Auto-Join guard pauses on active game/leader lock and releases on op=74/pagehide");
+}
+{
+  // Test 29: Multi-tab lease TTL expiration (11s) prevents deadlock if a tab crashes without pagehide.
+  const sharedLs = new Map();
+  const clock = { now: 1_700_000_000_000 };
+  const tabA = createHarness(new Map(), { localStorageMap: sharedLs, clock });
+  const tabB = createHarness(new Map(), { localStorageMap: sharedLs, clock });
+
+  tabA.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  tabA.serverSend({ i: [73, 201] });
+  tabA.serverSend({ i: [88, 201, 4, 1, 0] }); // writes active_game lease at t=0
+
+  tabB.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  tabB.serverSend({ i: [32, 0], s: ["amsterdam (40)"] });
+  tabB.serverSend({ i: [70, 224, 0, 1, 1, 1, 0], s: ["75, 7m", "a", "b", "c", ""] });
+  tabB.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.equal(tabB.latestState.auto_join_paused, true);
+
+  // Advance Tab B ONLY (Tab A crashed and stops refreshing heartbeat)
+  tabB.advance(8000);
+  assert.equal(tabB.latestState.auto_join_paused, true, "lease remains valid under 11s TTL");
+  assert.equal(tabB.sentPackets.some(p => p.i[0] === 72), false);
+
+  tabB.advance(4500); // > 11s TTL elapsed
+  assert.equal(tabB.latestState.auto_join_paused, false, "stale lease expires cleanly after 11s TTL");
+  assert.ok(tabB.sentPackets.some(p => p.i[0] === 72 && p.i[1] === 224), "Tab B resumes and joins #224");
+  console.log("PASS Test 29: crashed tab lease expires cleanly after TTL without deadlocking Auto-Join");
+}
+{
+  // Test 30: Seated waiting Tab B must NOT click Start [85] (and content.js must NOT auto-DEAL_OR_NEXT)
+  // while Tab A is in an active game.
+  const sharedLs = new Map();
+  const bcPeers = new Set();
+  const clock = { now: 1_700_000_000_000 };
+  const tabA = createHarness(new Map(), { localStorageMap: sharedLs, bcPeers, clock });
+  const tabB = createHarness(new Map(), { localStorageMap: sharedLs, bcPeers, clock });
+
+  tabA.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  tabA.serverSend({ i: [73, 201] });
+  tabA.serverSend({ i: [88, 201, 4, 1, 0] });
+
+  tabB.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  tabB.serverSend({ i: [73, 224] });
+  tabB.serverSend({ i: [88, 224, 4, 8, 0] }); // seated 4/4 waiting, canClickStart = true
+  tabB.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  tabB.advance(5000);
+  assert.equal(tabB.latestState.auto_join_paused, true);
+  assert.equal(tabB.sentPackets.some(p => p.i[0] === 85), false, "paused Tab B must not click Start [85]");
+
+  const ch = contentHarness();
+  ch.state({ ...playState, phase: "deal", auto_join_paused: true, auto_join_status: "Paused: playing #201 in another tab" });
+  assert.equal(ch.posted.some(m => m.type === "DEAL_OR_NEXT"), false);
+  // Also test content.js when autoDeal: true is loaded from storage: auto_join_paused must suppress DEAL_OR_NEXT!
+  {
+    const posted2 = [], timers2 = new Map(), listeners2 = {};
+    let tid2 = 0;
+    const win2 = {
+      location: { hostname: "www.playok.com" },
+      addEventListener(type, fn) { listeners2[type] = fn; },
+      postMessage(msg) { posted2.push(msg); },
+    };
+    const chrome2 = {
+      storage: { local: { get(_keys, cb) { cb({ ironheart_settings: { autoDeal: true, autoPlay: true, upgradedToUltraV42: true, upgradedToV5Engine: true } }); }, set() {} } },
+      runtime: { id: "test", sendMessage() {} },
+    };
+    const fakeEl = () => ({ style: {}, classList: { add() {}, toggle() {} }, addEventListener() {}, appendChild() {} });
+    vm.runInNewContext(fs.readFileSync("extension/content.js", "utf8"), {
+      window: win2, chrome: chrome2, crypto: globalThis.crypto, console,
+      document: {
+        getElementById: () => null,
+        createElement: () => ({ ...fakeEl(), querySelector: fakeEl }),
+        body: { appendChild() {} },
+      },
+      setTimeout(fn, ms) { timers2.set(++tid2, { fn, ms }); return tid2; },
+      clearTimeout(id) { timers2.delete(id); },
+      setInterval() { return 1; },
+    });
+    await new Promise(r => setImmediate(r));
+    posted2.length = 0;
+    listeners2.message({ source: win2, data: { source: "IRONHEART_PAGE", type: "STATE", payload: { ...playState, phase: "deal", auto_join_paused: true, auto_join_status: "Paused: playing #201 in another tab" } } });
+    for (const t of timers2.values()) t.fn();
+    assert.equal(posted2.some(m => m.type === "DEAL_OR_NEXT"), false, "content.js must NOT auto-DEAL_OR_NEXT when auto_join_paused is true");
+  }
+  console.log("PASS Test 30: seated second tab pauses Start [85] while another tab is in an active game");
+}
+{
+  // Test 31: Spectator Case 3 leaves an already-in-game table (mySeat=-1, ja&1=1, gameOutcome=8)
+  // and passes retryUiClose=true on the 4s retry to click the close "X" button.
+  let closeClicks = 0;
+  const fakeCloseBtn = { textContent: "X", offsetParent: {}, click() { closeClicks++; } };
+  const h = createHarness(new Map(), { buttons: [fakeCloseBtn] });
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [32, 0], s: ["amsterdam (40)"] });
+  h.serverSend({ i: [73, 150] });
+  h.serverSend({ i: [88, 150, 0, 1, -1] }); // spectating live game (ja=1, mySeat=-1, gameOutcome=8)
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+
+  assert.ok(h.sentPackets.some(p => p.i[0] === 73 && p.i[1] === 150), "spectator must send [73, 150] even when ja&1=1");
+  assert.equal(closeClicks, 0, "initial leave must not click X");
+  h.clearSent();
+  h.advance(4500);
+  assert.ok(h.sentPackets.some(p => p.i[0] === 73 && p.i[1] === 150), "4s retry must re-send [73, 150]");
+  assert.equal(closeClicks, 1, "Case 3 4s retry must pass retryUiClose=true and click X");
+  console.log("PASS Test 31: spectator leaves live-game table and clicks X on 4s retry");
+}
+{
+  // Test 32: Watchdog 1a (ja&1!==0, gameOutcome!==8, >45s post-match) retries with retryUiClose=true without spamming watchdog_recovery,
+  // and recovers via page reload if still stuck >30s after first leave.
+  let closeClicks = 0;
+  const fakeCloseBtn = { textContent: "X", offsetParent: {}, click() { closeClicks++; } };
+  const h = createHarness(new Map(), { buttons: [fakeCloseBtn] });
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [73, 180] });
+  h.serverSend({ i: [88, 180, 4, 1, 0] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  // Match ends with terminal outcome=0 in op=90 while ja&1 remains 1
+  h.serverSend({ i: [90, 180, 2, 0, 0, 0] });
+  // Even if an op=88 with ja=1 arrives, matchEndedAt must NOT be wiped when gameOutcome !== 8
+  h.serverSend({ i: [88, 180, 4, 1, 0] });
+
+  h.advance(46500);
+  assert.equal(h.sentPackets.filter(p => p.i[0] === 73 && p.i[1] === 180).length, 1, "Watchdog 1a sends initial [73, 180]");
+  assert.equal(closeClicks, 0);
+  assert.equal(h.postedEvents.filter(e => e.event === "watchdog_recovery" && e.reason === "post_match_stuck_in_game").length, 1);
+
+  h.advance(4500);
+  assert.equal(closeClicks, 1, "Watchdog 1a 4s retry passes retryUiClose=true");
+  assert.equal(h.postedEvents.filter(e => e.event === "watchdog_recovery" && e.reason === "post_match_stuck_in_game").length, 1, "must not spam watchdog_recovery");
+
+  h.advance(27000); // >30s since first leave -> recoverToLobby reloads even though ja&1=1 (gameOutcome!==8)
+  assert.equal(h.reloadCount, 1, "recoverToLobby must reload stuck terminal post-match table");
+  console.log("PASS Test 32: Watchdog 1a preserves matchEndedAt, retries with X at 4s, and hard-recovers at 30s");
+}
+{
+  // Test 33: Match 1 pass direction ('left') must NOT leak into Match 2 Hand 1 when Match 2 op=90 arrives before op=88.
+  const h = createHarness();
+  seat(h.serverSend, 215);
+  const hand13a = Array.from({ length: 13 }, (_, i) => encodeCardRaw(i + 2, 2));
+  // Match 1 Hand 1: left pass (pc=3)
+  h.serverSend(frame(215, [...rack(hand13a), 14, 0, 3, 0, 6, 1, 0, 1, 3, 0], 0));
+  assert.equal(h.latestState.pass_dir, "left");
+  // Simulate 1 trick played so isNewDeal triggers on next deal
+  h.serverSend(frame(215, [11, 4, hand13a[0], 128 + encodeCardRaw(3, 1), 256 + encodeCardRaw(4, 1), 384 + encodeCardRaw(5, 1)]));
+  assert.equal(h.latestState.completed_tricks.length, 1);
+  // Match 1 ends
+  h.serverSend({ i: [88, 215, 4, 4, 0] });
+  h.advance(1000);
+  // Match 2 Hand 1 op=90 arrives BEFORE op=88, with pc=0 (missing pass dir)
+  const hand13b = Array.from({ length: 13 }, (_, i) => encodeCardRaw(i + 2, 1));
+  h.serverSend(frame(215, [...rack(hand13b), 14, 0, 0, 0, 6, 1, 0, 1, 3, 0], 0));
+  h.serverSend({ i: [88, 215, 4, 1, 0] });
+  assert.equal(h.latestState.phase, "pass");
+  assert.equal(h.latestState.pass_dir, "hold", "Match 2 Hand 1 must NOT infer 'right' from Match 1's cleared pass cycle");
+  console.log("PASS Test 33: Match 1 pass cycle cleared on match end so Match 2 op=90 never leaks stale pass_dir");
+}
+console.log("All 33 PlayOK simulation tests passed");
