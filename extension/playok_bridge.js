@@ -2177,7 +2177,18 @@
       if (!autoJoinConfig.enabled) return;
       if (reason === "ws_disconnected" && activeWs?.readyState === WebSocket.OPEN) return;
       const cur = selectActiveTable();
-      if (cur && cur.mySeat >= 0 && (cur.ja & 1) !== 0 && cur.gameOutcome === 8) return;
+      // Only guard against interrupting a live game when the WebSocket is still alive;
+      // if reason === "ws_disconnected", `cur` is stale pre-disconnect state and blocking
+      // reload would deadlock forever on PlayOK's "CONNECT" screen.
+      if (
+        reason !== "ws_disconnected" &&
+        cur &&
+        cur.mySeat >= 0 &&
+        (cur.ja & 1) !== 0 &&
+        cur.gameOutcome === 8
+      ) {
+        return;
+      }
       try {
         // PlayOK serves BOTH the main landing screen and the live Hearts game client at /en/hearts/.
         // Priming the one-shot kbeta=hr cookie (matching PlayOK's gstart('hr', 0)) + stripping #hash
@@ -2362,13 +2373,41 @@
         }
         if (!wsDisconnectedAt) wsDisconnectedAt = now;
         const downSec = Math.round((now - wsDisconnectedAt) / 1000);
-        autoJoinStatus = `WS disconnected (${downSec}s) — waiting…`;
+        // Fast path: if PlayOK shows a visible "CONNECT" reconnect button, click it immediately
+        // (with 10s cooldown) so mid-game disconnects reconnect in-place without abandoning!
+        let clickedConnect = false;
+        if (now - lastJoinActionAt >= 10000) {
+          try {
+            const connectBtn = Array.from(document.querySelectorAll("button")).find(
+              (b) =>
+                b.offsetParent !== null &&
+                b.textContent &&
+                b.textContent.trim().toUpperCase() === "CONNECT"
+            );
+            if (connectBtn) {
+              lastJoinActionAt = now;
+              connectBtn.click();
+              clickedConnect = true;
+              autoJoinStatus = `WS disconnected (${downSec}s) → clicking CONNECT…`;
+              emitBridgeEvent("watchdog_click_connect", {
+                disconnectedMs: now - wsDisconnectedAt,
+                tableId: activeTableId,
+              });
+              publishState(true);
+            }
+          } catch (_) {
+            // ignore in non-browser env
+          }
+        }
+        if (!clickedConnect) {
+          autoJoinStatus = `WS disconnected (${downSec}s) — waiting…`;
+        }
         if (now - wsDisconnectedAt > 45000) {
           recoverToLobby("ws_disconnected", {
             disconnectedMs: now - wsDisconnectedAt,
             tableId: activeTableId,
           });
-        } else {
+        } else if (!clickedConnect) {
           publishState(false);
         }
       } else {
