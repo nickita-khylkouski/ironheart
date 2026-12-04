@@ -737,7 +737,10 @@
       }
     } else {
       if (!t.completedTricks.length) return hand.includes("2C") ? ["2C"] : [];
-      if (!broken && hand.some(c => c[1] !== "H")) return hand.filter(c => c[1] !== "H");
+      if (!broken) {
+        const nonPenalty = hand.filter(c => c[1] !== "H" && c !== "QS");
+        if (nonPenalty.length) return nonPenalty;
+      }
     }
     return hand;
   }

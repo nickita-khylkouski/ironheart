@@ -455,7 +455,11 @@ impl PreparedBelief {
             locked_bits |= base[opp].0;
         }
         let pool = CardSet(unseen.0 & !locked_bits);
-        let free_cards: Vec<u8> = pool.iter().map(|c| c.0).collect();
+        let mut free_cards: Vec<u8> = pool.iter().map(|c| c.0).collect();
+        if let Some(qs_pos) = free_cards.iter().position(|&c| c == 36) {
+            let last = free_cards.len() - 1;
+            free_cards.swap(qs_pos, last);
+        }
         if free_cards.len() != caps.iter().sum::<usize>() {
             return ierr(format!(
                 "free pool {} != sum capacities {:?}",
@@ -617,6 +621,15 @@ impl PreparedBelief {
         rng: &mut R,
         scratch: &mut SampleScratch,
     ) -> SampledWorld {
+        self.sample_with_scratch_u(rng, scratch, None)
+    }
+
+    fn sample_with_scratch_u<R: Rng + ?Sized>(
+        &self,
+        rng: &mut R,
+        scratch: &mut SampleScratch,
+        first_u: Option<f32>,
+    ) -> SampledWorld {
         let n = self.free_cards.len();
         let (c0, c1) = (self.dp_c0, self.dp_c1);
         let c2 = self.capacities_rel[2];
@@ -659,8 +672,16 @@ impl PreparedBelief {
                     last_positive = j;
                 }
             }
-            // Categorical draw; last positive term is the rounding endpoint.
-            let r = rng.gen_range(0.0..sum.max(f32::MIN_POSITIVE));
+            // Categorical draw; use systematic stratified uniform on step t == n (Q♠ when free).
+            let r = if t == n {
+                if let Some(u) = first_u {
+                    u * sum.max(f32::MIN_POSITIVE)
+                } else {
+                    rng.gen_range(0.0..sum.max(f32::MIN_POSITIVE))
+                }
+            } else {
+                rng.gen_range(0.0..sum.max(f32::MIN_POSITIVE))
+            };
             let mut cum = 0.0f32;
             let mut chosen = last_positive;
             for j in 0..3 {
@@ -693,6 +714,34 @@ impl PreparedBelief {
         let mut scratch = SampleScratch::default();
         for _ in 0..count {
             out.push(self.sample_with_scratch(rng, &mut scratch));
+        }
+        out
+    }
+
+    /// Zero-cost exact systematic stratification on the final free card (Q♠ when free):
+    /// preserves the exact posterior expectation while eliminating binomial owner variance.
+    pub fn sample_worlds_stratified<R: Rng + ?Sized>(
+        &self,
+        count: usize,
+        rng: &mut R,
+    ) -> Vec<SampledWorld> {
+        let mut out = Vec::with_capacity(count);
+        let mut scratch = SampleScratch::default();
+        if count <= 1 || self.free_cards.is_empty() {
+            for _ in 0..count {
+                out.push(self.sample_with_scratch(rng, &mut scratch));
+            }
+            return out;
+        }
+        let u0: f32 = rng.gen_range(0.0f32..1.0f32);
+        let inv_n = 1.0f32 / (count as f32);
+        let mut strata: Vec<f32> = (0..count).map(|i| ((i as f32) + u0) * inv_n).collect();
+        // Fisher-Yates shuffle so prefix/block slices (e.g. Round-1 racing, DD blocks) are unbiased.
+        for k in (1..strata.len()).rev() {
+            strata.swap(k, rng.gen_range(0..=k));
+        }
+        for u in strata {
+            out.push(self.sample_with_scratch_u(rng, &mut scratch, Some(u)));
         }
         out
     }

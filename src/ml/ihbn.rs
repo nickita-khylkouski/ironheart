@@ -138,6 +138,7 @@ pub fn bag_sum_scalar(acc: &mut [i32], row: &[i8]) {
 pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     #[cfg(any(
         target_arch = "aarch64",
+        target_arch = "x86_64",
         all(target_arch = "wasm32", target_feature = "simd128")
     ))]
     {
@@ -146,6 +147,7 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     }
     #[cfg(not(any(
         target_arch = "aarch64",
+        target_arch = "x86_64",
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     dot_i8_scalar(a, b)
@@ -156,6 +158,7 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
 pub fn bag_accumulate_i32(acc: &mut [i32], row: &[i8]) {
     #[cfg(any(
         target_arch = "aarch64",
+        target_arch = "x86_64",
         all(target_arch = "wasm32", target_feature = "simd128")
     ))]
     {
@@ -164,9 +167,107 @@ pub fn bag_accumulate_i32(acc: &mut [i32], row: &[i8]) {
     }
     #[cfg(not(any(
         target_arch = "aarch64",
+        target_arch = "x86_64",
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     bag_sum_scalar(acc, row);
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use super::{bag_sum_scalar, dot_i8_scalar};
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn dot_avx2(a: &[i8], b: &[i8]) -> i32 {
+        let (a32, a_rem) = a.as_chunks::<32>();
+        let (b32, b_rem) = b.as_chunks::<32>();
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        for (ac, bc) in a32.iter().zip(b32) {
+            let ap = ac.as_ptr();
+            let bp = bc.as_ptr();
+            // SAFETY: Each 32-byte chunk covers ap[0..32] and bp[0..32]; unaligned loads are valid.
+            unsafe {
+                let va0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.cast()));
+                let vb0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.cast()));
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(va0, vb0));
+                let va1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.add(16).cast()));
+                let vb1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(16).cast()));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(va1, vb1));
+            }
+        }
+        let (a16, a_tail) = a_rem.as_chunks::<16>();
+        let (b16, b_tail) = b_rem.as_chunks::<16>();
+        for (ac, bc) in a16.iter().zip(b16) {
+            unsafe {
+                let va = _mm256_cvtepi8_epi16(_mm_loadu_si128(ac.as_ptr().cast()));
+                let vb = _mm256_cvtepi8_epi16(_mm_loadu_si128(bc.as_ptr().cast()));
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(va, vb));
+            }
+        }
+        let sum256 = _mm256_add_epi32(acc0, acc1);
+        let lo = _mm256_castsi256_si128(sum256);
+        let hi = _mm256_extracti128_si256::<1>(sum256);
+        let s4 = _mm_add_epi32(lo, hi);
+        let s2 = _mm_add_epi32(s4, _mm_shuffle_epi32::<0x4E>(s4));
+        let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0xB1>(s2));
+        _mm_cvtsi128_si32(s1).wrapping_add(dot_i8_scalar(a_tail, b_tail))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn bag_avx2(acc: &mut [i32], row: &[i8]) {
+        let (acc16, acc_tail) = acc.as_chunks_mut::<16>();
+        let (row16, row_tail) = row.as_chunks::<16>();
+        for (ac, rc) in acc16.iter_mut().zip(row16) {
+            let ap = ac.as_mut_ptr();
+            let rp = rc.as_ptr();
+            // SAFETY: Each 16-element chunk covers ap[0..16] (64 bytes) and rp[0..16] (16 bytes).
+            unsafe {
+                let v0 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(rp.cast()));
+                let v1 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(rp.add(8).cast()));
+                let a0 = _mm256_add_epi32(_mm256_loadu_si256(ap.cast()), v0);
+                let a1 = _mm256_add_epi32(_mm256_loadu_si256(ap.add(8).cast()), v1);
+                _mm256_storeu_si256(ap.cast(), a0);
+                _mm256_storeu_si256(ap.add(8).cast(), a1);
+            }
+        }
+        bag_sum_scalar(acc_tail, row_tail);
+    }
+
+    #[inline]
+    pub(super) fn dot(a: &[i8], b: &[i8]) -> i32 {
+        #[cfg(target_feature = "avx2")]
+        {
+            unsafe { dot_avx2(a, b) }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe { dot_avx2(a, b) }
+            } else {
+                dot_i8_scalar(a, b)
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn bag(acc: &mut [i32], row: &[i8]) {
+        #[cfg(target_feature = "avx2")]
+        {
+            unsafe { bag_avx2(acc, row) }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe { bag_avx2(acc, row) }
+            } else {
+                bag_sum_scalar(acc, row)
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -718,6 +819,28 @@ impl IhbnModel {
         }
         for (row, slot) in out.iter_mut().enumerate() {
             *slot = self.affine_row(&d, row, qx);
+        }
+        Ok(())
+    }
+    /// Zero-allocation pre-quantized affine computing ONLY rows set in `row_mask` (up to 64 rows).
+    pub fn affine_q_mask_into(
+        &self,
+        desc_id: usize,
+        qx: &[i8],
+        row_mask: u64,
+        out: &mut [f32],
+    ) -> IhbnResult<()> {
+        let d = self.descriptor(desc_id)?.clone();
+        if d.op != OP_AFFINE || qx.len() != d.cols || out.len() != d.rows {
+            return err("affine output buffer mismatch");
+        }
+        let mut m = row_mask;
+        while m != 0 {
+            let row = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if row < d.rows {
+                out[row] = self.affine_row(&d, row, qx);
+            }
         }
         Ok(())
     }

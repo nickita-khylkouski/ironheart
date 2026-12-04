@@ -39,8 +39,8 @@ fn eval_neural_value_utility(net: &PlayPolicyValueNet, view: &PlayerView, my: us
         if slot.as_ref().is_none_or(|c| !c.matches_view(view)) {
             *slot = Some(UtilityExpectationCache::for_view(view));
         }
-        net.policy_value(&obs, slot.as_ref().unwrap(), view.seat)
-            .value_rel[crate::ml::obs::rel_seat(view.seat, my)]
+        net.value_only(&obs, slot.as_ref().unwrap(), view.seat)
+            [crate::ml::obs::rel_seat(view.seat, my)]
     });
     let scale = match view.objective {
         MatchObjective::PlayOkPairwise => 50.0,
@@ -52,37 +52,24 @@ fn eval_neural_value_utility(net: &PlayPolicyValueNet, view: &PlayerView, my: us
 /// Public, no-lookahead proof that every remaining trick is forced for the
 /// acting leader, plus exact settlement of all remaining penalty points.
 ///
-/// Returns `None` unless the observation is a nonterminal empty table where
-/// `view.seat` is the leader with a nonempty hand and **every** card of that
-/// hand strictly outranks **every** unseen card of the same suit. Under that
-/// condition every legal own lead wins (opponents must follow lower or
-/// discard, and a discard cannot win), so the leader keeps the lead and takes
-/// every remaining penalty card.
-///
-/// Only public information is read: `view.hand`, `view.played`, the scoring
-/// fields, and the rules. No sampled private opponent hand or `initial_hand`
-/// is consulted. The exact raw vector is settled through the same
-/// `hand_outcome_utility_with_rules` path used by terminal rollouts so actual
-/// moon, objective, target and tie rules apply.
+/// O(1) 4-suit bitmask check: every suit held by the leader must either be void
+/// in all unseen hands or have its lowest card strictly higher than every unseen
+/// card of that suit.
 #[inline]
 fn exact_sweep_settlement(view: &PlayerView) -> Option<[f32; 4]> {
-    // Nonterminal empty table, actor on lead, nonempty own hand.
     if view.trick_len != 0 || view.trick_leader != view.seat || view.hand.is_empty() {
         return None;
     }
-    // Unseen = cards neither played nor in our hand (i.e. still in opponents' hands).
-    let unseen = CardSet::FULL.difference(view.played.union(view.hand));
-    // Every own card must strictly outrank every unseen card of the same suit.
-    let sweeps = view.hand.iter().all(|c| {
-        unseen
-            .iter()
-            .all(|d| d.suit() != c.suit() || d.rank_u8() < c.rank_u8())
-    });
-    if !sweeps {
-        return None;
+    let lh = view.hand.0;
+    let unseen = CardSet::FULL.0 & !(view.played.0 | lh);
+    for s in 0..4 {
+        let sm = 0x1fffu64 << (s * 13);
+        let h = lh & sm;
+        let u = unseen & sm;
+        if h != 0 && u != 0 && h.trailing_zeros() <= 63 - u.leading_zeros() {
+            return None;
+        }
     }
-    // All 26 penalty points are either already scored or still unplayed.
-    // The leader takes every remaining one.
     let mut raw = view.hand_points;
     let remaining: u32 = 26u32.saturating_sub(raw.iter().map(|&p| p as u32).sum());
     raw[view.seat] = raw[view.seat].saturating_add(remaining as u8);
@@ -92,6 +79,38 @@ fn exact_sweep_settlement(view: &PlayerView) -> Option<[f32; 4]> {
         view.target_score,
         view.objective,
         view.allow_moon_minus_26,
+    ))
+}
+
+/// Fast O(1) forced-sweep settlement directly on `&HandState` (zero `PlayerView` copy).
+#[inline]
+fn exact_sweep_settlement_state(st: &HandState) -> Option<[f32; 4]> {
+    if st.trick_len != 0 {
+        return None;
+    }
+    let leader = st.trick_leader;
+    let lh = st.hands[leader].0;
+    if lh == 0 {
+        return None;
+    }
+    let unseen = CardSet::FULL.0 & !(st.played.0 | lh);
+    for s in 0..4 {
+        let sm = 0x1fffu64 << (s * 13);
+        let h = lh & sm;
+        let u = unseen & sm;
+        if h != 0 && u != 0 && h.trailing_zeros() <= 63 - u.leading_zeros() {
+            return None;
+        }
+    }
+    let mut raw = st.hand_points;
+    let remaining: u32 = 26u32.saturating_sub(raw.iter().map(|&p| p as u32).sum());
+    raw[leader] = raw[leader].saturating_add(remaining as u8);
+    Some(hand_outcome_utility_with_rules(
+        st.match_scores,
+        raw,
+        st.target_score,
+        st.objective,
+        st.allow_moon_minus_26,
     ))
 }
 
@@ -130,9 +149,38 @@ pub struct PimcConfig {
     pub neural_opp_rollout: bool,
     /// Use `play_net` (policy + value leaf) inside MC-Passer world rollouts (`eval_pass_on_worlds`).
     pub neural_pass_rollout: bool,
+    /// v10 opt-in: exact systematic Q♠ stratification in `PreparedBelief::sample_worlds_stratified`.
+    pub stratified_qs_belief: bool,
+    /// v10 opt-in: retain completed DD worlds on deadline + thin-root Bayesian shrinkage with pre-screen EV.
+    pub dd_partial_and_shrink: bool,
+    /// v10 opt-in: attempt 3-trick exact DD leaf (`trick_idx == 10`, 2,000 node cap) in play/pass rollouts.
+    pub rollout_dd3_leaf: bool,
+    /// v10 opt-in: use `pass_net` for 50% of simulated opponents inside `sample_pass_worlds`.
+    pub neural_opp_pass: bool,
+    /// v10 opt-in: unconditional moon-inclusive O(1) sweep (`trick_idx >= 5`), `has_active_moon_run`
+    /// `scorers <= 1` fix, and consistent `pass_net` tie-break prior scale in MC-Passer.
+    pub v10_moon_and_pass_fixes: bool,
+    /// v10 opt-in: treat exact DD roots with `exact_worlds_count == completed && completed >= 12`
+    /// as pure exact DD even when pre-screening pruned bad moves or deadline stopped early.
+    pub dd_clean_prior: bool,
+    /// v10 opt-in: use `play_net` for 100% of opponent rollout moves when `!moon_alert`
+    /// (instead of 50% Gen8 heuristic).
+    pub full_neural_opp_rollout: bool,
 }
 
 impl PimcConfig {
+    /// Enable the full v10 candidate search suite.
+    pub fn enable_v10_search(&mut self) {
+        self.neural_value_exact_sweep = true;
+        self.stratified_qs_belief = true;
+        self.dd_partial_and_shrink = true;
+        self.rollout_dd3_leaf = true;
+        self.neural_opp_pass = true;
+        self.v10_moon_and_pass_fixes = true;
+        self.dd_clean_prior = true;
+        self.full_neural_opp_rollout = true;
+    }
+
     /// Ultra-fast PIMC suitable for large tournament benchmarks & SearchWeights co-evolution.
     pub fn fast() -> Self {
         Self {
@@ -150,26 +198,40 @@ impl PimcConfig {
             neural_value_exact_sweep: false,
             neural_opp_rollout: true,
             neural_pass_rollout: true,
+            stratified_qs_belief: false,
+            dd_partial_and_shrink: false,
+            rollout_dd3_leaf: false,
+            neural_opp_pass: false,
+            v10_moon_and_pass_fixes: false,
+            dd_clean_prior: false,
+            full_neural_opp_rollout: false,
         }
     }
 
-    /// Standard Grandmaster strength — crushes human experts.
+    /// Standard Grandmaster strength (v10 promoted stack — crushes human experts).
     pub fn standard() -> Self {
         Self {
-            play_worlds: 48,
-            endgame_worlds: 40,
-            endgame_exact_cards: 24, // 6 tricks
+            play_worlds: 96,
+            endgame_worlds: 64,
+            endgame_exact_cards: 28, // 7 tricks
             endgame_node_limit: 400_000,
             pass_top_k: 10,
-            pass_worlds: 81, // exact multiple of 3 for 1/3 Q♠ stratification
+            pass_worlds: 141, // exact multiple of 3 for 1/3 Q♠ stratification
             parallel_worlds: false,
             neural_rollout_policy: true,
             neural_prior_blend: 0.75,
             neural_value_leaf_trick: Some(8),
             neural_value_leaf_blend: 0.35,
-            neural_value_exact_sweep: false,
+            neural_value_exact_sweep: true,
             neural_opp_rollout: true,
             neural_pass_rollout: true,
+            stratified_qs_belief: true,
+            dd_partial_and_shrink: true,
+            rollout_dd3_leaf: true,
+            neural_opp_pass: true,
+            v10_moon_and_pass_fixes: true,
+            dd_clean_prior: true,
+            full_neural_opp_rollout: true,
         }
     }
 
@@ -187,13 +249,20 @@ impl PimcConfig {
             neural_prior_blend: 0.75,
             neural_value_leaf_trick: Some(8),
             neural_value_leaf_blend: 0.35,
-            neural_value_exact_sweep: false,
+            neural_value_exact_sweep: true,
             neural_opp_rollout: true,
             neural_pass_rollout: true,
+            stratified_qs_belief: true,
+            dd_partial_and_shrink: true,
+            rollout_dd3_leaf: true,
+            neural_opp_pass: true,
+            v10_moon_and_pass_fixes: true,
+            dd_clean_prior: true,
+            full_neural_opp_rollout: true,
         }
     }
 
-    /// Max-Elo Grandmaster mode (240 posterior MH-PIMC worlds + 80-world exact DD + 280-world 16-archetype MC-Passer).
+    /// Max-Elo Grandmaster mode (240 posterior MH-PIMC worlds + 80-world exact DD + 282-world 16-archetype MC-Passer).
     pub fn ultra() -> Self {
         #[cfg(feature = "native")]
         {
@@ -209,9 +278,16 @@ impl PimcConfig {
                 neural_prior_blend: 0.75,
                 neural_value_leaf_trick: Some(8),
                 neural_value_leaf_blend: 0.35,
-                neural_value_exact_sweep: false,
+                neural_value_exact_sweep: true,
                 neural_opp_rollout: true,
                 neural_pass_rollout: true,
+                stratified_qs_belief: true,
+                dd_partial_and_shrink: true,
+                rollout_dd3_leaf: true,
+                neural_opp_pass: true,
+                v10_moon_and_pass_fixes: true,
+                dd_clean_prior: true,
+                full_neural_opp_rollout: true,
             }
         }
         #[cfg(not(feature = "native"))]
@@ -228,9 +304,16 @@ impl PimcConfig {
                 neural_prior_blend: 0.75,
                 neural_value_leaf_trick: Some(8),
                 neural_value_leaf_blend: 0.35,
-                neural_value_exact_sweep: false,
+                neural_value_exact_sweep: true,
                 neural_opp_rollout: true,
                 neural_pass_rollout: true,
+                stratified_qs_belief: true,
+                dd_partial_and_shrink: true,
+                rollout_dd3_leaf: true,
+                neural_opp_pass: true,
+                v10_moon_and_pass_fixes: true,
+                dd_clean_prior: true,
+                full_neural_opp_rollout: true,
             }
         }
     }
@@ -485,7 +568,11 @@ impl GrandmasterBot {
         rng: &mut SmallRng,
     ) -> Vec<SampledWorld> {
         if let Some(prepared) = self.prepare_belief_for_view(view) {
-            return prepared.sample_worlds(count, rng);
+            return if self.cfg.stratified_qs_belief {
+                prepared.sample_worlds_stratified(count, rng)
+            } else {
+                prepared.sample_worlds(count, rng)
+            };
         }
         sample_worlds_with_weights(view, count, &self.search_weights, rng)
     }
@@ -499,7 +586,11 @@ impl GrandmasterBot {
         rng: &mut SmallRng,
     ) -> Vec<SampledWorld> {
         if let Some(p) = prepared {
-            p.sample_worlds(count, rng)
+            if self.cfg.stratified_qs_belief {
+                p.sample_worlds_stratified(count, rng)
+            } else {
+                p.sample_worlds(count, rng)
+            }
         } else {
             sample_worlds_with_weights(view, count, &self.search_weights, rng)
         }
@@ -522,8 +613,7 @@ impl GrandmasterBot {
         }
         let net = self.play_net.as_ref()?;
         let obs = rollout_observation(view, net.rules);
-        let out = net.policy_only(&obs);
-        let c = Card(out.best_card? as u8);
+        let c = Card(net.best_legal_card(&obs)? as u8);
         if legal.contains(c) {
             Some(c)
         } else {
@@ -646,14 +736,32 @@ impl GrandmasterBot {
     #[inline(always)]
     fn has_active_moon_run(st: &HandState) -> bool {
         let mut scorers = 0u32;
-        let mut total = 0u8;
+        let mut max_pts = 0u8;
         for s in 0..4 {
-            if st.hand_points[s] > 0 {
+            let p = st.hand_points[s];
+            if p > 0 {
                 scorers += 1;
-                total += st.hand_points[s];
+                if p > max_pts {
+                    max_pts = p;
+                }
             }
         }
-        scorers <= 1 && (total >= 6 || st.hand_points.iter().all(|&p| p == 0))
+        scorers == 0 || (scorers == 1 && max_pts >= 6)
+    }
+
+    #[inline(always)]
+    fn has_active_moon_run_cfg(&self, st: &HandState) -> bool {
+        if self.cfg.v10_moon_and_pass_fixes {
+            let mut scorers = 0u32;
+            for s in 0..4 {
+                if st.hand_points[s] > 0 {
+                    scorers += 1;
+                }
+            }
+            scorers <= 1
+        } else {
+            Self::has_active_moon_run(st)
+        }
     }
 
     /// Build a determinized `HandState` from an imperfect-information `PlayerView` and sampled `hands`.
@@ -748,9 +856,21 @@ impl GrandmasterBot {
                 if (st.played.0 & POINTS_BITS) == POINTS_BITS {
                     break;
                 }
+                // Moon-inclusive O(1) forced-sweep settlement (trick_idx >= 5): exact settlement
+                // even during active moon runs and across tricks 5..12.
+                if self.cfg.v10_moon_and_pass_fixes
+                    && self.cfg.neural_value_exact_sweep
+                    && st.trick_idx >= 5
+                {
+                    if let Some(u) = exact_sweep_settlement_state(&st) {
+                        self.count_leaf_first_query();
+                        self.count_leaf_proof_match();
+                        return Some(u[my] as f64);
+                    }
+                }
                 // Optional neural factored-value leaf cutoff / blend (trick_idx in [t, 11)).
                 // Finish active moon runs with the determinized stoppers.
-                if leaf_val.is_none() && leaf_blend > 0.0 && !Self::has_active_moon_run(&st) {
+                if leaf_val.is_none() && leaf_blend > 0.0 && !self.has_active_moon_run_cfg(&st) {
                     if let (Some(t), Some(net)) = (self.cfg.neural_value_leaf_trick, self.play_net.as_ref()) {
                         if st.trick_idx >= t && st.trick_idx < 11 {
                             let pv = st.view_for(st.current_player());
@@ -766,6 +886,21 @@ impl GrandmasterBot {
                             if leaf_blend >= 1.0 { return Some(v); }
                             leaf_val = Some(v);
                         }
+                    }
+                }
+                // v10 Opt-in 3-Trick Exact DD Leaf Cutoff (12 cards left, tight 2k node cap):
+                // falls through cleanly to trick 11 on overflow.
+                if self.cfg.rollout_dd3_leaf && st.trick_idx == 10 {
+                    let pv = st.view_for(my);
+                    let eg = EndgameState::from_determinized(&pv, st.hands);
+                    if let Some(vals) = with_thread_local_solver(2_000, |solver| {
+                        solver.solve_value_fast(&eg, 2_000)
+                    }) {
+                        let rollout_u = vals[my] as f64;
+                        return Some(match leaf_val {
+                            Some(v) => leaf_blend * v + (1.0 - leaf_blend) * rollout_u,
+                            None => rollout_u,
+                        });
                     }
                 }
                 // 2-Trick Exact DD Leaf Cutoff (8 cards left): eliminates endgame rollout noise!
@@ -794,7 +929,7 @@ impl GrandmasterBot {
                 || (p != my
                     && !moon_alert
                     && self.cfg.neural_opp_rollout
-                    && ((world_idx + p) & 1 == 0));
+                    && (self.cfg.full_neural_opp_rollout || ((world_idx + p) & 1 == 0)));
             let mv = if use_neural {
                 self.neural_play_from_state(&st, p).unwrap_or_else(|| {
                     self.bot_for_seat(p, my, world_idx)
@@ -1127,7 +1262,7 @@ impl GrandmasterBot {
             if !dd_expired() {
                 for block in order.chunks(block_size.max(1)) {
                     #[cfg(feature = "native")]
-                    let results: Option<Vec<_>> = if self.cfg.parallel_worlds && worlds.len() >= 8 {
+                    let results: Vec<Option<_>> = if self.cfg.parallel_worlds && worlds.len() >= 8 {
                         block
                             .par_iter()
                             .map(|&i| solve_one_world(i, &worlds[i]))
@@ -1139,35 +1274,59 @@ impl GrandmasterBot {
                             .collect()
                     };
                     #[cfg(not(feature = "native"))]
-                    let results: Option<Vec<_>> = block
+                    let results: Vec<Option<_>> = block
                         .iter()
                         .map(|&i| solve_one_world(i, &worlds[i]))
                         .collect();
-                    let Some(results) = results else { break };
-                    completed += block.len();
-                    for (loc, ww, ex) in results {
-                        for &m_idx in &active_indices {
-                            let idx = moves[m_idx].index();
-                            rep_sum[idx] += loc[idx];
+                    if self.cfg.dd_partial_and_shrink {
+                        let mut hit_deadline = false;
+                        for item in results {
+                            if let Some((loc, ww, ex)) = item {
+                                completed += 1;
+                                for &m_idx in &active_indices {
+                                    let idx = moves[m_idx].index();
+                                    rep_sum[idx] += loc[idx];
+                                }
+                                total_w += ww;
+                                exact_worlds_count += ex;
+                            } else {
+                                hit_deadline = true;
+                            }
                         }
-                        total_w += ww;
-                        exact_worlds_count += ex;
+                        if hit_deadline {
+                            break;
+                        }
+                    } else {
+                        let Some(done_block): Option<Vec<_>> = results.into_iter().collect() else {
+                            break;
+                        };
+                        completed += done_block.len();
+                        for (loc, ww, ex) in done_block {
+                            for &m_idx in &active_indices {
+                                let idx = moves[m_idx].index();
+                                rep_sum[idx] += loc[idx];
+                            }
+                            total_w += ww;
+                            exact_worlds_count += ex;
+                        }
                     }
                 }
             }
             if completed == 0 {
-                if let Some(ref s_ev) = screen_ev {
-                    let mut out: Vec<MoveEval> = moves
-                        .iter()
-                        .enumerate()
-                        .map(|(m_idx, &c)| MoveEval {
-                            card: c,
-                            score: s_ev[m_idx],
-                            reason: "DD deadline (pre-screen rollout)".to_string(),
-                        })
-                        .collect();
-                    out.sort_by(|a, b| b.score.total_cmp(&a.score));
-                    return out;
+                if self.cfg.dd_partial_and_shrink {
+                    if let Some(ref s_ev) = screen_ev {
+                        let mut out: Vec<MoveEval> = moves
+                            .iter()
+                            .enumerate()
+                            .map(|(m_idx, &c)| MoveEval {
+                                card: c,
+                                score: s_ev[m_idx],
+                                reason: "DD deadline (pre-screen rollout)".to_string(),
+                            })
+                            .collect();
+                        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+                        return out;
+                    }
                 }
                 let mut fallback = self.rollout_bot.explain_play(view);
                 for m in &mut fallback {
@@ -1178,9 +1337,21 @@ impl GrandmasterBot {
 
             let inv_w = if total_w > 0.0 { 1.0 / total_w } else { 1.0 };
             let mut active_best_ev = f64::NEG_INFINITY;
+            // Thin-root Bayesian shrinkage: when a deadline stops deep DD at <12 worlds,
+            // blend with the unbiased 12-world pre-screen EV to prevent 4-world variance blowups.
+            let thin_dd_w = if self.cfg.dd_partial_and_shrink && completed < 12 && screen_ev.is_some() {
+                (completed as f64) / ((completed as f64) + 6.0)
+            } else {
+                1.0
+            };
             for &m_idx in &active_indices {
                 let idx = moves[m_idx].index();
-                let ev = rep_sum[idx] * inv_w;
+                let dd_ev = rep_sum[idx] * inv_w;
+                let ev = if let Some(ref s_ev) = screen_ev {
+                    thin_dd_w * dd_ev + (1.0 - thin_dd_w) * s_ev[m_idx]
+                } else {
+                    dd_ev
+                };
                 rep_ev[idx] = ev;
                 if ev > active_best_ev {
                     active_best_ev = ev;
@@ -1201,9 +1372,13 @@ impl GrandmasterBot {
             }
 
             let uses_rollout = blend_rollout && dd_alpha < 0.999;
-            is_pure_exact_dd = exact_worlds_count == uniq_count
-                && !uses_rollout
-                && active_indices.len() == num_moves;
+            is_pure_exact_dd = if self.cfg.dd_clean_prior {
+                exact_worlds_count == completed && completed >= 12 && !uses_rollout
+            } else {
+                exact_worlds_count == uniq_count
+                    && !uses_rollout
+                    && active_indices.len() == num_moves
+            };
             eff_worlds_used = if completed == uniq_count { raw_count } else { completed } as f64;
             let method = if is_pure_exact_dd {
                 "DD-Exact"
@@ -1544,15 +1719,36 @@ impl GrandmasterBot {
         }
 
         // Compute opponent passes using the CRN-safe heterogeneous ensemble
+        // (and 50% `pass_net` when `cfg.neural_opp_pass` is enabled).
         let compute_opp_passes = |(k, deal): (usize, Deal)| -> (Deal, [[Card; 3]; 4]) {
             let w_idx = base_world_idx + k;
             let mut opp_passes = [[Card::TWO_CLUBS; 3]; 4];
             for &opp in &opps {
-                opp_passes[opp] = self.opp_bots[(w_idx + opp) & 3].choose_pass_for(PassView {
-                    seat: opp,
-                    hand: deal.hands[opp],
-                    ..view
-                });
+                let use_neural = self.cfg.neural_opp_pass
+                    && self.pass_net.is_some()
+                    && ((w_idx + opp) & 1 == 0);
+                opp_passes[opp] = if use_neural {
+                    self.neural_pass(
+                        opp,
+                        deal.hands[opp],
+                        view.pass_dir,
+                        view.match_scores,
+                        view.target_score,
+                    )
+                    .unwrap_or_else(|| {
+                        self.opp_bots[(w_idx + opp) & 3].choose_pass_for(PassView {
+                            seat: opp,
+                            hand: deal.hands[opp],
+                            ..view
+                        })
+                    })
+                } else {
+                    self.opp_bots[(w_idx + opp) & 3].choose_pass_for(PassView {
+                        seat: opp,
+                        hand: deal.hands[opp],
+                        ..view
+                    })
+                };
             }
             (deal, opp_passes)
         };
@@ -1614,10 +1810,20 @@ impl GrandmasterBot {
                         if (st.played.0 & POINTS_BITS) == POINTS_BITS {
                             break;
                         }
+                        if self.cfg.v10_moon_and_pass_fixes
+                            && self.cfg.neural_value_exact_sweep
+                            && st.trick_idx >= 5
+                        {
+                            if let Some(u) = exact_sweep_settlement_state(&st) {
+                                self.count_leaf_first_query();
+                                self.count_leaf_proof_match();
+                                return (u[seat] as f64, None);
+                            }
+                        }
                         if self.cfg.neural_pass_rollout
                             && leaf_val.is_none()
                             && leaf_blend > 0.0
-                            && !Self::has_active_moon_run(&st)
+                            && !self.has_active_moon_run_cfg(&st)
                         {
                             if let (Some(t), Some(net)) = (self.cfg.neural_value_leaf_trick, self.play_net.as_ref()) {
                                 if st.trick_idx >= t && st.trick_idx < 11 {
@@ -1634,6 +1840,21 @@ impl GrandmasterBot {
                                     if leaf_blend >= 1.0 { return (v, None); }
                                     leaf_val = Some(v);
                                 }
+                            }
+                        }
+                        // v10 Opt-in 3-Trick Exact DD Leaf Cutoff (12 cards left, tight 2k node cap).
+                        if self.cfg.rollout_dd3_leaf && st.trick_idx == 10 {
+                            let pv = st.view_for(seat);
+                            let eg = EndgameState::from_determinized(&pv, st.hands);
+                            if let Some(vals) = with_thread_local_solver(2_000, |solver| {
+                                solver.solve_value_fast(&eg, 2_000)
+                            }) {
+                                let rollout_u = vals[seat] as f64;
+                                let u_final = match leaf_val {
+                                    Some(v) => leaf_blend * v + (1.0 - leaf_blend) * rollout_u,
+                                    None => rollout_u,
+                                };
+                                return (u_final, None);
                             }
                         }
                         // 2-Trick Exact DD Leaf Cutoff (8 cards left): eliminates endgame noise in pass eval!
@@ -1659,7 +1880,7 @@ impl GrandmasterBot {
                             || (p != seat
                                 && !moon_alert
                                 && self.cfg.neural_opp_rollout
-                                && ((w_idx + p) & 1 == 0)));
+                                && (self.cfg.full_neural_opp_rollout || ((w_idx + p) & 1 == 0))));
                     let mv = if use_neural {
                         self.neural_play_from_state(&st, p).unwrap_or_else(|| {
                             self.bot_for_seat(p, seat, w_idx)
@@ -1781,6 +2002,7 @@ impl GrandmasterBot {
         // normal defensive passes when it fixates on a single archetype.
         let neural_cap = (self.cfg.pass_top_k + 1) / 2;
         let mut neural_masks: Vec<CardSet> = Vec::new();
+        let mut neural_all: Vec<(CardSet, f64)> = Vec::new();
         if let Some(net) = &self.pass_net {
             let obs = CanonicalObs::from_pass_hand(
                 seat,
@@ -1790,12 +2012,21 @@ impl GrandmasterBot {
                 target_score,
                 net.rules,
             );
-            for (cards, score) in net.top_k(&obs, neural_cap) {
+            let scored = if self.cfg.v10_moon_and_pass_fixes {
+                net.score_all_sorted(&obs)
+            } else {
+                net.top_k(&obs, neural_cap)
+            };
+            for (cards, score) in scored {
                 let mut mask = CardSet::EMPTY;
                 for &c in &cards {
                     mask.insert(Card(c));
                 }
-                if mask.len() == 3
+                if self.cfg.v10_moon_and_pass_fixes {
+                    neural_all.push((mask, score as f64));
+                }
+                if neural_masks.len() < neural_cap
+                    && mask.len() == 3
                     && mask.difference(hand).is_empty()
                     && !neural_masks.contains(&mask)
                 {
@@ -1809,6 +2040,17 @@ impl GrandmasterBot {
                 }
             }
         }
+        let consistent_prior = |mask: CardSet, h_score: f64| -> f64 {
+            if self.cfg.v10_moon_and_pass_fixes && !neural_all.is_empty() {
+                neural_all
+                    .iter()
+                    .find(|(m, _)| *m == mask)
+                    .map(|(_, s)| *s)
+                    .unwrap_or(f64::NEG_INFINITY)
+            } else {
+                h_score
+            }
+        };
         // Pick one representative per distinct archetype tag first so specialized
         // keep-qs / endgame / moon passes are not truncated behind multiple def passes.
         for target_kind in ["def", "void", "keep-qs", "endgame", "moon"] {
@@ -1821,7 +2063,12 @@ impl GrandmasterBot {
                     && m.difference(hand).is_empty()
                     && !shortlist.iter().any(|x| x.1 == *m)
             }) {
-                shortlist.push((cardset_to_triple(*mask), *mask, *h_score as f64, *kind));
+                shortlist.push((
+                    cardset_to_triple(*mask),
+                    *mask,
+                    consistent_prior(*mask, *h_score as f64),
+                    *kind,
+                ));
             }
         }
         for (mask, kind, h_score) in &archetypes {
@@ -1832,7 +2079,12 @@ impl GrandmasterBot {
                 && mask.difference(hand).is_empty()
                 && !shortlist.iter().any(|x| x.1 == *mask)
             {
-                shortlist.push((cardset_to_triple(*mask), *mask, *h_score as f64, *kind));
+                shortlist.push((
+                    cardset_to_triple(*mask),
+                    *mask,
+                    consistent_prior(*mask, *h_score as f64),
+                    *kind,
+                ));
             }
         }
         // Guarantee the heuristic best archetype is in the union.
@@ -1844,7 +2096,12 @@ impl GrandmasterBot {
                 if shortlist.len() >= self.cfg.pass_top_k && !shortlist.is_empty() {
                     shortlist.pop();
                 }
-                shortlist.push((cardset_to_triple(*mask), *mask, *h_score as f64, *kind));
+                shortlist.push((
+                    cardset_to_triple(*mask),
+                    *mask,
+                    consistent_prior(*mask, *h_score as f64),
+                    *kind,
+                ));
             }
         }
 
@@ -1859,7 +2116,12 @@ impl GrandmasterBot {
                     .find(|(m, _, _)| *m == ec)
                     .map(|(_, _, s)| *s as f64)
                     .unwrap_or_else(|| shortlist.last().map(|x| x.2 - 1.0).unwrap_or(-10.0));
-                shortlist.push((cardset_to_triple(ec), ec, h_score, "extra"));
+                shortlist.push((
+                    cardset_to_triple(ec),
+                    ec,
+                    consistent_prior(ec, h_score),
+                    "extra",
+                ));
             }
         }
 
@@ -2752,14 +3014,21 @@ mod pass_tests {
         assert_eq!(candidate.neural_opp_rollout, control.neural_opp_rollout);
         assert_eq!(candidate.neural_pass_rollout, control.neural_pass_rollout);
 
-        // Default constructors keep the experiment off.
+        // Fast preset keeps the experiment off for isolated tests; promoted v10 tiers enable it.
+        assert!(!PimcConfig::fast().neural_value_exact_sweep);
         for cfg in [
-            PimcConfig::fast(),
             PimcConfig::standard(),
             PimcConfig::deep(),
             PimcConfig::ultra(),
         ] {
-            assert!(!cfg.neural_value_exact_sweep);
+            assert!(cfg.neural_value_exact_sweep);
+            assert!(cfg.stratified_qs_belief);
+            assert!(cfg.dd_partial_and_shrink);
+            assert!(cfg.rollout_dd3_leaf);
+            assert!(cfg.neural_opp_pass);
+            assert!(cfg.v10_moon_and_pass_fixes);
+            assert!(cfg.dd_clean_prior);
+            assert!(cfg.full_neural_opp_rollout);
         }
     }
 

@@ -1500,6 +1500,92 @@ impl PlayNet {
             value_rel: value,
         }
     }
+
+    /// Zero-alloc fast rollout argmax: evaluates ONLY legal card rows (via `affine_q_mask_into`)
+    /// and skips `exp()` softmax. Bit-exact argmax with `policy_only`.
+    pub fn best_legal_card(&self, obs: &CanonicalObs) -> Option<usize> {
+        let mask = obs.legal_mask();
+        if mask == 0 {
+            return None;
+        }
+        if mask.is_power_of_two() {
+            return Some(mask.trailing_zeros() as usize);
+        }
+        let h2_d = self.widths().2;
+        let mut qz_stack = [0i8; 512];
+        let mut qz_heap = Vec::new();
+        let q_z: &mut [i8] = if h2_d <= 512 {
+            &mut qz_stack[..h2_d]
+        } else {
+            qz_heap.resize(h2_d, 0);
+            &mut qz_heap
+        };
+        self.eval_trunk_q(obs, q_z);
+        let mut logits = [f32::NEG_INFINITY; 52];
+        self.model
+            .affine_q_mask_into(3, q_z, mask, &mut logits)
+            .expect("play policy head");
+        if self.has_tactical {
+            let mut g = [0.0f32; NUM_PLAY_TACTICAL_FEATURES];
+            self.model
+                .affine_q_into(5, q_z, &mut g)
+                .expect("play tactical head");
+            let feats = play_card_tactical_features(obs);
+            let mut m = mask;
+            while m != 0 {
+                let c = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let fc = &feats[c];
+                let mut dot = 0.0f32;
+                for k in 0..NUM_PLAY_TACTICAL_FEATURES {
+                    dot += g[k] * fc[k];
+                }
+                logits[c] += dot;
+            }
+        }
+        let mut best_c = None;
+        let mut best_v = f32::NEG_INFINITY;
+        let mut m = mask;
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if best_c.is_none() || logits[c] > best_v {
+                best_v = logits[c];
+                best_c = Some(c);
+            }
+        }
+        best_c
+    }
+
+    /// Zero-alloc value-leaf path: runs quantized trunk + value head ONLY, skipping the
+    /// 52-row policy head, 24-dim tactical head, and softmax. Bit-exact with `policy_value().value_rel`.
+    pub fn value_only(
+        &self,
+        obs: &CanonicalObs,
+        cache: &UtilityExpectationCache,
+        my_seat: usize,
+    ) -> [f32; 4] {
+        let h2_d = self.widths().2;
+        let mut qz_stack = [0i8; 512];
+        let mut qz_heap = Vec::new();
+        let q_z: &mut [i8] = if h2_d <= 512 {
+            &mut qz_stack[..h2_d]
+        } else {
+            qz_heap.resize(h2_d, 0);
+            &mut qz_heap
+        };
+        self.eval_trunk_q(obs, q_z);
+        let mut vlogits = [0.0f32; 149];
+        self.model
+            .affine_q_into(4, q_z, &mut vlogits)
+            .expect("play value head");
+        let mut class = [0f32; 5];
+        class.copy_from_slice(&vlogits[..5]);
+        let mut comp = [0f32; 144];
+        comp.copy_from_slice(&vlogits[5..]);
+        let ctx = outcome_context_from_obs(obs);
+        compose_value(&class, &comp, &ctx, cache, my_seat)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1555,8 +1641,15 @@ pub fn interaction_features(hand: &[u8; 13], triple: [usize; 3]) -> [f32; 16] {
             count_k[s] += 1;
         }
     }
-    let t_cards: Vec<usize> = triple.iter().map(|&p| card(p)).collect();
-    let k_cards: Vec<usize> = (0..13).filter(|&p| !in_t[p]).map(|p| card(p)).collect();
+    let t_cards = [card(triple[0]), card(triple[1]), card(triple[2])];
+    let mut k_cards = [0usize; 10];
+    let mut ki = 0usize;
+    for pos in 0..13 {
+        if !in_t[pos] {
+            k_cards[ki] = card(pos);
+            ki += 1;
+        }
+    }
     let mut f = [0f32; 16];
     for s in 0..4 {
         f[s] = f32::from(count_h[s] > 0 && count_k[s] == 0);
@@ -1564,14 +1657,15 @@ pub fn interaction_features(hand: &[u8; 13], triple: [usize; 3]) -> [f32; 16] {
     }
     let qs = 36usize;
     let spades_below_q_in = |set: &[usize]| set.iter().filter(|&&c| c >= 26 && c < 36).count();
-    f[8] = f32::from(k_cards.contains(&qs) && spades_below_q_in(&k_cards) == 0);
-    f[9] = f32::from(k_cards.contains(&qs) && spades_below_q_in(&k_cards) == 1);
-    f[10] = f32::from(t_cards.contains(&qs) && (t_cards.contains(&37) || t_cards.contains(&38)));
-    f[11] = f32::from(t_cards.contains(&qs) && spades_below_q_in(&t_cards) > 0);
+    let k_has_qs = k_cards.contains(&qs);
+    let t_has_qs = t_cards.contains(&qs);
+    f[8] = f32::from(k_has_qs && spades_below_q_in(&k_cards) == 0);
+    f[9] = f32::from(k_has_qs && spades_below_q_in(&k_cards) == 1);
+    f[10] = f32::from(t_has_qs && (t_cards.contains(&37) || t_cards.contains(&38)));
+    f[11] = f32::from(t_has_qs && spades_below_q_in(&t_cards) > 0);
     f[12] = f32::from(t_cards.contains(&37) && t_cards.contains(&38));
     f[13] = f32::from(t_cards.iter().filter(|&&c| c >= 39).count() >= 2);
-    let big_hearts = [49usize, 50, 51];
-    f[14] = f32::from(t_cards.iter().filter(|c| big_hearts.contains(c)).count() >= 2);
+    f[14] = f32::from(t_cards.iter().filter(|&&c| c >= 49).count() >= 2);
     f[15] = f32::from(t_cards.iter().all(|&c| suit_of(c) == suit_of(t_cards[0])));
     f
 }
@@ -1731,6 +1825,11 @@ impl PassRankerNet {
                 ([hand[t[0]], hand[t[1]], hand[t[2]]], s.scores[idx])
             })
             .collect()
+    }
+
+    /// All 286 legal pass triples with neural scores, sorted highest first.
+    pub fn score_all_sorted(&self, obs: &CanonicalObs) -> Vec<([u8; 3], f32)> {
+        self.top_k(obs, NUM_TRIPLES)
     }
 }
 

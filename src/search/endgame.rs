@@ -545,7 +545,8 @@ struct TtSlot {
     flag: u8,
     /// Best or cutoff card (`0..52`), or `NO_CARD` (`255`).
     best_card: u8,
-    _pad: u8,
+    /// Generation tag matching `EndgameSolver::tt_gen` (avoids 4 MB `tt.fill` on hand change).
+    epoch: u8,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -926,6 +927,7 @@ pub struct EndgameSolver {
     bounds_cache: Vec<BoundsCacheEntry>,
     context: Option<([i16; 4], u16, MatchObjective, bool, bool)>,
     bounds_gen: u16,
+    tt_gen: u8,
     /// Per-seat 2-slot killer table indexed by `cards_rem * 4 + seat`.
     killers: [[u8; 2]; 53 * 4],
     /// Nodes visited by the most recent search (cumulative until cleared/reset).
@@ -945,6 +947,9 @@ impl Default for EndgameSolver {
 thread_local! {
     /// Persistent per-thread 4 MB endgame solver (zero TT allocation across worlds & moves).
     static TLS_SOLVER: RefCell<EndgameSolver> = RefCell::new(EndgameSolver::new());
+    /// Persistent per-thread 35 KiB terminal LUT for fast 2-trick rollout DD leaves.
+    static TLS_FAST_LUT: RefCell<Option<(([i16; 4], u16, MatchObjective, bool), TerminalLut)>> =
+        const { RefCell::new(None) };
 }
 
 /// Run `f` against a persistent thread-local [`EndgameSolver`] whose `node_limit`
@@ -972,6 +977,7 @@ impl EndgameSolver {
             bounds_cache: vec![BoundsCacheEntry::default(); BOUNDS_CACHE_SIZE],
             context: None,
             bounds_gen: 1,
+            tt_gen: 1,
             killers: [[NO_CARD; 2]; 53 * 4],
             node_count: 0,
             node_limit,
@@ -989,11 +995,19 @@ impl EndgameSolver {
         self.killers = [[NO_CARD; 2]; 53 * 4];
     }
 
-    /// Reset node counter, killers, bounds cache, and empty the transposition table.
-    pub fn clear(&mut self) {
-        for bucket in self.tt.iter_mut() {
-            *bucket = TtBucket::default();
+    /// Bump generation tag for O(1) TT invalidation, clearing only on 8-bit wraparound.
+    #[inline]
+    fn bump_tt_gen(&mut self) {
+        self.tt_gen = self.tt_gen.wrapping_add(1);
+        if self.tt_gen == 0 {
+            self.tt.fill(TtBucket::default());
+            self.tt_gen = 1;
         }
+    }
+
+    /// Reset node counter, killers, bounds cache, and invalidate the transposition table in O(1).
+    pub fn clear(&mut self) {
+        self.bump_tt_gen();
         self.context = None;
         self.bounds_gen = self.bounds_gen.wrapping_add(1);
         if self.bounds_gen == 0 {
@@ -1019,7 +1033,7 @@ impl EndgameSolver {
         );
         if self.context != Some(context) {
             if self.context.is_some() {
-                self.tt.fill(TtBucket::default());
+                self.bump_tt_gen();
             }
             self.context = Some(context);
             self.bounds_gen = self.bounds_gen.wrapping_add(1);
@@ -1044,9 +1058,10 @@ impl EndgameSolver {
 
     #[inline(always)]
     fn tt_probe(&self, hash: u64) -> TtProbe {
+        let epoch = self.tt_gen;
         let bucket = &self.tt[(hash as usize) & (TT_BUCKETS - 1)];
         let s0 = &bucket.slots[0];
-        if s0.flag != TT_EMPTY && s0.hash == hash {
+        if s0.epoch == epoch && s0.flag != TT_EMPTY && s0.hash == hash {
             return if s0.flag == TT_EXACT {
                 TtProbe::Exact(s0.value, s0.best_card)
             } else {
@@ -1057,7 +1072,7 @@ impl EndgameSolver {
             };
         }
         let s1 = &bucket.slots[1];
-        if s1.flag != TT_EMPTY && s1.hash == hash {
+        if s1.epoch == epoch && s1.flag != TT_EMPTY && s1.hash == hash {
             return if s1.flag == TT_EXACT {
                 TtProbe::Exact(s1.value, s1.best_card)
             } else {
@@ -1072,6 +1087,7 @@ impl EndgameSolver {
 
     #[inline(always)]
     fn tt_store_exact(&mut self, hash: u64, value: [f32; 4], cards_rem: u8, best_card: u8) {
+        let epoch = self.tt_gen;
         let bucket = &mut self.tt[(hash as usize) & (TT_BUCKETS - 1)];
         let new_slot = TtSlot {
             hash,
@@ -1079,11 +1095,13 @@ impl EndgameSolver {
             cards_rem,
             flag: TT_EXACT,
             best_card,
-            _pad: 0,
+            epoch,
         };
-        if bucket.slots[0].flag == TT_EMPTY || bucket.slots[0].hash == hash {
+        let s0_empty = bucket.slots[0].epoch != epoch || bucket.slots[0].flag == TT_EMPTY;
+        let s1_empty = bucket.slots[1].epoch != epoch || bucket.slots[1].flag == TT_EMPTY;
+        if s0_empty || bucket.slots[0].hash == hash {
             bucket.slots[0] = new_slot;
-        } else if bucket.slots[1].flag == TT_EMPTY || bucket.slots[1].hash == hash {
+        } else if s1_empty || bucket.slots[1].hash == hash {
             bucket.slots[1] = new_slot;
         } else if bucket.slots[0].flag != TT_EXACT || cards_rem >= bucket.slots[0].cards_rem {
             // Depth-preferred replacement: demote old deep slot to recent slot.
@@ -1105,6 +1123,7 @@ impl EndgameSolver {
         cards_rem: u8,
         best_card: u8,
     ) {
+        let epoch = self.tt_gen;
         let bucket = &mut self.tt[(hash as usize) & (TT_BUCKETS - 1)];
         let new_slot = TtSlot {
             hash,
@@ -1112,26 +1131,28 @@ impl EndgameSolver {
             cards_rem,
             flag: TT_KORF_LB,
             best_card,
-            _pad: 0,
+            epoch,
         };
+        let s0_live = bucket.slots[0].epoch == epoch && bucket.slots[0].flag != TT_EMPTY;
+        let s1_live = bucket.slots[1].epoch == epoch && bucket.slots[1].flag != TT_EMPTY;
         // Never overwrite an exact entry for the same or another position.
-        if bucket.slots[0].hash == hash {
+        if s0_live && bucket.slots[0].hash == hash {
             if bucket.slots[0].flag == TT_KORF_LB && value[player] >= bucket.slots[0].value[player]
             {
                 bucket.slots[0] = new_slot;
             }
             return;
         }
-        if bucket.slots[1].hash == hash {
+        if s1_live && bucket.slots[1].hash == hash {
             if bucket.slots[1].flag == TT_KORF_LB && value[player] >= bucket.slots[1].value[player]
             {
                 bucket.slots[1] = new_slot;
             }
             return;
         }
-        if bucket.slots[0].flag == TT_EMPTY {
+        if !s0_live {
             bucket.slots[0] = new_slot;
-        } else if bucket.slots[1].flag == TT_EMPTY || bucket.slots[1].flag == TT_KORF_LB {
+        } else if !s1_live || bucket.slots[1].flag == TT_KORF_LB {
             bucket.slots[1] = new_slot;
         }
     }
@@ -1354,16 +1375,39 @@ impl EndgameSolver {
         let prev_limit = self.node_limit;
         self.node_limit = node_limit;
         self.node_count = 0;
-        let ctx = SearchCtx::new_full(
+        let lut_key = (
             state.match_scores,
             state.target_score,
             state.objective,
             state.allow_moon_minus_26,
-            state.qs_breaks_hearts,
         );
-        self.prepare_solve(&ctx);
-        let node = NodeState::from_endgame(state);
-        let (val, exact, _korf_cut) = self.search_node(node, &ctx, 4, 0.0);
+        let (val, exact) = TLS_FAST_LUT.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_none_or(|(k, _)| *k != lut_key) {
+                *slot = Some((
+                    lut_key,
+                    TerminalLut::new(
+                        state.match_scores,
+                        state.target_score,
+                        state.objective,
+                        state.allow_moon_minus_26,
+                    ),
+                ));
+            }
+            let lut = &slot.as_ref().unwrap().1;
+            let mut ctx = SearchCtx::new_full(
+                state.match_scores,
+                state.target_score,
+                state.objective,
+                state.allow_moon_minus_26,
+                state.qs_breaks_hearts,
+            );
+            ctx.lut = Some(lut);
+            self.prepare_solve(&ctx);
+            let node = NodeState::from_endgame(state);
+            let (val, exact, _korf_cut) = self.search_node(node, &ctx, 4, 0.0);
+            (val, exact)
+        });
         self.node_limit = prev_limit;
         if exact {
             Some(val)
@@ -1445,7 +1489,7 @@ impl EndgameSolver {
         // without recursion overhead.
         loop {
             self.node_count += 1;
-            if self.node_count & 31 == 0 && expired() {
+            if self.node_count & 255 == 0 && expired() {
                 return ([0.0; 4], false, false);
             }
             #[cfg(test)]
@@ -1547,6 +1591,35 @@ impl EndgameSolver {
                     false,
                     false,
                 );
+            }
+
+            // 4b. O(1) Forced-sweep shortcut at trick boundary: if the leader's lowest card
+            //     in every suit they hold strictly outranks all opponents' cards in that suit,
+            //     the leader wins every remaining trick regardless of move order and takes all
+            //     remaining penalty points. 100% exact.
+            if node.trick_len == 0 && rem_cards >= 8 {
+                let leader = node.trick_leader as usize;
+                let lh = node.hands[leader].0;
+                if lh != 0 {
+                    let opp = node.all_hands.0 ^ lh;
+                    let mut sweeps = true;
+                    for s in 0..4 {
+                        let sm = 0x1fffu64 << (s * 13);
+                        let h = lh & sm;
+                        let u = opp & sm;
+                        if h != 0 && u != 0 && h.trailing_zeros() <= 63 - u.leading_zeros() {
+                            sweeps = false;
+                            break;
+                        }
+                    }
+                    if sweeps {
+                        let mut raw = node.hand_points;
+                        let rem_pts = (node.all_hands.0 & (POINTS_BITS & !QS_BIT)).count_ones() as u8
+                            + if (node.all_hands.0 & QS_BIT) != 0 { 13 } else { 0 };
+                        raw[leader] += rem_pts;
+                        return (ctx.terminal(raw), true, false);
+                    }
+                }
             }
 
             let player = node.current_player();

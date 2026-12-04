@@ -53,7 +53,7 @@ pub struct WtaArgs {
     #[arg(long)]
     leaf_diagnostics: bool,
     /// Compare two independent baseline executions.
-    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief"])]
+    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards"])]
     aa: bool,
     /// Evaluate the compact terminal LUT and current-trick queen bounds.
     #[arg(long)]
@@ -64,6 +64,35 @@ pub struct WtaArgs {
     /// Candidate MC pass shortlist size. Omit for the production value.
     #[arg(long)]
     pass_k: Option<usize>,
+    /// Candidate-only opt-in: enable the v10 search upgrade pack (exact moon-inclusive O(1) sweep,
+    /// Q♠-stratified neural belief, partial DD retention + thin-root shrinkage, 3-trick rollout DD leaf,
+    /// neural opponent passes, and consistent pass tie-break prior).
+    #[arg(long)]
+    v10_search: bool,
+    /// Candidate-only override for `PimcConfig::play_worlds`.
+    #[arg(long)]
+    play_worlds: Option<usize>,
+    /// Candidate-only override for `PimcConfig::pass_worlds`.
+    #[arg(long)]
+    pass_worlds: Option<usize>,
+    /// Candidate-only override for `PimcConfig::endgame_worlds`.
+    #[arg(long)]
+    endgame_worlds: Option<usize>,
+    /// Candidate-only override for `PimcConfig::endgame_exact_cards` (e.g. 24 = 6 tricks, 28 = 7 tricks).
+    #[arg(long)]
+    endgame_exact_cards: Option<u8>,
+    /// Candidate-only ablation: disable 3-trick rollout DD leaf when `--v10-search` is set.
+    #[arg(long)]
+    no_dd3: bool,
+    /// Candidate-only ablation: disable neural opponent passes when `--v10-search` is set.
+    #[arg(long)]
+    no_neural_opp_pass: bool,
+    /// Candidate-only opt-in: skip heuristic/neural prior blend on exact DD roots with >=12 completed exact worlds.
+    #[arg(long)]
+    dd_clean_prior: bool,
+    /// Candidate-only opt-in: use neural policy for 100% of opponent rollout moves (when not moon_alert).
+    #[arg(long)]
+    full_neural_opp: bool,
     /// Optional candidate play model (.ihbn) to benchmark against --models under identical production GM settings.
     #[arg(long)]
     candidate_play: Option<PathBuf>,
@@ -285,6 +314,33 @@ fn apply_options(candidate: &mut Arm, args: &WtaArgs) {
     }
     if args.exact_value_sweep {
         candidate.engine.cfg.neural_value_exact_sweep = true;
+    }
+    if args.v10_search {
+        candidate.engine.cfg.enable_v10_search();
+    }
+    if args.no_dd3 {
+        candidate.engine.cfg.rollout_dd3_leaf = false;
+    }
+    if args.no_neural_opp_pass {
+        candidate.engine.cfg.neural_opp_pass = false;
+    }
+    if let Some(v) = args.play_worlds {
+        candidate.engine.cfg.play_worlds = v;
+    }
+    if let Some(v) = args.pass_worlds {
+        candidate.engine.cfg.pass_worlds = v;
+    }
+    if let Some(v) = args.endgame_worlds {
+        candidate.engine.cfg.endgame_worlds = v;
+    }
+    if let Some(v) = args.endgame_exact_cards {
+        candidate.engine.cfg.endgame_exact_cards = v;
+    }
+    if args.dd_clean_prior {
+        candidate.engine.cfg.dd_clean_prior = true;
+    }
+    if args.full_neural_opp {
+        candidate.engine.cfg.full_neural_opp_rollout = true;
     }
     if let Some(v) = args.pass_k {
         candidate.engine.cfg.pass_top_k = v;
@@ -517,9 +573,20 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         json!({
             "profile": "production", "dd_lut": arm.engine.dd_lut,
             "dd_budget_ms": arm.engine.dd_budget_ms, "pass_k": arm.engine.cfg.pass_top_k,
+            "play_worlds": arm.engine.cfg.play_worlds,
+            "pass_worlds": arm.engine.cfg.pass_worlds,
+            "endgame_worlds": arm.engine.cfg.endgame_worlds,
+            "endgame_exact_cards": arm.engine.cfg.endgame_exact_cards,
             "dd_blend": arm.engine.search_weights.dd_uncertain_blend,
             "value_leaf_blend": arm.engine.cfg.neural_value_leaf_blend,
             "exact_value_sweep": arm.engine.cfg.neural_value_exact_sweep,
+            "stratified_qs_belief": arm.engine.cfg.stratified_qs_belief,
+            "dd_partial_and_shrink": arm.engine.cfg.dd_partial_and_shrink,
+            "rollout_dd3_leaf": arm.engine.cfg.rollout_dd3_leaf,
+            "neural_opp_pass": arm.engine.cfg.neural_opp_pass,
+            "v10_moon_and_pass_fixes": arm.engine.cfg.v10_moon_and_pass_fixes,
+            "dd_clean_prior": arm.engine.cfg.dd_clean_prior,
+            "full_neural_opp_rollout": arm.engine.cfg.full_neural_opp_rollout,
             "leaf_diagnostics": arm.engine.leaf_diagnostics().is_some(),
             "checkpoint_crc32": crc
         })
@@ -681,12 +748,10 @@ mod tests {
             );
             assert_eq!(candidate.engine.cfg.neural_value_leaf_blend,
                 args.value_leaf_blend.unwrap_or(control.engine.cfg.neural_value_leaf_blend));
-            // The opt-in exact sweep must reach only the candidate.
             assert_eq!(
                 candidate.engine.cfg.neural_value_exact_sweep,
-                args.exact_value_sweep
+                args.exact_value_sweep || control.engine.cfg.neural_value_exact_sweep
             );
-            assert!(!control.engine.cfg.neural_value_exact_sweep);
             assert_eq!(candidate.engine.cfg.neural_prior_blend,control.engine.cfg.neural_prior_blend);
             assert_eq!(candidate.engine.cfg.neural_rollout_policy,control.engine.cfg.neural_rollout_policy);
             assert_eq!(

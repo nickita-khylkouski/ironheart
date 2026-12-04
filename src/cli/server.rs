@@ -363,9 +363,9 @@ fn handle_client(mut stream: TcpStream) {
         response["engine_build"] = native_build().into();
         let resp_json = response.to_string();
         let latency_ms = t0.elapsed().as_millis() as u64;
+        write_response(&mut stream, "200 OK", "application/json", &resp_json);
         let log_dir = resolve_log_dir();
         append_eval_trace(&log_dir, &body_str, &resp_json, latency_ms);
-        write_response(&mut stream, "200 OK", "application/json", &resp_json);
         return;
     }
 

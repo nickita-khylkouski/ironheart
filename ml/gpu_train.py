@@ -767,7 +767,7 @@ def train_play_and_belief_step(
             opt_oracle.step()
 
             # ---- 3. Live Capacity-Constrained Sinkhorn BeliefNet (epoch 0 only) ----
-            if _epoch == 0:
+            if _epoch == 0 and cfg.lr_belief > 0:
                 opt_belief.zero_grad(set_to_none=True)
                 with ac_ctx_fn():
                     bel_logits = belief_exec(dense, sparse)
@@ -1721,7 +1721,7 @@ def run_training(
                 opt_play, opt_oracle, opt_belief, rollout, cfg, device,
                 amp_dtype=amp_dtype, policy_active=policy_active, update_forward=update_forward, device_metrics=True,
             )
-            if cfg.exact_belief_every > 0 and it % cfg.exact_belief_every == 0:
+            if cfg.exact_belief_every > 0 and cfg.lr_belief > 0 and it % cfg.exact_belief_every == 0:
                 opt_belief.zero_grad(set_to_none=True)
                 if cfg.belief_gate_rows:
                     rng = np.random.default_rng([cfg.seed, it, 781])
@@ -1863,7 +1863,14 @@ def run_training(
 
             promoted = False
             if v5_raw is not None and not cfg.profile_only and it % cfg.gate_every == 0:
-                head = ("play", "pass", "belief")[(it // cfg.gate_every - 1) % 3]
+                active_heads = tuple(
+                    h for h, on in (
+                        ("play", cfg.lr_play > 0),
+                        ("pass", cfg.pass_every > 0 and cfg.lr_pass > 0),
+                        ("belief", cfg.lr_belief > 0),
+                    ) if on
+                ) or ("play", "pass", "belief")
+                head = active_heads[(it // cfg.gate_every - 1) % len(active_heads)]
                 net = {"play": play_net, "pass": pass_net, "belief": belief_net}[head]
                 candidate_raw = net.export_ihbn(cfg.rules_id)
                 candidate = frozen_ihbn(candidate_raw, device)

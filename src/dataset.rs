@@ -520,21 +520,30 @@ impl NeuralModels {
             Ok(Some(Arc::new(model)))
         }
         let mut checkpoint_id = String::new();
+        let compat = |model_rules: ModelRules| -> bool {
+            model_rules == rules
+                || (rules == ModelRules::PlayOk75Wta && model_rules == ModelRules::PlayOk75Pairwise)
+        };
         let belief = read(belief, "belief", &mut checkpoint_id, |bytes| {
-            let net = IhbnModel::load_for(bytes, rules).map_err(|e| e.to_string())?;
+            let net = IhbnModel::from_bytes(bytes).map_err(|e| e.to_string())?;
+            let mr = ModelRules::from_u32(net.rules_id)
+                .ok_or_else(|| format!("unknown belief rules_id {}", net.rules_id))?;
+            if !compat(mr) {
+                return Err("belief model rules mismatch".into());
+            }
             net.validate_belief().map_err(|e| e.to_string())?;
             Ok(net)
         })?;
         let play = read(play, "play", &mut checkpoint_id, |bytes| {
             let net = PlayPolicyValueNet::from_ihbn_bytes(bytes)?;
-            if net.rules != rules {
+            if !compat(net.rules) {
                 return Err("play model rules mismatch".into());
             }
             Ok(net)
         })?;
         let pass = read(pass, "pass", &mut checkpoint_id, |bytes| {
             let net = PassRankerNet::from_ihbn_bytes(bytes)?;
-            if net.rules != rules {
+            if !compat(net.rules) {
                 return Err("pass model rules mismatch".into());
             }
             Ok(net)
@@ -567,11 +576,17 @@ enum Continuation {
     Gen8(HeuristicBot),
     GmFast(GrandmasterBot),
     Neural(Arc<PlayPolicyValueNet>),
+    GmWta(Arc<PlayPolicyValueNet>, HeuristicBot),
 }
 
 impl Continuation {
     fn from_teacher(teacher: &str, models: &NeuralModels) -> Self {
         match teacher.trim().to_ascii_lowercase().as_str() {
+            "gm-wta" => models
+                .play
+                .clone()
+                .map(|net| Self::GmWta(net, HeuristicBot::gen8()))
+                .unwrap_or_else(|| Self::Gen8(HeuristicBot::gen8())),
             "neural" => models
                 .play
                 .clone()
@@ -592,6 +607,23 @@ impl Continuation {
     }
     fn choose(&self, state: &HandState, seat: usize, focal: usize, seed: u64) -> Card {
         match self {
+            Self::GmWta(net, heur) => {
+                let view = state.view_for(seat);
+                let legal = view.legal_moves();
+                if legal.len() == 1 {
+                    return legal.first().unwrap();
+                }
+                // Match production Rust PIMC rollouts: focal uses neural argmax,
+                // opponents alternate 50% neural argmax / 50% Gen8 per (world, seat).
+                let use_neural = seat == focal || (((seed ^ seat as u64) & 1) == 0);
+                if use_neural {
+                    let obs = rollout_observation(&view, net.rules);
+                    let policy = net.policy_only(&obs);
+                    Card(policy.best_card.unwrap() as u8)
+                } else {
+                    heur.choose_play_from_state(state, seat)
+                }
+            }
             Self::Neural(net) => {
                 let view = state.view_for(seat);
                 let legal = view.legal_moves();
@@ -731,47 +763,20 @@ fn sample_posterior_worlds(
     sample_worlds_with_weights(view, n, &SearchWeights::default(), rng)
 }
 
-/// Simultaneous passes have no public opening leader or pass memories. Use
-/// the phase-zero encoding and the same exact capacity DP without play locks.
+/// Simultaneous passes have no public opening leader or pass memories. Pre-pass
+/// opponent hands are dealt uniformly at random; never feed OOD phase-0 states
+/// into the play-phase `BeliefNet`.
 fn prepass_worlds(
     view: PassView,
-    rules: ModelRules,
-    belief: Option<&IhbnModel>,
+    _rules: ModelRules,
+    _belief: Option<&IhbnModel>,
     n: usize,
     rng: &mut SmallRng,
 ) -> Vec<SampledWorld> {
     let unseen = CardSet::FULL.difference(view.hand);
     let mut hands = [CardSet::EMPTY; 4];
     hands[view.seat] = view.hand;
-    if let Some(net) = belief {
-        let obs = CanonicalObs::from_pass_hand(
-            view.seat,
-            view.hand,
-            view.pass_dir,
-            view.match_scores,
-            view.target_score,
-            rules,
-        );
-        let mut indices = Vec::new();
-        obs.sparse_indices_play(&mut indices);
-        let logits = net.belief_logits(&indices).expect("validated belief model");
-        let free: Vec<_> = unseen.iter().map(|c| c.0).collect();
-        let weights = free
-            .iter()
-            .map(|&c| std::array::from_fn(|j| logits[usize::from(c) * 3 + j]))
-            .collect();
-        let prepared = PreparedBelief::from_parts(
-            view.seat,
-            hands,
-            free,
-            [13; 3],
-            vec![[true; 3]; 39],
-            weights,
-        )
-        .expect("unconstrained pre-pass partition");
-        return prepared.sample_worlds(n, rng);
-    }
-    // Preserve the original Wave 1 uniform pre-pass stream.
+    // Uniform pre-pass deals matching true Deal::random distribution.
     (0..n)
         .map(|_| {
             let mut deck = unseen.to_vec();
@@ -801,6 +806,23 @@ fn prepass_worlds(
 // ---------------------------------------------------------------------------
 
 fn make_bots(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Box<dyn Bot>> {
+    if cfg.teacher.eq_ignore_ascii_case("gm-wta") {
+        let mut bots: Vec<Box<dyn Bot>> = Vec::with_capacity(4);
+        for i in 0..4 {
+            let mut gm = GrandmasterBot::new(
+                if i == 0 { "gm-wta-0" } else { "gm-wta" },
+                HeuristicWeights::default(),
+                PimcConfig::fast(),
+            );
+            gm = gm.with_neural_models(
+                models.belief.clone(),
+                models.play.clone(),
+                models.pass.clone(),
+            );
+            bots.push(Box::new(gm));
+        }
+        return bots;
+    }
     let mut gm = GrandmasterBot::new("gm-fast", HeuristicWeights::default(), PimcConfig::fast());
     if cfg.teacher.eq_ignore_ascii_case("neural") {
         gm = gm.with_neural_models(
@@ -827,10 +849,41 @@ struct Trace {
 
 fn prepass_state(cfg: &GenConfig, game_id: u64) -> HandState {
     let mut rng = rng_for(cfg.run_seed, game_id, STREAM_DEAL);
+    let deal = Deal::random(&mut rng);
+    let scores = if cfg.teacher.eq_ignore_ascii_case("gm-wta") {
+        let tgt = cfg.rules.target as i16;
+        // 20% opening hand [0,0,0,0]; 80% realistic mid/late match boards in [0, tgt-1].
+        if rng.gen_range(0..5u8) == 0 {
+            [0i16; 4]
+        } else {
+            let hands_played = rng.gen_range(1..=6i16);
+            let mut s = [0i16; 4];
+            for _ in 0..hands_played {
+                // Distribute ~26 points per prior hand randomly across seats.
+                let q_seat = rng.gen_range(0..4usize);
+                s[q_seat] += 13;
+                for _ in 0..13 {
+                    s[rng.gen_range(0..4usize)] += 1;
+                }
+                if s.iter().any(|&v| v >= tgt) {
+                    // Undo last hand so board stays live (< tgt).
+                    let max_v = *s.iter().max().unwrap();
+                    let shift = max_v - (tgt - 1);
+                    for v in s.iter_mut() {
+                        *v = (*v - shift).max(0);
+                    }
+                    break;
+                }
+            }
+            s
+        }
+    } else {
+        [0i16; 4]
+    };
     HandState::new_with_objective(
-        Deal::random(&mut rng),
+        deal,
         PassDirection::from_hand_index(game_id as usize),
-        [0; 4],
+        scores,
         cfg.rules.target,
         cfg.rules.objective,
         cfg.rules.allow_moon_minus_26,
@@ -955,11 +1008,7 @@ fn gen_value(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8
         return Vec::new();
     };
     let (state, pov) = &trace.snapshots[idx];
-    let cont = if cfg.teacher.eq_ignore_ascii_case("neural") {
-        Continuation::from_teacher("neural", models)
-    } else {
-        Continuation::Gen8(HeuristicBot::gen8())
-    };
+    let cont = Continuation::from_teacher(&cfg.teacher, models);
     let (_raw, hearts, queen_captor) = finish_value(
         state,
         &cont,
@@ -1080,7 +1129,11 @@ fn gen_pass(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8>
     let mut rng = rng_for(cfg.run_seed, game_id, STREAM_PASS_WORLD);
     let cont = Continuation::from_teacher(&cfg.teacher, models);
     let opp_bot = HeuristicBot::gen8();
-    let pass_net = models.pass.as_deref().filter(|_| cfg.teacher.eq_ignore_ascii_case("neural"));
+    let is_gm_wta = cfg.teacher.eq_ignore_ascii_case("gm-wta");
+    let pass_net = models
+        .pass
+        .as_deref()
+        .filter(|_| is_gm_wta || cfg.teacher.eq_ignore_ascii_case("neural"));
     let mut sums = [0f64; 286];
     let view = pre_pass.pass_view(focal);
     let rules = ModelRules::from_u32(cfg.rules.id).unwrap();
@@ -1091,23 +1144,25 @@ fn gen_pass(cfg: &GenConfig, models: &NeuralModels, game_id: u64) -> Vec<Vec<u8>
         let world_hands = world.hands;
         let mut opp_passes = [[Card::TWO_CLUBS; 3]; 4];
         for seat in (0..4).filter(|&s| s != focal) {
-            opp_passes[seat] = match pass_net {
-                Some(net) => net
-                    .score_all(&CanonicalObs::from_pass_hand(
-                        seat,
-                        world_hands[seat],
-                        view.pass_dir,
-                        view.match_scores,
-                        view.target_score,
-                        rules,
-                    ))
-                    .best_cards
-                    .map(Card),
-                None => opp_bot.choose_pass_for(PassView {
+            let use_net = pass_net.is_some() && (!is_gm_wta || (((i + seat) & 1) == 0));
+            opp_passes[seat] = if use_net {
+                let net = pass_net.unwrap();
+                net.score_all(&CanonicalObs::from_pass_hand(
+                    seat,
+                    world_hands[seat],
+                    view.pass_dir,
+                    view.match_scores,
+                    view.target_score,
+                    net.rules,
+                ))
+                .best_cards
+                .map(Card)
+            } else {
+                opp_bot.choose_pass_for(PassView {
                     seat,
                     hand: world_hands[seat],
                     ..view
-                }),
+                })
             };
         }
         let base = HandState::new_with_objective(

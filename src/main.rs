@@ -303,7 +303,7 @@ enum Commands {
         games: u64,
         #[arg(long, default_value_t = 0)]
         seed: u64,
-        #[arg(long, default_value = "wave1", value_parser = ["wave1", "heuristic", "gen8", "gm-fast", "gm_fast", "gmfast", "neural"], ignore_case = true)]
+        #[arg(long, default_value = "wave1", value_parser = ["wave1", "heuristic", "gen8", "gm-fast", "gm_fast", "gmfast", "neural", "gm-wta"], ignore_case = true)]
         teacher: String,
         /// Belief checkpoint (.ihbn) for sampling label worlds.
         #[arg(long)]
