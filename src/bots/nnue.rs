@@ -181,21 +181,22 @@ pub fn encode_prepass(
     )
 }
 
-fn softmax_masked(logits: &[f32], allowed: &[bool]) -> Vec<f32> {
+#[inline]
+fn softmax_masked_array<const N: usize>(logits: &[f32; N], allowed: &[bool; N]) -> [f32; N] {
     let mut m = f32::NEG_INFINITY;
-    for (i, &l) in logits.iter().enumerate() {
+    for i in 0..N {
         if allowed[i] {
-            m = m.max(l);
+            m = m.max(logits[i]);
         }
     }
-    let mut out = vec![0f32; logits.len()];
+    let mut out = [0f32; N];
     if !m.is_finite() {
         return out;
     }
     let mut s = 0f32;
-    for (i, &l) in logits.iter().enumerate() {
+    for i in 0..N {
         if allowed[i] {
-            let e = (l - m).exp();
+            let e = (logits[i] - m).exp();
             out[i] = e;
             s += e;
         }
@@ -453,9 +454,17 @@ pub fn outcome_context_from_view(view: &PlayerView) -> OutcomeContext {
         }
     }
     let trick_len = view.trick_len as usize;
-    let table_cards: Vec<Card> = (0..trick_len).map(|i| view.trick_cards[i]).collect();
-    let table_hearts: u8 = table_cards.iter().filter(|c| c.is_heart()).count() as u8;
-    let table_qs = table_cards.iter().any(|c| c.is_queen_spades());
+    let table_slice = &view.trick_cards[..trick_len];
+    let mut table_hearts = 0u8;
+    let mut table_qs = false;
+    for &c in table_slice {
+        if c.is_heart() {
+            table_hearts += 1;
+        }
+        if c.is_queen_spades() {
+            table_qs = true;
+        }
+    }
     let is_final = view.trick_idx == 12;
     let mut ctx = build_context(
         h,
@@ -560,15 +569,21 @@ pub fn outcome_context_from_obs(obs: &CanonicalObs) -> OutcomeContext {
             queen_completed = Some(winner);
         }
     }
-    let table_cards: Vec<Card> = by_ord[completed + 1..]
-        .iter()
-        .flatten()
-        .map(|&(card, _)| card)
-        .collect();
-    let table_hearts: u8 = table_cards.iter().filter(|c| c.is_heart()).count() as u8;
-    let table_qs = table_cards.iter().any(|c| c.is_queen_spades());
+    let mut table_hearts = 0u8;
+    let mut table_qs = false;
+    let mut trick_len = 0usize;
+    for slot in &by_ord[completed + 1..] {
+        if let Some((card, _)) = *slot {
+            trick_len += 1;
+            if card.is_heart() {
+                table_hearts += 1;
+            }
+            if card.is_queen_spades() {
+                table_qs = true;
+            }
+        }
+    }
     let is_final = obs.globals[45] == 12;
-    let trick_len = table_cards.len();
     let leader = obs.globals[44] as usize; // relative (4 = unavailable)
     let leader = if leader > 3 { 0 } else { leader };
 
@@ -714,10 +729,8 @@ pub fn outcome_distribution(
     for s in 0..4 {
         class_allowed[1 + s] = moon_elig[s];
     }
-    let class_probs = softmax_masked(class_logits, &class_allowed);
-    let alpha = softmax_masked(component_logits, &comp_allowed);
-    let mut alpha144 = [0f32; 144];
-    alpha144.copy_from_slice(&alpha);
+    let class_probs = softmax_masked_array(class_logits, &class_allowed);
+    let alpha = softmax_masked_array(component_logits, &comp_allowed);
     OutcomeDistribution {
         normal_prob: class_probs[0],
         moon_prob: [
@@ -726,7 +739,7 @@ pub fn outcome_distribution(
             class_probs[3],
             class_probs[4],
         ],
-        alpha: alpha144,
+        alpha,
     }
 }
 
@@ -1691,6 +1704,36 @@ impl PlayNet {
                 let mut q_cat = [0i8; 512];
                 let mut q_h1 = [0i8; 512];
                 let mut q_h2 = [0i8; 512];
+                self.model
+                    .embedding_bag_crelu_quantized_into(
+                        0,
+                        rows,
+                        &mut acc[..bag_d],
+                        &mut q_cat[..bag_d],
+                    )
+                    .expect("play v4 bag");
+                self.model
+                    .embedding_bag_crelu_quantized_into(
+                        1,
+                        trick_rows,
+                        &mut acc[..trick_bag_d],
+                        &mut q_cat[bag_d..cat_d],
+                    )
+                    .expect("play v4 trick_bag");
+                self.model
+                    .affine_crelu_quantized_into(2, &q_cat[..cat_d], &mut q_h1[..h1])
+                    .expect("play v4 l1");
+                self.model
+                    .affine_crelu_quantized_into(3, &q_h1[..h1], &mut q_h2[..h2])
+                    .expect("play v4 l2");
+                self.model
+                    .affine_crelu_quantized_into(4, &q_h2[..h2], q_z_out)
+                    .expect("play v4 l3");
+            } else if cat_d <= 1536 && h1 <= 1536 && h2 <= 1536 && h3 <= 1536 {
+                let mut acc = [0i32; 1536];
+                let mut q_cat = [0i8; 1536];
+                let mut q_h1 = [0i8; 1536];
+                let mut q_h2 = [0i8; 1536];
                 self.model
                     .embedding_bag_crelu_quantized_into(
                         0,

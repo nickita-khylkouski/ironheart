@@ -224,6 +224,9 @@ class V12Config:
     ema_magnet_decay: float = 0.995       # continuous EMA magnet decay (pi_mag <- decay*pi_mag + (1-decay)*pi; 0=rollout anchor)
     w_distill_start: float = 0.50         # optional v10 teacher policy KL distillation (start)
     w_distill_end: float = 0.05           # cosine-annealed v10 distillation end weight
+    w_anchor_policy_kl: float = 0.0       # v14 search-calibrated: frozen warm-start policy KL(p_ws || p_theta) anchor
+    anchor_policy_temp: float = 1.0       # temperature for warm-start policy-logit KL anchor
+    search_calibrated: bool = False       # v14 preset flag (warm-start v12 policy KL anchor + free belief/utility)
     w_value_nll: float = 0.25             # 149-dim factored outcome distribution NLL
     w_utility_mse: float = 10.0           # zero-leakage direct WTA match-utility MSE
     w_entropy: float = 0.015              # policy entropy bonus
@@ -3745,10 +3748,12 @@ def run_v12_online_training(
         best_score = float(ck.get("best_score", float("inf")))
         if is_main:
             print(f"[v12] Resumed from {ckpt_to_load} at step={start_step} best_score={best_score:.5f}", flush=True)
-    elif cfg.warm_start_ckpt and Path(cfg.warm_start_ckpt).is_file():
-        ws_ck = torch.load(cfg.warm_start_ckpt, map_location=device, weights_only=False)
+    def _load_warm_start_into_model(
+        target_model: nn.Module, ckpt_path: str, *, log_prefix: str = "warm_start"
+    ) -> dict[str, Any]:
+        ws_ck = torch.load(ckpt_path, map_location=device, weights_only=False)
         ws_sd = {k.removeprefix("_orig_mod."): v for k, v in ws_ck["model"].items()}
-        cur_sd = model.state_dict()
+        cur_sd = target_model.state_dict()
         # Handle V4C grid_in_proj 19 -> 20 channel expansion (zero-init ch19 is_2c_active for exact v12 identity)
         gkey = "grid_in_proj.weight"
         if gkey in ws_sd and gkey in cur_sd and ws_sd[gkey].shape != cur_sd[gkey].shape:
@@ -3759,23 +3764,51 @@ def run_v12_online_training(
                 padded[:, : old_w.shape[1]] = old_w.to(dtype=new_w.dtype, device=new_w.device)
                 ws_sd[gkey] = padded
                 if is_main:
-                    print(f"[v12] warm_start: zero-padded {gkey} {tuple(old_w.shape)} -> {tuple(new_w.shape)}", flush=True)
+                    print(f"[v12] {log_prefix}: zero-padded {gkey} {tuple(old_w.shape)} -> {tuple(new_w.shape)}", flush=True)
         # When upgrading legacy util_res_flags=0 -> v13 util_res_flags=1, zero-init final utility_res_net layer
         # so the clamped 2*tanh residual starts at exact base_u identity rather than v12 standalone logits.
         ws_cfg = ws_ck.get("arch_meta", {}).get("config", {})
         ws_ur_flags = int(ws_cfg.get("util_res_flags", 0)) if isinstance(ws_cfg, dict) else 0
-        cur_ur_flags = int(getattr(getattr(model, "cfg", None), "util_res_flags", 0))
+        cur_ur_flags = int(getattr(getattr(target_model, "cfg", None), "util_res_flags", 0))
         if ws_ur_flags == 0 and cur_ur_flags != 0:
             for ukey in ("utility_res_net.3.weight", "utility_res_net.3.bias"):
                 if ukey in ws_sd:
                     ws_sd[ukey] = torch.zeros_like(ws_sd[ukey])
             if is_main:
-                print("[v12] warm_start: zero-initialized utility_res_net.3 for v12(0)->v13(1) base_u residual upgrade", flush=True)
-        model.load_state_dict(ws_sd, strict=True)
+                print(
+                    f"[v12] {log_prefix}: zero-initialized utility_res_net.3 for v12(0)->v13(1) base_u residual upgrade",
+                    flush=True,
+                )
+        target_model.load_state_dict(ws_sd, strict=True)
+        return ws_ck
+
+    if ck is None and cfg.warm_start_ckpt and Path(cfg.warm_start_ckpt).is_file():
+        ws_ck = _load_warm_start_into_model(model, cfg.warm_start_ckpt, log_prefix="warm_start")
         if is_main:
             print(
                 f"[v12] Warm-started model weights from {cfg.warm_start_ckpt} "
                 f"(src_step={ws_ck.get('step', '?')}, reset start_step=0)",
+                flush=True,
+            )
+
+    # Frozen warm-start policy-logit KL anchor (v14 --search-calibrated): keeps PIMC root policy prior
+    # anchored to the shipped v12 teacher while belief & value/utility heads train freely!
+    ws_policy_anchor: nn.Module | None = None
+    if float(cfg.w_anchor_policy_kl) > 0.0:
+        if ck is not None and cfg.warm_start_ckpt and Path(cfg.warm_start_ckpt).is_file():
+            ws_policy_anchor, _ = build_v12_model(cfg.arch, **arch_kw)
+            ws_policy_anchor = ws_policy_anchor.to(device)
+            _load_warm_start_into_model(ws_policy_anchor, cfg.warm_start_ckpt, log_prefix="ws_anchor")
+        else:
+            ws_policy_anchor = copy.deepcopy(model).to(device)
+        ws_policy_anchor.eval()
+        for p in ws_policy_anchor.parameters():
+            p.requires_grad_(False)
+        if is_main:
+            src_lbl = cfg.warm_start_ckpt if (cfg.warm_start_ckpt and Path(cfg.warm_start_ckpt).is_file()) else "init_model"
+            print(
+                f"[v14] Frozen policy-logit KL anchor active: w_anchor_policy_kl={cfg.w_anchor_policy_kl:.3f} "
+                f"temp={cfg.anchor_policy_temp:.2f} src={src_lbl}",
                 flush=True,
             )
 
@@ -3869,12 +3902,18 @@ def run_v12_online_training(
                 gradient_as_bucket_view=True,
             )
 
-    # Broadcast EMA Magnet from rank 0 so all ranks share bit-identical R-NaD targets!
+    # Broadcast EMA Magnet & Frozen Warm-Start Policy Anchor from rank 0 so all ranks share bit-identical targets!
     if ema_magnet is not None and world_size > 1:
         with torch.no_grad():
             for p in ema_magnet.parameters():
                 dist.broadcast(p.data, src=0)
             for b in ema_magnet.buffers():
+                dist.broadcast(b.data, src=0)
+    if ws_policy_anchor is not None and world_size > 1:
+        with torch.no_grad():
+            for p in ws_policy_anchor.parameters():
+                dist.broadcast(p.data, src=0)
+            for b in ws_policy_anchor.buffers():
                 dist.broadcast(b.data, src=0)
 
     # Now diverge per-rank RNG for independent multi-GPU rollout & minibatch sampling!
@@ -3887,6 +3926,7 @@ def run_v12_online_training(
     np_rng = np.random.default_rng(rank_seed)
 
     ema_magnet_run: nn.Module | None = _PolicyOnlyWrapper(ema_magnet) if ema_magnet is not None else None
+    ws_anchor_run: nn.Module | None = _PolicyOnlyWrapper(ws_policy_anchor) if ws_policy_anchor is not None else None
     swap_cd_core: Callable | None = _swap_cd_core
     sinkhorn_fn = _FastImplicitSinkhornLoss(
         device, compile_fn=cfg.compile_train, qs_weight=3.0, brier_weight=1.0
@@ -3909,6 +3949,12 @@ def run_v12_online_training(
             except Exception as exc:
                 if is_main:
                     print(f"[v12] torch.compile(ema_magnet) fallback to eager: {exc}", flush=True)
+        if ws_anchor_run is not None:
+            try:
+                ws_anchor_run = torch.compile(ws_anchor_run, dynamic=False)
+            except Exception as exc:
+                if is_main:
+                    print(f"[v12] torch.compile(ws_anchor) fallback to eager: {exc}", flush=True)
         try:
             value_loss_fn = torch.compile(value_loss_fn, dynamic=False)
         except Exception as exc:
@@ -4118,7 +4164,7 @@ def run_v12_online_training(
     metric_keys = (
         "loss", "bel_sk", "bel_dp", "qs_aux", "moon_aux",
         "aux_pts", "aux_moon_br",
-        "ppo", "rnad_kl", "distill", "val_nll", "util_mse", "ent",
+        "ppo", "rnad_kl", "distill", "anchor_pol", "val_nll", "util_mse", "ent",
     )
     metrics_gpu: dict[str, torch.Tensor] = {k: torch.zeros((), device=device, dtype=torch.float32) for k in metric_keys}
     nan_gpu = torch.zeros((), device=device, dtype=torch.long)
@@ -4557,6 +4603,19 @@ def run_v12_online_training(
         else:
             loss_distill = pol_f.new_zeros(())
 
+        # v14 Search-Calibrated frozen warm-start policy-logit KL anchor: mode-covering forward KL
+        # KL(p_ws || p_theta) prevents 1-ply PPO over-sharpening from degrading PIMC root prior while
+        # belief & value/utility heads train freely on the refreshed GM PlayOK corpus + mixed league.
+        if cfg.w_anchor_policy_kl > 0.0 and ws_anchor_run is not None:
+            with torch.no_grad(), ac_ctx:
+                ws_anc_logits = ws_anchor_run(inp)
+            kl_ws_row = DistillationLossV4.masked_kl_divergence(
+                pol_f, ws_anc_logits, legal, temperature=max(1e-4, float(cfg.anchor_policy_temp))
+            )
+            loss_anchor_pol = (kl_ws_row * nf_synth_f).sum() / nf_synth_f.sum().clamp_min(1.0)
+        else:
+            loss_anchor_pol = pol_f.new_zeros(())
+
         total_loss = (
             cfg.w_belief_sinkhorn * loss_bel_sk
             + cfg.w_belief_exact_dp * loss_bel_dp
@@ -4570,6 +4629,7 @@ def run_v12_online_training(
             + cfg.w_ppo * loss_ppo
             + cfg.w_rnad_kl * loss_rnad_kl
             + w_distill * loss_distill
+            + cfg.w_anchor_policy_kl * loss_anchor_pol
             - cfg.w_entropy * mean_ent
         )
         ev_t7 = _trec("ppo_distill", ev_t6)
@@ -4645,6 +4705,7 @@ def run_v12_online_training(
         metrics_gpu["ppo"].add_(loss_ppo.detach())
         metrics_gpu["rnad_kl"].add_(loss_rnad_kl.detach())
         metrics_gpu["distill"].add_(loss_distill.detach())
+        metrics_gpu["anchor_pol"].add_(loss_anchor_pol.detach())
         metrics_gpu["val_nll"].add_(loss_val_nll.detach())
         metrics_gpu["util_mse"].add_(loss_util_mse.detach())
         metrics_gpu["ent"].add_(mean_ent.detach())
@@ -4680,12 +4741,13 @@ def run_v12_online_training(
                 if (use_aux_v13 or collector.use_v13_human_zoo)
                 else ""
             )
+            anc_s = f" anc_kl={m_avg['anchor_pol']:.4f}" if cfg.w_anchor_policy_kl > 0.0 else ""
             print(
                 f"step {step:5d}/{cfg.total_steps} | lr={lr_cur:.2e} | "
                 f"loss={m_avg['loss']:.4f} bel_sk={m_avg['bel_sk']:.4f} "
                 f"bel_dp={dp_s} qs={m_avg['qs_aux']:.4f} "
                 f"u_mse={m_avg['util_mse']:.5f} ppo={m_avg['ppo']:.4f} "
-                f"kl={m_avg['rnad_kl']:.4f} dist={m_avg['distill']:.4f}{aux_s} | "
+                f"kl={m_avg['rnad_kl']:.4f} dist={m_avg['distill']:.4f}{anc_s}{aux_s} | "
                 f"hands/s={hands_ps:,.0f} train_pos/s={train_pps:,.0f} MFU={mfu_s} VRAM={vram_gb:.2f}GB",
                 flush=True,
             )
@@ -4821,6 +4883,11 @@ def run_v12_online_training(
         "sdpa": sdpa_info,
         "async_rollout": bool(cfg.async_rollout),
         "v13_league": {
+            "search_calibrated": bool(cfg.search_calibrated),
+            "ws_policy_anchor_active": ws_policy_anchor is not None,
+            "w_anchor_policy_kl": float(cfg.w_anchor_policy_kl),
+            "anchor_policy_temp": float(cfg.anchor_policy_temp),
+            "w_entropy": float(cfg.w_entropy),
             "v13_mode": bool(cfg.v13_mode),
             "mixed_targets": bool(cfg.mixed_targets),
             "pass_mask_frac": float(cfg.pass_mask_frac),
@@ -5022,6 +5089,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     ap.add_argument(
+        "--search-calibrated",
+        "--v14",
+        dest="search_calibrated",
+        action="store_true",
+        help=(
+            "Enable v14 Search-Calibrated preset: warm-start from shipped v12, keep a frozen "
+            "policy-logit KL anchor (w_anchor_policy_kl=0.35), gentle PPO (w_ppo=0.25), "
+            "w_distill 0.20->0.05, w_entropy=0.02, real_playok_frac=0.06, and free belief/utility "
+            "training on the refreshed GM PlayOK corpus + mixed {75,100,150} diverse league"
+        ),
+    )
+    ap.add_argument(
         "--v13-mode",
         action="store_true",
         help="Enable v13 Phase 0C-1 live detached base_u + 2*tanh residual, abs_gap, and V4C is_2c_active",
@@ -5035,7 +5114,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--pass-mask-frac",
         type=float,
         default=None,
-        help="Fraction of synthetic rollout hands masking pass visibility (out_known=False, in_known=False; 0.15 under --v13-league)",
+        help="Fraction of synthetic rollout hands masking pass visibility (out_known=False, in_known=False; 0.15 under --v13-league/--search-calibrated)",
     )
     ap.add_argument(
         "--cohort-oracle",
@@ -5062,15 +5141,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     ap.add_argument("--dropout", type=float, default=0.08)
     ap.add_argument("--belief-logit-l2", type=float, default=1e-4)
-    ap.add_argument("--w-ppo", type=float, default=0.50)
+    ap.add_argument("--w-ppo", type=float, default=None, help="PPO surrogate weight (default 0.25 under --search-calibrated, else 0.50)")
     ap.add_argument("--moon-threat-weight", type=float, default=2.0)
-    ap.add_argument("--w-rnad-kl", type=float, default=None, help="Explicit KL magnet weight (defaults to 0.0 when --v13-league uses multistep R-NaD, else 0.10)")
+    ap.add_argument("--w-rnad-kl", type=float, default=None, help="Explicit KL magnet weight (defaults to 0.0 when multistep R-NaD is active, else 0.10)")
     ap.add_argument("--ema-magnet-decay", type=float, default=0.995)
-    ap.add_argument("--w-distill-start", type=float, default=0.50)
-    ap.add_argument("--w-distill-end", type=float, default=None, help="Final teacher distillation weight (defaults to 0.0 under --v13-league, else 0.05)")
+    ap.add_argument("--w-distill-start", type=float, default=None, help="Initial v10 teacher distillation weight (default 0.20 under --search-calibrated, else 0.50)")
+    ap.add_argument("--w-distill-end", type=float, default=None, help="Final teacher distillation weight (default 0.05 under --search-calibrated, 0.0 under --v13-league, else 0.05)")
+    ap.add_argument("--w-anchor-policy-kl", type=float, default=None, help="Frozen warm-start policy-logit KL anchor weight (default 0.35 under --search-calibrated, else 0.0)")
+    ap.add_argument("--anchor-policy-temp", type=float, default=1.0, help="Temperature for frozen warm-start policy-logit KL anchor")
+    ap.add_argument("--w-entropy", type=float, default=None, help="Policy entropy bonus (default 0.020 under --search-calibrated, else 0.015)")
     ap.add_argument("--exact-dp-every", type=int, default=64)
     ap.add_argument("--exact-dp-rows", type=int, default=32)
-    ap.add_argument("--real-playok-frac", type=float, default=0.01)
+    ap.add_argument("--real-playok-frac", type=float, default=None, help="Fraction of minibatch from real PlayOK train hands (default 0.06 under --search-calibrated, else 0.01)")
     ap.add_argument("--playok-jsonl", default="", help="Path to PlayOK live_hands_all.jsonl (locked val source)")
     ap.add_argument("--human-train-jsonl", default="", help="Explicit pre-split human train JSONL (e.g. human_hands_train.jsonl)")
     ap.add_argument("--locked-val-uids-json", default="", help="Optional locked_playok_val_uids.json for zero-overlap assertion")
@@ -5116,36 +5198,57 @@ def build_v12_config_from_args(args: argparse.Namespace) -> V12Config:
     if args.n_heads > 0:
         arch_kw["n_heads"] = int(args.n_heads)
 
-    # Apply --v13-league preset defaults without overriding explicit user CLI flags
-    v13_mode = bool(args.v13_mode or args.v13_league)
-    mixed_targets = bool(args.mixed_targets or args.v13_league)
-    cohort_oracle = bool(args.cohort_oracle or args.v13_league)
+    # Apply --v13-league / --search-calibrated (v14) preset defaults without overriding explicit user CLI flags
+    sc_mode = bool(getattr(args, "search_calibrated", False))
+    league_preset = bool(args.v13_league or sc_mode)
+    v13_mode = bool(args.v13_mode or league_preset)
+    mixed_targets = bool(args.mixed_targets or league_preset)
+    cohort_oracle = bool(args.cohort_oracle or league_preset)
     pass_mask_frac = (
         float(args.pass_mask_frac)
         if args.pass_mask_frac is not None
-        else (0.15 if args.v13_league else 0.0)
+        else (0.15 if league_preset else 0.0)
     )
-    human_zoo_frac = args.human_zoo_frac if args.human_zoo_frac > 0.0 else (0.30 if args.v13_league else 0.0)
-    pfsp_beta = args.pfsp_beta if args.pfsp_beta > 0.0 else (1.5 if args.v13_league else 0.0)
-    multistep_rnad_eta = args.multistep_rnad_eta if args.multistep_rnad_eta > 0.0 else (0.05 if args.v13_league else 0.0)
+    human_zoo_frac = args.human_zoo_frac if args.human_zoo_frac > 0.0 else (0.30 if league_preset else 0.0)
+    pfsp_beta = args.pfsp_beta if args.pfsp_beta > 0.0 else (1.5 if league_preset else 0.0)
+    multistep_rnad_eta = args.multistep_rnad_eta if args.multistep_rnad_eta > 0.0 else (0.05 if league_preset else 0.0)
     value_target_mode = (
         args.value_target_mode
         if args.value_target_mode != "mc"
-        else ("td_lambda_mc" if args.v13_league else "mc")
+        else ("td_lambda_mc" if league_preset else "mc")
     )
-    trick_stratified_adv = bool(args.trick_stratified_adv or args.v13_league)
-    w_aux_hand_pts = args.w_aux_hand_pts if args.w_aux_hand_pts > 0.0 else (0.50 if args.v13_league else 0.0)
-    w_aux_moon_brier = args.w_aux_moon_brier if args.w_aux_moon_brier > 0.0 else (0.35 if args.v13_league else 0.0)
+    trick_stratified_adv = bool(args.trick_stratified_adv or league_preset)
+    w_aux_hand_pts = args.w_aux_hand_pts if args.w_aux_hand_pts > 0.0 else (0.50 if league_preset else 0.0)
+    w_aux_moon_brier = args.w_aux_moon_brier if args.w_aux_moon_brier > 0.0 else (0.35 if league_preset else 0.0)
     # Phase 0C-1 P1: eliminate double R-NaD (disable explicit w_rnad_kl when trajectory-level multistep R-NaD is active)
-    # and allow teacher distillation to anneal cleanly to 0.0 under --v13-league.
     if args.w_rnad_kl is not None:
         w_rnad_kl = float(args.w_rnad_kl)
     else:
-        w_rnad_kl = 0.0 if (args.v13_league and multistep_rnad_eta > 0.0) else 0.10
+        w_rnad_kl = 0.0 if (league_preset and multistep_rnad_eta > 0.0) else 0.10
+    if args.w_ppo is not None:
+        w_ppo = float(args.w_ppo)
+    else:
+        w_ppo = 0.25 if sc_mode else 0.50
+    if args.w_distill_start is not None:
+        w_distill_start = float(args.w_distill_start)
+    else:
+        w_distill_start = 0.20 if sc_mode else 0.50
     if args.w_distill_end is not None:
         w_distill_end = float(args.w_distill_end)
     else:
-        w_distill_end = 0.0 if args.v13_league else 0.05
+        w_distill_end = 0.05 if sc_mode else (0.0 if args.v13_league else 0.05)
+    if args.w_anchor_policy_kl is not None:
+        w_anchor_policy_kl = float(args.w_anchor_policy_kl)
+    else:
+        w_anchor_policy_kl = 0.35 if sc_mode else 0.0
+    if args.w_entropy is not None:
+        w_entropy = float(args.w_entropy)
+    else:
+        w_entropy = 0.020 if sc_mode else 0.015
+    if args.real_playok_frac is not None:
+        real_playok_frac = float(args.real_playok_frac)
+    else:
+        real_playok_frac = 0.06 if sc_mode else 0.01
 
     return V12Config(
         arch=args.arch,
@@ -5192,15 +5295,19 @@ def build_v12_config_from_args(args: argparse.Namespace) -> V12Config:
         aux_hidden_dim=args.aux_hidden_dim,
         dropout=args.dropout,
         belief_logit_l2=args.belief_logit_l2,
-        w_ppo=args.w_ppo,
+        w_ppo=w_ppo,
         moon_threat_weight=args.moon_threat_weight,
         w_rnad_kl=w_rnad_kl,
         ema_magnet_decay=args.ema_magnet_decay,
-        w_distill_start=args.w_distill_start,
+        w_distill_start=w_distill_start,
         w_distill_end=w_distill_end,
+        w_anchor_policy_kl=w_anchor_policy_kl,
+        anchor_policy_temp=float(args.anchor_policy_temp),
+        search_calibrated=sc_mode,
+        w_entropy=w_entropy,
         exact_dp_every=args.exact_dp_every,
         exact_dp_rows=args.exact_dp_rows,
-        real_playok_frac=args.real_playok_frac,
+        real_playok_frac=real_playok_frac,
         playok_jsonl=args.playok_jsonl,
         human_train_jsonl=args.human_train_jsonl,
         locked_val_uids_json=args.locked_val_uids_json,

@@ -183,13 +183,25 @@ function prefersNativeEngine(engine) {
   return engine === "native" || engine === "auto" || !engine;
 }
 
+function computeNativeTimeoutMs(payload) {
+  const raw = payload && payload.time_remaining_ms;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    return 6000;
+  }
+  if (raw >= 45000) return 6000;
+  if (raw >= 25000) return 4000;
+  if (raw >= 12000) return 2500;
+  return Math.max(1200, Math.min(2000, Math.floor(raw * 0.22)));
+}
+
 async function evalViaNative(nativeUrl, payload) {
   if (Date.now() < nativeDeadUntil) {
     throw new Error("Native server circuit-breaker open (retrying shortly)");
   }
   const t0 = performance.now();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 6000);
+  const timeoutMs = computeNativeTimeoutMs(payload);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const base = (nativeUrl || "http://127.0.0.1:7878").replace(/\/+$/, "");
     const resp = await fetch(`${base}/eval`, {

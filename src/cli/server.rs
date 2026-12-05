@@ -1,6 +1,7 @@
 use crate::api::{
-    evaluate_json, has_root_transformer_model, load_belief_model, load_pass_model,
-    load_play_model, load_root_transformer_model, loaded_models, loaded_models_json,
+    evaluate_json, has_human_play_model, has_root_transformer_model, load_belief_model,
+    load_human_play_model, load_pass_model, load_play_model, load_root_transformer_model,
+    loaded_models, loaded_models_json,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -17,10 +18,12 @@ const BELIEF_ENV: &str = "IRONHEART_BELIEF_MODEL";
 const PLAY_ENV: &str = "IRONHEART_PLAY_MODEL";
 const PASS_ENV: &str = "IRONHEART_PASS_MODEL";
 const ROOT_TRANSFORMER_ENV: &str = "IRONHEART_ROOT_TRANSFORMER_MODEL";
+const HUMAN_PLAY_ENV: &str = "IRONHEART_HUMAN_PLAY_MODEL";
 const BELIEF_DEFAULT: &str = "models/belief.ihbn";
 const PLAY_DEFAULT: &str = "models/play.ihbn";
 const PASS_DEFAULT: &str = "models/pass.ihbn";
 const ROOT_TRANSFORMER_DEFAULT: &str = "models/teacher_v4.ihbn";
+const HUMAN_PLAY_DEFAULT: &str = "models/human_play.ihbn";
 
 /// Directory for server-side telemetry JSONL files (`live_hands.jsonl`,
 /// `live_evals.jsonl`). Override via `IRONHEART_LOG_DIR`.
@@ -217,23 +220,28 @@ fn auto_load_neural_models() {
     if let Some(p) = resolve_model_path(ROOT_TRANSFORMER_ENV, ROOT_TRANSFORMER_DEFAULT) {
         try_load_model("root_transformer", &p, load_root_transformer_model);
     }
+    if let Some(p) = resolve_model_path(HUMAN_PLAY_ENV, HUMAN_PLAY_DEFAULT) {
+        try_load_model("human_play", &p, load_human_play_model);
+    }
 }
 
 /// Body of `GET /health`. All pre-existing fields are preserved verbatim;
 /// `models` reports which neural `.ihbn` models are currently loaded
-/// (`belief`, `play`, `pass`, plus `root_transformer`), alongside `version`
-/// and `logged_hands` telemetry.
+/// (`belief`, `play`, `pass`, `root_transformer`, `human_play`), alongside
+/// `version` and `logged_hands` telemetry.
 fn health_json() -> String {
     let m = loaded_models();
     let root_transformer = has_root_transformer_model();
+    let human_play = has_human_play_model();
     format!(
-        "{{\"ok\":true,\"engine\":\"ironheart-v4\",\"mode\":\"native-multicore\",\"version\":\"{}\",\"logged_hands\":{},\"models\":{{\"belief\":{},\"play\":{},\"pass\":{},\"root_transformer\":{}}}}}",
+        "{{\"ok\":true,\"engine\":\"ironheart-v4\",\"mode\":\"native-multicore\",\"version\":\"{}\",\"logged_hands\":{},\"models\":{{\"belief\":{},\"play\":{},\"pass\":{},\"root_transformer\":{},\"human_play\":{}}}}}",
         env!("CARGO_PKG_VERSION"),
         LOGGED_HANDS.load(Ordering::Relaxed),
         m.belief,
         m.play,
         m.pass,
-        root_transformer
+        root_transformer,
+        human_play
     )
 }
 
@@ -462,7 +470,7 @@ mod tests {
             v["models"].is_object(),
             "health must include models: {body}"
         );
-        for kind in ["belief", "play", "pass", "root_transformer"] {
+        for kind in ["belief", "play", "pass", "root_transformer", "human_play"] {
             assert!(
                 v["models"][kind].is_boolean(),
                 "models.{kind} must be bool: {body}"
@@ -470,6 +478,8 @@ mod tests {
         }
         assert_eq!(ROOT_TRANSFORMER_ENV, "IRONHEART_ROOT_TRANSFORMER_MODEL");
         assert_eq!(ROOT_TRANSFORMER_DEFAULT, "models/teacher_v4.ihbn");
+        assert_eq!(HUMAN_PLAY_ENV, "IRONHEART_HUMAN_PLAY_MODEL");
+        assert_eq!(HUMAN_PLAY_DEFAULT, "models/human_play.ihbn");
     }
 
     #[test]

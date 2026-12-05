@@ -243,6 +243,10 @@ pub struct EvalResponse {
     pub plus_26_utility: Option<[f32; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loaded_models: Option<LoadedModels>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dd_budget_ms: Option<u64>,
 }
 
 impl EvalResponse {
@@ -268,6 +272,8 @@ impl EvalResponse {
             minus_26_utility: None,
             plus_26_utility: None,
             loaded_models: Some(loaded_models()),
+            clock_tier: None,
+            dd_budget_ms: None,
         }
     }
 }
@@ -297,6 +303,7 @@ static BELIEF_MODEL: Mutex<Option<Arc<IhbnModel>>> = Mutex::new(None);
 static PLAY_MODEL: Mutex<Option<Arc<PlayPolicyValueNet>>> = Mutex::new(None);
 static PASS_MODEL: Mutex<Option<Arc<PassRankerNet>>> = Mutex::new(None);
 static ROOT_TRANSFORMER_MODEL: Mutex<Option<Arc<V4TransformerNet>>> = Mutex::new(None);
+static HUMAN_PLAY_MODEL: Mutex<Option<Arc<PlayPolicyValueNet>>> = Mutex::new(None);
 
 /// Which optional neural models are currently loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -341,6 +348,9 @@ pub fn clear_loaded_models() {
         *g = None;
     }
     if let Ok(mut g) = ROOT_TRANSFORMER_MODEL.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = HUMAN_PLAY_MODEL.lock() {
         *g = None;
     }
 }
@@ -406,6 +416,26 @@ pub fn root_transformer_model() -> Option<Arc<V4TransformerNet>> {
     ROOT_TRANSFORMER_MODEL.lock().ok().and_then(|g| g.clone())
 }
 
+/// Validate `.ihbn` bytes as a human-opponent play policy model (`PlayPolicyValueNet`)
+/// and hot-load them into `HUMAN_PLAY_MODEL`. Does not affect focal `PLAY_MODEL`.
+pub fn load_human_play_model(bytes: &[u8]) -> Result<String, String> {
+    let net = PlayPolicyValueNet::from_ihbn_bytes(bytes)?;
+    *HUMAN_PLAY_MODEL
+        .lock()
+        .map_err(|_| "human play model registry poisoned".to_string())? = Some(Arc::new(net));
+    Ok(load_ok_json("human_play", bytes.len()))
+}
+
+/// Whether an optional human-opponent play model is currently loaded.
+pub fn has_human_play_model() -> bool {
+    slot_is_some(&HUMAN_PLAY_MODEL)
+}
+
+/// Cheap `Arc` snapshot of the currently loaded human-opponent play model (if any).
+pub fn human_play_model() -> Option<Arc<PlayPolicyValueNet>> {
+    HUMAN_PLAY_MODEL.lock().ok().and_then(|g| g.clone())
+}
+
 /// Cheap snapshot of the currently loaded neural models for `build_bot`.
 fn neural_models_snapshot() -> (
     Option<Arc<IhbnModel>>,
@@ -419,9 +449,9 @@ fn neural_models_snapshot() -> (
     )
 }
 
-/// Attach any loaded neural models (belief, play, pass, and optional V4 Root
-/// Transformer) to a `GrandmasterBot`. No-op (same bot, zero extra work beyond
-/// uncontended lock checks) when none loaded.
+/// Attach any loaded neural models (belief, play, pass, optional V4 Root
+/// Transformer, and optional human-opponent play model) to a `GrandmasterBot`.
+/// No-op (same bot, zero extra work beyond uncontended lock checks) when none loaded.
 fn attach_neural_models(mut bot: GrandmasterBot) -> GrandmasterBot {
     let (belief, play, pass) = neural_models_snapshot();
     if belief.is_some() || play.is_some() || pass.is_some() {
@@ -429,6 +459,22 @@ fn attach_neural_models(mut bot: GrandmasterBot) -> GrandmasterBot {
     }
     if let Some(root_tf) = root_transformer_model() {
         bot = bot.with_root_transformer(root_tf);
+    }
+    if let Some(human_play) = human_play_model() {
+        bot = bot.with_opp_human_play(human_play);
+        if let Ok(raw) = std::env::var("IRONHEART_OPP_HUMAN_BLEND") {
+            if let Ok(v) = raw.trim().parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    bot.cfg.opp_human_blend = v.clamp(0.0, 1.0);
+                }
+            }
+        }
+        if let Ok(raw) = std::env::var("IRONHEART_OPP_HUMAN_MOON_ONLY") {
+            let s = raw.trim().to_ascii_lowercase();
+            if matches!(s.as_str(), "1" | "true" | "yes" | "on") {
+                bot.cfg.opp_human_moon_only = true;
+            }
+        }
     }
     bot
 }
@@ -462,26 +508,52 @@ pub(crate) fn production_gm(
     attach_neural_models(bot)
 }
 
+struct BuiltBot {
+    bot: Box<dyn Bot>,
+    dd_cards_thresh: u8,
+    clock_tier: Option<String>,
+    dd_budget_ms: Option<u64>,
+}
+
 fn build_bot(
     tier: &str,
     objective: MatchObjective,
     minus: bool,
     qs_breaks_hearts: bool,
     time_remaining_ms: Option<u64>,
-) -> (Box<dyn Bot>, u8) {
+    match_scores: [i16; 4],
+    target_score: u16,
+    cards_in_hand: u8,
+) -> BuiltBot {
     match tier.trim().to_ascii_lowercase().as_str() {
-        "gen7" => (Box::new(HeuristicBot::gen7()), 0),
-        "gen8" | "heuristic" | "fast" => (
-            Box::new(HeuristicBot::new("gen8", HeuristicWeights::gen8_champion())),
-            0,
-        ),
+        "gen7" => BuiltBot {
+            bot: Box::new(HeuristicBot::gen7()),
+            dd_cards_thresh: 0,
+            clock_tier: None,
+            dd_budget_ms: None,
+        },
+        "gen8" | "heuristic" | "fast" => BuiltBot {
+            bot: Box::new(HeuristicBot::new("gen8", HeuristicWeights::gen8_champion())),
+            dd_cards_thresh: 0,
+            clock_tier: None,
+            dd_budget_ms: None,
+        },
         name => {
             let mut bot = production_gm(name, objective, minus, qs_breaks_hearts);
-            if let Some(ms) = time_remaining_ms {
-                bot.apply_clock_guardrails(ms);
-            }
+            let (clock_tier, dd_budget_ms) = if let Some(ms) = time_remaining_ms {
+                let scores_u16 = match_scores.map(|s| s.max(0) as u16);
+                let tier_label = bot.apply_clock_budget(ms, scores_u16, target_score, cards_in_hand);
+                (Some(tier_label.to_string()), bot.dd_budget_ms)
+            } else {
+                (None, None)
+            };
             let dd = bot.cfg.endgame_exact_cards;
-            (Box::new(bot), dd)
+            BuiltBot {
+                bot: Box::new(bot),
+                dd_cards_thresh: dd,
+                clock_tier,
+                dd_budget_ms,
+            }
         }
     }
 }
@@ -539,6 +611,8 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             minus_26_utility: Some(minus_u),
             plus_26_utility: Some(plus_u),
             loaded_models: Some(loaded_models()),
+            clock_tier: None,
+            dd_budget_ms: None,
         };
     }
 
@@ -546,14 +620,6 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         Ok(h) => h,
         Err(e) => return EvalResponse::err(mode, bot_name, e),
     };
-
-    let (bot, dd_cards_thresh) = build_bot(
-        &bot_name,
-        objective,
-        allow_moon_minus_26,
-        qs_breaks_hearts,
-        req.time_remaining_ms,
-    );
 
     if mode == "pass" {
         if hand.len() != 13 {
@@ -563,6 +629,21 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
                 format!("Pass mode requires 13 cards in hand, got {}", hand.len()),
             );
         }
+        let BuiltBot {
+            bot,
+            clock_tier,
+            dd_budget_ms,
+            ..
+        } = build_bot(
+            &bot_name,
+            objective,
+            allow_moon_minus_26,
+            qs_breaks_hearts,
+            req.time_remaining_ms,
+            req.match_scores,
+            target,
+            13,
+        );
         // PlayOK can prompt a 3-card pass without revealing `t.pc` in time (so the
         // bridge sends `pass_dir: "hold"` / `"unknown"`). Never hard-fail: evaluate
         // with the direction-symmetric `Across` pass and tag the response/reason.
@@ -638,6 +719,8 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
             minus_26_utility: None,
             plus_26_utility: None,
             loaded_models: Some(loaded_models()),
+            clock_tier,
+            dd_budget_ms,
         };
     }
 
@@ -888,6 +971,21 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         );
     }
 
+    let BuiltBot {
+        bot,
+        dd_cards_thresh,
+        clock_tier,
+        dd_budget_ms,
+    } = build_bot(
+        &bot_name,
+        objective,
+        allow_moon_minus_26,
+        qs_breaks_hearts,
+        req.time_remaining_ms,
+        req.match_scores,
+        target,
+        clean_hand.len() as u8,
+    );
     let _ = dd_cards_thresh;
     let ranked = bot.explain_play(&view);
     if ranked.is_empty() {
@@ -930,6 +1028,8 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         minus_26_utility: None,
         plus_26_utility: None,
         loaded_models: Some(loaded_models()),
+        clock_tier,
+        dd_budget_ms,
     }
 }
 
@@ -1564,5 +1664,77 @@ mod tests {
         let req_no_clock = req_with_clock.replace(r#""time_remaining_ms": 15000,"#, "");
         let parsed_none: EvalRequest = serde_json::from_str(&req_no_clock).unwrap();
         assert_eq!(parsed_none.time_remaining_ms, None);
+        let out_no_clock = evaluate_json(&req_no_clock);
+        let v_no_clock: serde_json::Value = serde_json::from_str(&out_no_clock).unwrap();
+        assert!(v_no_clock.get("clock_tier").is_none());
+        assert!(v_no_clock.get("dd_budget_ms").is_none());
+        assert_eq!(v["clock_tier"], "clock-critical");
+        assert_eq!(v["dd_budget_ms"], 30);
+    }
+
+    #[test]
+    fn clock_budget_build_bot_and_human_play_registry() {
+        // High clock gm-ultra at 7 cards gets clock-high-dd7 with 900ms DD budget.
+        let built_dd7 = build_bot(
+            "gm-ultra",
+            MatchObjective::PlayOkSharedFirst,
+            true,
+            true,
+            Some(300_000),
+            [10, 15, 20, 5],
+            75,
+            7,
+        );
+        assert_eq!(built_dd7.clock_tier.as_deref(), Some("clock-high-dd7"));
+        assert_eq!(built_dd7.dd_budget_ms, Some(900));
+        assert_eq!(built_dd7.dd_cards_thresh, 28);
+
+        // Negative match scores (PlayOK -26 moon) clamp safely to 0 without panic/wrap.
+        let built_neg = build_bot(
+            "gm-ultra",
+            MatchObjective::PlayOkSharedFirst,
+            true,
+            true,
+            Some(300_000),
+            [-26, 10, 5, 0],
+            75,
+            13,
+        );
+        assert_eq!(built_neg.clock_tier.as_deref(), Some("clock-high"));
+        assert_eq!(built_neg.dd_budget_ms, Some(650));
+        assert_eq!(built_neg.dd_cards_thresh, 24);
+
+        // Human play model registry isolates from loaded_models_json() and clears cleanly.
+        let _guard = MODEL_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_loaded_models();
+        assert!(!has_human_play_model());
+        let play_bytes = crate::bots::nnue::tests::build_synthetic_v4_student_ihbn(
+            7702,
+            crate::ml::obs::ModelRules::PlayOk75Pairwise,
+            64,
+            32,
+            64,
+            64,
+            32,
+            32,
+            false,
+            true,
+        );
+        let res = load_human_play_model(&play_bytes).expect("valid play net bytes");
+        assert!(res.contains(r#""model":"human_play""#));
+        assert!(has_human_play_model());
+        assert!(human_play_model().is_some());
+        // loaded_models_json() keeps exact 3-field backward-compatible schema!
+        assert_eq!(
+            loaded_models_json(),
+            r#"{"belief":false,"play":false,"pass":false}"#
+        );
+        let bot = production_gm("gm-ultra", MatchObjective::PlayOkSharedFirst, true, true);
+        assert!(bot.opp_human_play.is_some());
+        assert_eq!(bot.cfg.opp_human_blend, 0.0);
+        clear_loaded_models();
+        assert!(!has_human_play_model());
     }
 }

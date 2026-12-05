@@ -1172,6 +1172,7 @@ def refresh_gm_human_clones(
     out_dir: str | Path = REPO_ROOT / "ml" / "checkpoints" / "gm_human_clones",
     min_elo: int = 1700,
     max_elo: int = 0,
+    extra_gm_min_elos: tuple[int, ...] | list[int] = (),
     min_elo_fallback_rows: int = 256,
     val_min_elo_rows: int = 32,
     elo_w1600: float = 1.5,
@@ -1326,6 +1327,42 @@ def refresh_gm_human_clones(
         out_filename=f"human_meta_play_{tag}.ihbn",
     )
 
+    extra_gm_summaries: dict[str, Any] = {}
+    extra_gm_ihbns: dict[str, str] = {}
+    for ei, ex_elo_raw in enumerate(extra_gm_min_elos or ()):
+        ex_elo = int(ex_elo_raw)
+        if ex_elo <= 0 or ex_elo == int(min_elo):
+            continue
+        ex_tag = f"gm{ex_elo}"
+        ex_sum = train_human_meta_play(
+            bundle_path=out_bundle_pt,
+            init_play_path=init_play_path,
+            out_dir=out_p,
+            device_str=device_str,
+            steps=steps,
+            batch_size=batch_size,
+            lr=lr,
+            kl_anchor=kl_anchor,
+            label_smoothing=label_smoothing,
+            qat=qat,
+            eval_every=eval_every,
+            seed=seed + 37 * (ei + 1),
+            ema_decay=ema_decay,
+            calibrate_temp=calibrate_temp,
+            elo_w1600=elo_w1600,
+            elo_w1700=elo_w1700,
+            elo_w1800=elo_w1800,
+            elo_w1900=elo_w1900,
+            min_elo=ex_elo,
+            max_elo=0,
+            min_elo_fallback_rows=min_elo_fallback_rows,
+            val_min_elo_rows=val_min_elo_rows,
+            cd_symmetry_aug=cd_symmetry_aug,
+            out_filename=f"human_meta_play_{ex_tag}.ihbn",
+        )
+        extra_gm_summaries[ex_tag] = ex_sum
+        extra_gm_ihbns[ex_tag] = str(ex_sum["exported_ihbn"])
+
     elo_zoo_summaries: dict[str, Any] = {}
     elo_zoo_ihbns: list[str] = []
     if train_elo_zoo:
@@ -1370,6 +1407,10 @@ def refresh_gm_human_clones(
         "human_bundle_pt": str(out_bundle_pt),
         "human_train_jsonl": str(out_train_jsonl),
     }
+    if extra_gm_ihbns:
+        artifacts["extra_gm_play_ihbns"] = extra_gm_ihbns
+        for ex_tag, ex_path in extra_gm_ihbns.items():
+            artifacts[f"human_play_{ex_tag}_ihbn"] = ex_path
     if elo_zoo_ihbns:
         artifacts["elo_zoo_play_ihbns"] = elo_zoo_ihbns
         artifacts["human_play_paths"] = ",".join(elo_zoo_ihbns)
@@ -1385,6 +1426,7 @@ def refresh_gm_human_clones(
         "dataset_stats": stats,
         "bundle_meta": bundle_meta,
         "play_summary": play_summary,
+        "extra_gm_summaries": extra_gm_summaries,
         "elo_zoo_summaries": elo_zoo_summaries,
         "artifacts": artifacts,
     }
@@ -1781,6 +1823,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gm.add_argument("--out-dir", default=str(REPO_ROOT / "ml" / "checkpoints" / "gm_human_clones"))
     p_gm.add_argument("--min-elo", type=int, default=1700)
     p_gm.add_argument("--max-elo", type=int, default=0)
+    p_gm.add_argument("--extra-gm-min-elos", default="1850", help="Comma-separated extra elite GM min-Elo clones to train (e.g. '1850'; '' to skip)")
     p_gm.add_argument("--elo-zoo", action="store_true", help="Also train 3-clone Elo zoo (1300-1550, 1600-1799, 1800+)")
     p_gm.add_argument("--min-elo-fallback-rows", type=int, default=256)
     p_gm.add_argument("--elo-w1600", type=float, default=1.5)
@@ -1846,6 +1889,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0
     if args.cmd == "refresh-gm-clones":
+        extra_elos = tuple(
+            int(tok.strip())
+            for tok in str(args.extra_gm_min_elos or "").split(",")
+            if tok.strip()
+        )
         res = refresh_gm_human_clones(
             input_paths=args.input,
             val_manifest_path=args.val_manifest,
@@ -1854,6 +1902,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=args.out_dir,
             min_elo=args.min_elo,
             max_elo=args.max_elo,
+            extra_gm_min_elos=extra_elos,
             train_elo_zoo=args.elo_zoo,
             min_elo_fallback_rows=args.min_elo_fallback_rows,
             elo_w1600=args.elo_w1600,

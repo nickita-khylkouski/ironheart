@@ -731,6 +731,147 @@ def test_export_v4_ihbn_distill_primitives():
     assert int(meta_u32[17]) == int(v4c.grid_in_proj.weight.shape[1]) and meta_v4c["grid_feat_dim"] == int(v4c.grid_in_proj.weight.shape[1])
 
 
+def test_pass_v5_moon_preservation_and_anti_moon_feed():
+    """Verify PassV5 moon-hand preservation, anti-moon-feed scoring, baseline anchor injection, and PlayNetGPU rollouts."""
+    import train_pass_v5 as tp5
+    from gpu_env import apply_passes_gpu, heuristic_pass_gpu
+    from gpu_search import GPUUtilityTable
+
+    dev = torch.device("cpu")
+    gen = torch.Generator(device=dev).manual_seed(909)
+
+    # 1) Constructed moon hand (strong hearts + aces + Q♠ + 3 low club/diamond junk cards):
+    #    Clubs: 2♣(0), 3♣(1), A♣(12)
+    #    Diamonds: 2♦(13), A♦(25)
+    #    Spades: Q♠(36), A♠(38)
+    #    Hearts: 9♥(46), 10♥(47), J♥(48), Q♥(49), K♥(50), A♥(51)
+    moon_hc = torch.tensor([[0, 1, 12, 13, 25, 36, 38, 46, 47, 48, 49, 50, 51]], dtype=torch.long)
+    # Dangerous non-moon hand holding A♥, K♥, Q♥, Q♠ plus low/mid clubs/diamonds:
+    #    Clubs: 2♣(0), 4♣(2), 7♣(5), 9♣(7)
+    #    Diamonds: 3♦(14), 6♦(17), 8♦(19)
+    #    Spades: 2♠(26), 5♠(29), Q♠(36)
+    #    Hearts: Q♥(49), K♥(50), A♥(51)
+    danger_hc = torch.tensor([[0, 2, 5, 7, 14, 17, 19, 26, 29, 36, 49, 50, 51]], dtype=torch.long)
+    hc_pair = torch.cat([moon_hc, danger_hc], dim=0)
+
+    is_moon = tp5.is_moon_candidate_hand(hc_pair)
+    assert bool(is_moon[0].item()) is True, "Strong hearts+aces moon hand must be flagged as moon candidate"
+    assert bool(is_moon[1].item()) is False, "Weak non-moon hand with only 3 high hearts must not be flagged"
+
+    # 2) compute_moon_kit_risk flags bundled moon kits >= 2.0 and safe low/mid dumps == 0.0
+    risk = tp5.compute_moon_kit_risk(hc_pair)
+    assert risk.shape == (2, 286)
+    t_ah_kh_qs = int(pv4.canonical_triple_index_of_cards(danger_hc, torch.tensor([[36, 50, 51]])).item())
+    t_ah_kh_qh = int(pv4.canonical_triple_index_of_cards(danger_hc, torch.tensor([[49, 50, 51]])).item())
+    t_safe_dump = int(pv4.canonical_triple_index_of_cards(danger_hc, torch.tensor([[5, 7, 19]])).item())
+    assert float(risk[1, t_ah_kh_qs].item()) >= 2.0, f"A♥+K♥+Q♠ moon-kit risk too low: {risk[1, t_ah_kh_qs]}"
+    assert float(risk[1, t_ah_kh_qh].item()) >= 2.0, f"A♥+K♥+Q♥ moon-kit risk too low: {risk[1, t_ah_kh_qh]}"
+    assert float(risk[1, t_safe_dump].item()) == 0.0, f"Safe mid-minor dump should have 0 moon-kit risk"
+
+    # 3) Tactical anchors: Anchor 4 preserves all {Q♥, K♥, A♥} on moon hand; Anchor 5 avoids moon-kit feed on danger hand
+    anchors = tp5.compute_tactical_anchor_triples(hc_pair, torch.tensor([0, 0], dtype=torch.long))
+    assert anchors.shape == (2, 6)
+    triples_tbl = tp5._EnvTables.get(dev).triples
+    moon_a4_cards = set(moon_hc[0, triples_tbl[int(anchors[0, 4].item())]].tolist())
+    assert moon_a4_cards.isdisjoint({49, 50, 51, 36, 12, 25, 38}), (
+        f"Moon-keeper Anchor 4 passed high moon cards: {moon_a4_cards}"
+    )
+    danger_a5_idx = int(anchors[1, 5].item())
+    assert float(risk[1, danger_a5_idx].item()) == 0.0, (
+        f"Anti-moon-feed Anchor 5 chose risky pass with risk={float(risk[1, danger_a5_idx].item())}"
+    )
+
+    # 4) sample_moon_stratified_deals produces at least the requested moon_deal_frac
+    pre_m = tp5.sample_moon_stratified_deals(
+        16, dev, rules_id=3, target_score=75, moon_deal_frac=0.25, generator=gen
+    )
+    hc_m = tp5._hands_seat0_to_cards13(pre_m[:, 0, :])
+    n_moon_sampled = int(tp5.is_moon_candidate_hand(hc_m).sum().item())
+    assert n_moon_sampled >= 4, f"Expected >=4 stratified moon deals out of 16, got {n_moon_sampled}"
+
+    # 5) select_pass_v5_candidates guarantees inclusion of shipped baseline top-2
+    model_scores = torch.zeros((2, 286))
+    baseline_scores = torch.full((2, 286), -5.0)
+    baseline_scores[:, 17] = 10.0
+    baseline_scores[:, 203] = 9.0
+    cands = tp5.select_pass_v5_candidates(
+        hc_pair,
+        model_scores,
+        torch.tensor([0, 1], dtype=torch.long),
+        k_model=12,
+        k_tactical=6,
+        k_random=6,
+        baseline_scores_286=baseline_scores,
+        k_baseline=2,
+        explore_eps=0.0,
+        generator=gen,
+    )
+    for b in range(2):
+        cand_set = set(cands[b].tolist())
+        assert len(cand_set) == 24
+        assert 17 in cand_set and 203 in cand_set
+
+    # 6) pass_v5_training_loss upweights moon-active deals when moon_loss_weight > 1.0 with finite gradients
+    cfg = pv4.PassV4TeacherConfig(d_model=64, n_heads=1, d_ff=128, n_layers=1, triple_dim=64, pair_rank=8)
+    teacher = pv4.PassSetTransformerV4(cfg)
+    pre_h, pdir, mscores = deal_hands_gpu(4, dev, rules_id=3, target_score=75, generator=gen)
+    t_inp, _, _, _ = pv4.extract_pass_v4_inputs(pre_h, 0, pdir, mscores)
+    out = teacher(t_inp)
+    cand_idx = torch.arange(8, dtype=torch.long).unsqueeze(0).expand(4, 8)
+    tgt_u = torch.full((4, 8), 0.25)
+    tgt_u[:, 0] = 0.30
+    tgt_om = torch.zeros((4, 8))
+    tgt_cm = torch.zeros((4, 8))
+    tgt_om[0, 0] = 0.25  # Deal 0 has a large moon swing >= 0.08!
+    tgt_cm[1, 1] = 0.20  # Deal 1 has a large conceded-moon swing >= 0.08!
+    m1 = pv4.pass_v5_training_loss(
+        out, cand_idx, tgt_u, own_moon_target=tgt_om, conc_moon_target=tgt_cm, moon_loss_weight=1.0, moon_event_thresh=0.08
+    )
+    m25 = pv4.pass_v5_training_loss(
+        out, cand_idx, tgt_u, own_moon_target=tgt_om, conc_moon_target=tgt_cm, moon_loss_weight=2.5, moon_event_thresh=0.08
+    )
+    assert torch.isfinite(m1["total"]) and torch.isfinite(m25["total"])
+    assert abs(float(m25["total"].item()) - float(m1["total"].item())) > 1e-6, (
+        "moon_loss_weight=2.5 must reweight moon-active deals relative to weight=1.0"
+    )
+    m25["total"].backward()
+    grad_norm = sum(float(p.grad.abs().sum().item()) for p in teacher.parameters() if p.grad is not None)
+    assert grad_norm > 0.0
+
+    # 7) rollout_hand_to_end_u01 runs cleanly with frozen INT8 PlayNetGPU (models/play.ihbn) + CRN shared Gumbel
+    play_ihbn = Path(__file__).resolve().parent.parent / "models" / "play.ihbn"
+    if play_ihbn.is_file():
+        gm_play = tp5.frozen_ihbn(play_ihbn.read_bytes(), dev)
+        util_table = GPUUtilityTable(Path(__file__).resolve().parent.parent / "src" / "core").to(dev)
+        pre_r, pdir_r, ms_r = deal_hands_gpu(4, dev, rules_id=3, target_score=75, generator=gen)
+        st_r = apply_passes_gpu(pre_r, pdir_r, heuristic_pass_gpu(pre_r, pdir_r), ms_r, rules_id=3, target_score=75)
+        u_mc, om_mc, cm_mc = tp5.rollout_hand_to_end_u01(
+            st_r,
+            util_table,
+            target_score=75,
+            rules_id=3,
+            play_model=gm_play,
+            human_play_model=gm_play,
+            use_human_world_mask=torch.tensor([True, True, False, False], dtype=torch.bool),
+            n_cands_per_world=2,
+            play_temp=0.25,
+            human_play_temp=0.70,
+            generator=gen,
+        )
+        assert u_mc.shape == (4,) and om_mc.shape == (4,) and cm_mc.shape == (4,)
+        assert torch.isfinite(u_mc).all() and (u_mc >= 0.0).all() and (u_mc <= 1.0).all()
+
+    # 8) run_pass_direction_diagnostics reports moon_hand_keep_top_hearts_rate and moon_kit_feed_rate
+    diag = tp5.run_pass_direction_diagnostics(
+        teacher, deals_per_dir=12, device=dev, rules_id=3, seed=55, is_student=False
+    )
+    for d_name in ("Left", "Right", "Across"):
+        assert "moon_hand_keep_top_hearts_rate" in diag[d_name]
+        assert "moon_kit_feed_rate" in diag[d_name]
+        assert 0.0 <= diag[d_name]["moon_hand_keep_top_hearts_rate"] <= 1.0
+        assert 0.0 <= diag[d_name]["moon_kit_feed_rate"] <= 1.0
+
+
 if __name__ == "__main__":
     import math
     t0 = time.perf_counter()
@@ -747,6 +888,7 @@ if __name__ == "__main__":
         test_pass_v5_post_pass_delta_features,
         test_pass_v5_trainer_cpu_smoke,
         test_export_v4_ihbn_distill_primitives,
+        test_pass_v5_moon_preservation_and_anti_moon_feed,
     ]
     for fn in tests:
         fn()

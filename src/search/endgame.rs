@@ -171,6 +171,27 @@ impl EndgameState {
         }
     }
 
+    /// Build an `EndgameState` directly from a determinized [`HandState`],
+    /// avoiding the ~600-byte `PlayerView` (full 13-trick `history`) copy on
+    /// hot rollout 2-trick / 3-trick exact DD leaf cutoffs.
+    #[inline(always)]
+    pub fn from_hand_state(st: &crate::core::HandState) -> Self {
+        Self {
+            hands: st.hands,
+            trick_leader: st.trick_leader as u8,
+            trick_len: st.trick_len,
+            trick_cards: st.trick_cards,
+            trick_idx: st.trick_idx,
+            hearts_broken: st.hearts_broken,
+            hand_points: st.hand_points,
+            match_scores: st.match_scores,
+            target_score: st.target_score,
+            objective: st.objective,
+            allow_moon_minus_26: st.allow_moon_minus_26,
+            qs_breaks_hearts: st.qs_breaks_hearts,
+        }
+    }
+
     /// Seat to act now: `(trick_leader + trick_len) % 4`.
     #[inline(always)]
     pub fn current_player(self) -> usize {
@@ -521,6 +542,7 @@ impl NodeState {
 
 /// True iff `a` and `b` are interchangeable moves: same suit, neither is
 /// Q♠, and no other card in `all_remaining` sits strictly between them.
+#[cfg(test)]
 #[inline(always)]
 fn cards_equivalent(a: Card, b: Card, all_remaining: CardSet) -> bool {
     if a.suit() != b.suit() || a.is_queen_spades() || b.is_queen_spades() {
@@ -549,38 +571,66 @@ fn cards_equivalent(a: Card, b: Card, all_remaining: CardSet) -> bool {
 /// subset of `legal` containing its lowest card of every run.
 #[inline(always)]
 pub fn prune_equivalent_moves(legal: CardSet, all_remaining: CardSet) -> CardSet {
-    let mut kept = CardSet::EMPTY;
-    let mut prev: Option<Card> = None;
-    for card in legal.iter() {
-        let drop = match prev {
-            Some(p) => p.suit() == card.suit() && cards_equivalent(p, card, all_remaining),
-            None => false,
-        };
-        if !drop {
-            kept.insert(card);
+    let mut kept = 0u64;
+    let mut s = 0u32;
+    while s < 4 {
+        let shift = s * 13;
+        let mut bits = ((legal.0 >> shift) & 0x1FFF) as u16;
+        if bits != 0 {
+            let rem = ((all_remaining.0 >> shift) & 0x1FFF) as u16;
+            let blockers = rem & !bits;
+            let is_spades = s == (Suit::Spades as u32);
+            let first_r = bits.trailing_zeros();
+            let mut suit_kept = 1u16 << first_r;
+            let mut prev_r = first_r;
+            bits &= bits - 1;
+            while bits != 0 {
+                let r = bits.trailing_zeros();
+                let gap_mask = ((1u16 << r) - 1) & !((1u16 << (prev_r + 1)) - 1);
+                if (blockers & gap_mask) != 0 || (is_spades && (r == 10 || prev_r == 10)) {
+                    suit_kept |= 1u16 << r;
+                }
+                prev_r = r;
+                bits &= bits - 1;
+            }
+            kept |= (suit_kept as u64) << shift;
         }
-        // Chain through *every* legal card, kept or not: equivalence is
-        // the transitive closure over consecutive legal cards.
-        prev = Some(card);
+        s += 1;
     }
-    kept
+    CardSet(kept)
 }
 
 /// The representative (kept by [`prune_equivalent_moves`]) that `card`
 /// collapses onto: the lowest card of its equivalent run in `legal`.
+#[inline(always)]
 pub fn equivalent_representative(card: Card, legal: CardSet, all_remaining: CardSet) -> Card {
-    let mut rep = card;
-    loop {
-        let mut pred: Option<Card> = None;
-        for c in legal.suit_mask(card.suit()).iter() {
-            if c.rank_u8() < rep.rank_u8() {
-                pred = Some(c);
-            }
-        }
-        match pred {
-            Some(p) if cards_equivalent(p, rep, all_remaining) => rep = p,
-            _ => return rep,
-        }
+    if card.is_queen_spades() {
+        return card;
+    }
+    let s = card.suit();
+    let r = card.rank_u8() as u32;
+    let below_mask = (1u16 << r) - 1;
+    let suit_legal = legal.suit_bits(s);
+    if (suit_legal & below_mask) == 0 {
+        return card;
+    }
+    let suit_rem = all_remaining.suit_bits(s);
+    let mut blockers = suit_rem & !suit_legal;
+    if s == Suit::Spades && (suit_legal & (1u16 << 10)) != 0 {
+        blockers |= 1u16 << 10;
+    }
+    let blockers_below = blockers & below_mask;
+    let cand_mask = if blockers_below != 0 {
+        let hb = 15 - blockers_below.leading_zeros();
+        below_mask & !((1u16 << (hb + 1)) - 1)
+    } else {
+        below_mask
+    };
+    let candidates = suit_legal & cand_mask;
+    if candidates == 0 {
+        card
+    } else {
+        Card::new(s, Rank::from_u8(candidates.trailing_zeros() as u8))
     }
 }
 
@@ -1078,7 +1128,15 @@ impl EndgameSolver {
     /// Reuse transpositions and bounds only for identical match scores and rules.
     #[inline]
     fn prepare_solve(&mut self, ctx: &SearchCtx) {
-        self.killers = [[NO_CARD; 2]; 53 * 4];
+        self.prepare_solve_up_to(ctx, 52);
+    }
+
+    /// Reuse transpositions and bounds only for identical match scores and rules,
+    /// clearing only killer slots reachable at `cards_rem <= max_cards_rem`.
+    #[inline]
+    fn prepare_solve_up_to(&mut self, ctx: &SearchCtx, max_cards_rem: usize) {
+        let slots = (max_cards_rem.min(52) + 1) * 4;
+        self.killers[..slots].fill([NO_CARD; 2]);
         let context = (
             ctx.match_scores,
             ctx.target_score,
@@ -1458,8 +1516,8 @@ impl EndgameSolver {
                 state.qs_breaks_hearts,
             );
             ctx.lut = Some(lut);
-            self.prepare_solve(&ctx);
             let node = NodeState::from_endgame(state);
+            self.prepare_solve_up_to(&ctx, node.all_hands.len() as usize);
             let (val, exact, _korf_cut) = self.search_node(node, &ctx, 4, 0.0);
             (val, exact)
         });
@@ -3777,6 +3835,95 @@ mod tests {
         assert!(exact_ns);
         assert!(solver.node_count > 1, "non-sweep must not short-circuit at root");
         assert_eq!(fast_ns, oracle_ns);
+    }
+
+    #[test]
+    fn bitboard_equivalence_and_from_hand_state_parity() {
+        // Reference implementations matching the original card-by-card loops verbatim.
+        let ref_prune = |legal: CardSet, all_remaining: CardSet| -> CardSet {
+            let mut kept = CardSet::EMPTY;
+            let mut prev: Option<Card> = None;
+            for card in legal.iter() {
+                let drop = match prev {
+                    Some(p) => p.suit() == card.suit() && cards_equivalent(p, card, all_remaining),
+                    None => false,
+                };
+                if !drop {
+                    kept.insert(card);
+                }
+                prev = Some(card);
+            }
+            kept
+        };
+        let ref_rep = |card: Card, legal: CardSet, all_remaining: CardSet| -> Card {
+            let mut rep = card;
+            loop {
+                let mut pred: Option<Card> = None;
+                for c in legal.suit_mask(card.suit()).iter() {
+                    if c.rank_u8() < rep.rank_u8() {
+                        pred = Some(c);
+                    }
+                }
+                match pred {
+                    Some(p) if cards_equivalent(p, rep, all_remaining) => rep = p,
+                    _ => return rep,
+                }
+            }
+        };
+
+        let mut rng = SmallRng::seed_from_u64(0xE0E0_B175);
+        for _ in 0..5_000 {
+            let rem_bits = rng.r#gen::<u64>() & CardSet::FULL.0;
+            let legal_bits = rem_bits & rng.r#gen::<u64>();
+            let rem = CardSet(rem_bits);
+            let legal = CardSet(legal_bits);
+            assert_eq!(
+                prune_equivalent_moves(legal, rem),
+                ref_prune(legal, rem),
+                "prune_equivalent_moves mismatch for legal={legal_bits:#x} rem={rem_bits:#x}"
+            );
+            for c in legal.iter() {
+                assert_eq!(
+                    equivalent_representative(c, legal, rem),
+                    ref_rep(c, legal, rem),
+                    "equivalent_representative mismatch for card={c} legal={legal_bits:#x} rem={rem_bits:#x}"
+                );
+            }
+        }
+        // Explicitly test Q♠ boundaries (J♠, Q♠, K♠, A♠ with Q♠ live vs dead).
+        let sp_all = cs(&["9S", "JS", "QS", "KS", "AS"]);
+        assert_eq!(prune_equivalent_moves(sp_all, sp_all), ref_prune(sp_all, sp_all));
+        let sp_no_q = cs(&["JS", "KS", "AS"]);
+        assert_eq!(prune_equivalent_moves(sp_no_q, sp_no_q), ref_prune(sp_no_q, sp_no_q));
+        assert_eq!(equivalent_representative(card("AS"), sp_no_q, sp_no_q), card("JS"));
+        assert_eq!(equivalent_representative(card("AS"), sp_all, sp_all), card("KS"));
+        assert_eq!(equivalent_representative(card("QS"), sp_all, sp_all), card("QS"));
+
+        // Verify EndgameState::from_hand_state matches EndgameState::from_determinized bit-for-bit.
+        for seed in 0..32u64 {
+            let mut r = SmallRng::seed_from_u64(0x57A7_0000 + seed);
+            let mut hs = crate::core::HandState::new_with_objective(
+                crate::core::Deal::random(&mut r),
+                PassDirection::Hold,
+                [12, 24, 36, 48],
+                75,
+                MatchObjective::PlayOkSharedFirst,
+                true,
+            );
+            hs.qs_breaks_hearts = true;
+            // Play 30 random legal cards to reach mid/late tricks.
+            for _ in 0..30 {
+                let p = hs.current_player();
+                let leg = hs.legal_moves_for_current().to_vec();
+                let c = leg[r.gen_range(0..leg.len())];
+                let _ = p;
+                hs.play_card(c);
+            }
+            let pv = hs.view_for(hs.current_player());
+            let a = EndgameState::from_determinized(&pv, hs.hands);
+            let b = EndgameState::from_hand_state(&hs);
+            assert_eq!(a, b);
+        }
     }
 }
 

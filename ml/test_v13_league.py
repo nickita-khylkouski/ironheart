@@ -940,6 +940,159 @@ class TestV13League(unittest.TestCase):
             self.assertEqual(summ2["steps_completed"], 6)
             self.assertEqual(summ2["throughput"]["nan_steps"], 0)
 
+    def test_v14_elite_gm1850_clone_refresh_and_zero_leakage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            spec_jsonl = td_p / "spectated_v14.jsonl"
+            uids = _make_synthetic_spectator_jsonl(spec_jsonl, n_hands=20, seed=101)
+            locked_uids = uids[:4]
+            val_manifest = td_p / "locked_val.json"
+            val_manifest.write_text(json.dumps({"locked_val_uids": locked_uids}), encoding="utf-8")
+
+            res = refresh_gm_human_clones(
+                input_paths=[spec_jsonl],
+                val_manifest_path=val_manifest,
+                init_play_path=REPO_ROOT / "models" / "play.ihbn",
+                out_dir=td_p / "v14_gm_out",
+                min_elo=1700,
+                extra_gm_min_elos=(1850,),
+                train_elo_zoo=True,
+                min_elo_fallback_rows=1,
+                val_min_elo_rows=1,
+                cd_symmetry_aug=True,
+                steps=2,
+                batch_size=8,
+                eval_every=2,
+                ema_decay=0.95,
+                calibrate_temp=False,
+                qat=False,
+                device_str="cpu",
+                seed=42,
+            )
+            self.assertEqual(res["zero_leakage_overlap"], 0)
+            # 3-clone Elo zoo stays exact while extra GM1850 clone is trained cleanly alongside GM1700
+            self.assertEqual(len(res["elo_zoo_summaries"]), 3)
+            self.assertIn("gm1850", res["extra_gm_summaries"])
+            gm1850_path = Path(res["artifacts"]["extra_gm_play_ihbns"]["gm1850"])
+            self.assertTrue(gm1850_path.is_file())
+            self.assertEqual(gm1850_path.name, "human_meta_play_gm1850.ihbn")
+            _ = frozen_ihbn(gm1850_path.read_bytes(), torch.device("cpu"))
+
+    def test_v14_search_calibrated_preset_and_policy_anchor_smoke(self) -> None:
+        from v12_online_train import V12Config, build_v12_config_from_args, parse_args, run_v12_online_training
+
+        # 1) CLI preset --search-calibrated (and alias --v14)
+        cfg_sc = build_v12_config_from_args(parse_args(["--search-calibrated"]))
+        self.assertTrue(cfg_sc.search_calibrated)
+        self.assertTrue(cfg_sc.v13_mode)
+        self.assertTrue(cfg_sc.mixed_targets)
+        self.assertTrue(cfg_sc.cohort_oracle)
+        self.assertAlmostEqual(cfg_sc.w_anchor_policy_kl, 0.35, places=6)
+        self.assertAlmostEqual(cfg_sc.w_ppo, 0.25, places=6)
+        self.assertAlmostEqual(cfg_sc.w_entropy, 0.020, places=6)
+        self.assertAlmostEqual(cfg_sc.real_playok_frac, 0.06, places=6)
+        self.assertAlmostEqual(cfg_sc.w_rnad_kl, 0.0, places=6)
+        self.assertAlmostEqual(cfg_sc.w_distill_start, 0.20, places=6)
+        self.assertAlmostEqual(cfg_sc.w_distill_end, 0.05, places=6)
+
+        cfg_v14_alias = build_v12_config_from_args(parse_args(["--v14", "--w-anchor-policy-kl", "0.5"]))
+        self.assertTrue(cfg_v14_alias.search_calibrated)
+        self.assertAlmostEqual(cfg_v14_alias.w_anchor_policy_kl, 0.50, places=6)
+
+        # 2) End-to-end CPU smoke: train 2 steps to produce a warm-start ckpt, then run --search-calibrated
+        #    warm-started from that ckpt with frozen ws_policy_anchor active!
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            tiny_arch = {
+                "d_model": 64,
+                "n_heads": 2,
+                "d_ff": 128,
+                "n_stem_blocks": 1,
+                "n_axial_layers": 1,
+                "n_hist_layers": 1,
+                "n_card_layers": 1,
+            }
+            base_dir = td_p / "base_v12"
+            base_cfg = V12Config(
+                arch="v4c",
+                arch_kwargs=tiny_arch,
+                bf16=False,
+                compile_train=False,
+                compile_env=False,
+                async_rollout=False,
+                total_steps=2,
+                batch_games=16,
+                minibatch_size=32,
+                steps_per_rollout=2,
+                exact_dp_every=100,
+                eval_every=2,
+                self_val_games=8,
+                ckpt_every=2,
+                log_every=2,
+                profile_steady=False,
+                resume="never",
+                models_dir=str(REPO_ROOT / "models"),
+                core_dir=str(REPO_ROOT / "src" / "core"),
+                out_dir=str(base_dir),
+                seed=77,
+            )
+            s_base = run_v12_online_training(base_cfg)
+            self.assertEqual(s_base["throughput"]["nan_steps"], 0)
+            ws_ckpt = base_dir / "latest_v12.pt"
+            self.assertTrue(ws_ckpt.is_file())
+
+            v14_dir = td_p / "v14_sc"
+            v14_cfg = V12Config(
+                arch="v4c",
+                arch_kwargs=tiny_arch,
+                bf16=False,
+                compile_train=False,
+                compile_env=False,
+                async_rollout=False,
+                total_steps=3,
+                batch_games=16,
+                minibatch_size=32,
+                steps_per_rollout=2,
+                search_calibrated=True,
+                v13_mode=True,
+                mixed_targets=True,
+                pass_mask_frac=0.15,
+                cohort_oracle=True,
+                human_zoo_frac=0.30,
+                pfsp_beta=1.5,
+                multistep_rnad_eta=0.05,
+                w_rnad_kl=0.0,
+                w_ppo=0.25,
+                w_entropy=0.020,
+                w_anchor_policy_kl=0.35,
+                anchor_policy_temp=1.0,
+                w_distill_start=0.20,
+                w_distill_end=0.05,
+                value_target_mode="td_lambda_mc",
+                trick_stratified_adv=True,
+                w_aux_hand_pts=0.50,
+                w_aux_moon_brier=0.35,
+                aux_hidden_dim=32,
+                exact_dp_every=100,
+                eval_every=3,
+                self_val_games=8,
+                ckpt_every=3,
+                log_every=1,
+                profile_steady=False,
+                resume="never",
+                warm_start_ckpt=str(ws_ckpt),
+                models_dir=str(REPO_ROOT / "models"),
+                core_dir=str(REPO_ROOT / "src" / "core"),
+                out_dir=str(v14_dir),
+                seed=88,
+            )
+            s_v14 = run_v12_online_training(v14_cfg)
+            self.assertEqual(s_v14["steps_completed"], 3)
+            self.assertEqual(s_v14["throughput"]["nan_steps"], 0)
+            self.assertTrue(s_v14["v13_league"]["search_calibrated"])
+            self.assertTrue(s_v14["v13_league"]["ws_policy_anchor_active"])
+            self.assertAlmostEqual(s_v14["v13_league"]["w_anchor_policy_kl"], 0.35, places=6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

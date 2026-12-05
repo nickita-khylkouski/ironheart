@@ -409,14 +409,15 @@ def load_or_build_locked_val_uids(
     locked: set[str] = set()
     if manifest_path.is_file():
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        locked.update(str(u) for u in data.get("val_uids", []))
+        locked.update(str(u) for u in (data.get("val_uids") or data.get("locked_val_uids") or []))
 
     if val_source_path and val_source_path.is_file():
         hands, _, _ = load_clean_playok_hands(val_source_path)
         computed = {h.hand_uid for h in hands if is_hash_val_uid(h.hand_uid, val_frac=val_frac, seed=seed)}
         if computed:
             locked.update(computed)
-            if not manifest_path.is_file() or len(locked) > len(data.get("val_uids", [])) if manifest_path.is_file() else True:
+            prev_n = len(data.get("val_uids") or data.get("locked_val_uids") or []) if manifest_path.is_file() else 0
+            if not manifest_path.is_file() or len(locked) > prev_n:
                 manifest_path.parent.mkdir(parents=True, exist_ok=True)
                 manifest = {
                     "description": "Locked PlayOK In-The-Wild validation hand UIDs (strictly excluded from all training shards)",
@@ -593,6 +594,9 @@ def compute_dataset_stats(
     n_spec_hands = 0
     n_spec_ge1700_any = 0
     n_spec_ge1700_avg = 0
+    n_spec_ge1850_any = 0
+    n_spec_ge1850_avg = 0
+    n_spec_ge1950_any = 0
     n_spec_ge1400_any = 0
     spec_players: set[str] = set()
     spec_ratings: list[int] = []
@@ -623,11 +627,19 @@ def compute_dataset_stats(
                     spec_players.add(h.seat_usernames[s])
             if hand_r:
                 spec_ratings.extend(hand_r)
-                if max(hand_r) >= 1700:
+                avg_r = sum(hand_r) / len(hand_r)
+                max_r = max(hand_r)
+                if max_r >= 1700:
                     n_spec_ge1700_any += 1
-                if (sum(hand_r) / len(hand_r)) >= 1700.0:
+                if avg_r >= 1700.0:
                     n_spec_ge1700_avg += 1
-                if max(hand_r) >= 1400:
+                if max_r >= 1850:
+                    n_spec_ge1850_any += 1
+                if avg_r >= 1850.0:
+                    n_spec_ge1850_avg += 1
+                if max_r >= 1950:
+                    n_spec_ge1950_any += 1
+                if max_r >= 1400:
                     n_spec_ge1400_any += 1
 
         for s in range(4):
@@ -659,6 +671,10 @@ def compute_dataset_stats(
         "n_rated_seats_train": len(human_ratings_train),
         "n_gm_seats_ge1700": 0,
         "n_gm_seats_ge1700_train": 0,
+        "n_gm_seats_ge1850": 0,
+        "n_gm_seats_ge1850_train": 0,
+        "n_gm_seats_ge1950": 0,
+        "n_gm_seats_ge1950_train": 0,
     }
     if human_ratings:
         arr = np.asarray(human_ratings, dtype=np.float64)
@@ -667,6 +683,10 @@ def compute_dataset_stats(
             {
                 "n_gm_seats_ge1700": int((arr >= 1700).sum()),
                 "n_gm_seats_ge1700_train": int((arr_tr >= 1700).sum()),
+                "n_gm_seats_ge1850": int((arr >= 1850).sum()),
+                "n_gm_seats_ge1850_train": int((arr_tr >= 1850).sum()),
+                "n_gm_seats_ge1950": int((arr >= 1950).sum()),
+                "n_gm_seats_ge1950_train": int((arr_tr >= 1950).sum()),
                 "min": int(arr.min()),
                 "p10": round(float(np.percentile(arr, 10)), 1),
                 "p25": round(float(np.percentile(arr, 25)), 1),
@@ -683,6 +703,8 @@ def compute_dataset_stats(
                     "1550-1699": int(((arr >= 1550) & (arr < 1700)).sum()),
                     "1550+": int((arr >= 1550).sum()),
                     "1700+": int((arr >= 1700).sum()),
+                    "1850+": int((arr >= 1850).sum()),
+                    "1950+": int((arr >= 1950).sum()),
                 },
             }
         )
@@ -691,6 +713,9 @@ def compute_dataset_stats(
         "n_spectated_hands": n_spec_hands,
         "n_spectated_ge1700_any_seat": n_spec_ge1700_any,
         "n_spectated_ge1700_table_avg": n_spec_ge1700_avg,
+        "n_spectated_ge1850_any_seat": n_spec_ge1850_any,
+        "n_spectated_ge1850_table_avg": n_spec_ge1850_avg,
+        "n_spectated_ge1950_any_seat": n_spec_ge1950_any,
         "n_spectated_ge1400_any_seat": n_spec_ge1400_any,
         "n_unique_spectated_players": len(spec_players),
         "mean_spectated_seat_elo": round(sum(spec_ratings) / len(spec_ratings), 1) if spec_ratings else None,

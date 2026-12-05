@@ -57,7 +57,7 @@ pub struct WtaArgs {
     #[arg(long)]
     leaf_diagnostics: bool,
     /// Compare two independent baseline executions.
-    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","root_transformer","root_transformer_prior","root_transformer_belief_temp","use_play_v4_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards","alpha_mu","belief_mix","alpha_mu_v2","belief_mix_adaptive","belief_mix_linear","full_neural_opp_pass","pass_prior_blend","moon_safe_def","topk_pass","legacy_pass_control","topk_pass_k","topk_pass_worlds","topk_pass_prior_w0","topk_pass_tf_worlds","topk_pass_tf_equiv","topk_pass_tf_trick","topk_pass_skip_margin","topk_pass_opp_neural_pct","topk_pass_t0_val","topk_pass_anchors","topk_pass_flat","topk_pass_tf_all","topk_pass_tf_finalists","control_v12"])]
+    #[arg(long, conflicts_with_all=["dd_lut","dd_budget_ms","dd_blend","value_leaf_blend","exact_value_sweep","pass_k","candidate_play","candidate_pass","candidate_belief","root_transformer","root_transformer_prior","root_transformer_belief_temp","use_play_v4_belief","v10_search","play_worlds","pass_worlds","endgame_worlds","no_dd3","no_neural_opp_pass","dd_clean_prior","full_neural_opp","endgame_exact_cards","alpha_mu","belief_mix","alpha_mu_v2","belief_mix_adaptive","belief_mix_linear","full_neural_opp_pass","pass_prior_blend","moon_safe_def","topk_pass","legacy_pass_control","topk_pass_k","topk_pass_worlds","topk_pass_prior_w0","topk_pass_tf_worlds","topk_pass_tf_equiv","topk_pass_tf_trick","topk_pass_skip_margin","topk_pass_opp_neural_pct","topk_pass_t0_val","topk_pass_anchors","topk_pass_flat","topk_pass_tf_all","topk_pass_tf_finalists","control_v12","clock_deep","opp_human_play","opp_human_blend","opp_human_moon_only"])]
     aa: bool,
     /// Symmetric opponent mode: pit the focal bot against a diverse 3-seat Human-Zoo table
     /// (temperature-perturbed neural club human, noisy Gen6 tactical heuristic, and casual Gen2/greedy human)
@@ -115,7 +115,7 @@ pub struct WtaArgs {
     /// Candidate-only opt-in (v11.5): sharpness- & ambiguity-adaptive cosine belief mixture schedule.
     #[arg(long)]
     belief_mix_adaptive: bool,
-    /// Candidate-only opt-in (v11.5): exact Arjonilla linear belief mixture `(1-λ)P_private + λP_uniform`.
+    /// Candidate-only opt-in (v11.5): exact Arjonilla linear mixture `(1-λ)P_private + λP_uniform`.
     #[arg(long)]
     belief_mix_linear: bool,
     /// Candidate-only opt-in (v11.5): use `pass_net` for 100% of simulated opponents in MC-Passer.
@@ -205,6 +205,23 @@ pub struct WtaArgs {
     /// head-to-head against shipped v12.
     #[arg(long)]
     control_v12: bool,
+    /// Candidate-only opt-in: benchmark clock-funded `gm-ultra` scale-up (`apply_clock_budget`
+    /// high-clock tier: 480 play worlds, 160 endgame worlds, 28-card 7-trick DD @ 900ms / 2.5M
+    /// nodes, 564 pass worlds / top-22, clock-funded αμ v2). Can be combined with explicit
+    /// overrides such as `--endgame-exact-cards 24 --dd-budget-ms 650`.
+    #[arg(long)]
+    clock_deep: bool,
+    /// Candidate-only opt-in: attach a human-opponent `PlayPolicyValueNet` (`.ihbn`) for opponent
+    /// rollout modeling ONLY (focal seat always keeps `play_net`).
+    #[arg(long)]
+    opp_human_play: Option<PathBuf>,
+    /// Candidate-only override for `PimcConfig::opp_human_blend` (`0.0..=1.0`, default `0.0`).
+    #[arg(long)]
+    opp_human_blend: Option<f64>,
+    /// Candidate-only opt-in: restrict human-opponent rollouts to active opponent moon threats /
+    /// realistic co-defender defense (`PimcConfig::opp_human_moon_only`).
+    #[arg(long)]
+    opp_human_moon_only: bool,
 }
 
 #[derive(Default)]
@@ -744,6 +761,11 @@ fn paired(pairs: &[[f64; 2]]) -> Value {
 }
 
 fn apply_options(candidate: &mut Arm, args: &WtaArgs) {
+    if args.clock_deep {
+        candidate
+            .engine
+            .apply_clock_budget(300_000, [0; 4], args.target, 7);
+    }
     if let Some(ms) = args.dd_budget_ms {
         candidate.engine.dd_budget_ms = Some(ms);
     }
@@ -871,6 +893,12 @@ fn apply_options(candidate: &mut Arm, args: &WtaArgs) {
     }
     if args.topk_pass_tf_finalists {
         candidate.engine.cfg.pass_search.root_tf_on_finalists = true;
+    }
+    if let Some(v) = args.opp_human_blend {
+        candidate.engine.cfg.opp_human_blend = v.clamp(0.0, 1.0);
+    }
+    if args.opp_human_moon_only {
+        candidate.engine.cfg.opp_human_moon_only = true;
     }
 }
 
@@ -1068,9 +1096,12 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     if ![75, 100].contains(&args.target)
         || args.dd_blend.is_some_and(|v| !(0.0..=1.).contains(&v))
         || args.value_leaf_blend.is_some_and(|v| !(0.0..=1.).contains(&v))
+        || args.opp_human_blend.is_some_and(|v| !(0.0..=1.).contains(&v))
         || args.pass_k.is_some_and(|v| !(2..=286).contains(&v))
     {
-        return Err("expected target 75/100, DD/value blend in [0,1], pass K in [2,286]".into());
+        return Err(
+            "expected target 75/100, DD/value/opp_human blend in [0,1], pass K in [2,286]".into(),
+        );
     }
     let ids = family_indices(args.first_family, args.families)?;
     let load_path = |path: &std::path::Path, loader: fn(&[u8]) -> Result<String, String>| {
@@ -1150,6 +1181,16 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         }
         None => (None, base_root_tf_crc.clone()),
     };
+    let (cand_opp_human, cand_opp_human_crc) = match &args.opp_human_play {
+        Some(p) => {
+            let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let crc = format!("{:08x}", crate::ml::ihbn::crc32_ieee(&bytes));
+            let net = crate::bots::nnue::PlayPolicyValueNet::from_ihbn_bytes(&bytes)
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+            (Some(Arc::new(net)), Some(crc))
+        }
+        None => (None, None),
+    };
     let mut candidate_checkpoints = json!({
         "belief": cand_belief_crc,
         "pass": cand_pass_crc,
@@ -1158,9 +1199,15 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
     if let Some(crc) = cand_root_tf_crc {
         candidate_checkpoints["root_transformer"] = json!(crc);
     }
+    if let Some(crc) = cand_opp_human_crc {
+        candidate_checkpoints["opp_human_play"] = json!(crc);
+    }
     let mut candidate = baseline();
     if let Some(tf) = cand_root_tf {
         candidate.engine.set_root_transformer(Some(tf));
+    }
+    if let Some(hnet) = cand_opp_human {
+        candidate.engine.set_opp_human_play(Some(hnet));
     }
     apply_options(&mut candidate, &args);
     if args.leaf_diagnostics {
@@ -1192,11 +1239,14 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
         });
         let mut obj = json!({
             "profile": "production", "dd_lut": arm.engine.dd_lut,
-            "dd_budget_ms": arm.engine.dd_budget_ms, "pass_k": arm.engine.cfg.pass_top_k,
+            "dd_budget_ms": arm.engine.dd_budget_ms,
+            "play_budget_ms": arm.engine.play_budget_ms,
+            "pass_k": arm.engine.cfg.pass_top_k,
             "play_worlds": arm.engine.cfg.play_worlds,
             "pass_worlds": arm.engine.cfg.pass_worlds,
             "endgame_worlds": arm.engine.cfg.endgame_worlds,
             "endgame_exact_cards": arm.engine.cfg.endgame_exact_cards,
+            "endgame_node_limit": arm.engine.cfg.endgame_node_limit,
             "dd_blend": arm.engine.search_weights.dd_uncertain_blend,
             "value_leaf_blend": arm.engine.cfg.neural_value_leaf_blend,
             "exact_value_sweep": arm.engine.cfg.neural_value_exact_sweep,
@@ -1222,6 +1272,9 @@ pub fn cli(args: WtaArgs) -> Result<(), String> {
             "root_transformer_prior_non_diluting": arm.engine.cfg.root_transformer_prior_non_diluting,
             "root_transformer_belief_temp": arm.engine.cfg.root_transformer_belief_temp,
             "use_play_v4_belief": arm.engine.cfg.use_play_v4_belief,
+            "opp_human_play": arm.engine.opp_human_play.is_some(),
+            "opp_human_blend": arm.engine.cfg.opp_human_blend,
+            "opp_human_moon_only": arm.engine.cfg.opp_human_moon_only,
             "pass_search": pass_search_json,
             "leaf_diagnostics": arm.engine.leaf_diagnostics().is_some(),
             "checkpoint_crc32": crc
@@ -1659,5 +1712,78 @@ mod tests {
         assert!(zoo_sum["candidate_table_elo"].as_f64().unwrap() > 200.0);
         assert!(zoo_sum["control_table_elo"].as_f64().unwrap() > 100.0);
         assert!(summarize(&[make_rep(0, &zoo_def), make_rep(1, &arm_cfg)]).is_err());
+    }
+
+    #[test]
+    fn clock_deep_and_opp_human_cli_flags() {
+        use clap::{CommandFactory, FromArgMatches, Parser};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: WtaArgs,
+        }
+
+        let parse = |flags: &[&str]| {
+            let matches = Cli::command()
+                .try_get_matches_from(std::iter::once("test").chain(flags.iter().copied()))?;
+            Ok::<WtaArgs, clap::Error>(Cli::from_arg_matches(&matches).unwrap().args)
+        };
+
+        let base = parse(&["--tier", "gm"]).unwrap();
+        assert!(!base.clock_deep);
+        assert!(base.opp_human_play.is_none());
+        assert!(base.opp_human_blend.is_none());
+        assert!(!base.opp_human_moon_only);
+
+        let args = parse(&[
+            "--tier",
+            "gm-ultra",
+            "--clock-deep",
+            "--opp-human-blend",
+            "0.6",
+            "--opp-human-moon-only",
+        ])
+        .unwrap();
+        assert!(args.clock_deep);
+        assert_eq!(args.opp_human_blend, Some(0.6));
+        assert!(args.opp_human_moon_only);
+
+        let mut cand = Arm {
+            engine: production_gm("gm-ultra", WTA, true, true),
+            moon: choose_moon_option,
+        };
+        apply_options(&mut cand, &args);
+        assert_eq!(cand.engine.cfg.play_worlds, 480);
+        assert_eq!(cand.engine.cfg.endgame_exact_cards, 28);
+        assert_eq!(cand.engine.dd_budget_ms, Some(900));
+        assert_eq!(cand.engine.play_budget_ms, Some(1_600));
+        assert!((cand.engine.cfg.opp_human_blend - 0.6).abs() < 1e-9);
+        assert!(cand.engine.cfg.opp_human_moon_only);
+
+        // Explicit --endgame-exact-cards / --dd-budget-ms override --clock-deep cleanly.
+        let override_args = parse(&[
+            "--tier",
+            "gm-ultra",
+            "--clock-deep",
+            "--endgame-exact-cards",
+            "24",
+            "--dd-budget-ms",
+            "650",
+        ])
+        .unwrap();
+        let mut cand2 = Arm {
+            engine: production_gm("gm-ultra", WTA, true, true),
+            moon: choose_moon_option,
+        };
+        apply_options(&mut cand2, &override_args);
+        assert_eq!(cand2.engine.cfg.play_worlds, 480);
+        assert_eq!(cand2.engine.cfg.endgame_exact_cards, 24);
+        assert_eq!(cand2.engine.dd_budget_ms, Some(650));
+
+        // --aa rejects --clock-deep and --opp-human-* flags.
+        assert!(parse(&["--aa", "--clock-deep"]).is_err());
+        assert!(parse(&["--aa", "--opp-human-blend", "0.5"]).is_err());
+        assert!(parse(&["--aa", "--opp-human-moon-only"]).is_err());
     }
 }

@@ -416,6 +416,32 @@
     return myRating;
   }
 
+  function parseClockTextToMs(raw) {
+    if (typeof raw !== "string") return null;
+    const text = raw.trim();
+    if (!text) return null;
+    const match = text.match(/(?:^|[\s|•·])(?:(\d{1,2}):)?(\d{1,3}):(\d{2})(?:\.(\d))?(?=$|[\s|•·])/);
+    if (!match) return null;
+    const hasHours = match[1] !== undefined;
+    const hours = hasHours ? parseInt(match[1], 10) : 0;
+    const minutes = parseInt(match[2], 10);
+    const seconds = parseInt(match[3], 10);
+    const tenths = match[4] !== undefined ? parseInt(match[4], 10) : 0;
+    if (
+      Number.isNaN(hours) ||
+      Number.isNaN(minutes) ||
+      Number.isNaN(seconds) ||
+      Number.isNaN(tenths) ||
+      seconds < 0 ||
+      seconds > 59 ||
+      (hasHours && (minutes < 0 || minutes > 59))
+    ) {
+      return null;
+    }
+    const ms = ((hours * 3600 + minutes * 60 + seconds) * 1000) + tenths * 100;
+    return Number.isFinite(ms) && ms >= 0 ? Math.round(ms) : null;
+  }
+
   function minRatingForTtype(ttype) {
     if (ttype === 0) return 0;
     if (ttype === 1 || ttype === 2) return 99999;
@@ -426,7 +452,7 @@
       const lo = ta(b);
       const hi = ta(b + 1);
       if (lo < 99999 && hi < 99999) return (lo + hi) >> 1;
-      return lo;
+      return 99999;
     }
     return TTYPE_MIN_RATING[ttype] || 99999;
   }
@@ -935,6 +961,13 @@
         timeMin: lt ? lt.timeMin : null,
         tableDesc: lt ? lt.desc : "",
         scores: [0, 0, 0, 0],
+        clocksMs: [null, null, null, null],
+        clockMask: 0,
+        clockRunningSeat: -1,
+        clockUpdatedAt: 0,
+        domClockMs: null,
+        domClockAt: 0,
+        domClockText: "",
         handSerial: 0,
         scoreMask: 0,
         targetKnown: Boolean(lt?.targetKnown),
@@ -979,6 +1012,17 @@
       tables.set(tableId, t);
     }
     return t;
+  }
+
+  function resetTableClocks(t) {
+    if (!t) return;
+    t.clocksMs = [null, null, null, null];
+    t.clockMask = 0;
+    t.clockRunningSeat = -1;
+    t.clockUpdatedAt = 0;
+    t.domClockMs = null;
+    t.domClockAt = 0;
+    t.domClockText = "";
   }
 
   function resetHandState(t) {
@@ -1360,6 +1404,7 @@
               forgetHand(t);
               t.scoreMask = 0;
               resetHandState(t);
+              resetTableClocks(t);
               t.prevHandLen = 0;
               t.myHandRaw = [];
               t.myHandCodes = [];
@@ -1395,6 +1440,7 @@
       } else if (prevInGame && !nowInGame) {
         forgetHand(t);
         // Match just ended! Clear previous match's pass cycle and Hand-13 marker.
+        t.clockRunningSeat = -1;
         t.matchEndedAt = Date.now();
         t.joinedAt = t.matchEndedAt;
         t.startClickedAt = 0;
@@ -1412,6 +1458,7 @@
       } else if (activeTableId === tableId && prevSeat >= 0) {
         forgetHand(t);
         resetHandState(t);
+        resetTableClocks(t);
         t.myHandRaw = [];
         t.myHandCodes = [];
         t.lastHand13At = 0;
@@ -1419,6 +1466,7 @@
       if (prevSeat !== t.mySeat && t.mySeat >= 0) {
         if (prevSeat >= 0) forgetHand(t);
         resetHandState(t);
+        resetTableClocks(t);
         t.prevHandLen = 0;
         t.myHandRaw = [];
         t.myHandCodes = [];
@@ -1613,6 +1661,8 @@
         emitBridgeEvent("table_fields", { tableId, activeSeat: b[3], fields: timingFields,
           attributes: b.slice(3 + b[2]) });
       }
+      const attrClocksSec = [null, null, null, null];
+      let sawAttrClock = false;
       if (numAttrs > 0) {
         const attrIdsStart = b[2] + 4;
         let rowStart = attrIdsStart + numAttrs;
@@ -1624,6 +1674,9 @@
             if (attrId === 1) {
               t.scores[seatIdx] = val;
               t.scoreMask |= 1 << seatIdx;
+            } else if (attrId === 2 && Number.isFinite(val) && val >= 0) {
+              attrClocksSec[seatIdx] = val;
+              sawAttrClock = true;
             }
           }
           rowStart += numAttrs;
@@ -1642,12 +1695,96 @@
       if (b[2] > 1) {
         t.gameOutcome = b[4];
         if (t.gameOutcome !== 8) {
+          t.clockRunningSeat = -1;
           if (t.matchEndedAt === 0 && t.wasInGame) {
             t.matchEndedAt = Date.now();
           }
           t.lastPassDir = null;
           t.lastPassHandSerial = 0;
           t.unknownPassLoggedSerial = -1;
+        }
+      }
+
+      // Ingest PlayOK WebSocket clocks:
+      // - attrId === 2 carries each seat's remaining match clock in whole seconds.
+      // - tag === 1 ([1, ticks, -1]) carries the active seat's match clock in 200ms ticks
+      //   (ignore non--1 kinds: -3 is pre-game auto-start countdown, 2 is 50s disconnect timer).
+      // - tag === 10 ([10, seat, -1]) identifies which seat's clock is actively running (-1 = paused).
+      {
+        const clockNow = Date.now();
+        let tag1ClockTicks = null;
+        let tag10ClockSeat = undefined;
+        for (const f of timingFields) {
+          if (f[0] === 1 && f.length >= 3 && f[2] === -1 && Number.isFinite(f[1]) && f[1] >= 0) {
+            tag1ClockTicks = f[1];
+          } else if (f[0] === 10 && f.length >= 2) {
+            tag10ClockSeat = f[1];
+          }
+        }
+        const activeInFrame = b[2] > 0 ? b[3] : t.activeSeat;
+        const inLiveGame = (t.ja & 1) !== 0 && t.gameOutcome === 8;
+        const allAttrZero = sawAttrClock && attrClocksSec.every((v) => v === null || v === 0);
+        const acceptAttrClocks = sawAttrClock && !(allAttrZero && (activeInFrame < 0 || !inLiveGame));
+        const nextRunningSeat =
+          !inLiveGame
+            ? -1
+            : tag10ClockSeat !== undefined
+              ? (tag10ClockSeat >= 0 && tag10ClockSeat < 4 ? tag10ClockSeat : -1)
+              : tag1ClockTicks !== null && activeInFrame >= 0 && activeInFrame < 4
+                ? activeInFrame
+                : t.clockRunningSeat;
+
+        // If a running clock is stopping or switching without a fresh attr/tag1 update for it,
+        // freeze its locally elapsed value before changing clockRunningSeat.
+        if (
+          t.clockRunningSeat >= 0 &&
+          t.clockRunningSeat < 4 &&
+          t.clockRunningSeat !== nextRunningSeat &&
+          typeof t.clocksMs[t.clockRunningSeat] === "number" &&
+          t.clockUpdatedAt > 0
+        ) {
+          const elapsed = Math.max(0, clockNow - t.clockUpdatedAt);
+          t.clocksMs[t.clockRunningSeat] = Math.max(0, Math.round(t.clocksMs[t.clockRunningSeat] - elapsed));
+        }
+
+        let updatedAnyClock = false;
+        if (acceptAttrClocks) {
+          for (let sIdx = 0; sIdx < 4; sIdx++) {
+            const sec = attrClocksSec[sIdx];
+            if (sec === null) continue;
+            const prevMs = t.clocksMs[sIdx];
+            const secMs = sec * 1000;
+            // Keep sub-second precision for an idle seat when its rounded second hasn't changed.
+            if (
+              typeof prevMs === "number" &&
+              sIdx !== t.clockRunningSeat &&
+              sIdx !== nextRunningSeat &&
+              Math.round(prevMs / 1000) === sec
+            ) {
+              t.clockMask |= 1 << sIdx;
+            } else {
+              t.clocksMs[sIdx] = secMs;
+              t.clockMask |= 1 << sIdx;
+            }
+            updatedAnyClock = true;
+          }
+        }
+        if (tag1ClockTicks !== null) {
+          const tickSeat =
+            tag10ClockSeat !== undefined && tag10ClockSeat >= 0 && tag10ClockSeat < 4
+              ? tag10ClockSeat
+              : activeInFrame >= 0 && activeInFrame < 4
+                ? activeInFrame
+                : -1;
+          if (tickSeat >= 0) {
+            t.clocksMs[tickSeat] = Math.max(0, Math.round(tag1ClockTicks * 200));
+            t.clockMask |= 1 << tickSeat;
+            updatedAnyClock = true;
+          }
+        }
+        if (updatedAnyClock || tag10ClockSeat !== undefined || !inLiveGame) {
+          t.clockRunningSeat = nextRunningSeat;
+          t.clockUpdatedAt = clockNow;
         }
       }
 
@@ -1854,9 +1991,12 @@
   // PlayOK 4-player Winner-Take-All (WTA) K=32 star-graph expected Elo model.
   // Each entry in oppSeats is { rating, ratedProb } (ratedProb=1 for rated, 0 for guest, roomRatedFrac for projected open).
   function estimateWtaMatchEloEv(myRatingVal, oppSeats, targetScore = 100) {
-    // Empirical Plackett-Luce win probs (beta=1000); 100pt exhibits +11pp WR boost over 75pt.
+    // Empirical Plackett-Luce win probs (beta=1000) calibrated to PlayOK K=32 WTA equilibrium.
+    // Maintaining consistent +220 (100pt) / +165 (75pt) margins above myRatingVal avoids the
+    // 1800-2200+ EV cliff where strong 1950-2150 75pt tables falsely dropped near 0/hr while
+    // keeping -200..-300 Elo low-anchor traps decisively negative EV.
     const trueStrength =
-      targetScore >= 100 ? Math.max(myRatingVal + 160, 1720) : Math.max(myRatingVal + 110, 1660);
+      targetScore >= 100 ? Math.max(myRatingVal + 220, 1720) : Math.max(myRatingVal + 165, 1660);
     const w0 = Math.pow(10, trueStrength / 1000);
     const seatsList = Array.isArray(oppSeats) ? oppSeats : [];
     const weights = new Array(seatsList.length);
@@ -1948,6 +2088,7 @@
       eloPerHour: (expectedMatchElo / Math.max(1, totalMin)) * 60,
       expectedMatchElo,
       totalMin,
+      openAfterUs,
       live,
     };
   }
@@ -1971,7 +2112,7 @@
     let targetTtype = 0;
     for (let tt = 9; tt >= 3; tt--) {
       const minR = minRatingForTtype(tt);
-      const minPool = tt === 5 || tt === 6 ? 4 : 5;
+      const minPool = tt >= 5 ? 4 : 5;
       if (minR < 99999 && rating >= minR && countRoomRatedAtLeast(minR) >= minPool) {
         targetTtype = tt;
         break;
@@ -2006,9 +2147,20 @@
       if (live.minRating !== null && live.minRating < minFloor) return false;
     }
 
-    // 3. Hard positive Elo/hour floor (<5/hr when idle >45s, <8/hr normally)
+    // 3. Hard positive Elo/hour floor:
+    // - Below 1850 Elo: 8/hr normally, 5/hr when idle >45s or already seated.
+    // - 1850-1999 Elo: 6/hr normally, 3/hr when idle >30s or already seated.
+    // - 2000+ Elo: 4/hr normally, 1.5/hr when idle >25s or already seated
+    //   (keeps strictly positive EV while allowing strong 1950-2150 75pt tables without stalling).
     if (!allowSoloGuestFallback) {
-      const minEloPerHour = idleMs > 45000 ? 5 : 8;
+      let minEloPerHour;
+      if (rating >= 2000) {
+        minEloPerHour = isSeated || idleMs > 25000 ? 1.5 : 4;
+      } else if (rating >= 1850) {
+        minEloPerHour = isSeated || idleMs > 30000 ? 3 : 6;
+      } else {
+        minEloPerHour = isSeated || idleMs > 45000 ? 5 : 8;
+      }
       const est = estimateTableEloPerHour(lt, rating, isSeated);
       if (est.eloPerHour < minEloPerHour) return false;
     }
@@ -2061,7 +2213,7 @@
     if (lt.openSeats.length === 0) return false;
     // ttype: 0=public, 3..9=rating-gated, 1/2=private
     if (lt.ttype === 1 || lt.ttype === 2) return false;
-    if (lt.ttype >= 3 && lt.ttype <= 9) {
+    if (lt.ttype >= 3) {
       const minR = minRatingForTtype(lt.ttype);
       if (rating < minR) return false;
     }
@@ -2088,8 +2240,17 @@
       if (live.minRating < rating - 220) score -= 200;
       if (live.minRating < rating - 320) score -= 200;
     }
-    // Rating-gated tables guarantee zero guests & reliable fast-playing regulars
-    if (lt.ttype >= 3) score += 140 + (lt.ttype - 3) * 40;
+    // Rating-gated tables protect open seats from low-Elo/guest sneak-ins; once a table is
+    // 3/4 (openAfterUs === 0), all 3 opponents are already known so keep only a small reliability bonus
+    // instead of letting a gated lower-EV 75pt table outweigh a stronger ungated 100pt table.
+    if (lt.ttype >= 3) {
+      score += est.openAfterUs === 0 ? 45 : 140 + (lt.ttype - 3) * 40;
+    }
+    // At 1850+ Elo, give competitive positive-EV 100pt tables a modest preference tie-breaker
+    // (~2.8 Elo/hr equivalent) without blocking clearly stronger 75pt tables.
+    if (rating >= 1850 && lt.targetScore === 100 && est.eloPerHour > 0) {
+      score += 40;
+    }
     // Preference for pure standard Hearts even if allowJack is enabled
     if (!lt.isJackMinus10) score += 300;
     return Math.round(score);
@@ -2114,13 +2275,17 @@
       return true;
     }
     // Never blindly rematch a low-Elo table or severe low-Elo anchor when better tables or stronger rooms exist
-    if (
-      live.ratedCount > 0 &&
-      ((live.avgRating !== null && live.avgRating < rating - 80) ||
-        (live.minRating !== null && live.minRating < rating - 240)) &&
-      (hasRatedAlternative || roomHasRatedPool || strongerRoom)
-    ) {
-      return true;
+    if (live.ratedCount > 0) {
+      const hasOpenUpgrade = hasRatedAlternative || Boolean(strongerRoom);
+      const lowAvg =
+        live.avgRating !== null &&
+        (rating >= 1850
+          ? (hasOpenUpgrade ? live.avgRating < rating - 80 : live.avgRating < rating - 105)
+          : live.avgRating < rating - 80);
+      const lowMin = live.minRating !== null && live.minRating < rating - 240;
+      if ((lowAvg || lowMin) && (hasOpenUpgrade || roomHasRatedPool)) {
+        return true;
+      }
     }
     // At 1350+, leave #200.../#300... post-match if #100... is available
     if (rating >= 1350 && isLowerNumberedRoom(currentRoomName) && strongerRoom) {
@@ -2933,14 +3098,16 @@
       }
 
       // 2e-bis. Host waiting relaxation:
-      // - At 1350+ Elo: after 40s still 1/4, step down ONE rating tier (ttype = Math.max(4, t.hostTtype - 1));
-      //   NEVER drop straight to public ttype=0! After another 35s at ttype=4, leave and re-check lobby.
+      // - At 1350+ Elo: after 40s still 1/4, step down ONE rating tier down to minStepTtype
+      //   (4=1350+ at 1350-1849, 6=1650+ at 1850-1999, 7=1800+ at 2000+);
+      //   NEVER drop straight to public ttype=0! After another 35s at minStepTtype, leave and re-check lobby.
       // - Below 1350 Elo: after 30s still 1/4, relax gate to public (ttype=0).
+      const minStepTtype = rating >= 2000 ? 7 : rating >= 1850 ? 6 : 4;
       if (isHost && myFilled <= 1 && t.hostTtype >= 3) {
         if (rating >= 1350) {
           const sinceStepMs = t.hostGateRelaxedAt > 0 ? now - t.hostGateRelaxedAt : waitedMs;
-          if (t.hostTtype > 4 && sinceStepMs > 40000) {
-            const nextTtype = Math.max(4, t.hostTtype - 1);
+          if (t.hostTtype > minStepTtype && sinceStepMs > 40000) {
+            const nextTtype = Math.max(minStepTtype, t.hostTtype - 1);
             t.hostTtype = nextTtype;
             t.hostGateRelaxed = true;
             t.hostGateRelaxedAt = now;
@@ -2951,7 +3118,7 @@
             return;
           }
           const atFloorTimeoutMs = t.hostGateRelaxedAt > 0 ? 35000 : 40000;
-          if (t.hostTtype <= 4 && sinceStepMs > atFloorTimeoutMs) {
+          if (t.hostTtype <= minStepTtype && sinceStepMs > atFloorTimeoutMs) {
             autoJoinStatus = `Leaving unfilled gated #${t.tableId} → re-checking lobby`;
             lastJoinActionAt = now;
             leaveTable(t.tableId, 30000);
@@ -2985,7 +3152,7 @@
         const hostSteppingLadderActive =
           isHost &&
           rating >= 1350 &&
-          t.hostTtype >= 4 &&
+          t.hostTtype >= minStepTtype &&
           (!t.hostGateRelaxedAt || now - t.hostGateRelaxedAt <= 35000);
         if (!hostSteppingLadderActive && waitedMs > roomHopThresholdMs && now - lastRoomSwitchAt >= 18000) {
           const altRoom = findBestAlternateRoom(4);
@@ -3189,6 +3356,182 @@
     return null;
   }
 
+  function isHiddenOrHudElement(el) {
+    if (!el || typeof el !== "object") return true;
+    const tag = String(el.tagName || "").toUpperCase();
+    if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") return true;
+    if (el.id === "ih-hud") return true;
+    if (typeof el.closest === "function" && el.closest("#ih-hud")) return true;
+    if (el.hidden) return true;
+    if (el.style && (el.style.display === "none" || el.style.visibility === "hidden")) return true;
+    return false;
+  }
+
+  function textMatchesPlayerName(lowerLine, lowerName) {
+    if (!lowerName || lowerName.length < 2) return false;
+    const idx = lowerLine.indexOf(lowerName);
+    if (idx === -1) return false;
+    const before = idx > 0 ? lowerLine[idx - 1] : " ";
+    const after = idx + lowerName.length < lowerLine.length ? lowerLine[idx + lowerName.length] : " ";
+    const isWordChar = (ch) => /[a-z0-9_]/.test(ch);
+    return !isWordChar(before) && !isWordChar(after);
+  }
+
+  function readClocksFromDom(t, seatNames) {
+    const out = { myMs: null, myText: "", oppMinMs: null };
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
+      return out;
+    }
+    const myName = String((seatNames && seatNames[t.mySeat]) || myUsername || "").trim().toLowerCase();
+    const mySeatTag = t.mySeat >= 0 ? `#${t.mySeat + 1}` : "";
+    const oppNames = [];
+    const oppSeatTags = [];
+    for (let rel = 1; rel <= 3; rel++) {
+      const abs = (t.mySeat + rel) & 3;
+      const name = String((seatNames && seatNames[abs]) || "").trim().toLowerCase();
+      if (name) oppNames.push(name);
+      oppSeatTags.push(`#${abs + 1}`);
+    }
+    const selectors = [
+      "[class*='clock']",
+      "[class*='time']",
+      "[id*='clock']",
+      "[id*='time']",
+      "[data-seat]",
+      "tr",
+      "li",
+      "td",
+      "span",
+      "div",
+    ];
+    let nodes = [];
+    try {
+      nodes = Array.from(document.querySelectorAll(selectors.join(", ")));
+    } catch (_) {
+      return out;
+    }
+    const seen = new Set();
+    let bestUnlabeledMyClock = null;
+    for (const el of nodes) {
+      if (!el || seen.has(el) || isHiddenOrHudElement(el)) continue;
+      seen.add(el);
+      const rawText = typeof el.textContent === "string" ? el.textContent : "";
+      if (!rawText || rawText.length > 240 || !rawText.includes(":")) continue;
+      const lines = rawText.split(/\r?\n/);
+      const parentText =
+        el.parentElement && typeof el.parentElement.textContent === "string" && el.parentElement.textContent.length <= 200
+          ? el.parentElement.textContent.toLowerCase()
+          : "";
+      const attrSeatRaw = typeof el.getAttribute === "function" ? el.getAttribute("data-seat") : null;
+      const attrSeat = attrSeatRaw !== null && attrSeatRaw !== "" ? parseInt(attrSeatRaw, 10) : NaN;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.length > 140 || !line.includes(":")) continue;
+        const ms = parseClockTextToMs(line);
+        if (ms === null) continue;
+        const lowerLine = line.toLowerCase();
+        const combined = parentText ? `${lowerLine} ${parentText}` : lowerLine;
+        const matchesMe =
+          (!Number.isNaN(attrSeat) && attrSeat === t.mySeat) ||
+          (myName && textMatchesPlayerName(lowerLine, myName)) ||
+          (mySeatTag && lowerLine.includes(mySeatTag)) ||
+          (myName && line.length <= 16 && textMatchesPlayerName(combined, myName));
+        if (matchesMe) {
+          if (out.myMs === null || line.length < out.myText.length || out.myText === "") {
+            out.myMs = ms;
+            out.myText = line;
+          }
+          continue;
+        }
+        const matchesOpp =
+          (!Number.isNaN(attrSeat) && attrSeat >= 0 && attrSeat < 4 && attrSeat !== t.mySeat) ||
+          oppNames.some((n) => textMatchesPlayerName(lowerLine, n) || (line.length <= 16 && textMatchesPlayerName(combined, n))) ||
+          oppSeatTags.some((tag) => lowerLine.includes(tag));
+        if (matchesOpp) {
+          if (out.oppMinMs === null || ms < out.oppMinMs) {
+            out.oppMinMs = ms;
+          }
+          continue;
+        }
+        const clsOrId = `${el.className || ""} ${el.id || ""}`.toLowerCase();
+        if (
+          bestUnlabeledMyClock === null &&
+          line.length <= 16 &&
+          (clsOrId.includes("my") || clsOrId.includes("self") || clsOrId.includes("south")) &&
+          (clsOrId.includes("clock") || clsOrId.includes("time"))
+        ) {
+          bestUnlabeledMyClock = { ms, text: line };
+        }
+      }
+    }
+    if (out.myMs === null && bestUnlabeledMyClock) {
+      out.myMs = bestUnlabeledMyClock.ms;
+      out.myText = bestUnlabeledMyClock.text;
+    }
+    return out;
+  }
+
+  function computeLiveClocks(t, seatNames, isMyTurn) {
+    const now = Date.now();
+    const ltMeta = lobbyTables.get(t.tableId);
+    const timeMin = (ltMeta && ltMeta.timeMin) || t.timeMin || null;
+    const timeControlMs =
+      typeof timeMin === "number" && Number.isFinite(timeMin) && timeMin > 0
+        ? Math.round(timeMin * 60000)
+        : null;
+    const inLiveGame = (t.ja & 1) !== 0 && t.gameOutcome === 8;
+
+    const seatMs = [null, null, null, null];
+    for (let s = 0; s < 4; s++) {
+      const base = t.clocksMs ? t.clocksMs[s] : null;
+      if (typeof base !== "number" || !Number.isFinite(base) || base < 0) continue;
+      if (inLiveGame && t.clockRunningSeat === s && t.clockUpdatedAt > 0) {
+        const elapsed = Math.max(0, now - t.clockUpdatedAt);
+        seatMs[s] = Math.max(0, Math.round(base - elapsed));
+      } else {
+        seatMs[s] = Math.max(0, Math.round(base));
+      }
+    }
+
+    let myMs = t.mySeat >= 0 && t.mySeat < 4 ? seatMs[t.mySeat] : null;
+    let oppMinMs = null;
+    if (t.mySeat >= 0 && t.mySeat < 4) {
+      for (let rel = 1; rel <= 3; rel++) {
+        const val = seatMs[(t.mySeat + rel) & 3];
+        if (typeof val === "number" && Number.isFinite(val)) {
+          oppMinMs = oppMinMs === null ? val : Math.min(oppMinMs, val);
+        }
+      }
+    }
+
+    // Fall back to DOM clock scraping only when WS clock data is missing.
+    if (myMs === null || oppMinMs === null) {
+      const dom = readClocksFromDom(t, seatNames);
+      if (myMs === null && dom.myMs !== null) {
+        if (t.domClockMs !== dom.myMs || t.domClockText !== dom.myText) {
+          t.domClockMs = dom.myMs;
+          t.domClockAt = now;
+          t.domClockText = dom.myText || "";
+        }
+        if (inLiveGame && isMyTurn && t.domClockAt > 0) {
+          const elapsed = Math.max(0, now - t.domClockAt);
+          myMs = Math.max(0, Math.round(t.domClockMs - elapsed));
+        } else {
+          myMs = Math.max(0, Math.round(t.domClockMs));
+        }
+      }
+      if (oppMinMs === null && dom.oppMinMs !== null) {
+        oppMinMs = Math.max(0, Math.round(dom.oppMinMs));
+      }
+    }
+
+    return {
+      my_time_remaining_ms: myMs,
+      opp_min_time_remaining_ms: oppMinMs,
+      time_control_ms: timeControlMs,
+    };
+  }
+
   function snapshotState() {
     const rating = readMyRatingFromDom();
     const openStdCount = countOpenStandardRatedTables();
@@ -3216,6 +3559,9 @@
         rooms_available: roomsList.filter((r) => !r.isTournament).length,
         opponents: [],
         time_control_min: null,
+        time_control_ms: null,
+        my_time_remaining_ms: null,
+        opp_min_time_remaining_ms: null,
         table_desc: "",
         game_outcome: 8,
         ws_connected: wsConnected,
@@ -3297,6 +3643,7 @@
 
     const ltMeta = lobbyTables.get(t.tableId);
     const seatNames = (ltMeta && ltMeta.players) || t.players || ["", "", "", ""];
+    const clocks = computeLiveClocks(t, seatNames, isMyTurn);
     const opponents = [];
     for (let rel = 1; rel <= 3; rel++) {
       const abs = (t.mySeat + rel) & 3;
@@ -3351,6 +3698,9 @@
       rooms_available: roomsList.filter((r) => !r.isTournament).length,
       opponents,
       time_control_min: (ltMeta && ltMeta.timeMin) || t.timeMin || null,
+      time_control_ms: clocks.time_control_ms,
+      my_time_remaining_ms: clocks.my_time_remaining_ms,
+      opp_min_time_remaining_ms: clocks.opp_min_time_remaining_ms,
       table_desc: (ltMeta && ltMeta.desc) || t.tableDesc || "",
       game_outcome: t.gameOutcome,
       ws_connected: wsConnected,
@@ -3523,6 +3873,7 @@
       lo: snap.lobby_std_open,
       aj: snap.auto_join_status,
       ajp: snap.auto_join_paused,
+      clk: typeof snap.my_time_remaining_ms === "number" ? Math.ceil(snap.my_time_remaining_ms / 1000) : null,
     });
     if (force || sig !== lastSig) {
       lastSig = sig;
@@ -3658,6 +4009,12 @@
       autoJoinTick();
     }
   });
+  window.__IRONHEART_PLAYOK_HELPERS__ = Object.freeze({
+    parseClockTextToMs,
+    minRatingForTtype,
+    estimateWtaMatchEloEv,
+  });
+
   setInterval(() => publishState(false), 350);
   setInterval(() => autoJoinTick(), 2200);
 })();

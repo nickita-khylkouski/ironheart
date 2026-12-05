@@ -200,6 +200,12 @@ pub struct PimcConfig {
     pub use_play_v4_belief: bool,
     /// v13 Neon Top-K RootTF+PIMC Pass Search configuration.
     pub pass_search: crate::search::pass_rollout::PassSearchConfig,
+    /// Optional human-opponent rollout probability `[0.0, 1.0]` when `opp_human_play` is attached.
+    /// Defaults to `0.0` (disabled) until Boat-gated positive. Never applies to focal seat `my`.
+    pub opp_human_blend: f64,
+    /// When `true` and `opp_human_play` is attached, apply human-opponent rollouts ONLY during
+    /// opponent moon threats / realistic co-defender defense (`co_def_realistic || opp_moon_threat`).
+    pub opp_human_moon_only: bool,
 }
 
 impl PimcConfig {
@@ -252,6 +258,8 @@ impl PimcConfig {
             root_transformer_belief_temp: 1.0,
             use_play_v4_belief: false,
             pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
+            opp_human_blend: 0.0,
+            opp_human_moon_only: false,
         }
     }
 
@@ -292,6 +300,8 @@ impl PimcConfig {
             root_transformer_belief_temp: 1.0,
             use_play_v4_belief: false,
             pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
+            opp_human_blend: 0.0,
+            opp_human_moon_only: false,
         }
     }
 
@@ -332,6 +342,8 @@ impl PimcConfig {
             root_transformer_belief_temp: 1.0,
             use_play_v4_belief: false,
             pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
+            opp_human_blend: 0.0,
+            opp_human_moon_only: false,
         }
     }
 
@@ -374,6 +386,8 @@ impl PimcConfig {
                 root_transformer_belief_temp: 1.0,
                 use_play_v4_belief: false,
                 pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
+            opp_human_blend: 0.0,
+            opp_human_moon_only: false,
             }
         }
         #[cfg(not(feature = "native"))]
@@ -413,6 +427,8 @@ impl PimcConfig {
                 root_transformer_belief_temp: 1.0,
                 use_play_v4_belief: false,
                 pass_search: crate::search::pass_rollout::PassSearchConfig::disabled(),
+            opp_human_blend: 0.0,
+            opp_human_moon_only: false,
             }
         }
     }
@@ -574,6 +590,10 @@ pub struct GrandmasterBot {
     /// unified `[52x3]` Sinkhorn+DP belief logits, calibrated `legal_policy_probs` root prior,
     /// and zero-cost early moon-threat escalation. Default `None`: v11 behavior untouched.
     pub root_transformer: Option<Arc<crate::ml::V4TransformerNet>>,
+    /// Optional human-opponent play policy network (`PlayPolicyValueNet`) trained on real human
+    /// games. When `Some` and `cfg.opp_human_blend > 0.0`, deterministically models OPPONENT
+    /// rollout moves (`p != my`) while focal seat `my` ALWAYS continues using `play_net`.
+    pub opp_human_play: Option<Arc<PlayPolicyValueNet>>,
     /// Optional diagnostic counter: the number of first eligible neural value
     /// leaf queries evaluated (empty-table, lead, in the leaf trick window).
     /// Purely observational and `None` by default.
@@ -634,6 +654,7 @@ impl GrandmasterBot {
             play_net: None,
             pass_net: None,
             root_transformer: None,
+            opp_human_play: None,
             leaf_first_queries: None,
             leaf_proof_matches: None,
         }
@@ -674,6 +695,78 @@ impl GrandmasterBot {
             self.cfg.pass_top_k = self.cfg.pass_top_k.min(6);
             cap_opt(&mut self.play_budget_ms, 40);
             cap_opt(&mut self.dd_budget_ms, 30);
+        }
+    }
+
+    /// Score- and hand-aware match-clock budget controller (e.g. PlayOK 7-minute clock).
+    ///
+    /// - Keeps a hard 45s safety buffer and estimates remaining non-trivial decisions from
+    ///   `target_score - max(match_scores)` and `cards_in_hand`.
+    /// - For `gm-ultra`, scales search UP into two clock-funded deep tiers (`clock-high` /
+    ///   `clock-high-dd7` and `clock-med`) when abundant per-decision budget exists
+    ///   (`>= 150s` remaining and `>= 900ms/decision`), funding deeper PIMC worlds, 6-trick
+    ///   (24-card) and 7-trick (28-card) exact DD, wider MC-Passer, and deeper αμ v2 on close
+    ///   moves while forced/trivial moves still exit immediately.
+    /// - For normal/low clock or non-`gm-ultra` tiers, delegates to `apply_clock_guardrails`
+    ///   so live matches never flag.
+    pub fn apply_clock_budget(
+        &mut self,
+        time_remaining_ms: u64,
+        match_scores: [u16; 4],
+        target_score: u16,
+        cards_in_hand: u8,
+    ) -> &'static str {
+        let max_score = match_scores.iter().copied().max().unwrap_or(0);
+        let target = target_score.max(1);
+        let rem_hands = ((target.saturating_sub(max_score) as f64) / 13.5)
+            .ceil()
+            .clamp(1.0, 14.0);
+        let rem_dec = (rem_hands - 1.0) * 9.0 + (cards_in_hand as f64 * 0.72).max(1.0);
+        let per_decision_ms = (time_remaining_ms.saturating_sub(45_000) as f64) / rem_dec;
+
+        if self.label == "gm-ultra" && time_remaining_ms >= 150_000 && per_decision_ms >= 900.0 {
+            if time_remaining_ms >= 220_000 && per_decision_ms >= 1_400.0 {
+                self.cfg.play_worlds = self.cfg.play_worlds.max(480);
+                self.play_budget_ms = Some(1_600);
+                self.cfg.endgame_worlds = self.cfg.endgame_worlds.max(160);
+                self.cfg.pass_worlds = self.cfg.pass_worlds.max(564);
+                self.cfg.pass_top_k = self.cfg.pass_top_k.max(22);
+                self.cfg.alpha_mu = true;
+                self.cfg.alpha_mu_v2 = true;
+                if cards_in_hand <= 7 && time_remaining_ms >= 240_000 {
+                    self.cfg.endgame_exact_cards = self.cfg.endgame_exact_cards.max(28);
+                    self.dd_budget_ms = Some(900);
+                    self.cfg.endgame_node_limit = self.cfg.endgame_node_limit.max(2_500_000);
+                    return "clock-high-dd7";
+                }
+                self.cfg.endgame_exact_cards = self.cfg.endgame_exact_cards.max(24);
+                self.dd_budget_ms = Some(650);
+                self.cfg.endgame_node_limit = self.cfg.endgame_node_limit.max(1_600_000);
+                return "clock-high";
+            }
+
+            self.cfg.play_worlds = self.cfg.play_worlds.max(360);
+            self.play_budget_ms = Some(900);
+            self.cfg.endgame_worlds = self.cfg.endgame_worlds.max(120);
+            self.cfg.endgame_exact_cards = self.cfg.endgame_exact_cards.max(24);
+            self.dd_budget_ms = Some(350);
+            self.cfg.endgame_node_limit = self.cfg.endgame_node_limit.max(1_600_000);
+            self.cfg.pass_worlds = self.cfg.pass_worlds.max(420);
+            self.cfg.pass_top_k = self.cfg.pass_top_k.max(18);
+            self.cfg.alpha_mu = true;
+            self.cfg.alpha_mu_v2 = true;
+            return "clock-med";
+        }
+
+        self.apply_clock_guardrails(time_remaining_ms);
+        if time_remaining_ms >= 120_000 {
+            "clock-normal"
+        } else if time_remaining_ms >= 60_000 {
+            "clock-cautious"
+        } else if time_remaining_ms >= 25_000 {
+            "clock-low"
+        } else {
+            "clock-critical"
         }
     }
 
@@ -798,6 +891,15 @@ impl GrandmasterBot {
     }
     pub fn set_root_transformer(&mut self, net: Option<Arc<crate::ml::V4TransformerNet>>) {
         self.root_transformer = net;
+    }
+    /// Attach (or replace) the optional human-opponent rollout play policy network. Builder form.
+    pub fn with_opp_human_play(mut self, net: Arc<PlayPolicyValueNet>) -> Self {
+        self.opp_human_play = Some(net);
+        self
+    }
+    /// Attach (or clear) the optional human-opponent rollout play policy network in place.
+    pub fn set_opp_human_play(&mut self, net: Option<Arc<PlayPolicyValueNet>>) {
+        self.opp_human_play = net;
     }
 
     #[inline]
@@ -966,13 +1068,46 @@ impl GrandmasterBot {
         }
     }
 
+    #[inline]
+    fn eval_play_net_with_legal(
+        net: &PlayPolicyValueNet,
+        view: &PlayerView,
+        legal: CardSet,
+    ) -> Option<Card> {
+        let obs = rollout_observation(view, net.rules);
+        let c = Card(net.best_legal_card(&obs)? as u8);
+        if legal.contains(c) {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn eval_play_net_from_state(
+        net: &PlayPolicyValueNet,
+        state: &HandState,
+        seat: usize,
+    ) -> Option<Card> {
+        let legal = crate::core::rules::legal_moves_with_profile(
+            state.hands[seat],
+            state.lead_suit(),
+            state.trick_idx,
+            state.hearts_broken,
+            state.qs_breaks_hearts,
+        );
+        if legal.len() == 1 {
+            return legal.first();
+        }
+        Self::eval_play_net_with_legal(net, &state.view_for(seat), legal)
+    }
+
     /// Fast neural play choice for `seat` in a determinized state, if a play
     /// net is attached and its policy argmax is legal.
+    /// Short-circuits forced plays directly on `&HandState` before copying `PlayerView`.
     pub fn neural_play_from_state(&self, state: &HandState, seat: usize) -> Option<Card> {
-        if self.play_net.is_none() {
-            return None;
-        }
-        self.neural_play(&state.view_for(seat))
+        let net = self.play_net.as_ref()?;
+        Self::eval_play_net_from_state(net, state, seat)
     }
 
     /// Fast neural play choice directly from a view (pure neural bot path).
@@ -982,13 +1117,74 @@ impl GrandmasterBot {
             return legal.first();
         }
         let net = self.play_net.as_ref()?;
-        let obs = rollout_observation(view, net.rules);
-        let c = Card(net.best_legal_card(&obs)? as u8);
-        if legal.contains(c) {
-            Some(c)
-        } else {
-            None
+        Self::eval_play_net_with_legal(net, view, legal)
+    }
+
+    /// Fast human-opponent neural play choice for opponent seat `seat` (`seat != my`)
+    /// in a determinized state. Never call for focal seat `my`.
+    #[inline]
+    pub(crate) fn opp_human_play_from_state(
+        &self,
+        state: &HandState,
+        seat: usize,
+    ) -> Option<Card> {
+        let net = self.opp_human_play.as_ref()?;
+        Self::eval_play_net_from_state(net, state, seat)
+    }
+
+    /// Fast human-opponent neural play choice from an already-constructed opponent `PlayerView`.
+    #[inline]
+    pub(crate) fn opp_human_play_for_view(&self, view: &PlayerView) -> Option<Card> {
+        let legal = view.legal_moves();
+        if legal.len() == 1 {
+            return legal.first();
         }
+        let net = self.opp_human_play.as_ref()?;
+        Self::eval_play_net_with_legal(net, view, legal)
+    }
+
+    /// True when an OPPONENT (`sole != my`) is the sole point-scorer with >= 6 points
+    /// (active opponent moon threat where realistic human co-defender behavior matters most).
+    #[inline(always)]
+    pub(crate) fn opp_moon_threat(st: &HandState, my: usize) -> bool {
+        let mut scorers = 0u32;
+        let mut sole = 0usize;
+        for s in 0..4 {
+            if st.hand_points[s] > 0 {
+                scorers += 1;
+                sole = s;
+            }
+        }
+        scorers == 1 && sole != my && st.hand_points[sole] >= 6
+    }
+
+    /// Deterministically decide whether opponent seat `p` (`p != my`) should be simulated using
+    /// `self.opp_human_play` on this rollout decision. Focal seat `my` NEVER uses `opp_human_play`.
+    #[inline]
+    pub(crate) fn should_use_opp_human(
+        &self,
+        st: &HandState,
+        p: usize,
+        my: usize,
+        world_idx: usize,
+        co_def_realistic: bool,
+    ) -> bool {
+        if p == my || self.opp_human_play.is_none() || self.cfg.opp_human_blend <= 0.0 {
+            return false;
+        }
+        if self.cfg.opp_human_moon_only && !co_def_realistic && !Self::opp_moon_threat(st, my) {
+            return false;
+        }
+        let blend = self.cfg.opp_human_blend.clamp(0.0, 1.0);
+        if blend >= 1.0 {
+            return true;
+        }
+        let key = (world_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((st.trick_idx as u64) << 8)
+            ^ (p as u64);
+        let h = splitmix64(key);
+        let u = ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        u < blend
     }
 
     /// Direct neural pass choice (fast path for `pass_top_k <= 1`).
@@ -1275,8 +1471,7 @@ impl GrandmasterBot {
                 // v10 Opt-in 3-Trick Exact DD Leaf Cutoff (12 cards left, tight 2k node cap):
                 // falls through cleanly to trick 11 on overflow.
                 if self.cfg.rollout_dd3_leaf && st.trick_idx == 10 {
-                    let pv = st.view_for(my);
-                    let eg = EndgameState::from_determinized(&pv, st.hands);
+                    let eg = EndgameState::from_hand_state(&st);
                     if let Some(vals) = with_thread_local_solver(2_000, |solver| {
                         solver.solve_value_fast(&eg, 2_000)
                     }) {
@@ -1289,8 +1484,7 @@ impl GrandmasterBot {
                 }
                 // 2-Trick Exact DD Leaf Cutoff (8 cards left): eliminates endgame rollout noise!
                 if st.trick_idx == 11 {
-                    let pv = st.view_for(my);
-                    let eg = EndgameState::from_determinized(&pv, st.hands);
+                    let eg = EndgameState::from_hand_state(&st);
                     if let Some(vals) = with_thread_local_solver(3_000, |solver| {
                         solver.solve_value_fast(&eg, 3_000)
                     }) {
@@ -1308,6 +1502,11 @@ impl GrandmasterBot {
             } else {
                 (false, false)
             };
+            // Optional human-opponent rollout model: applies ONLY to opponent seats (p != my)
+            // and never weakens sharp defense against our own moon shoot.
+            let use_opp_human = p != my
+                && !sharp_moon_alert
+                && self.should_use_opp_human(&st, p, my, world_idx, co_def_realistic);
             // Fast neural rollout: my decisions use the play net policy when
             // attached and `neural_rollout_policy` is enabled; when
             // `neural_opp_rollout` is enabled, opponent rollout seats use the
@@ -1319,7 +1518,19 @@ impl GrandmasterBot {
                     && self.cfg.neural_opp_rollout
                     && ((self.cfg.full_neural_opp_rollout && !co_def_realistic)
                         || ((world_idx + p) & 1 == 0)));
-            let mv = if use_neural {
+            let mv = if use_opp_human {
+                self.opp_human_play_from_state(&st, p).unwrap_or_else(|| {
+                    if use_neural {
+                        self.neural_play_from_state(&st, p).unwrap_or_else(|| {
+                            self.bot_for_seat(p, my, world_idx)
+                                .choose_play_from_state(&st, p)
+                        })
+                    } else {
+                        self.bot_for_seat(p, my, world_idx)
+                            .choose_play_from_state(&st, p)
+                    }
+                })
+            } else if use_neural {
                 self.neural_play_from_state(&st, p).unwrap_or_else(|| {
                     self.bot_for_seat(p, my, world_idx)
                         .choose_play_from_state(&st, p)
@@ -1364,23 +1575,24 @@ impl GrandmasterBot {
 
         #[cfg(feature = "native")]
         if self.cfg.parallel_worlds && nw >= 12 {
-            let per_world: Vec<Vec<f64>> = worlds
+            debug_assert!(k <= 13);
+            let per_world: Vec<[f64; 13]> = worlds
                 .par_iter()
                 .enumerate()
                 .map(|(local_idx, w)| {
                     let base_state = Self::build_determinized_state(view, w.hands);
                     let w_idx = base_world_idx + local_idx;
-                    let mut row = Vec::with_capacity(k);
-                    for &m_idx in active {
-                        row.push(self.rollout_move(&base_state, my, moves[m_idx], w_idx));
+                    let mut row = [0.0f64; 13];
+                    for (slot, &m_idx) in active.iter().enumerate() {
+                        row[slot] = self.rollout_move(&base_state, my, moves[m_idx], w_idx);
                     }
                     row
                 })
                 .collect();
             let mut by_move = vec![Vec::with_capacity(nw); k];
-            for row in per_world {
-                for (slot, val) in row.into_iter().enumerate() {
-                    by_move[slot].push(val);
+            for row in &per_world {
+                for slot in 0..k {
+                    by_move[slot].push(row[slot]);
                 }
             }
             return by_move;
@@ -2199,7 +2411,15 @@ impl GrandmasterBot {
                 && !play_expired()
             {
                 let mut amu_cfg = if self.cfg.alpha_mu_v2 {
-                    crate::search::is_search::AlphaMuConfig::v2_simd()
+                    match self.play_budget_ms {
+                        Some(ms) if ms >= 1_200 => {
+                            crate::search::is_search::AlphaMuConfig::clock_funded_high()
+                        }
+                        Some(ms) if ms >= 850 => {
+                            crate::search::is_search::AlphaMuConfig::clock_funded_med()
+                        }
+                        _ => crate::search::is_search::AlphaMuConfig::v2_simd(),
+                    }
                 } else {
                     crate::search::is_search::AlphaMuConfig::default()
                 };
@@ -2662,8 +2882,7 @@ impl GrandmasterBot {
                         }
                         // v10 Opt-in 3-Trick Exact DD Leaf Cutoff (12 cards left, tight 2k node cap).
                         if self.cfg.rollout_dd3_leaf && st.trick_idx == 10 {
-                            let pv = st.view_for(seat);
-                            let eg = EndgameState::from_determinized(&pv, st.hands);
+                            let eg = EndgameState::from_hand_state(&st);
                             if let Some(vals) = with_thread_local_solver(2_000, |solver| {
                                 solver.solve_value_fast(&eg, 2_000)
                             }) {
@@ -2677,8 +2896,7 @@ impl GrandmasterBot {
                         }
                         // 2-Trick Exact DD Leaf Cutoff (8 cards left): eliminates endgame noise in pass eval!
                         if st.trick_idx == 11 {
-                            let pv = st.view_for(seat);
-                            let eg = EndgameState::from_determinized(&pv, st.hands);
+                            let eg = EndgameState::from_hand_state(&st);
                             if let Some(vals) = with_thread_local_solver(3_000, |solver| {
                                 solver.solve_value_fast(&eg, 3_000)
                             }) {
@@ -2697,6 +2915,10 @@ impl GrandmasterBot {
                     } else {
                         (false, false)
                     };
+                    let use_opp_human = self.cfg.neural_pass_rollout
+                        && p != seat
+                        && !sharp_moon_alert
+                        && self.should_use_opp_human(&st, p, seat, w_idx, co_def_realistic);
                     let use_neural = self.cfg.neural_pass_rollout
                         && ((p == seat && self.cfg.neural_rollout_policy)
                             || (p != seat
@@ -2704,7 +2926,19 @@ impl GrandmasterBot {
                                 && self.cfg.neural_opp_rollout
                                 && ((self.cfg.full_neural_opp_rollout && !co_def_realistic)
                                     || ((w_idx + p) & 1 == 0))));
-                    let mv = if use_neural {
+                    let mv = if use_opp_human {
+                        self.opp_human_play_from_state(&st, p).unwrap_or_else(|| {
+                            if use_neural {
+                                self.neural_play_from_state(&st, p).unwrap_or_else(|| {
+                                    self.bot_for_seat(p, seat, w_idx)
+                                        .choose_play_from_state(&st, p)
+                                })
+                            } else {
+                                self.bot_for_seat(p, seat, w_idx)
+                                    .choose_play_from_state(&st, p)
+                            }
+                        })
+                    } else if use_neural {
                         self.neural_play_from_state(&st, p).unwrap_or_else(|| {
                             self.bot_for_seat(p, seat, w_idx)
                                 .choose_play_from_state(&st, p)
@@ -4221,5 +4455,158 @@ mod pass_tests {
         let decisive = eb_variance_gate(6.0, 1.0); // z=6 -> 1 / (1 + 4^4) = 1/257
         assert!(decisive < 0.005, "expected decisive gap to gate near 0, got {decisive}");
         assert_eq!(eb_variance_gate(0.5, 0.0), 0.0);
+    }
+
+    #[test]
+    fn apply_clock_budget_scale_up_and_guardrail_tiers() {
+        // 1. gm-ultra with abundant clock (360s, 13 cards, 0-0-0-0 to 75):
+        //    rem_hands = ceil(75/13.5)=6, rem_dec = 5*9 + 13*0.72 = 54.36 -> per_dec = 315_000/54.36 = 5794ms -> clock-high
+        let mut ultra_high =
+            GrandmasterBot::new("gm-ultra", HeuristicWeights::default(), PimcConfig::ultra());
+        let tier = ultra_high.apply_clock_budget(360_000, [0, 0, 0, 0], 75, 13);
+        assert_eq!(tier, "clock-high");
+        assert_eq!(ultra_high.cfg.play_worlds, 480);
+        assert_eq!(ultra_high.play_budget_ms, Some(1_600));
+        assert_eq!(ultra_high.cfg.endgame_worlds, 160);
+        assert_eq!(ultra_high.cfg.endgame_exact_cards, 24);
+        assert_eq!(ultra_high.dd_budget_ms, Some(650));
+        assert_eq!(ultra_high.cfg.endgame_node_limit, 1_600_000);
+        assert_eq!(ultra_high.cfg.pass_worlds, 564);
+        assert_eq!(ultra_high.cfg.pass_top_k, 22);
+        assert!(ultra_high.cfg.alpha_mu && ultra_high.cfg.alpha_mu_v2);
+
+        // 2. gm-ultra at 7 cards with >= 240s unlocks 7-trick (28-card) exact DD @ 900ms / 2.5M nodes.
+        let mut ultra_dd7 =
+            GrandmasterBot::new("gm-ultra", HeuristicWeights::default(), PimcConfig::ultra());
+        let tier_dd7 = ultra_dd7.apply_clock_budget(260_000, [20, 15, 10, 5], 75, 7);
+        assert_eq!(tier_dd7, "clock-high-dd7");
+        assert_eq!(ultra_dd7.cfg.endgame_exact_cards, 28);
+        assert_eq!(ultra_dd7.dd_budget_ms, Some(900));
+        assert_eq!(ultra_dd7.cfg.endgame_node_limit, 2_500_000);
+
+        // 3. gm-ultra with 230s at 7 cards stays at 6-trick DD24 (240s gate for DD28).
+        let mut ultra_dd6 =
+            GrandmasterBot::new("gm-ultra", HeuristicWeights::default(), PimcConfig::ultra());
+        let tier_dd6 = ultra_dd6.apply_clock_budget(230_000, [20, 15, 10, 5], 75, 7);
+        assert_eq!(tier_dd6, "clock-high");
+        assert_eq!(ultra_dd6.cfg.endgame_exact_cards, 24);
+        assert_eq!(ultra_dd6.dd_budget_ms, Some(650));
+
+        // 4. gm-ultra medium-high clock (170s, 0-0-0-0 to 100 -> rem_hands=8, rem_dec=72.36 -> per_dec=1727ms,
+        //    time < 220s -> clock-med).
+        let mut ultra_med =
+            GrandmasterBot::new("gm-ultra", HeuristicWeights::default(), PimcConfig::ultra());
+        let tier_med = ultra_med.apply_clock_budget(170_000, [0, 0, 0, 0], 100, 13);
+        assert_eq!(tier_med, "clock-med");
+        assert_eq!(ultra_med.cfg.play_worlds, 360);
+        assert_eq!(ultra_med.play_budget_ms, Some(900));
+        assert_eq!(ultra_med.cfg.endgame_worlds, 120);
+        assert_eq!(ultra_med.cfg.endgame_exact_cards, 24);
+        assert_eq!(ultra_med.dd_budget_ms, Some(350));
+        assert_eq!(ultra_med.cfg.pass_worlds, 420);
+        assert_eq!(ultra_med.cfg.pass_top_k, 18);
+        assert!(ultra_med.cfg.alpha_mu_v2);
+
+        // 5. Score-aware pacing: at 160s remaining in a 14-hand marathon (0-0-0-0 to 200 -> rem_hands=14,
+        //    rem_dec=126.36 -> per_dec=910ms -> med; at 155s -> per_dec=870ms < 900ms -> clock-normal!).
+        let mut ultra_pace =
+            GrandmasterBot::new("gm-ultra", HeuristicWeights::default(), PimcConfig::ultra());
+        let tier_pace = ultra_pace.apply_clock_budget(155_000, [0, 0, 0, 0], 200, 13);
+        assert_eq!(tier_pace, "clock-normal");
+        assert_eq!(ultra_pace.cfg.play_worlds, 240);
+        assert_eq!(ultra_pace.play_budget_ms, Some(600));
+
+        // 6. Low clock anti-flag guardrails still engage cleanly.
+        let mut ultra_low =
+            GrandmasterBot::new("gm-ultra", HeuristicWeights::default(), PimcConfig::ultra());
+        assert_eq!(
+            ultra_low.apply_clock_budget(20_000, [0, 0, 0, 0], 75, 13),
+            "clock-critical"
+        );
+        assert!(!ultra_low.cfg.alpha_mu && !ultra_low.cfg.alpha_mu_v2);
+        assert_eq!(ultra_low.cfg.play_worlds, 32);
+        assert_eq!(ultra_low.play_budget_ms, Some(40));
+        assert_eq!(ultra_low.dd_budget_ms, Some(30));
+
+        // 7. Non-gm-ultra tier NEVER scales up even with 400s remaining.
+        let mut std_bot =
+            GrandmasterBot::new("gm", HeuristicWeights::default(), PimcConfig::standard());
+        let std_tier = std_bot.apply_clock_budget(400_000, [0, 0, 0, 0], 75, 7);
+        assert_eq!(std_tier, "clock-normal");
+        assert_eq!(std_bot.cfg.play_worlds, 96);
+        assert_eq!(std_bot.cfg.endgame_exact_cards, 20);
+        assert_eq!(std_bot.play_budget_ms, Some(600));
+    }
+
+    #[test]
+    fn opp_human_gating_and_focal_isolation() {
+        let mut rng = SmallRng::seed_from_u64(0xCAFE_1234);
+        let mut st = HandState::new(Deal::random(&mut rng), PassDirection::Hold, [0; 4], 75);
+        let play_bytes = crate::bots::nnue::tests::build_synthetic_v4_student_ihbn(
+            7703,
+            crate::ml::obs::ModelRules::PlayOk75Pairwise,
+            64,
+            32,
+            64,
+            64,
+            32,
+            32,
+            false,
+            true,
+        );
+        let hnet = Arc::new(
+            crate::bots::nnue::PlayPolicyValueNet::from_ihbn_bytes(&play_bytes)
+                .expect("synthetic play net"),
+        );
+
+        let mut bot =
+            GrandmasterBot::new("gm-ultra", HeuristicWeights::default(), PimcConfig::ultra())
+                .with_opp_human_play(hnet);
+        // Default opp_human_blend == 0.0 -> never triggers for anyone.
+        assert_eq!(bot.cfg.opp_human_blend, 0.0);
+        assert!(!bot.should_use_opp_human(&st, 1, 0, 0, false));
+        assert!(!bot.should_use_opp_human(&st, 1, 0, 0, true));
+
+        // With blend == 1.0: focal seat `my == 0` NEVER uses opp_human_play; opponents ALWAYS do.
+        bot.cfg.opp_human_blend = 1.0;
+        assert!(!bot.should_use_opp_human(&st, 0, 0, 0, false));
+        assert!(!bot.should_use_opp_human(&st, 0, 0, 0, true));
+        assert!(bot.should_use_opp_human(&st, 1, 0, 0, false));
+        assert!(bot.should_use_opp_human(&st, 2, 0, 7, false));
+
+        // With blend == 0.5: deterministic & near 50% across worlds.
+        bot.cfg.opp_human_blend = 0.5;
+        let mut hits = 0usize;
+        for w in 0..200 {
+            let a = bot.should_use_opp_human(&st, 1, 0, w, false);
+            let b = bot.should_use_opp_human(&st, 1, 0, w, false);
+            assert_eq!(a, b, "should_use_opp_human must be deterministic");
+            if a {
+                hits += 1;
+            }
+        }
+        assert!(
+            (70..=130).contains(&hits),
+            "0.5 blend should trigger ~100/200 times, got {hits}"
+        );
+
+        // With opp_human_moon_only == true:
+        bot.cfg.opp_human_blend = 1.0;
+        bot.cfg.opp_human_moon_only = true;
+        // 0-0-0-0 on trick 0 (no moon threat yet) -> must NOT trigger!
+        assert!(!bot.should_use_opp_human(&st, 1, 0, 0, false));
+        // Focal seat `my == 0` shooting (10-0-0-0) -> must NOT trigger (not an opponent moon threat)!
+        st.hand_points = [10, 0, 0, 0];
+        assert!(!bot.should_use_opp_human(&st, 1, 0, 0, false));
+        // Opponent seat 2 threatening moon (0-0-10-0) -> MUST trigger for opponent seats!
+        st.hand_points = [0, 0, 10, 0];
+        assert!(bot.should_use_opp_human(&st, 1, 0, 0, false));
+        assert!(!bot.should_use_opp_human(&st, 0, 0, 0, false));
+        // co_def_realistic == true -> MUST trigger for opponent seats!
+        st.hand_points = [0, 0, 0, 0];
+        assert!(bot.should_use_opp_human(&st, 1, 0, 0, true));
+        // Broken moon (2 scorers: 10 and 2) -> must NOT trigger when co_def_realistic == false.
+        st.hand_points = [2, 0, 10, 0];
+        assert!(!bot.should_use_opp_human(&st, 1, 0, 0, false));
     }
 }

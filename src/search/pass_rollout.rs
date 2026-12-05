@@ -623,7 +623,20 @@ fn advance_to_seat_turn(
             return;
         }
         let p = st.current_player();
-        let mv = if bot.play_net.is_some() {
+        let use_opp_human = p != seat && bot.should_use_opp_human(st, p, seat, w_idx, false);
+        let mv = if use_opp_human {
+            bot.opp_human_play_from_state(st, p).unwrap_or_else(|| {
+                if bot.play_net.is_some() {
+                    bot.neural_play_from_state(st, p).unwrap_or_else(|| {
+                        bot.bot_for_seat(p, seat, w_idx)
+                            .choose_play_from_state(st, p)
+                    })
+                } else {
+                    bot.bot_for_seat(p, seat, w_idx)
+                        .choose_play_from_state(st, p)
+                }
+            })
+        } else if bot.play_net.is_some() {
             bot.neural_play_from_state(st, p).unwrap_or_else(|| {
                 bot.bot_for_seat(p, seat, w_idx)
                     .choose_play_from_state(st, p)
@@ -914,8 +927,7 @@ fn eval_single_rollout(
                 }
             }
             if bot.cfg.rollout_dd3_leaf && st.trick_idx == 10 {
-                let pv = st.view_for(seat);
-                let eg = EndgameState::from_determinized(&pv, st.hands);
+                let eg = EndgameState::from_hand_state(&st);
                 if let Some(vals) =
                     with_thread_local_solver(2_000, |solver| solver.solve_value_fast(&eg, 2_000))
                 {
@@ -924,8 +936,7 @@ fn eval_single_rollout(
                 }
             }
             if st.trick_idx == 11 {
-                let pv = st.view_for(seat);
-                let eg = EndgameState::from_determinized(&pv, st.hands);
+                let eg = EndgameState::from_hand_state(&st);
                 if let Some(vals) =
                     with_thread_local_solver(3_000, |solver| solver.solve_value_fast(&eg, 3_000))
                 {
@@ -940,6 +951,10 @@ fn eval_single_rollout(
         } else {
             (false, false)
         };
+        let use_opp_human = bot.cfg.neural_pass_rollout
+            && p != seat
+            && !sharp_moon_alert
+            && bot.should_use_opp_human(&st, p, seat, w_idx, co_def_realistic);
         let use_neural = bot.cfg.neural_pass_rollout
             && ((p == seat && bot.cfg.neural_rollout_policy)
                 || (p != seat
@@ -947,7 +962,19 @@ fn eval_single_rollout(
                     && bot.cfg.neural_opp_rollout
                     && ((bot.cfg.full_neural_opp_rollout && !co_def_realistic)
                         || ((w_idx + p) & 1 == 0))));
-        let mv = if use_neural {
+        let mv = if use_opp_human {
+            bot.opp_human_play_from_state(&st, p).unwrap_or_else(|| {
+                if use_neural {
+                    bot.neural_play_from_state(&st, p).unwrap_or_else(|| {
+                        bot.bot_for_seat(p, seat, w_idx)
+                            .choose_play_from_state(&st, p)
+                    })
+                } else {
+                    bot.bot_for_seat(p, seat, w_idx)
+                        .choose_play_from_state(&st, p)
+                }
+            })
+        } else if use_neural {
             bot.neural_play_from_state(&st, p).unwrap_or_else(|| {
                 bot.bot_for_seat(p, seat, w_idx)
                     .choose_play_from_state(&st, p)

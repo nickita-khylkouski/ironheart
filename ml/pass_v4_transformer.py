@@ -1574,6 +1574,7 @@ def plackett_luce_topk_kl(
     target_logits: torch.Tensor,
     *,
     topk: int = 4,
+    deal_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Listwise Plackett-Luce top-k ranking KL divergence over candidate triples `[B, K]`.
 
@@ -1586,13 +1587,20 @@ def plackett_luce_topk_kl(
     order = torch.argsort(target_logits.detach(), dim=1, descending=True)  # [B, K]
     t_ord = target_logits.detach().gather(1, order)
     p_ord = pred_logits.gather(1, order)
+    w_row = (
+        deal_weights.float().view(B)
+        if deal_weights is not None
+        else None
+    )
+    w_denom = w_row.sum().clamp_min(1e-6) if w_row is not None else None
     kl_sum = pred_logits.new_zeros(())
     for r in range(m):
         t_sub = t_ord[:, r:]
         p_sub = p_ord[:, r:]
         log_pt = F.log_softmax(t_sub, dim=1)
         log_pp = F.log_softmax(p_sub, dim=1)
-        kl_r = (log_pt.exp() * (log_pt - log_pp)).sum(dim=1).mean()
+        kl_row = (log_pt.exp() * (log_pt - log_pp)).sum(dim=1)
+        kl_r = (kl_row * w_row).sum() / w_denom if (w_row is not None and w_denom is not None) else kl_row.mean()
         kl_sum = kl_sum + kl_r
     return kl_sum / float(m)
 
@@ -1611,26 +1619,50 @@ def pass_v5_training_loss(
     w_util: float = 1.0,
     w_own_moon: float = 0.15,
     w_conc_moon: float = 0.15,
+    moon_loss_weight: float = 1.0,
+    moon_event_thresh: float = 0.08,
 ) -> dict[str, torch.Tensor]:
     """PassV5 multi-task counterfactual loss:
       1) Centered Smooth-L1 on variance-reduced `ΔU* / pass_temp`
       2) Plackett-Luce top-k ranking KL over the `K` candidates
       3) Centered Smooth-L1 on auxiliary `util_pred` vs `ΔU*`
       4) Auxiliary `own_moon` & `conc_moon` BCE losses
+      5) Optional deal-level `moon_loss_weight` upweighting on deals where passing affects
+         own-moon or conceded-moon probabilities (`>= moon_event_thresh`), preventing rare
+         26-point moon hands from being drowned out by routine low-point deals.
     """
     cand_scores = out.scores.float().gather(1, cand_tri)
     pred_c = cand_scores - cand_scores.mean(dim=1, keepdim=True)
     du_c = delta_u_star.float() - delta_u_star.float().mean(dim=1, keepdim=True)
     scaled_target = du_c / max(1e-4, float(pass_temp))
 
-    loss_l1 = F.smooth_l1_loss(pred_c, scaled_target)
-    loss_pl = plackett_luce_topk_kl(pred_c, scaled_target, topk=pl_topk)
+    deal_w: torch.Tensor | None = None
+    if float(moon_loss_weight) > 1.0 and (own_moon_target is not None or conc_moon_target is not None):
+        B = cand_scores.shape[0]
+        is_moon_deal = torch.zeros((B,), device=cand_scores.device, dtype=torch.bool)
+        if own_moon_target is not None:
+            is_moon_deal = is_moon_deal | (own_moon_target.float().max(dim=1).values >= float(moon_event_thresh))
+        if conc_moon_target is not None:
+            is_moon_deal = is_moon_deal | (conc_moon_target.float().max(dim=1).values >= float(moon_event_thresh))
+        deal_w = torch.where(is_moon_deal, float(moon_loss_weight), 1.0)
+
+    if deal_w is not None:
+        w_denom = deal_w.sum().clamp_min(1e-6)
+        l1_row = F.smooth_l1_loss(pred_c, scaled_target, reduction="none").mean(dim=1)
+        loss_l1 = (l1_row * deal_w).sum() / w_denom
+    else:
+        loss_l1 = F.smooth_l1_loss(pred_c, scaled_target)
+    loss_pl = plackett_luce_topk_kl(pred_c, scaled_target, topk=pl_topk, deal_weights=deal_w)
 
     loss_util = pred_c.new_zeros(())
     if out.util_pred is not None and w_util > 0.0:
         u_cand = out.util_pred.float().gather(1, cand_tri)
         u_pred_c = u_cand - u_cand.mean(dim=1, keepdim=True)
-        loss_util = F.smooth_l1_loss(u_pred_c, du_c)
+        if deal_w is not None:
+            u_row = F.smooth_l1_loss(u_pred_c, du_c, reduction="none").mean(dim=1)
+            loss_util = (u_row * deal_w).sum() / deal_w.sum().clamp_min(1e-6)
+        else:
+            loss_util = F.smooth_l1_loss(u_pred_c, du_c)
 
     loss_own_moon = pred_c.new_zeros(())
     if out.own_moon_logit is not None and own_moon_target is not None and w_own_moon > 0.0:

@@ -249,6 +249,9 @@ function createHarness(storageMap = new Map(), opts = {}) {
     get windowName() {
       return windowObj.name;
     },
+    get helpers() {
+      return windowObj.__IRONHEART_PLAYOK_HELPERS__;
+    },
     get reloadCount() {
       return reloadCount;
     },
@@ -2342,4 +2345,426 @@ const playState = {
   assert.equal(hUnk.sentPackets.find((p) => p.i[0] === 72)?.i[1], 952, "must join #952 instead of falsely rejecting gpt878g");
   console.log("PASS Test 54: Google-OAuth gpt878g is not falsely flagged as guest; /^guest/i and flags&2 are rejected");
 }
-console.log("All 54 PlayOK simulation tests passed");
+{
+  // Test 55: Clock text parsing (`parseClockTextToMs`) edge cases.
+  const h = createHarness();
+  const { parseClockTextToMs } = h.helpers;
+  assert.equal(parseClockTextToMs("5:54"), 354000);
+  assert.equal(parseClockTextToMs("0:09"), 9000);
+  assert.equal(parseClockTextToMs("10:00"), 600000);
+  assert.equal(parseClockTextToMs("1:02:03"), 3723000);
+  assert.equal(parseClockTextToMs("0:04.5"), 4500);
+  assert.equal(parseClockTextToMs("#1 nickitak 72 5:54"), 354000);
+  assert.equal(parseClockTextToMs("#2 bob 12 0:00"), 0);
+  assert.equal(parseClockTextToMs(""), null);
+  assert.equal(parseClockTextToMs("   "), null);
+  assert.equal(parseClockTextToMs(null), null);
+  assert.equal(parseClockTextToMs(undefined), null);
+  assert.equal(parseClockTextToMs(12345), null);
+  assert.equal(parseClockTextToMs("-1:00"), null);
+  assert.equal(parseClockTextToMs("1:60"), null);
+  assert.equal(parseClockTextToMs("1:65:00"), null);
+  assert.equal(parseClockTextToMs("5:5"), null);
+  assert.equal(parseClockTextToMs("12:99"), null);
+  assert.equal(parseClockTextToMs("no clock here"), null);
+  console.log("PASS Test 55: parseClockTextToMs parses MM:SS, H:MM:SS, tenths, and player lines while rejecting invalid inputs");
+}
+{
+  // Test 56: End-to-end live clock extraction in playok_bridge.js:
+  // WS attrId=2 + tag=1 (200ms ticks, kind=-1 only) + tag=10 running seat,
+  // filtering out pre-game/disconnect timers, smooth local elapsed interpolation + clamping >= 0,
+  // actionKey invariance across clock ticks, and DOM clock fallback when WS clock is absent.
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [70, 500, 0, 1, 1, 1, 1], s: ["100, 7m", "alice", "nickitak", "bob", "carol"] });
+  h.serverSend({ i: [73, 500] });
+  // Pre-game seated (ja=0, seat=1)
+  h.serverSend({ i: [88, 500, 4, 0, 1] });
+  // Pre-game all-zero clock attributes & 10s auto-start timer [1, 50, -3] MUST be ignored
+  h.serverSend({ i: [90, 500, 2, -1, 8, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0] });
+  h.serverSend({ i: [90, 500, 7, -1, 8, 1, 50, -3, 0, 0, 0] });
+  assert.equal(h.latestState.my_time_remaining_ms, null, "pre-game all-zero attrs and kind=-3 timer must be ignored");
+  assert.equal(h.latestState.time_control_ms, 420000, "7m table must report time_control_ms=420000");
+
+  // Live game starts (ja=1, seat=1)
+  h.serverSend({ i: [88, 500, 4, 1, 1] });
+  // Deal 13 cards to seat 1 (mySeat=1 -> raw card values + 128) and open pass/play prompt so actionKey is active
+  // op=90: b[2]=10 -> [activeSeat=1, gameOutcome=8, tag=1, ticks=1770, kind=-1, tag=10, seat=1, -1, tag=14(skipped)]
+  // Wait: send clean timing TLVs: tag=1 (3 ints: [1, 1770, -1]) + tag=10 (3 ints: [10, 1, -1]) => body len = 2 + 6 = 8
+  // Trailing attrs: numAttrs=2, attrIds=[1, 2], 4 rows of (score, clockSec):
+  // seat 0: (0, 420), seat 1: (0, 354), seat 2: (0, 290), seat 3: (0, 405)
+  h.serverSend({
+    i: [
+      90, 500, 8, 1, 8,
+      1, 1770, -1,
+      10, 1, -1,
+      2, 1, 2,
+      0, 420,
+      0, 354,
+      0, 290,
+      0, 405,
+    ],
+  });
+  assert.equal(h.latestState.my_time_remaining_ms, 354000, "tag=1 [1,1770,-1] sets seat 1 clock to 354000ms");
+  assert.equal(h.latestState.opp_min_time_remaining_ms, 290000, "opp_min_time_remaining_ms picks min opponent clock (290s)");
+  const keyBeforeTick = h.latestState.actionKey;
+
+  // Advance 1400ms -> running seat 1 clock smoothly counts down locally while idle opponents stay fixed
+  h.advance(1400);
+  assert.ok(
+    h.latestState.my_time_remaining_ms <= 353000 && h.latestState.my_time_remaining_ms >= 352200,
+    `expected ~352600ms after 1.4s elapsed, got ${h.latestState.my_time_remaining_ms}`
+  );
+  assert.equal(h.latestState.opp_min_time_remaining_ms, 290000, "paused opponent clock must not tick down");
+  assert.equal(h.latestState.actionKey, keyBeforeTick, "actionKey must remain stable across clock ticks");
+
+  // 50s disconnect timer [1, 250, 2] MUST NOT overwrite match clock!
+  h.serverSend({ i: [90, 500, 5, 1, 8, 1, 250, 2, 0] });
+  assert.ok(
+    h.latestState.my_time_remaining_ms > 300000,
+    `disconnect timer kind=2 must not overwrite match clock (got ${h.latestState.my_time_remaining_ms})`
+  );
+
+  // Pause clock via [10, -1, -1] -> clock freezes
+  h.serverSend({ i: [90, 500, 5, 1, 8, 10, -1, -1, 0] });
+  const frozenMs = h.latestState.my_time_remaining_ms;
+  h.advance(4000);
+  assert.equal(h.latestState.my_time_remaining_ms, frozenMs, "paused clock must freeze cleanly");
+
+  // Near-zero countdown clamps to 0 (never negative)
+  h.serverSend({ i: [90, 500, 8, 1, 8, 1, 5, -1, 10, 1, -1, 0] });
+  assert.equal(h.latestState.my_time_remaining_ms, 1000);
+  h.advance(2500);
+  assert.equal(h.latestState.my_time_remaining_ms, 0, "elapsed clock must clamp cleanly to 0");
+
+  // Part B: DOM clock fallback when WS carries no clock frames (and ignores #ih-hud)
+  const domNodes = [
+    { tagName: "DIV", id: "ih-hud", textContent: "nickitak 0:01" },
+    { tagName: "TR", textContent: "#1 alice 18 4:10" },
+    { tagName: "TR", textContent: "#2 nickitak 0 2:35" },
+    { tagName: "TR", textContent: "#3 bob 12 3:05" },
+    { tagName: "TR", textContent: "#4 carol 7 5:00" },
+  ];
+  const hDom = createHarness(new Map(), { domNodes });
+  hDom.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hDom.serverSend({ i: [70, 501, 0, 1, 1, 1, 1], s: ["75, 5m", "alice", "nickitak", "bob", "carol"] });
+  hDom.serverSend({ i: [73, 501] });
+  hDom.serverSend({ i: [88, 501, 4, 1, 1] });
+  // Make it our turn (activeSeat=1, gameOutcome=8) with NO clock attrs/tags
+  hDom.serverSend({ i: [90, 501, 2, 1, 8, 0] });
+  assert.equal(hDom.latestState.time_control_ms, 300000);
+  assert.equal(hDom.latestState.my_time_remaining_ms, 155000, "DOM fallback must parse nickitak 2:35 (ignoring #ih-hud 0:01)");
+  assert.equal(hDom.latestState.opp_min_time_remaining_ms, 185000, "DOM fallback must compute min opponent clock 3:05");
+  hDom.advance(1100);
+  assert.ok(
+    hDom.latestState.my_time_remaining_ms <= 154200 && hDom.latestState.my_time_remaining_ms >= 153400,
+    `DOM fallback must smoothly interpolate elapsed time on our turn (got ${hDom.latestState.my_time_remaining_ms})`
+  );
+  console.log("PASS Test 56: WS+DOM live clock extraction, timer filtering, smooth interpolation, zero clamp, and actionKey stability");
+}
+{
+  // Test 57: content.js + background.js time_remaining_ms forwarding (pass & play),
+  // dynamic timeout scaling, low-clock auto-play delay cap, and hand/decision clock telemetry.
+  // Part A: content.js
+  const posted = [], calls = [], timers = new Map(), listeners = {};
+  let tid = 0;
+  const win = {
+    location: { hostname: "www.playok.com" },
+    addEventListener(type, fn) { listeners[type] = fn; },
+    postMessage(msg) { posted.push(msg); },
+  };
+  const chrome = {
+    storage: {
+      local: {
+        get(_keys, cb) {
+          cb({
+            ironheart_settings: {
+              autoDeal: true,
+              autoPlay: true,
+              delayMs: 320,
+              bot: "gm-ultra",
+              engine: "native",
+              upgradedToUltraV42: true,
+              upgradedToV5Engine: true,
+            },
+          });
+        },
+        set() {},
+      },
+    },
+    runtime: {
+      id: "test",
+      sendMessage(msg, respond) { calls.push({ msg, respond }); },
+    },
+  };
+  const fakeEl = () => ({ style: {}, classList: { add() {}, toggle() {} }, addEventListener() {}, appendChild() {} });
+  vm.runInNewContext(fs.readFileSync("extension/content.js", "utf8"), {
+    window: win, chrome, crypto: globalThis.crypto, console,
+    document: {
+      getElementById: () => null,
+      createElement: () => ({ ...fakeEl(), querySelector: fakeEl }),
+      body: { appendChild() {} },
+    },
+    setTimeout(fn, ms) { timers.set(++tid, { fn, ms }); return tid; },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval() { return 1; },
+  });
+  await new Promise((r) => setImmediate(r));
+  const sendState = (st) => listeners.message({ source: win, data: { source: "IRONHEART_PAGE", type: "STATE", payload: st } });
+
+  // 1. Pass phase with healthy clock (354s) -> forwards time_remaining_ms, watchdog = 12000ms
+  const passState = {
+    ...playState,
+    tableId: 77,
+    tableEpoch: 11,
+    handSerial: 1,
+    phase: "pass",
+    pass_dir: "left",
+    hand: ["2C","3C","4C","5C","6C","7C","8C","9C","TC","JC","QC","KC","AC"],
+    legal_moves: [],
+    my_time_remaining_ms: 354000,
+    opp_min_time_remaining_ms: 290000,
+    time_control_ms: 420000,
+  };
+  sendState(passState);
+  const evals1 = calls.filter((c) => c.msg.type === "IRONHEART_EVAL");
+  assert.equal(evals1.length, 1);
+  assert.equal(evals1[0].msg.payload.mode, "pass");
+  assert.equal(evals1[0].msg.payload.time_remaining_ms, 354000, "pass /eval must forward time_remaining_ms");
+  assert.ok([...timers.values()].some((t) => t.ms === 12000), "healthy clock must keep 12000ms watchdog");
+
+  // Clock tick on identical pass state must NOT re-trigger /eval
+  sendState({ ...passState, my_time_remaining_ms: 353000 });
+  assert.equal(calls.filter((c) => c.msg.type === "IRONHEART_EVAL").length, 1, "clock tick must not re-trigger /eval");
+
+  // Respond to pass eval
+  evals1[0].respond({
+    ok: true, mode: "pass", backend: "native", best_pass: ["AC", "KC", "QC"],
+    pass_candidates: [{ cards: ["AC", "KC", "QC"], score: -1.2 }], elapsed_ms: 85,
+  });
+
+  // 2. Play phase with moderate clock (28s) -> forwards 28000, watchdog scales to 7500ms
+  const playModerate = {
+    ...passState,
+    phase: "play",
+    legal_moves: ["2C"],
+    my_time_remaining_ms: 28000,
+  };
+  sendState(playModerate);
+  const eval2 = calls.filter((c) => c.msg.type === "IRONHEART_EVAL").at(-1);
+  assert.equal(eval2.msg.payload.mode, "play");
+  assert.equal(eval2.msg.payload.time_remaining_ms, 28000, "play /eval must forward time_remaining_ms");
+  assert.ok([...timers.values()].some((t) => t.ms === 7500), "28s clock must scale watchdog to 7500ms");
+  eval2.respond({
+    ok: true, mode: "play", backend: "native", best_card: "2C",
+    move_candidates: [{ card: "2C", score: 0.0 }], tricks_played: 0, elapsed_ms: 40,
+  });
+
+  // 3. Play phase with critical clock (8s) -> forwards 8000, watchdog scales to 3600ms, play delay capped <= 60ms
+  timers.clear();
+  const playLow = {
+    ...playModerate,
+    hand: ["3C","4C","5C","6C","7C","8C","9C","TC","JC","QC","KC","AC"],
+    legal_moves: ["3C", "4C"],
+    completed_tricks: [{ leader: 0, cards: ["2C", "2D", "2H", "2S"] }],
+    my_time_remaining_ms: 8000,
+  };
+  sendState(playLow);
+  const eval3 = calls.filter((c) => c.msg.type === "IRONHEART_EVAL").at(-1);
+  assert.equal(eval3.msg.payload.time_remaining_ms, 8000);
+  assert.ok([...timers.values()].some((t) => t.ms === 3600), "8s clock must scale watchdog to 3600ms");
+  timers.clear();
+  eval3.respond({
+    ok: true, mode: "play", backend: "native", best_card: "3C",
+    move_candidates: [{ card: "3C", score: 0.1 }], tricks_played: 1, elapsed_ms: 25,
+  });
+  assert.ok([...timers.values()].some((t) => t.ms <= 60), "under 10s clock, auto-play delay must be capped <= 60ms");
+
+  // 4. Invalid/missing clock -> time_remaining_ms omitted cleanly, watchdog = 12000ms
+  timers.clear();
+  sendState({
+    ...playLow,
+    hand: ["4C","5C","6C","7C","8C","9C","TC","JC","QC","KC","AC"],
+    legal_moves: ["4C"],
+    completed_tricks: [
+      { leader: 0, cards: ["2C", "2D", "2H", "2S"] },
+      { leader: 0, cards: ["3C", "3D", "3H", "3S"] },
+    ],
+    my_time_remaining_ms: -5,
+  });
+  const eval4 = calls.filter((c) => c.msg.type === "IRONHEART_EVAL").at(-1);
+  assert.equal("time_remaining_ms" in eval4.msg.payload, false, "negative/invalid clock must omit time_remaining_ms");
+  assert.ok([...timers.values()].some((t) => t.ms === 12000), "missing/invalid clock must use 12000ms watchdog");
+
+  // 5. Flush hand and verify clock telemetry on hand record & decisions
+  sendState({ ...playLow, phase: "hand_over", my_time_remaining_ms: 7200, match_scores: [4, 0, 0, 22] });
+  const handLog = calls.find((c) => c.msg.type === "IRONHEART_LOG_HAND")?.msg?.payload;
+  assert.ok(handLog, "hand log must be emitted on hand_over");
+  assert.equal(handLog.time_control_ms, 420000);
+  assert.equal(handLog.start_time_remaining_ms, 354000);
+  assert.equal(handLog.end_time_remaining_ms, 7200);
+  assert.equal(handLog.decisions[0].my_time_remaining_ms, 354000);
+  assert.equal(handLog.decisions[1].my_time_remaining_ms, 28000);
+  assert.equal(handLog.decisions[2].my_time_remaining_ms, 8000);
+
+  // Part B: background.js dynamic native HTTP timeout scaling
+  let bgListener;
+  const recordedTimeouts = [];
+  const bgSandbox = {
+    chrome: { runtime: { getURL: (p) => p, onMessage: { addListener(fn) { bgListener = fn; } } } },
+    crypto: globalThis.crypto, WebAssembly, TextEncoder, TextDecoder, AbortController, clearTimeout, performance,
+    setTimeout(fn, ms) { recordedTimeouts.push(ms); return setTimeout(fn, ms); },
+    console: { ...console, info() {}, log() {} },
+    async fetch(url, options) {
+      if (url.endsWith("/eval")) {
+        const body = JSON.parse(options.body);
+        return { ok: true, json: async () => ({ ok: true, mode: body.mode || "play", best_card: "2C", echoed_time: body.time_remaining_ms ?? null }) };
+      }
+      const bytes = fs.readFileSync(path.join("extension", url));
+      return { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
+    },
+  };
+  vm.runInNewContext(fs.readFileSync("extension/background.js", "utf8"), bgSandbox);
+  const bgSend = (msg) => new Promise((resolve) => bgListener(msg, {}, resolve));
+  const cases = [
+    [undefined, 6000],
+    [120000, 6000],
+    [30000, 4000],
+    [15000, 2500],
+    [8000, 1760],
+    [2000, 1200],
+  ];
+  for (const [clockMs, expectedTimeout] of cases) {
+    recordedTimeouts.length = 0;
+    const payload = { ...playState, mode: "play", bot: "gm-ultra" };
+    if (clockMs !== undefined) payload.time_remaining_ms = clockMs;
+    const res = await bgSend({ type: "IRONHEART_EVAL", engine: "native", payload });
+    assert.equal(res.ok, true);
+    assert.equal(res.echoed_time, clockMs ?? null);
+    assert.equal(recordedTimeouts[0], expectedTimeout, `clock=${clockMs}ms must set native timeout=${expectedTimeout}ms`);
+  }
+  console.log("PASS Test 57: content.js + background.js clock forwarding, dynamic timeouts, low-clock delay cap, and hand telemetry");
+}
+{
+  // Test 58: 2000-2200 Elo Lobby & 100pt Polish.
+  // Part A: Direct WTA K=32 EV math at 2050-2200 Elo and short set_rank minRatingForTtype safety.
+  const hMath = createHarness();
+  const { estimateWtaMatchEloEv, minRatingForTtype } = hMath.helpers;
+  const opps2050 = [
+    { rating: 2050, ratedProb: 1 },
+    { rating: 2050, ratedProb: 1 },
+    { rating: 2050, ratedProb: 1 },
+  ];
+  const ev100 = estimateWtaMatchEloEv(2050, opps2050, 100);
+  const ev75 = estimateWtaMatchEloEv(2050, opps2050, 75);
+  assert.ok(ev100 > ev75 && ev75 > 0, `at 2050 vs 2050s, 100pt EV (${ev100.toFixed(2)}) must exceed 75pt EV (${ev75.toFixed(2)}) > 0`);
+  const opps2150 = [
+    { rating: 2150, ratedProb: 1 },
+    { rating: 2150, ratedProb: 1 },
+    { rating: 2150, ratedProb: 1 },
+  ];
+  assert.ok(estimateWtaMatchEloEv(2200, opps2150, 100) > 0, "2200 Elo vs 2150 field must still have positive WTA EV");
+  // Short set_rank with only 4 brackets -> out-of-range odd ttype=9 must return 99999 (not lo!)
+  hMath.serverSend({ i: [31], s: ["set_rank", "999 0 1199 1 1499 2 1799 3"] });
+  assert.equal(minRatingForTtype(7), 1800);
+  assert.equal(minRatingForTtype(8), 99999);
+  assert.equal(minRatingForTtype(9), 99999, "out-of-range odd ttype must return 99999, never duplicate lo");
+
+  // Part B: At 2050 Elo, a stronger ungated 3/4 100pt table (avg 2060) beats a gated 3/4 75pt table (avg 2010),
+  // AND when only a strong 75pt (1980 avg) table is open, we join it cleanly without stalling!
+  const hPick = createHarness();
+  hPick.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hPick.serverSend({ i: [31], s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3"] });
+  hPick.serverSend({ i: [33, 2050] });
+  hPick.serverSend({ i: [32, 0], s: ["#100... (140)"] });
+  hPick.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 2050,
+      0, 960, 2050, 0, 960, 2060, 0, 960, 2070, // #960: 3/4 100pt ungated (avg 2060)
+      0, 961, 2000, 0, 961, 2010, 0, 961, 2020, // #961: 3/4 75pt gated ttype=7 (avg 2010)
+      0, 962, 1850, 0, 962, 1840, 0, 962, 1860, // #962: weak 1850 avg -> must be rejected!
+    ],
+    s: ["nickitak", "a1", "a2", "a3", "b1", "b2", "b3", "c1", "c2", "c3"],
+  });
+  hPick.serverSend({ i: [70, 960, 0, 1, 1, 1, 0], s: ["100, 7m", "a1", "a2", "a3", ""] });
+  hPick.serverSend({ i: [70, 961, 7, 1, 1, 1, 0], s: ["75, 7m", "b1", "b2", "b3", ""] });
+  hPick.serverSend({ i: [70, 962, 7, 1, 1, 1, 0], s: ["100, 7m", "c1", "c2", "c3", ""] });
+  hPick.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.equal(hPick.latestState.lobby_std_open, 2, "must reject 1850-avg #962 while keeping #960 and #961 eligible");
+  assert.equal(hPick.sentPackets.find((p) => p.i[0] === 72)?.i[1], 960, "must prefer stronger ungated 3/4 100pt #960 over gated 75pt #961");
+
+  // Only strong 75pt (1980 avg) open at 2050 Elo -> joins promptly instead of stalling
+  const h75 = createHarness();
+  h75.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h75.serverSend({ i: [31], s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3"] });
+  h75.serverSend({ i: [33, 2050] });
+  h75.serverSend({ i: [32, 0], s: ["#100... (140)"] });
+  h75.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 2050,
+      0, 963, 1970, 0, 963, 1980, 0, 963, 1990,
+    ],
+    s: ["nickitak", "d1", "d2", "d3"],
+  });
+  h75.serverSend({ i: [70, 963, 7, 1, 1, 1, 0], s: ["75, 7m", "d1", "d2", "d3", ""] });
+  h75.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.equal(h75.sentPackets.find((p) => p.i[0] === 72)?.i[1], 963, "at 2050 Elo must join strong 1980-avg 75pt #963 instead of stalling");
+
+  // Part C: Seated stability after >25s idle wait — joining a borderline positive-EV 2050 table after idle
+  // must NOT oscillate join -> instant leave!
+  const hStable = createHarness();
+  hStable.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hStable.serverSend({ i: [31], s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3"] });
+  hStable.serverSend({ i: [33, 2050] });
+  hStable.serverSend({ i: [32, 0], s: ["#100... (140)"] });
+  hStable.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 2050,
+      0, 964, 1950, 0, 964, 1960, 0, 964, 1970,
+    ],
+    s: ["nickitak", "e1", "e2", "e3"],
+  });
+  // Long 15m 75pt table with 1960 avg: positive EV (~2-3/hr), below 4/hr fresh floor but above 1.5/hr relaxed floor!
+  hStable.serverSend({ i: [70, 964, 7, 1, 1, 1, 0], s: ["75, 15m", "e1", "e2", "e3", ""] });
+  hStable.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  // Simulate being seated at #964 directly -> passesSeatedEloGate must keep us seated (no instant leave [73, 964])!
+  hStable.clearSent();
+  hStable.serverSend({ i: [73, 964] });
+  hStable.serverSend({ i: [88, 964, 4, 8, 3] }); // seated, ready to start
+  hStable.advance(5000);
+  assert.equal(hStable.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 964), false, "seated positive-EV 2000+ table must not trigger join->instant-leave oscillation");
+
+  // Part D: 2050 Elo host ladder unlocks ttype=7 (1800+) with minPool=4 and stops at ttype=7 (leaves after floor timeout, never steps to ttype=6/5/4/0).
+  const hHost = createHarness();
+  hHost.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hHost.serverSend({ i: [31], s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3", "set_tab_gt", "5 7 10 15"] });
+  hHost.serverSend({ i: [33, 2050] });
+  hHost.serverSend({ i: [32, 0], s: ["#100... (140)"] });
+  hHost.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 2050,
+      0, 0, 1850, 0, 0, 1920, 0, 0, 2010, 0, 0, 2100,
+    ],
+    s: ["nickitak", "h1", "h2", "h3", "h4"],
+  });
+  hHost.serverSend({ i: [71, -1, 0], s: [] });
+  hHost.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hHost.advance(3000);
+  hHost.clearSent();
+  hHost.serverSend({ i: [73, 965] });
+  hHost.serverSend({ i: [70, 965, 7, 1, 0, 0, 0], s: ["100, 7m", "nickitak", "", "", ""] });
+  hHost.serverSend({ i: [88, 965, 5, 4, 0] });
+  const hostOpts = new Map(hHost.sentPackets.filter((p) => p.i[0] === 82 && p.i[1] === 965).map((p) => [p.s[0], p.i[2]]));
+  assert.equal(hostOpts.get("nop"), 100);
+  assert.equal(hostOpts.get("ttype"), 7, "2050 Elo host with 4 eligible 1800+ players must set ttype=7");
+  hHost.clearSent();
+  hHost.advance(42000);
+  assert.equal(hHost.sentPackets.some((p) => p.i[0] === 82 && p.s?.[0] === "ttype"), false, "2000+ host must NEVER step down below ttype=7 (1800+)");
+  assert.ok(hHost.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 965), "2000+ host must leave unfilled ttype=7 table after 40s to re-check lobby");
+  console.log("PASS Test 58: 2000-2200 Elo EV math, 100pt vs 75pt selection, seated stability, and 1800+ host floor");
+}
+console.log("All 58 PlayOK simulation tests passed");

@@ -21,6 +21,19 @@
   const EVAL_RETRY_BACKOFF_MS = 500;
   const TRICK13_FLUSH_TIMEOUT_MS = 6000;
   const MAX_DIRECT_STORED_HANDS = 20000;
+
+  function normalizeTimeRemainingMs(val) {
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0) return null;
+    return Math.max(0, Math.round(val));
+  }
+
+  function computeEvalWatchdogMs(timeRemainingMs) {
+    const rem = normalizeTimeRemainingMs(timeRemainingMs);
+    if (rem === null || rem >= 45000) return EVAL_WATCHDOG_MS;
+    if (rem >= 25000) return 7500;
+    if (rem >= 12000) return 5000;
+    return Math.max(2500, Math.min(4000, Math.floor(rem * 0.45)));
+  }
   const RANK_VALUE = {
     "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8,
     "9": 9, "T": 10, "J": 11, "Q": 12, "K": 13, "A": 14,
@@ -238,20 +251,25 @@
     const requestId = crypto.randomUUID();
     activeHandLog?.request_ids.push(requestId);
     try {
+      const moonPayload = {
+        request_id: requestId,
+        hand_record_id: activeHandLog?.record_id,
+        match_scores: scores,
+        target_score: target,
+        objective,
+        allow_moon_minus_26: isPlayOk || objective === "playok_pairwise",
+        shooter: 0,
+      };
+      const moonClockMs = normalizeTimeRemainingMs(latestState?.my_time_remaining_ms);
+      if (moonClockMs !== null) {
+        moonPayload.time_remaining_ms = moonClockMs;
+      }
       chrome.runtime.sendMessage(
         {
           type: "IRONHEART_MOON_CHOICE",
           engine: settings.engine,
           nativeUrl: settings.nativeUrl,
-          payload: {
-            request_id: requestId,
-            hand_record_id: activeHandLog?.record_id,
-            match_scores: scores,
-            target_score: target,
-            objective,
-            allow_moon_minus_26: isPlayOk || objective === "playok_pairwise",
-            shooter: 0,
-          },
+          payload: moonPayload,
         },
         (resp) => {
           moonChoicePending.delete(key);
@@ -842,7 +860,9 @@
       retryTimer = null;
     }
     if (retryCount >= 25) return;
-    const delay = retryCount < 8 ? 750 : 1200;
+    const remClockMs = normalizeTimeRemainingMs(latestState?.my_time_remaining_ms);
+    const baseDelay = retryCount < 8 ? 750 : 1200;
+    const delay = remClockMs !== null && remClockMs < 20000 ? Math.min(baseDelay, 450) : baseDelay;
     retryTimer = setTimeout(() => {
       retryTimer = null;
       if (!latestState) return;
@@ -882,6 +902,7 @@
     if (!latestState) return;
 
     const phase = latestState.phase;
+    const remClockMs = normalizeTimeRemainingMs(latestState.my_time_remaining_ms);
 
     if (settings.autoDeal && (phase === "deal" || phase === "hand_over")) {
       const blockPlayOkDeal =
@@ -916,16 +937,25 @@
     if (!settings.autoPlay) return;
 
     if (phase === "confirm_ok" || phase === "moon_choice") {
-      const jitter = Math.floor(Math.random() * 100);
+      const jitter = remClockMs !== null && remClockMs < 20000 ? 0 : Math.floor(Math.random() * 100);
       const moonObj = latestState.site === "playok" ? "winner_take_all" : latestState.objective;
+      const baseWait =
+        phase === "moon_choice" &&
+        getOptimalMoonDecision(latestState.match_scores, latestState.target_score, moonObj).source === "js_fallback"
+          ? remClockMs !== null && remClockMs < 15000
+            ? 350
+            : 1200
+          : remClockMs !== null && remClockMs < 20000
+          ? 80
+          : 220;
+      const effDelay =
+        remClockMs !== null && remClockMs < 20000 ? Math.min(settings.delayMs, 100) : settings.delayMs;
       autoTimer = setTimeout(() => {
         autoTimer = null;
         if (!settings.autoPlay || !latestState || latestState.phase !== phase) return;
         executeRecommended();
         scheduleAutoRetry(phase, null);
-      }, Math.max(phase === "moon_choice" && getOptimalMoonDecision(
-        latestState.match_scores, latestState.target_score, moonObj
-      ).source === "js_fallback" ? 1200 : 220, settings.delayMs) + jitter);
+      }, Math.max(baseWait, effDelay) + jitter);
       return;
     }
 
@@ -935,7 +965,12 @@
       (phase === "play" && latestEval.mode === "play")
     ) {
       const keySnap = lastEvalKey;
-      const jitter = Math.floor(Math.random() * 110);
+      const playDelayMs =
+        remClockMs !== null && remClockMs < 10000
+          ? Math.min(settings.delayMs, 60)
+          : remClockMs !== null && remClockMs < 20000
+          ? Math.min(settings.delayMs, 120) + Math.floor(Math.random() * 40)
+          : settings.delayMs + Math.floor(Math.random() * 110);
       autoTimer = setTimeout(() => {
         autoTimer = null;
         if (!settings.autoPlay || !latestState || latestState.phase !== phase || lastEvalKey !== keySnap) {
@@ -943,7 +978,7 @@
         }
         executeRecommended();
         scheduleAutoRetry(phase, keySnap);
-      }, settings.delayMs + jitter);
+      }, playDelayMs);
     }
   }
 
@@ -1094,7 +1129,7 @@
     }
   }
 
-  function flushActiveHandLog(reason, endScores, endRating, gameOutcome) {
+  function flushActiveHandLog(reason, endScores, endRating, gameOutcome, endTimeRemainingMs) {
     if (!activeHandLog) return;
     if (activeHandLog.flushed) return;
     const hasTricks = Array.isArray(activeHandLog.completed_tricks) && activeHandLog.completed_tricks.length > 0;
@@ -1115,6 +1150,13 @@
     }
     if (endRating) activeHandLog.end_rating = endRating;
     if (typeof gameOutcome === "number") activeHandLog.game_outcome = gameOutcome;
+    const normEndClock = normalizeTimeRemainingMs(endTimeRemainingMs);
+    if (normEndClock !== null) {
+      activeHandLog.end_time_remaining_ms = normEndClock;
+      activeHandLog.my_time_remaining_ms = normEndClock;
+    } else if (typeof activeHandLog.my_time_remaining_ms === "number") {
+      activeHandLog.end_time_remaining_ms = activeHandLog.my_time_remaining_ms;
+    }
 
     const record = { ...activeHandLog };
     delete record.flushed;
@@ -1183,8 +1225,13 @@
           activeHandLog.completed_tricks.length === 13 &&
           !scoresChanged(activeHandLog.start_match_scores, state.match_scores);
         if (!delayedSettlement) {
-          flushActiveHandLog(state.phase, sameTable ? state.match_scores : null, state.my_rating,
-            sameTable ? state.game_outcome : undefined);
+          flushActiveHandLog(
+            state.phase,
+            sameTable ? state.match_scores : null,
+            state.my_rating,
+            sameTable ? state.game_outcome : undefined,
+            sameTable ? state.my_time_remaining_ms : null
+          );
         }
       }
       if (state.phase === "lobby" || state.phase === "waiting_table") {
@@ -1202,10 +1249,16 @@
       if (activeHandLog && !activeHandLog.flushed) {
         const sameTable = state.site !== "playok" || (state.tableId === activeHandLog.tableId &&
           state.tableEpoch === activeHandLog.table_epoch);
-        flushActiveHandLog("next_hand", sameTable ? state.match_scores : null, state.my_rating,
-          sameTable ? state.game_outcome : undefined);
+        flushActiveHandLog(
+          "next_hand",
+          sameTable ? state.match_scores : null,
+          state.my_rating,
+          sameTable ? state.game_outcome : undefined,
+          sameTable ? state.my_time_remaining_ms : null
+        );
       }
       clearTrick13FlushTimer();
+      const startClockMs = normalizeTimeRemainingMs(state.my_time_remaining_ms);
       activeHandLog = {
         id: hid,
         record_id: crypto.randomUUID(),
@@ -1222,6 +1275,10 @@
         room_count: typeof state.room_count === "number" ? state.room_count : null,
         opponents: Array.isArray(state.opponents) ? state.opponents.slice() : [],
         time_control_min: state.time_control_min || null,
+        time_control_ms: normalizeTimeRemainingMs(state.time_control_ms),
+        start_time_remaining_ms: startClockMs,
+        my_time_remaining_ms: startClockMs,
+        opp_min_time_remaining_ms: normalizeTimeRemainingMs(state.opp_min_time_remaining_ms),
         table_desc: state.table_desc || "",
         game_outcome: typeof state.game_outcome === "number" ? state.game_outcome : 8,
         target_score: state.target_score || (state.site === "playok" ? 75 : 100),
@@ -1252,6 +1309,17 @@
       activeHandLog.opponents = state.opponents.slice();
     }
     if (state.time_control_min) activeHandLog.time_control_min = state.time_control_min;
+    const tcMs = normalizeTimeRemainingMs(state.time_control_ms);
+    if (tcMs !== null) activeHandLog.time_control_ms = tcMs;
+    const myClkMs = normalizeTimeRemainingMs(state.my_time_remaining_ms);
+    if (myClkMs !== null) {
+      if (activeHandLog.start_time_remaining_ms === null) {
+        activeHandLog.start_time_remaining_ms = myClkMs;
+      }
+      activeHandLog.my_time_remaining_ms = myClkMs;
+    }
+    const oppClkMs = normalizeTimeRemainingMs(state.opp_min_time_remaining_ms);
+    if (oppClkMs !== null) activeHandLog.opp_min_time_remaining_ms = oppClkMs;
     if (state.table_desc) activeHandLog.table_desc = state.table_desc;
     if (typeof state.game_outcome === "number") activeHandLog.game_outcome = state.game_outcome;
     if (Array.isArray(state.passed_out) && state.passed_out.length > 0) {
@@ -1285,14 +1353,26 @@
         // Moon choice dialog is open; defer flush until choice resolves and scores update.
         clearTrick13FlushTimer();
       } else if (scoresChanged(activeHandLog.start_match_scores, state.match_scores)) {
-        flushActiveHandLog("scores_updated", state.match_scores, state.my_rating, state.game_outcome);
+        flushActiveHandLog(
+          "scores_updated",
+          state.match_scores,
+          state.my_rating,
+          state.game_outcome,
+          state.my_time_remaining_ms
+        );
       } else if (state.site !== "playok" && !trick13FlushTimer) {
         const expectedHid = activeHandLog.id;
         trick13FlushTimer = setTimeout(() => {
           trick13FlushTimer = null;
           if (!activeHandLog || activeHandLog.flushed || activeHandLog.id !== expectedHid) return;
           const st = latestState || state;
-          flushActiveHandLog("13_tricks_timeout", st.match_scores, st.my_rating, st.game_outcome);
+          flushActiveHandLog(
+            "13_tricks_timeout",
+            st.match_scores,
+            st.my_rating,
+            st.game_outcome,
+            st.my_time_remaining_ms
+          );
         }, TRICK13_FLUSH_TIMEOUT_MS);
       }
     }
@@ -1331,6 +1411,9 @@
       native_fallback_reason: resp.native_fallback_reason || null,
       loaded_models: resp.loaded_models || (resp.backend === "native" ? nativeModels : wasmModels) || null,
       elapsed_ms: typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : null,
+      my_time_remaining_ms: normalizeTimeRemainingMs(payload.time_remaining_ms ?? state?.my_time_remaining_ms),
+      opp_min_time_remaining_ms: normalizeTimeRemainingMs(state?.opp_min_time_remaining_ms),
+      time_control_ms: normalizeTimeRemainingMs(state?.time_control_ms),
       pass_dir: payload.pass_dir || "hold",
       pass_dir_fallback: Boolean(resp.pass_dir_fallback),
       hand: Array.isArray(payload.hand) ? payload.hand.slice() : [],
@@ -1388,6 +1471,7 @@
       bot: payload ? payload.bot : settings.bot,
       engine: settings.engine,
       elapsed_ms: elapsedMs,
+      my_time_remaining_ms: normalizeTimeRemainingMs(payload?.time_remaining_ms ?? state?.my_time_remaining_ms),
       ...extra,
     });
   }
@@ -1708,6 +1792,7 @@
           : `Thinking play (${settings.bot})…`;
     }
 
+    const myClockMs = normalizeTimeRemainingMs(state.my_time_remaining_ms);
     const payload = {
       request_id: crypto.randomUUID(),
       hand_record_id: activeHandLog?.record_id,
@@ -1724,6 +1809,9 @@
       completed_tricks: state.completed_tricks || [],
       current_trick: state.current_trick || null,
     };
+    if (myClockMs !== null) {
+      payload.time_remaining_ms = myClockMs;
+    }
 
     if (state.phase === "play" && state.history_complete === false) {
       const card = pickSafeFallbackPlay(state);
@@ -1742,6 +1830,7 @@
 
     activeHandLog?.request_ids.push(payload.request_id);
     let evalSettled = false;
+    const watchdogMs = computeEvalWatchdogMs(myClockMs);
     evalWatchdogTimer = setTimeout(() => {
       if (evalSettled || mySeq !== evalSeq) return;
       evalSettled = true;
@@ -1751,10 +1840,10 @@
         state,
         payload,
         "timeout",
-        `Eval watchdog timed out after ${EVAL_WATCHDOG_MS}ms`,
+        `Eval watchdog timed out after ${watchdogMs}ms`,
         Date.now() - evalStartedAt
       );
-    }, EVAL_WATCHDOG_MS);
+    }, watchdogMs);
 
     try {
       chrome.runtime.sendMessage(
@@ -1839,7 +1928,7 @@
   window.addEventListener("pagehide", () => {
     if (activeHandLog && !activeHandLog.flushed) {
       const st = latestState || {};
-      flushActiveHandLog("page_unload", st.match_scores, st.my_rating, st.game_outcome);
+      flushActiveHandLog("page_unload", st.match_scores, st.my_rating, st.game_outcome, st.my_time_remaining_ms);
     }
   });
 

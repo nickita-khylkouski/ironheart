@@ -58,11 +58,14 @@ from gpu_env import (
     _EnvTables,
     apply_passes_gpu,
     deal_hands_gpu,
+    encode_play_obs_gpu,
     heuristic_pass_gpu,
     heuristic_play_gpu,
     legal_mask_gpu,
+    sparse_for_rules_id,
     step_gpu,
 )
+from gpu_models import PlayNetGPU, cached_play_qat, frozen_ihbn
 from gpu_search import GPUUtilityTable, outcome_context_gpu
 from human_meta import EmpiricalHumanPassModel
 from pass_v4_transformer import (
@@ -83,6 +86,9 @@ from pass_v4_transformer import (
     read_ihbn_pass_v4,
     swap_cd_hand_and_triple_perm,
 )
+from v13_league_zoo import load_frozen_pass_ihbn
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Exact target-score mixture requested for PassV5 training & validation
 TARGET_SCORE_CHOICES: tuple[int, ...] = (75, 100, 150)
@@ -111,13 +117,20 @@ class PassV5TrainConfig:
 
     # CRN MC-Passer Control-Variate parameters
     n_worlds: int = 32          # W = 32 Q♠-stratified CRN opponent worlds
-    n_mc_worlds: int = 4        # Subset of CRN worlds played out to hand end for control variate
-    k_model: int = 12           # Top-12 current PassV5 candidates
-    k_tactical: int = 6         # 6 tactical anchor candidates
+    n_mc_worlds: int = 16       # Subset of CRN worlds played out to hand end with neural GM+Human PlayNetGPU
+    k_model: int = 12           # Top-12 current PassV5 candidates (incl. shipped baseline anchors)
+    k_tactical: int = 6         # 6 tactical anchor candidates (incl. moon-keeper & anti-moon-feed)
     k_random: int = 6           # 6 uniform random candidates (total K = 24)
-    human_opp_frac: float = 0.5 # 50% EmpiricalHumanPassModel + 50% self-play opponent passes
-    cv_beta: float = 1.0        # Control-variate coefficient (auto-clamped to [0, 1])
+    human_opp_frac: float = 0.35 # 35% EmpiricalHumanPassModel + 65% GM (shipped pass.ihbn -> self-play)
+    play_temp: float = 0.25     # CRN shared-Gumbel temperature for smooth neural GM rollouts
+    human_play_temp: float = 0.70 # Play temperature for human-opponent worlds
+    cv_beta: float = 1.0        # Upper clamp for adaptive OLS control-variate coefficient beta* in [0, cv_beta]
     v4c_chunk_size: int = 2048  # Chunk size for V4C Trick-0 value forward
+
+    # Moon-hand stratification & moon-event weighting (fixes 4xGM own-moon loss & conceded-moon feed!)
+    moon_deal_frac: float = 0.15  # Fraction of natural moon-candidate hands in train & distill batches
+    moon_loss_weight: float = 2.5 # Deal-level importance weight when passing shifts moon prob >= 0.08
+    moon_event_thresh: float = 0.08
 
     # Optimization
     steps: int = 400
@@ -132,8 +145,8 @@ class PassV5TrainConfig:
     w_smooth_l1: float = 1.0
     w_pl_topk: float = 0.5
     w_util: float = 1.0
-    w_own_moon: float = 0.15
-    w_conc_moon: float = 0.15
+    w_own_moon: float = 0.25
+    w_conc_moon: float = 0.25
     explore_eps: float = 0.15   # Initial Gumbel exploration on top-k candidate selection
     cd_aug_prob: float = 0.5    # Selective C<->D augmentation on hands without 2♣/2♦
 
@@ -205,6 +218,134 @@ def sample_realistic_match_scores(
 
 
 # ---------------------------------------------------------------------------
+# Natural Moon-Candidate Stratification & Anti-Moon-Feed Risk
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def is_moon_candidate_hand(hand_cards_13: torch.Tensor) -> torch.Tensor:
+    """Detect natural Hearts moon-candidate hands `[B]` bool from sorted `[B, 13]` card indices."""
+    suits = hand_cards_13 // 13
+    ranks = hand_cards_13 % 13
+    h_cnt = (suits == 3).sum(dim=1)
+    hi_h = ((hand_cards_13 >= 49) & (hand_cards_13 <= 51)).sum(dim=1)   # A♥/K♥/Q♥
+    top_h = ((hand_cards_13 >= 47) & (hand_cards_13 <= 51)).sum(dim=1)  # 10♥..A♥
+    n_aces = (ranks == 12).sum(dim=1)
+    n_high = (ranks >= 10).sum(dim=1)     # Q/K/A across all suits
+    n_ctrl = (ranks >= 9).sum(dim=1)      # J/Q/K/A across all suits
+    n_losers = (ranks <= 6).sum(dim=1)    # 2..8
+    has_qs = (hand_cards_13 == QS_INDEX).any(dim=1)
+
+    classic_hearts = (h_cnt >= 5) & (hi_h >= 2) & (n_high >= 5)
+    power_control = (h_cnt >= 4) & (top_h >= 2) & (n_aces >= 2) & (n_high >= 6) & (n_losers <= 4)
+    side_powerhouse = (n_aces >= 3) & (n_high >= 6) & (n_ctrl >= 8) & (has_qs | (hi_h >= 2))
+    return classic_hearts | power_control | side_powerhouse
+
+
+@torch.no_grad()
+def _hands_seat0_to_cards13(hands_52: torch.Tensor) -> torch.Tensor:
+    """Convert `[B, 52]` bool hands to sorted `[B, 13]` long card indices without CPU sync."""
+    return hands_52.to(torch.int8).argsort(dim=1, descending=True)[:, :13].sort(dim=1).values
+
+
+@torch.no_grad()
+def sample_moon_stratified_deals(
+    batch_size: int,
+    device: torch.device,
+    *,
+    rules_id: int = 3,
+    target_score: int = 75,
+    moon_deal_frac: float = 0.15,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Sample `[B, 4, 52]` legal Hearts deals with `moon_deal_frac` natural seat-0 moon candidates.
+
+    Uses GPU rejection sampling from genuine uniform deals (zero synthetic/biased decks).
+    """
+    B = int(batch_size)
+    frac = max(0.0, min(1.0, float(moon_deal_frac)))
+    n_moon = int(round(B * frac))
+    if n_moon <= 0:
+        pre_hands, _, _ = deal_hands_gpu(B, device, rules_id=rules_id, target_score=target_score, generator=generator)
+        return pre_hands
+
+    n_norm = B - n_moon
+    chunks: list[torch.Tensor] = []
+    if n_norm > 0:
+        norm_hands, _, _ = deal_hands_gpu(
+            n_norm, device, rules_id=rules_id, target_score=target_score, generator=generator
+        )
+        chunks.append(norm_hands)
+
+    collected = 0
+    pool_b = max(64, n_moon * 20)
+    for _ in range(8):
+        if collected >= n_moon:
+            break
+        cand_hands, _, _ = deal_hands_gpu(
+            pool_b, device, rules_id=rules_id, target_score=target_score, generator=generator
+        )
+        hc13 = _hands_seat0_to_cards13(cand_hands[:, 0, :])
+        mask = is_moon_candidate_hand(hc13)
+        n_hit = int(mask.sum().item())
+        if n_hit > 0:
+            take = min(n_moon - collected, n_hit)
+            chunks.append(cand_hands[mask][:take])
+            collected += take
+
+    if collected < n_moon:
+        fill_hands, _, _ = deal_hands_gpu(
+            n_moon - collected, device, rules_id=rules_id, target_score=target_score, generator=generator
+        )
+        chunks.append(fill_hands)
+
+    out = torch.cat(chunks, dim=0)
+    if B > 1 and n_norm > 0:
+        perm = torch.randperm(B, device=device, generator=generator)
+        out = out[perm]
+    return out
+
+
+@torch.no_grad()
+def compute_moon_kit_risk(hand_cards_13: torch.Tensor) -> torch.Tensor:
+    """Score `[B, 286]` moon-feeding risk of passing 3 cards together into a single recipient.
+
+    Penalizes bundling high hearts (`A♥/K♥/Q♥`), `Q♠` + high hearts, `A♠/K♠` + `A♥/K♥`,
+    multiple Aces, or 3-honor heart kits that complete an opponent's Shoot-the-Moon hand.
+    """
+    tb = _EnvTables.get(hand_cards_13.device)
+    t_cards = hand_cards_13[:, tb.triples]  # [B, 286, 3]
+    t_ranks = t_cards % 13
+    t_suits = t_cards // 13
+
+    p_ah = (t_cards == 51).float().sum(dim=2)
+    p_kh = (t_cards == 50).float().sum(dim=2)
+    p_qh = (t_cards == 49).float().sum(dim=2)
+    p_jh = (t_cards == 48).float().sum(dim=2)
+    p_hi_h = p_ah + p_kh + p_qh
+    p_top_h = p_hi_h + p_jh + (t_cards == 47).float().sum(dim=2)
+
+    p_qs = (t_cards == QS_INDEX).float().sum(dim=2)
+    p_as = (t_cards == 38).float().sum(dim=2)
+    p_ks = (t_cards == 37).float().sum(dim=2)
+    p_aces = (t_ranks == 12).float().sum(dim=2)
+    p_honors = (t_ranks >= 10).float().sum(dim=2)
+    p_hearts = (t_suits == 3).float().sum(dim=2)
+
+    risk = (
+        1.5 * F.relu(p_hi_h - 1.0)
+        + 0.8 * p_ah * p_kh
+        + 1.4 * p_qs * p_hi_h
+        + 0.6 * p_qs * p_top_h
+        + 0.7 * (p_as + p_ks) * (p_ah + p_kh)
+        + 0.6 * F.relu(p_aces - 1.0)
+        + 0.5 * F.relu(p_honors - 2.0) * (1.0 + 0.5 * p_hearts)
+        + 0.5 * (p_hearts >= 3.0).float() * (p_ah + p_kh)
+    )
+    return risk
+
+
+# ---------------------------------------------------------------------------
 # Q♠-Stratified Common Random Numbers (CRN) World Sampler
 # ---------------------------------------------------------------------------
 
@@ -264,7 +405,7 @@ def sample_qs_stratified_crn_worlds(
 
 
 # ---------------------------------------------------------------------------
-# 24-Candidate Proposal Selector (12 Model + 6 Tactical Anchors + 6 Random)
+# 24-Candidate Proposal Selector (Model + Baseline + 6 Tactical Anchors + Random)
 # ---------------------------------------------------------------------------
 
 
@@ -279,19 +420,24 @@ def compute_tactical_anchor_triples(
       0: Minor-suit void creator (max minor void + high-card shedding)
       1: Q♠ + high-spade shedder
       2: Unprotected A♠/K♠ + spade-guard optimizer
-      3: High-heart (`A♥/K♥/Q♥`) shedder
-      4: Moon-shot keeper (maximizes kept moon viability by dumping lowest junk)
-      5: `2♣` / low-guard preserver (sheds high cards while protecting `2♣` and low spade guards)
+      3: Safe high-heart (`A♥/K♥/Q♥`) shedder (penalizes bundling moon-feed kits)
+      4: Moon-shot keeper (preserves top hearts, Aces & Q♠; dumps lowest non-heart junk)
+      5: Anti-moon-feed + `2♣`/guard preserver (strongly avoids moon-kit passes while creating safe voids)
     """
     del pass_dir
     dev = hand_cards_13.device
     tb = _EnvTables.get(dev)
     deltas = compute_post_pass_delta_features(hand_cards_13, include_is_2c=True)  # [B, 286, 24]
+    moon_risk = compute_moon_kit_risk(hand_cards_13)  # [B, 286]
 
     t_cards = hand_cards_13[:, tb.triples]  # [B, 286, 3]
     t_ranks = (t_cards % 13).float().mean(dim=2) / 12.0  # [B, 286]
     t_suits = t_cards // 13
     t_is_ks_as = ((t_cards == 37) | (t_cards == 38)).float().sum(dim=2)
+    t_hi_h = ((t_cards >= 49) & (t_cards <= 51)).float().sum(dim=2)
+    t_aces = ((t_cards % 13) == 12).float().sum(dim=2)
+    t_qs = (t_cards == QS_INDEX).float().sum(dim=2)
+    t_low_hearts = ((t_cards >= 39) & (t_cards <= 45)).float().sum(dim=2)
 
     # Anchor 0: minor void creation + shedding high ranks
     s0 = 2.0 * deltas[:, :, 1] + 0.8 * deltas[:, :, 0] + 0.5 * t_ranks - 0.8 * deltas[:, :, 8]
@@ -305,17 +451,32 @@ def compute_tactical_anchor_triples(
         + 1.5 * t_is_ks_as
         + 0.4 * t_ranks
     )
-    # Anchor 3: shed high hearts & reduce high-heart exposure
-    s3 = -3.0 * deltas[:, :, 16] - 1.5 * deltas[:, :, 15] + 0.5 * (t_suits == 3).float().sum(dim=2) * 0.2 + 0.4 * t_ranks
-    # Anchor 4: moon-shot keeper (maximize moon_viability_score, dump low cards)
-    s4 = 3.0 * deltas[:, :, 23] + 1.0 * deltas[:, :, 19] - 0.8 * t_ranks
-    # Anchor 5: keep 2♣ & low spade guards, dump mid/high cards + create non-spade void
+    # Anchor 3: safe high-heart shedder (avoids bundling A♥+K♥+Q♥ or Q♠+A♥/K♥ into one opponent)
+    s3 = (
+        -2.6 * deltas[:, :, 16]
+        - 1.2 * deltas[:, :, 15]
+        + 0.2 * (t_suits == 3).float().sum(dim=2)
+        + 0.4 * t_ranks
+        - 2.0 * moon_risk
+    )
+    # Anchor 4: moon-shot keeper (strictly preserves A♥/K♥/Q♥, Aces, Q♠; dumps lowest junk / low heart gaps)
+    s4 = (
+        3.0 * deltas[:, :, 23]
+        + 1.2 * deltas[:, :, 19]
+        - 2.5 * t_hi_h
+        - 2.0 * t_aces
+        - 1.5 * t_qs
+        - 1.5 * t_ranks
+        + 0.3 * t_low_hearts
+    )
+    # Anchor 5: anti-moon-feed + keep 2♣ & low spade guards, dump safe mid/high cards + create non-spade void
     s5 = (
-        1.5 * deltas[:, :, 4]
+        -3.5 * moon_risk
+        + 1.5 * deltas[:, :, 4]
         - 1.5 * deltas[:, :, 5]
         + 1.2 * deltas[:, :, 12]
         + 1.0 * deltas[:, :, 2]
-        + 0.6 * t_ranks
+        + 0.5 * t_ranks
     )
 
     # Slight deterministic tie-breaker by triple index so distinct anchors differ on symmetric hands
@@ -343,10 +504,17 @@ def select_pass_v5_candidates(
     k_model: int = 12,
     k_tactical: int = 6,
     k_random: int = 6,
+    baseline_scores_286: torch.Tensor | None = None,
+    k_baseline: int = 2,
     explore_eps: float = 0.0,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
-    """Select `K = k_model + k_tactical + k_random` strictly distinct candidate triples `[B, K]`."""
+    """Select `K = k_model + k_tactical + k_random` strictly distinct candidate triples `[B, K]`.
+
+    When `baseline_scores_286` (e.g. shipped `pass.ihbn`) is provided, its top-`k_baseline`
+    candidates are guaranteed inclusion inside the `k_model` budget so CRN always compares
+    against the shipped GM baseline.
+    """
     dev = hand_cards_13.device
     B = int(hand_cards_13.shape[0])
     K = int(k_model + k_tactical + k_random)
@@ -361,6 +529,11 @@ def select_pass_v5_candidates(
     else:
         noisy = scores
     model_cands = torch.topk(noisy, k=min(286, max(k_model + 2, 1)), dim=1).indices
+    base_cands = (
+        torch.topk(baseline_scores_286.float(), k=min(286, max(1, int(k_baseline))), dim=1).indices
+        if baseline_scores_286 is not None and int(k_baseline) > 0
+        else None
+    )
     tactical_cands = compute_tactical_anchor_triples(hand_cards_13, pass_dir)[:, :k_tactical]
 
     # Deduplicate cleanly per deal and backfill with uniform random distinct triples
@@ -372,8 +545,23 @@ def select_pass_v5_candidates(
         chosen: list[int] = []
         seen: set[int] = set()
 
-        # 1) Guaranteed greedy top-1 + up to k_model model candidates
-        for idx in [int(top1[b, 0].item())] + model_cands[b].tolist():
+        # 1a) Guaranteed greedy top-1 from current PassV5
+        idx0 = int(top1[b, 0].item())
+        if len(chosen) < k_model:
+            seen.add(idx0)
+            chosen.append(idx0)
+
+        # 1b) Guaranteed top-k_baseline from shipped GM pass.ihbn (if provided)
+        if base_cands is not None:
+            for idx in base_cands[b].tolist():
+                if len(chosen) >= k_model:
+                    break
+                if idx not in seen:
+                    seen.add(idx)
+                    chosen.append(idx)
+
+        # 1c) Fill remaining k_model slots from current PassV5
+        for idx in model_cands[b].tolist():
             if len(chosen) >= k_model:
                 break
             if idx not in seen:
@@ -404,7 +592,7 @@ def select_pass_v5_candidates(
 
 
 # ---------------------------------------------------------------------------
-# Mixed Opponent Pass Sampler (Empirical Human + Self-Play PassV5 / Heuristic)
+# Mixed Opponent Pass Sampler (Empirical Human + Shipped GM + Self-Play)
 # ---------------------------------------------------------------------------
 
 
@@ -426,6 +614,31 @@ def load_empirical_human_pass_model(
 
 
 @torch.no_grad()
+def _score_frozen_pass_model(
+    pass_net: nn.Module,
+    pre_hands: torch.Tensor,
+    seat: int,
+    pass_dir: torch.Tensor,
+    match_scores: torch.Tensor,
+    *,
+    target_score: int,
+    rules_id: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Score all 286 pass triples with a frozen `PassNetGPU` or `PassNetV4Student` `.ihbn` model."""
+    net_rid = int(getattr(pass_net, "ihbn_rules_id", rules_id))
+    _, h52, g54, hc13 = extract_pass_v4_inputs(
+        pre_hands,
+        seat,
+        pass_dir,
+        match_scores,
+        target_score=target_score,
+        rules_id=net_rid,
+    )
+    scores = pass_net(h52, g54, hc13, pass_dir).float()
+    return scores, hc13
+
+
+@torch.no_grad()
 def sample_mixed_opponent_passes(
     worlds: torch.Tensor,
     pass_dir: torch.Tensor,
@@ -435,18 +648,23 @@ def sample_mixed_opponent_passes(
     rules_id: int,
     pass_model: PassSetTransformerV4 | None,
     human_pass_model: EmpiricalHumanPassModel | None,
-    human_opp_frac: float = 0.5,
+    gm_pass_model: nn.Module | None = None,
+    self_opp_frac: float = 1.0,
+    human_opp_frac: float = 0.35,
+    return_human_mask: bool = False,
     generator: torch.Generator | None = None,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Sample `[B, W, 4, 3]` pass card IDs for all 4 seats (seats 1..3 used as CRN opponent passes).
 
-    Splits worlds into `human_opp_frac` empirical human passes (`EmpiricalHumanPassModel` with
-    light temperature jitter, falling back to `heuristic_pass_gpu`) and `1 - human_opp_frac`
-    self-play passes (`pass_model` with small Gumbel temperature, falling back to `heuristic_pass_gpu`).
+    Splits worlds into `human_opp_frac` empirical human passes (`EmpiricalHumanPassModel`,
+    falling back to `heuristic_pass_gpu`) and `1 - human_opp_frac` GM passes (blending frozen
+    shipped `gm_pass_model` with annealed `self_opp_frac` of `pass_model` self-play so opponents
+    are strong GM passers from step 1 instead of random noise).
     """
     dev = worlds.device
     B, W = int(worlds.shape[0]), int(worlds.shape[1])
     N = B * W
+    tb = _EnvTables.get(dev)
     flat_hands = worlds.reshape(N, 4, 52)
     flat_dir = pass_dir[:, None].expand(B, W).reshape(N)
     flat_scores = match_scores[:, None, :].expand(B, W, 4).reshape(N, 4)
@@ -457,10 +675,28 @@ def sample_mixed_opponent_passes(
     else:
         human_passes = heuristic_pass_gpu(flat_hands, flat_dir)
 
-    # 2) Self-play pass proposals (seats 1, 2, 3)
-    if pass_model is not None and human_opp_frac < 1.0:
+    # 2) GM opponent pass proposals: frozen shipped pass.ihbn + annealed PassV5 self-play
+    s_frac = max(0.0, min(1.0, float(self_opp_frac)))
+    gm_passes: torch.Tensor | None = None
+    if gm_pass_model is not None and human_opp_frac < 1.0 and (pass_model is None or s_frac < 1.0):
+        gm_passes = human_passes.clone()
+        for seat in (1, 2, 3):
+            g_scores, hc13 = _score_frozen_pass_model(
+                gm_pass_model,
+                flat_hands,
+                seat,
+                flat_dir,
+                flat_scores,
+                target_score=target_score,
+                rules_id=rules_id,
+            )
+            u = torch.rand(g_scores.shape, device=dev, generator=generator).clamp(1e-6, 1.0 - 1e-6)
+            tri_idx = (g_scores + (-torch.log(-torch.log(u))) * 0.05).argmax(dim=1)
+            gm_passes[:, seat, :] = hc13.gather(1, tb.triples[tri_idx])
+
+    self_passes: torch.Tensor | None = None
+    if pass_model is not None and human_opp_frac < 1.0 and (gm_pass_model is None or s_frac > 0.0):
         self_passes = human_passes.clone()
-        tb = _EnvTables.get(dev)
         was_training = pass_model.training
         pass_model.eval()
         for seat in (1, 2, 3):
@@ -476,16 +712,26 @@ def sample_mixed_opponent_passes(
             # Mild Boltzmann exploration (T=0.35) for realistic self-play diversity
             u = torch.rand(scores_286.shape, device=dev, generator=generator).clamp(1e-6, 1.0 - 1e-6)
             tri_idx = (scores_286 / 0.35 + (-torch.log(-torch.log(u)))).argmax(dim=1)  # [N]
-            tri_pos = tb.triples[tri_idx]  # [N, 3]
-            self_passes[:, seat, :] = hc13.gather(1, tri_pos)
+            self_passes[:, seat, :] = hc13.gather(1, tb.triples[tri_idx])
         if was_training:
             pass_model.train()
-    else:
-        self_passes = heuristic_pass_gpu(flat_hands, flat_dir)
 
-    use_human = (torch.rand((B, W), device=dev, generator=generator) < float(human_opp_frac)).reshape(N)
-    mixed = torch.where(use_human[:, None, None], human_passes, self_passes)
-    return mixed.reshape(B, W, 4, 3)
+    if gm_passes is not None and self_passes is not None:
+        use_self = (torch.rand((B, W), device=dev, generator=generator) < s_frac).reshape(N)
+        strong_passes = torch.where(use_self[:, None, None], self_passes, gm_passes)
+    elif gm_passes is not None:
+        strong_passes = gm_passes
+    elif self_passes is not None:
+        strong_passes = self_passes
+    else:
+        strong_passes = heuristic_pass_gpu(flat_hands, flat_dir)
+
+    use_human_bw = torch.rand((B, W), device=dev, generator=generator) < float(human_opp_frac)
+    use_human = use_human_bw.reshape(N)
+    mixed = torch.where(use_human[:, None, None], human_passes, strong_passes).reshape(B, W, 4, 3)
+    if return_human_mask:
+        return mixed, use_human_bw
+    return mixed
 
 
 # ---------------------------------------------------------------------------
@@ -590,31 +836,121 @@ def rollout_hand_to_end_u01(
     util_table: GPUUtilityTable,
     *,
     play_model: nn.Module | None = None,
+    human_play_model: nn.Module | None = None,
+    use_human_world_mask: torch.Tensor | None = None,
+    play_temp: float = 0.25,
+    human_play_temp: float = 0.70,
+    n_cands_per_world: int = 1,
     target_score: int = 75,
     rules_id: int = 3,
     amp_dtype: torch.dtype | None = None,
+    generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Play out a batch of Trick-0 `GPUHeartsState` hands to completion and return `(u01_seat0, own_moon, conc_moon)`."""
+    """Play out a batch of Trick-0 `GPUHeartsState` hands to completion and return `(u01_seat0, own_moon, conc_moon)`.
+
+    Supports:
+      - Fast INT8 `PlayNetGPU` (`models/play.ihbn`) + optional `human_play_model` (on `use_human_world_mask`
+        opponent seats `1..3`) with shared CRN Gumbel noise across `n_cands_per_world`.
+      - Full `V4C` teacher (`SuitEquivariantAxialHybrid`, etc.).
+      - `play_model=None` (`heuristic_play_gpu` fallback for lightweight CPU smoke tests).
+    """
     dev = state.hands.device
     B = int(state.batch_size)
-    tb = _EnvTables.get(dev)
     use_amp = amp_dtype is not None and dev.type == "cuda"
-    pm_v13 = bool(getattr(getattr(play_model, "cfg", None), "v13_mode", False)) if play_model is not None else False
+    K = max(1, int(n_cands_per_world))
+    can_share_crn = K > 1 and (B % K == 0)
+    has_human_worlds = use_human_world_mask is not None and bool(use_human_world_mask.any().item())
 
-    for _ in range(52):
-        actor = state.current_actor
-        legal = legal_mask_gpu(state)
-        if play_model is None:
-            cards = heuristic_play_gpu(state, legal)
-        else:
-            t_inp, _ = extract_v4_teacher_inputs_from_state(
-                state, seat=actor, legal_mask=legal, out_known=True, in_known=True, v13_mode=pm_v13
-            )
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                out = play_model(t_inp)
-            logits = out.policy_logits.float().masked_fill(~legal, -1e9)
-            cards = logits.argmax(dim=1)
-        step_gpu(state, cards)
+    is_play_net = isinstance(getattr(play_model, "_orig_mod", play_model), PlayNetGPU)
+    if is_play_net:
+        assert play_model is not None
+        gm_rid = int(getattr(play_model, "ihbn_rules_id", rules_id))
+        h_is_play_net = (
+            human_play_model is not None
+            and isinstance(getattr(human_play_model, "_orig_mod", human_play_model), PlayNetGPU)
+        )
+        h_rid = int(getattr(human_play_model, "ihbn_rules_id", rules_id)) if h_is_play_net else rules_id
+        cache_models = [play_model] + ([human_play_model] if h_is_play_net else [])
+        tac_dtype = amp_dtype if use_amp else torch.float32
+
+        with cached_play_qat(*cache_models):
+            for step in range(52):
+                legal = legal_mask_gpu(state)
+                if step == 0 or step >= 48:
+                    cards = legal.long().argmax(dim=1)
+                else:
+                    d208, s106, tac24, _ = encode_play_obs_gpu(
+                        state,
+                        legal_mask=legal,
+                        tactical_dtype=tac_dtype,
+                    )
+                    s106_gm = sparse_for_rules_id(s106, rules_id, gm_rid)
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        pol, _ = play_model.forward_gpu(d208, s106_gm, tac24, policy_only=True)
+                    pol = pol.float()
+
+                    if has_human_worlds:
+                        assert use_human_world_mask is not None
+                        is_opp_human = use_human_world_mask & (state.current_actor != 0)
+                        if h_is_play_net and bool(is_opp_human.any().item()):
+                            assert human_play_model is not None
+                            s106_h = sparse_for_rules_id(s106[is_opp_human], rules_id, h_rid)
+                            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                                pol_h, _ = human_play_model.forward_gpu(
+                                    d208[is_opp_human], s106_h, tac24[is_opp_human], policy_only=True
+                                )
+                            pol = pol.clone()
+                            pol[is_opp_human] = pol_h.float()
+                        temp_row = torch.where(
+                            is_opp_human,
+                            torch.full((B,), float(human_play_temp), device=dev, dtype=torch.float32),
+                            torch.full((B,), float(play_temp), device=dev, dtype=torch.float32),
+                        )
+                        need_sample = float(play_temp) > 1e-4 or float(human_play_temp) > 1e-4
+                    else:
+                        temp_row = None
+                        need_sample = float(play_temp) > 1e-4
+
+                    if need_sample:
+                        if can_share_crn:
+                            n_groups = B // K
+                            u_rand = torch.rand((n_groups, 1, 52), device=dev, generator=generator).clamp_(
+                                1e-6, 1.0 - 1e-6
+                            )
+                            gumbel = (-torch.log(-torch.log(u_rand))).expand(n_groups, K, 52).reshape(B, 52)
+                        else:
+                            u_rand = torch.rand((B, 52), device=dev, generator=generator).clamp_(1e-6, 1.0 - 1e-6)
+                            gumbel = -torch.log(-torch.log(u_rand))
+                        if temp_row is not None:
+                            t_safe = temp_row.clamp_min(1e-4).unsqueeze(1)
+                            logp = F.log_softmax((pol / t_safe).masked_fill(~legal, -1e9), dim=1)
+                            noisy_cards = (logp + gumbel).masked_fill(~legal, -1e9).argmax(dim=1)
+                            greedy_cards = pol.masked_fill(~legal, -1e9).argmax(dim=1)
+                            cards = torch.where(temp_row > 1e-4, noisy_cards, greedy_cards)
+                        else:
+                            logp = F.log_softmax((pol / float(play_temp)).masked_fill(~legal, -1e9), dim=1)
+                            cards = (logp + gumbel).masked_fill(~legal, -1e9).argmax(dim=1)
+                    else:
+                        cards = pol.masked_fill(~legal, -1e9).argmax(dim=1)
+                step_gpu(state, cards)
+    else:
+        pm_v13 = (
+            bool(getattr(getattr(play_model, "cfg", None), "v13_mode", False)) if play_model is not None else False
+        )
+        for _ in range(52):
+            actor = state.current_actor
+            legal = legal_mask_gpu(state)
+            if play_model is None:
+                cards = heuristic_play_gpu(state, legal)
+            else:
+                t_inp, _ = extract_v4_teacher_inputs_from_state(
+                    state, seat=actor, legal_mask=legal, out_known=True, in_known=True, v13_mode=pm_v13
+                )
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    out = play_model(t_inp)
+                logits = out.policy_logits.float().masked_fill(~legal, -1e9)
+                cards = logits.argmax(dim=1)
+            step_gpu(state, cards)
 
     u01_all = util_table.u01_hand_outcome(
         state.match_scores,
@@ -624,7 +960,6 @@ def rollout_hand_to_end_u01(
     )  # [B, 4]
     own_moon = (state.hand_points[:, 0] == 26).float()
     conc_moon = (state.hand_points[:, 1:] == 26).any(dim=1).float()
-    del tb
     return u01_all[:, 0], own_moon, conc_moon
 
 
@@ -642,10 +977,15 @@ def compute_crn_control_variate_targets(
     util_table: GPUUtilityTable,
     opp_pass_model: PassSetTransformerV4 | None,
     human_pass_model: EmpiricalHumanPassModel | None,
+    gm_pass_model: nn.Module | None = None,
+    self_opp_frac: float = 1.0,
     play_rollout_model: nn.Module | None = None,
+    human_play_model: nn.Module | None = None,
+    play_temp: float = 0.25,
+    human_play_temp: float = 0.70,
     n_worlds: int = 32,
-    n_mc_worlds: int = 4,
-    human_opp_frac: float = 0.5,
+    n_mc_worlds: int = 16,
+    human_opp_frac: float = 0.35,
     cv_beta: float = 1.0,
     v4c_chunk_size: int = 2048,
     amp_dtype: torch.dtype | None = None,
@@ -654,9 +994,12 @@ def compute_crn_control_variate_targets(
     """Compute CRN Control-Variate targets `ΔU* [B, K]`, `own_moon [B, K]`, `conc_moon [B, K]`.
 
     Uses `W = n_worlds` `Q♠`-stratified CRN opponent worlds evaluated by calibrated `V4C` Trick-0 Value
-    `V_0(b, w, k)`, corrected by exact full-hand MC rollouts `U_mc(b, w, k)` on the first `W_mc` worlds:
-      `U*(b, k) = mean_w V_0(b, w, k) + beta_cv * mean_{w < W_mc} (U_mc(b, w, k) - V_0(b, w, k))`
-      `ΔU*(b, k) = U*(b, k) - mean_k U*(b, k)`
+    `V_0(b, w, k)` as a zero-bias control variate for `W_mc` full-hand neural GM+Human CRN rollouts:
+      - Computes optimal OLS control-variate coefficient `alpha* = clamp(Cov(ΔU_mc, ΔV_0) / Var(ΔV_0), 0, cv_beta)`.
+      - Forms unbiased per-world CV samples `Y_w = ΔU_mc(w) - alpha* * (ΔV_0(w) - mean_all ΔV_0)` so
+        `E[ΔU*] = E[ΔU_neural_rollout]` (eliminating Seat-0 POV V4C moon-feed blindspot!).
+      - Applies Empirical-Bayes shrinkage across `W_mc >= 4` worlds to damp rare MC variance while
+        preserving full neural moon-shooting & anti-moon-feeding utility signals.
     """
     dev = my_hands.device
     tb = _EnvTables.get(dev)
@@ -666,7 +1009,7 @@ def compute_crn_control_variate_targets(
 
     # 1) Q♠-stratified CRN worlds [B, W, 4, 52] and shared opponent passes [B, W, 4, 3]
     worlds = sample_qs_stratified_crn_worlds(my_hands, W, generator=generator)
-    opp_passes = sample_mixed_opponent_passes(
+    opp_passes, use_human_bw = sample_mixed_opponent_passes(
         worlds,
         pass_dir,
         match_scores,
@@ -674,9 +1017,12 @@ def compute_crn_control_variate_targets(
         rules_id=rules_id,
         pass_model=opp_pass_model,
         human_pass_model=human_pass_model,
+        gm_pass_model=gm_pass_model,
+        self_opp_frac=self_opp_frac,
         human_opp_frac=human_opp_frac,
+        return_human_mask=True,
         generator=generator,
-    )  # [B, W, 4, 3]
+    )  # [B, W, 4, 3], [B, W]
 
     # Seat-0 candidate pass cards: [B, K, 3]
     tri_pos = tb.triples[cand_tri]  # [B, K, 3]
@@ -713,8 +1059,11 @@ def compute_crn_control_variate_targets(
     v0_conc = v0_conc_flat.reshape(B, W, K)
 
     u_star = v0_u01.mean(dim=1)          # [B, K]
+    delta_u_star = u_star - u_star.mean(dim=1, keepdim=True)
     own_moon_t = v0_own.mean(dim=1)      # [B, K]
     conc_moon_t = v0_conc.mean(dim=1)    # [B, K]
+    alpha_cv_val = 0.0
+    eb_shrink_val = 1.0
 
     if W_mc > 0 and float(cv_beta) > 0.0:
         N_mc = B * W_mc * K
@@ -723,6 +1072,7 @@ def compute_crn_control_variate_targets(
         mc_passes[:, 0, :] = my_cand_cards[:, None, :, :].expand(B, W_mc, K, 3).reshape(N_mc, 3)
         mc_dir = pass_dir[:, None, None].expand(B, W_mc, K).reshape(N_mc)
         mc_scores = match_scores[:, None, None, :].expand(B, W_mc, K, 4).reshape(N_mc, 4)
+        mc_human_mask = use_human_bw[:, :W_mc, None].expand(B, W_mc, K).reshape(N_mc)
 
         mc_state = apply_passes_gpu(
             mc_hands,
@@ -736,27 +1086,60 @@ def compute_crn_control_variate_targets(
             mc_state,
             util_table,
             play_model=play_rollout_model,
+            human_play_model=human_play_model,
+            use_human_world_mask=mc_human_mask,
+            play_temp=play_temp,
+            human_play_temp=human_play_temp,
+            n_cands_per_world=K,
             target_score=target_score,
             rules_id=rules_id,
             amp_dtype=amp_dtype,
+            generator=generator,
         )
         u_mc = u_mc_flat.reshape(B, W_mc, K)
         own_mc = own_mc_flat.reshape(B, W_mc, K)
         conc_mc = conc_mc_flat.reshape(B, W_mc, K)
 
-        beta = max(0.0, min(1.0, float(cv_beta)))
-        cv_resid = (u_mc - v0_u01[:, :W_mc, :]).mean(dim=1)  # [B, K]
-        u_star = u_star + beta * cv_resid
-        own_moon_t = (own_moon_t + 0.5 * beta * (own_mc - v0_own[:, :W_mc, :]).mean(dim=1)).clamp(0.0, 1.0)
-        conc_moon_t = (conc_moon_t + 0.5 * beta * (conc_mc - v0_conc[:, :W_mc, :]).mean(dim=1)).clamp(0.0, 1.0)
+        # Adaptive OLS Control Variate on centered candidate advantages ΔU_mc vs ΔV_0:
+        # E[y_w] = E[ΔU_mc], with strictly lower variance whenever Cov(ΔU_mc, ΔV_0) > 0.
+        beta_max = max(0.0, min(1.0, float(cv_beta)))
+        dv0_all = v0_u01 - v0_u01.mean(dim=2, keepdim=True)         # [B, W, K]
+        dv0_bar = dv0_all.mean(dim=1)                               # [B, K]
+        dv0_mc = dv0_all[:, :W_mc, :]                               # [B, W_mc, K]
+        du_mc = u_mc - u_mc.mean(dim=2, keepdim=True)               # [B, W_mc, K]
 
-    delta_u_star = u_star - u_star.mean(dim=1, keepdim=True)
+        cov = (du_mc * dv0_mc).mean()
+        var_v0 = dv0_mc.square().mean()
+        alpha_cv_t = (cov / var_v0.clamp_min(1e-8)).clamp(0.0, beta_max)
+        alpha_cv_val = float(alpha_cv_t.item())
+
+        y_w = du_mc - alpha_cv_t * (dv0_mc - dv0_bar[:, None, :])   # [B, W_mc, K]
+        du_cv = y_w.mean(dim=1)                                     # [B, K]
+
+        if W_mc >= 4:
+            noise = y_w.var(dim=1).mean(dim=1, keepdim=True) / float(W_mc)
+            power = du_cv.square().mean(dim=1, keepdim=True)
+            shrink = (1.0 - noise / power.clamp_min(1e-12)).clamp(0.15, 1.0)
+            delta_u_star = du_cv * shrink
+            eb_shrink_val = float(shrink.mean().item())
+        else:
+            delta_u_star = du_cv
+
+        delta_u_star = delta_u_star - delta_u_star.mean(dim=1, keepdim=True)
+        u_star = u_mc.mean(dim=1) - alpha_cv_t * (v0_u01[:, :W_mc, :].mean(dim=1) - v0_u01.mean(dim=1))
+
+        # Derive moon probabilities primarily from exact full-hand neural rollouts (fixes V4C POV blindspot)
+        own_moon_t = (0.85 * own_mc.mean(dim=1) + 0.15 * v0_own.mean(dim=1)).clamp(0.0, 1.0)
+        conc_moon_t = (0.85 * conc_mc.mean(dim=1) + 0.15 * v0_conc.mean(dim=1)).clamp(0.0, 1.0)
+
     return {
         "u_star": u_star,
         "delta_u_star": delta_u_star,
         "own_moon": own_moon_t,
         "conc_moon": conc_moon_t,
         "v0_u01_mean": v0_u01.mean(dim=1),
+        "cv_alpha": torch.tensor(alpha_cv_val, device=dev, dtype=torch.float32),
+        "eb_shrink": torch.tensor(eb_shrink_val, device=dev, dtype=torch.float32),
     }
 
 
@@ -776,7 +1159,7 @@ def run_pass_direction_diagnostics(
     device: torch.device = torch.device("cpu"),
     seed: int = 9991,
 ) -> dict[str, dict[str, float]]:
-    """Measure per-direction (`Left`, `Right`, `Across`) Q♠, unprotected A♠/K♠, 2♣, and voiding behavior."""
+    """Measure per-direction (`Left`, `Right`, `Across`) Q♠, unprotected A♠/K♠, 2♣, voiding & moon behavior."""
     was_training = model.training
     model.eval()
     gen = torch.Generator(device=device).manual_seed(int(seed))
@@ -821,6 +1204,30 @@ def run_pass_direction_diagnostics(
         chosen_deltas = deltas[torch.arange(deals_per_dir, device=device), chosen_tri]
         minor_void = chosen_deltas[:, 1]
 
+        moon_risk_all = compute_moon_kit_risk(hc13)
+        chosen_moon_risk = moon_risk_all[torch.arange(deals_per_dir, device=device), chosen_tri]
+        moon_kit_feed = (chosen_moon_risk >= 1.4).float()
+
+        # Dedicated natural moon-candidate probe: how often does the passer preserve all A♥/K♥/Q♥?
+        n_moon_probe = max(16, min(64, deals_per_dir // 4))
+        m_hands = sample_moon_stratified_deals(
+            n_moon_probe,
+            device,
+            rules_id=rules_id,
+            target_score=target_score,
+            moon_deal_frac=1.0,
+            generator=gen,
+        )
+        m_dir = torch.full((n_moon_probe,), d_idx, device=device, dtype=torch.long)
+        m_sc = sample_realistic_match_scores(n_moon_probe, target_score, device, generator=gen)
+        mt_inp, mh52, mg54, mhc13 = extract_pass_v4_inputs(
+            m_hands, 0, m_dir, m_sc, target_score=target_score, rules_id=rules_id
+        )
+        m_scores = model(mh52, mg54, mhc13, m_dir) if is_student else model(mt_inp).scores
+        m_chosen_cards = mhc13.gather(1, tb.triples[m_scores.argmax(dim=1)])
+        m_has_top_h = ((mhc13 >= 49) & (mhc13 <= 51)).any(dim=1)
+        m_kept_all_top_h = ~((m_chosen_cards >= 49) & (m_chosen_cards <= 51)).any(dim=1)
+
         def _rate(num_mask: torch.Tensor, den_mask: torch.Tensor) -> float:
             den = int(den_mask.sum().item())
             return float((num_mask & den_mask).sum().item()) / float(den) if den > 0 else 0.0
@@ -833,6 +1240,8 @@ def run_pass_direction_diagnostics(
             "ks_unprot_pass_rate": _rate(passed_ks, ks_unprot_hand),
             "2c_pass_rate": _rate(passed_2c, has_2c),
             "minor_void_rate": float(minor_void.mean().item()),
+            "moon_hand_keep_top_hearts_rate": _rate(m_kept_all_top_h, m_has_top_h),
+            "moon_kit_feed_rate": float(moon_kit_feed.mean().item()),
         }
 
     if was_training:
@@ -848,6 +1257,9 @@ def evaluate_pass_v5_validation(
     v4c_teacher: nn.Module,
     util_table: GPUUtilityTable,
     human_pass_model: EmpiricalHumanPassModel | None,
+    gm_pass_model: nn.Module | None = None,
+    play_rollout_model: nn.Module | None = None,
+    human_play_model: nn.Module | None = None,
     cfg: PassV5TrainConfig,
     device: torch.device,
     amp_dtype: torch.dtype | None = None,
@@ -882,6 +1294,11 @@ def evaluate_pass_v5_validation(
             pre_hands, 0, pdir, mscores, target_score=tgt, rules_id=cfg.rules_id
         )
         t_scores = teacher(t_inp).scores.float()
+        base_scores = None
+        if gm_pass_model is not None:
+            base_scores, _ = _score_frozen_pass_model(
+                gm_pass_model, pre_hands, 0, pdir, mscores, target_score=tgt, rules_id=cfg.rules_id
+            )
         cands = select_pass_v5_candidates(
             hc13,
             t_scores,
@@ -889,6 +1306,8 @@ def evaluate_pass_v5_validation(
             k_model=cfg.k_model,
             k_tactical=cfg.k_tactical,
             k_random=cfg.k_random,
+            baseline_scores_286=base_scores,
+            k_baseline=2,
             explore_eps=0.0,
             generator=gen,
         )
@@ -904,7 +1323,12 @@ def evaluate_pass_v5_validation(
             util_table=util_table,
             opp_pass_model=teacher,
             human_pass_model=human_pass_model,
-            play_rollout_model=None,
+            gm_pass_model=gm_pass_model,
+            self_opp_frac=0.50 if gm_pass_model is not None else 1.0,
+            play_rollout_model=play_rollout_model,
+            human_play_model=human_play_model,
+            play_temp=cfg.play_temp,
+            human_play_temp=cfg.human_play_temp,
             n_worlds=cfg.val_worlds,
             n_mc_worlds=min(cfg.n_mc_worlds, cfg.val_worlds),
             human_opp_frac=cfg.human_opp_frac,
@@ -1045,8 +1469,13 @@ def distill_pass_v5_to_student(
 
         student.qat = step > qat_start_step
         tgt = sample_target_score_choice(gen)
-        pre_hands, _, _ = deal_hands_gpu(
-            cfg.distill_batch_size, device, rules_id=cfg.rules_id, target_score=tgt, generator=gen
+        pre_hands = sample_moon_stratified_deals(
+            cfg.distill_batch_size,
+            device,
+            rules_id=cfg.rules_id,
+            target_score=tgt,
+            moon_deal_frac=cfg.moon_deal_frac,
+            generator=gen,
         )
         pdir = torch.randint(0, 3, (cfg.distill_batch_size,), device=device, generator=gen, dtype=torch.long)
         mscores = sample_realistic_match_scores(cfg.distill_batch_size, tgt, device, generator=gen)
@@ -1139,12 +1568,32 @@ def _build_v4c_evaluator(
     return tiny
 
 
+def _load_optional_play_ihbn(path: str | Path | None, device: torch.device) -> nn.Module | None:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.exists():
+        return None
+    return frozen_ihbn(p.read_bytes(), device)
+
+
+def _load_optional_pass_ihbn(path: str | Path | None, device: torch.device) -> nn.Module | None:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.exists():
+        return None
+    return load_frozen_pass_ihbn(p.read_bytes(), device)
+
+
 def train_pass_v5(
     cfg: PassV5TrainConfig,
     *,
     v4c_ckpt: str | Path | None = None,
     human_bundle_path: str | Path | None = "ml/data/human_play_v4_bundle.pt",
     warm_start_ihbn: str | Path | None = None,
+    play_gm_ihbn: str | Path | None = None,
+    human_play_ihbn: str | Path | None = None,
     out_dir: str | Path = "checkpoints/pass_v5",
     out_ihbn: str | Path | None = None,
     smoke: bool = False,
@@ -1165,6 +1614,22 @@ def train_pass_v5(
     util_table = GPUUtilityTable().to(device)
     v4c_teacher = _build_v4c_evaluator(v4c_ckpt, device, smoke=smoke)
     human_pass_model = load_empirical_human_pass_model(human_bundle_path, device)
+
+    # Load frozen neural PlayNetGPU + shipped GM PassNet for realistic CRN rollouts (fixes heuristic_play_gpu bias!)
+    resolved_play_gm = play_gm_ihbn
+    if resolved_play_gm is None and not smoke:
+        default_play = REPO_ROOT / "models" / "play.ihbn"
+        if default_play.exists():
+            resolved_play_gm = default_play
+    play_rollout_model = _load_optional_play_ihbn(resolved_play_gm, device)
+    human_play_model = _load_optional_play_ihbn(human_play_ihbn, device)
+
+    resolved_gm_pass = warm_start_ihbn
+    if resolved_gm_pass is None and not smoke:
+        default_pass = REPO_ROOT / "models" / "pass.ihbn"
+        if default_pass.exists():
+            resolved_gm_pass = default_pass
+    gm_pass_model = _load_optional_pass_ihbn(resolved_gm_pass, device)
 
     t_cfg = PassV4TeacherConfig(
         d_model=cfg.d_model,
@@ -1199,8 +1664,13 @@ def train_pass_v5(
             pg["lr"] = lr
 
         tgt = sample_target_score_choice(gen)
-        pre_hands, _, _ = deal_hands_gpu(
-            cfg.deals_per_step, device, rules_id=cfg.rules_id, target_score=tgt, generator=gen
+        pre_hands = sample_moon_stratified_deals(
+            cfg.deals_per_step,
+            device,
+            rules_id=cfg.rules_id,
+            target_score=tgt,
+            moon_deal_frac=cfg.moon_deal_frac,
+            generator=gen,
         )
         pdir = torch.randint(0, 3, (cfg.deals_per_step,), device=device, generator=gen, dtype=torch.long)
         mscores = sample_realistic_match_scores(cfg.deals_per_step, tgt, device, generator=gen)
@@ -1208,11 +1678,16 @@ def train_pass_v5(
             pre_hands, 0, pdir, mscores, target_score=tgt, rules_id=cfg.rules_id
         )
 
-        # Candidate selection using EMA teacher + decaying exploration
+        # Candidate selection using EMA teacher + shipped GM baseline top-2 + decaying exploration
         eps = cfg.explore_eps * max(0.0, 1.0 - float(step - 1) / float(max(1, cfg.steps)))
         with torch.no_grad():
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 prop_scores = ema_teacher(t_inp).scores
+            base_scores = None
+            if gm_pass_model is not None:
+                base_scores, _ = _score_frozen_pass_model(
+                    gm_pass_model, pre_hands, 0, pdir, mscores, target_score=tgt, rules_id=cfg.rules_id
+                )
             cands = select_pass_v5_candidates(
                 hc13,
                 prop_scores,
@@ -1220,11 +1695,18 @@ def train_pass_v5(
                 k_model=cfg.k_model,
                 k_tactical=cfg.k_tactical,
                 k_random=cfg.k_random,
+                baseline_scores_286=base_scores,
+                k_baseline=2,
                 explore_eps=eps,
                 generator=gen,
             )
 
-        # CRN Control-Variate targets (V4C Trick-0 Value + MC residual)
+        # Anneal GM opponent pass pool from 100% shipped pass.ihbn -> 50% shipped + 50% PassV5 self-play
+        self_opp_frac = (
+            0.50 * (float(step - 1) / float(max(1, cfg.steps - 1))) if gm_pass_model is not None else 1.0
+        )
+
+        # CRN Control-Variate targets (Neural GM+Human rollouts + V4C Trick-0 OLS Control Variate)
         targets = compute_crn_control_variate_targets(
             pre_hands[:, 0, :],
             hc13,
@@ -1237,7 +1719,12 @@ def train_pass_v5(
             util_table=util_table,
             opp_pass_model=ema_teacher,
             human_pass_model=human_pass_model,
-            play_rollout_model=None,
+            gm_pass_model=gm_pass_model,
+            self_opp_frac=self_opp_frac,
+            play_rollout_model=play_rollout_model,
+            human_play_model=human_play_model,
+            play_temp=cfg.play_temp,
+            human_play_temp=cfg.human_play_temp,
             n_worlds=cfg.n_worlds,
             n_mc_worlds=cfg.n_mc_worlds,
             human_opp_frac=cfg.human_opp_frac,
@@ -1283,6 +1770,8 @@ def train_pass_v5(
                 w_util=cfg.w_util,
                 w_own_moon=cfg.w_own_moon,
                 w_conc_moon=cfg.w_conc_moon,
+                moon_loss_weight=cfg.moon_loss_weight,
+                moon_event_thresh=cfg.moon_event_thresh,
             )
         losses["total"].backward()
         torch.nn.utils.clip_grad_norm_(teacher.parameters(), cfg.grad_clip)
@@ -1303,6 +1792,8 @@ def train_pass_v5(
             "util_l1": float(losses["util_l1"].item()),
             "own_moon_bce": float(losses["own_moon_bce"].item()),
             "conc_moon_bce": float(losses["conc_moon_bce"].item()),
+            "cv_alpha": float(targets["cv_alpha"].item()),
+            "eb_shrink": float(targets["eb_shrink"].item()),
         }
         history.append(rec)
 
@@ -1329,13 +1820,16 @@ def train_pass_v5(
         amp_dtype=amp_dtype,
     )
 
-    # Automated validation + Left/Right/Across Q♠ & unprotected A♠/K♠ diagnostics
+    # Automated validation + Left/Right/Across Q♠, unprotected A♠/K♠, and moon diagnostics
     val_report = evaluate_pass_v5_validation(
         ema_teacher,
         student=frozen_student,
         v4c_teacher=v4c_teacher,
         util_table=util_table,
         human_pass_model=human_pass_model,
+        gm_pass_model=gm_pass_model,
+        play_rollout_model=play_rollout_model,
+        human_play_model=human_play_model,
         cfg=cfg,
         device=device,
         amp_dtype=amp_dtype,
@@ -1348,6 +1842,9 @@ def train_pass_v5(
         "teacher_params": count_parameters(ema_teacher),
         "teacher_ckpt": str(teacher_ckpt),
         "human_pass_model_loaded": human_pass_model is not None,
+        "play_rollout_model_loaded": play_rollout_model is not None,
+        "human_play_model_loaded": human_play_model is not None,
+        "gm_pass_model_loaded": gm_pass_model is not None,
         "initial_loss": history[0]["total"] if history else 0.0,
         "final_loss": history[-1]["total"] if history else 0.0,
         "distill": distill_info,
@@ -1375,6 +1872,7 @@ def build_smoke_config(seed: int = 2026) -> PassV5TrainConfig:
         k_model=4,
         k_tactical=2,
         k_random=2,
+        moon_deal_frac=0.25,
         v4c_chunk_size=128,
         steps=3,
         deals_per_step=4,
@@ -1397,12 +1895,18 @@ def _parse_args() -> argparse.Namespace:
         default="ml/data/human_play_v4_bundle.pt",
         help="Path to human_play_v4_bundle.pt containing calibrated EmpiricalHumanPassModel",
     )
-    p.add_argument("--warm-start-ihbn", type=str, default="", help="Optional existing pass.ihbn for student warm-start")
+    p.add_argument("--warm-start-ihbn", type=str, default="", help="Optional existing pass.ihbn for student warm-start & GM opponent anchor")
+    p.add_argument("--play-gm-ihbn", type=str, default="", help="Path to GM PlayNetGPU .ihbn (defaults to models/play.ihbn)")
+    p.add_argument("--human-play-ihbn", type=str, default="", help="Optional PlayOK human-clone PlayNetGPU .ihbn for human-world rollouts")
     p.add_argument("--out-dir", type=str, default="checkpoints/pass_v5", help="Output directory for checkpoints/reports")
     p.add_argument("--out-ihbn", type=str, default="", help="Output path for distilled PassNetV4Student .ihbn")
     p.add_argument("--steps", type=int, default=0, help="Override training steps")
     p.add_argument("--distill-steps", type=int, default=0, help="Override student distillation steps")
     p.add_argument("--n-worlds", type=int, default=0, help="Override W CRN opponent worlds")
+    p.add_argument("--n-mc-worlds", type=int, default=0, help="Override W_mc full-hand neural rollout worlds")
+    p.add_argument("--human-opp-frac", type=float, default=-1.0, help="Override human opponent world fraction")
+    p.add_argument("--moon-deal-frac", type=float, default=-1.0, help="Override natural moon-candidate stratification fraction")
+    p.add_argument("--moon-loss-weight", type=float, default=-1.0, help="Override deal-level moon-event loss weight")
     p.add_argument("--seed", type=int, default=2026)
     return p.parse_args()
 
@@ -1416,12 +1920,22 @@ def main() -> None:
         cfg.distill_steps = int(args.distill_steps)
     if args.n_worlds > 0:
         cfg.n_worlds = int(args.n_worlds)
+    if args.n_mc_worlds > 0:
+        cfg.n_mc_worlds = int(args.n_mc_worlds)
+    if args.human_opp_frac >= 0.0:
+        cfg.human_opp_frac = float(args.human_opp_frac)
+    if args.moon_deal_frac >= 0.0:
+        cfg.moon_deal_frac = float(args.moon_deal_frac)
+    if args.moon_loss_weight > 0.0:
+        cfg.moon_loss_weight = float(args.moon_loss_weight)
 
     summary = train_pass_v5(
         cfg,
         v4c_ckpt=args.v4c_ckpt or None,
         human_bundle_path=args.human_bundle or None,
         warm_start_ihbn=args.warm_start_ihbn or None,
+        play_gm_ihbn=args.play_gm_ihbn or None,
+        human_play_ihbn=args.human_play_ihbn or None,
         out_dir=args.out_dir,
         out_ihbn=args.out_ihbn or None,
         smoke=bool(args.smoke),

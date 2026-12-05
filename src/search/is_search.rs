@@ -1585,6 +1585,30 @@ impl AlphaMuConfig {
         }
     }
 
+    /// Clock-funded medium-high αμ configuration: 40 worlds, 480 rollout cap, 80 ms wall cap,
+    /// triggered only when top-2 PIMC moves are statistically close.
+    pub const fn clock_funded_med() -> Self {
+        Self {
+            max_worlds: 40,
+            budget_ms: 80,
+            max_rollouts: 480,
+            ply2_max_rollouts: 96,
+            ..Self::v2_simd()
+        }
+    }
+
+    /// Clock-funded high αμ configuration: 48 worlds, 640 rollout cap, 200 ms wall cap,
+    /// triggered only when top-2 PIMC moves are statistically close.
+    pub const fn clock_funded_high() -> Self {
+        Self {
+            max_worlds: 48,
+            budget_ms: 200,
+            max_rollouts: 640,
+            ply2_max_rollouts: 144,
+            ..Self::v2_simd()
+        }
+    }
+
     /// Ultra-lightweight 1-ply configuration (ideal for fast/WASM latency tiers).
     pub const fn fast_1ply() -> Self {
         Self {
@@ -1751,6 +1775,18 @@ impl AlphaMuOracle for GmAlphaMuOracle<'_> {
         }
         let (sharp_moon_alert, co_def_realistic) =
             GrandmasterBot::opp_moon_alert_for(state, seat, root.seat, self.0.cfg.moon_safe_def);
+        if !sharp_moon_alert
+            && self
+                .0
+                .should_use_opp_human(state, seat, root.seat, world_idx, co_def_realistic)
+        {
+            let obs_view = observation(state, seat, root);
+            if let Some(c) = self.0.opp_human_play_for_view(&obs_view) {
+                if legal.contains(c) {
+                    return c;
+                }
+            }
+        }
         let use_neural = !sharp_moon_alert
             && self.0.cfg.neural_opp_rollout
             && self.0.play_net.is_some()
@@ -2089,7 +2125,8 @@ fn eval_supported_bucket<O: AlphaMuOracle + ?Sized, T: Fn() -> Duration>(
     }
 
     let mut q_mat: Vec<Vec<f64>> = vec![Vec::with_capacity(n); k];
-    let mut completed_row = vec![false; k];
+    debug_assert!(k <= 13);
+    let mut completed_row = [false; 13];
 
     // Row 0: baseline consistent policy move (always evaluated across the full bucket).
     let mut best_weighted_sum = 0.0_f64;
@@ -2147,18 +2184,21 @@ fn eval_supported_bucket<O: AlphaMuOracle + ?Sized, T: Fn() -> Duration>(
         && rep_state.trick_idx <= env.cfg.max_trick_idx
         && stats.ply2_rollouts_used < env.cfg.ply2_max_rollouts
     {
-        let mut ranked: Vec<usize> = (0..k).filter(|&m| completed_row[m]).collect();
-        if ranked.len() >= 2 {
-            let means: Vec<f64> = (0..k)
-                .map(|m| {
-                    if completed_row[m] {
-                        weighted_mean_vals(&q_mat[m], &member_weights)
-                    } else {
-                        f64::NEG_INFINITY
-                    }
-                })
-                .collect();
-            ranked.sort_by(|&a, &b| means[b].total_cmp(&means[a]).then(a.cmp(&b)));
+        let mut ranked = [0usize; 13];
+        let mut ranked_len = 0usize;
+        for m in 0..k {
+            if completed_row[m] {
+                ranked[ranked_len] = m;
+                ranked_len += 1;
+            }
+        }
+        if ranked_len >= 2 {
+            let mut means = [f64::NEG_INFINITY; 13];
+            for &m in &ranked[..ranked_len] {
+                means[m] = weighted_mean_vals(&q_mat[m], &member_weights);
+            }
+            ranked[..ranked_len]
+                .sort_by(|&a, &b| means[b].total_cmp(&means[a]).then(a.cmp(&b)));
             let (m0, m1) = (ranked[0], ranked[1]);
             let (gap, se) = weighted_paired_stats(&q_mat[m0], &q_mat[m1], &member_weights);
             if gap <= env.cfg.close_gap_u01.max(env.cfg.close_gap_se * se) {
@@ -2229,8 +2269,8 @@ fn eval_supported_bucket<O: AlphaMuOracle + ?Sized, T: Fn() -> Duration>(
 
     // Leave-One-Out (LOO) cross-fitted consistent policy values: O(K) per world, zero winner's curse,
     // zero extra rollouts, and immune to single-world strategy fusion.
-    let mut sum_d = vec![0.0_f64; k];
-    let mut sum_d2 = vec![0.0_f64; k];
+    let mut sum_d = [0.0_f64; 13];
+    let mut sum_d2 = [0.0_f64; 13];
     for m in 1..k {
         if !completed_row[m] {
             continue;
