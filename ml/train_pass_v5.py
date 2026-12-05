@@ -159,7 +159,7 @@ class PassV5TrainConfig:
 
 def sample_target_score_choice(generator: torch.Generator | None = None) -> int:
     """Sample a match target score from `{75: 60%, 100: 34%, 150: 6%}`."""
-    u = float(torch.rand((), generator=generator).item())
+    u = float(torch.rand((), device=(generator.device if generator is not None else None), generator=generator).item())
     acc = 0.0
     for tgt, prob in zip(TARGET_SCORE_CHOICES, TARGET_SCORE_PROBS, strict=True):
         acc += prob
