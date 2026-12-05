@@ -702,11 +702,11 @@ impl GrandmasterBot {
     ///
     /// - Keeps a hard 45s safety buffer and estimates remaining non-trivial decisions from
     ///   `target_score - max(match_scores)` and `cards_in_hand`.
-    /// - For `gm-ultra`, scales search UP into two clock-funded deep tiers (`clock-high` /
-    ///   `clock-high-dd7` and `clock-med`) when abundant per-decision budget exists
-    ///   (`>= 150s` remaining and `>= 900ms/decision`), funding deeper PIMC worlds, 6-trick
-    ///   (24-card) and 7-trick (28-card) exact DD, wider MC-Passer, and deeper αμ v2 on close
-    ///   moves while forced/trivial moves still exit immediately.
+    /// - For `gm-ultra`, scales search UP into two Boat-gated zero-regression pure-world
+    ///   tiers (`clock-high` and `clock-med`) when abundant per-decision budget exists
+    ///   (`>= 150s` remaining and `>= 900ms/decision`), funding deeper PIMC worlds, wider
+    ///   MC-Passer, and a higher 5-trick DD budget without enabling `alpha_mu_v2` or
+    ///   6/7-trick DD (which Boat Gate 1 rejected at -41.51 Elo on Human-Zoo).
     /// - For normal/low clock or non-`gm-ultra` tiers, delegates to `apply_clock_guardrails`
     ///   so live matches never flag.
     pub fn apply_clock_budget(
@@ -727,34 +727,20 @@ impl GrandmasterBot {
         if self.label == "gm-ultra" && time_remaining_ms >= 150_000 && per_decision_ms >= 900.0 {
             if time_remaining_ms >= 220_000 && per_decision_ms >= 1_400.0 {
                 self.cfg.play_worlds = self.cfg.play_worlds.max(480);
-                self.play_budget_ms = Some(1_600);
+                self.play_budget_ms = Some(1_200);
                 self.cfg.endgame_worlds = self.cfg.endgame_worlds.max(160);
+                self.dd_budget_ms = Some(220);
                 self.cfg.pass_worlds = self.cfg.pass_worlds.max(564);
-                self.cfg.pass_top_k = self.cfg.pass_top_k.max(22);
-                self.cfg.alpha_mu = true;
-                self.cfg.alpha_mu_v2 = true;
-                if cards_in_hand <= 7 && time_remaining_ms >= 240_000 {
-                    self.cfg.endgame_exact_cards = self.cfg.endgame_exact_cards.max(28);
-                    self.dd_budget_ms = Some(900);
-                    self.cfg.endgame_node_limit = self.cfg.endgame_node_limit.max(2_500_000);
-                    return "clock-high-dd7";
-                }
-                self.cfg.endgame_exact_cards = self.cfg.endgame_exact_cards.max(24);
-                self.dd_budget_ms = Some(650);
-                self.cfg.endgame_node_limit = self.cfg.endgame_node_limit.max(1_600_000);
+                self.cfg.pass_top_k = self.cfg.pass_top_k.max(20);
                 return "clock-high";
             }
 
             self.cfg.play_worlds = self.cfg.play_worlds.max(360);
-            self.play_budget_ms = Some(900);
+            self.play_budget_ms = Some(800);
             self.cfg.endgame_worlds = self.cfg.endgame_worlds.max(120);
-            self.cfg.endgame_exact_cards = self.cfg.endgame_exact_cards.max(24);
-            self.dd_budget_ms = Some(350);
-            self.cfg.endgame_node_limit = self.cfg.endgame_node_limit.max(1_600_000);
+            self.dd_budget_ms = Some(160);
             self.cfg.pass_worlds = self.cfg.pass_worlds.max(420);
             self.cfg.pass_top_k = self.cfg.pass_top_k.max(18);
-            self.cfg.alpha_mu = true;
-            self.cfg.alpha_mu_v2 = true;
             return "clock-med";
         }
 
@@ -4466,46 +4452,37 @@ mod pass_tests {
         let tier = ultra_high.apply_clock_budget(360_000, [0, 0, 0, 0], 75, 13);
         assert_eq!(tier, "clock-high");
         assert_eq!(ultra_high.cfg.play_worlds, 480);
-        assert_eq!(ultra_high.play_budget_ms, Some(1_600));
+        assert_eq!(ultra_high.play_budget_ms, Some(1_200));
         assert_eq!(ultra_high.cfg.endgame_worlds, 160);
-        assert_eq!(ultra_high.cfg.endgame_exact_cards, 24);
-        assert_eq!(ultra_high.dd_budget_ms, Some(650));
-        assert_eq!(ultra_high.cfg.endgame_node_limit, 1_600_000);
+        assert_eq!(ultra_high.cfg.endgame_exact_cards, 20);
+        assert_eq!(ultra_high.dd_budget_ms, Some(220));
         assert_eq!(ultra_high.cfg.pass_worlds, 564);
-        assert_eq!(ultra_high.cfg.pass_top_k, 22);
-        assert!(ultra_high.cfg.alpha_mu && ultra_high.cfg.alpha_mu_v2);
+        assert_eq!(ultra_high.cfg.pass_top_k, 20);
+        assert!(!ultra_high.cfg.alpha_mu_v2);
 
-        // 2. gm-ultra at 7 cards with >= 240s unlocks 7-trick (28-card) exact DD @ 900ms / 2.5M nodes.
-        let mut ultra_dd7 =
+        // 2. gm-ultra at 7 cards with >= 240s stays in pure-worlds clock-high (no rejected DD28/alpha_mu_v2).
+        let mut ultra_7c =
             GrandmasterBot::new("gm-ultra", HeuristicWeights::default(), PimcConfig::ultra());
-        let tier_dd7 = ultra_dd7.apply_clock_budget(260_000, [20, 15, 10, 5], 75, 7);
-        assert_eq!(tier_dd7, "clock-high-dd7");
-        assert_eq!(ultra_dd7.cfg.endgame_exact_cards, 28);
-        assert_eq!(ultra_dd7.dd_budget_ms, Some(900));
-        assert_eq!(ultra_dd7.cfg.endgame_node_limit, 2_500_000);
+        let tier_7c = ultra_7c.apply_clock_budget(260_000, [20, 15, 10, 5], 75, 7);
+        assert_eq!(tier_7c, "clock-high");
+        assert_eq!(ultra_7c.cfg.endgame_exact_cards, 20);
+        assert_eq!(ultra_7c.dd_budget_ms, Some(220));
+        assert!(!ultra_7c.cfg.alpha_mu_v2);
 
-        // 3. gm-ultra with 230s at 7 cards stays at 6-trick DD24 (240s gate for DD28).
-        let mut ultra_dd6 =
-            GrandmasterBot::new("gm-ultra", HeuristicWeights::default(), PimcConfig::ultra());
-        let tier_dd6 = ultra_dd6.apply_clock_budget(230_000, [20, 15, 10, 5], 75, 7);
-        assert_eq!(tier_dd6, "clock-high");
-        assert_eq!(ultra_dd6.cfg.endgame_exact_cards, 24);
-        assert_eq!(ultra_dd6.dd_budget_ms, Some(650));
-
-        // 4. gm-ultra medium-high clock (170s, 0-0-0-0 to 100 -> rem_hands=8, rem_dec=72.36 -> per_dec=1727ms,
+        // 3. gm-ultra medium-high clock (170s, 0-0-0-0 to 100 -> rem_hands=8, rem_dec=72.36 -> per_dec=1727ms,
         //    time < 220s -> clock-med).
         let mut ultra_med =
             GrandmasterBot::new("gm-ultra", HeuristicWeights::default(), PimcConfig::ultra());
         let tier_med = ultra_med.apply_clock_budget(170_000, [0, 0, 0, 0], 100, 13);
         assert_eq!(tier_med, "clock-med");
         assert_eq!(ultra_med.cfg.play_worlds, 360);
-        assert_eq!(ultra_med.play_budget_ms, Some(900));
+        assert_eq!(ultra_med.play_budget_ms, Some(800));
         assert_eq!(ultra_med.cfg.endgame_worlds, 120);
-        assert_eq!(ultra_med.cfg.endgame_exact_cards, 24);
-        assert_eq!(ultra_med.dd_budget_ms, Some(350));
+        assert_eq!(ultra_med.cfg.endgame_exact_cards, 20);
+        assert_eq!(ultra_med.dd_budget_ms, Some(160));
         assert_eq!(ultra_med.cfg.pass_worlds, 420);
         assert_eq!(ultra_med.cfg.pass_top_k, 18);
-        assert!(ultra_med.cfg.alpha_mu_v2);
+        assert!(!ultra_med.cfg.alpha_mu_v2);
 
         // 5. Score-aware pacing: at 160s remaining in a 14-hand marathon (0-0-0-0 to 200 -> rem_hands=14,
         //    rem_dec=126.36 -> per_dec=910ms -> med; at 155s -> per_dec=870ms < 900ms -> clock-normal!).

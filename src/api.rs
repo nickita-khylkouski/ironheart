@@ -1674,8 +1674,8 @@ mod tests {
 
     #[test]
     fn clock_budget_build_bot_and_human_play_registry() {
-        // High clock gm-ultra at 7 cards gets clock-high-dd7 with 900ms DD budget.
-        let built_dd7 = build_bot(
+        // High clock gm-ultra gets Boat-gated pure-worlds clock-high (220ms DD, keeping 5-trick DD20).
+        let built_high = build_bot(
             "gm-ultra",
             MatchObjective::PlayOkSharedFirst,
             true,
@@ -1685,9 +1685,9 @@ mod tests {
             75,
             7,
         );
-        assert_eq!(built_dd7.clock_tier.as_deref(), Some("clock-high-dd7"));
-        assert_eq!(built_dd7.dd_budget_ms, Some(900));
-        assert_eq!(built_dd7.dd_cards_thresh, 28);
+        assert_eq!(built_high.clock_tier.as_deref(), Some("clock-high"));
+        assert_eq!(built_high.dd_budget_ms, Some(220));
+        assert_eq!(built_high.dd_cards_thresh, 20);
 
         // Negative match scores (PlayOK -26 moon) clamp safely to 0 without panic/wrap.
         let built_neg = build_bot(
@@ -1701,8 +1701,8 @@ mod tests {
             13,
         );
         assert_eq!(built_neg.clock_tier.as_deref(), Some("clock-high"));
-        assert_eq!(built_neg.dd_budget_ms, Some(650));
-        assert_eq!(built_neg.dd_cards_thresh, 24);
+        assert_eq!(built_neg.dd_budget_ms, Some(220));
+        assert_eq!(built_neg.dd_cards_thresh, 20);
 
         // Human play model registry isolates from loaded_models_json() and clears cleanly.
         let _guard = MODEL_REGISTRY_TEST_LOCK
