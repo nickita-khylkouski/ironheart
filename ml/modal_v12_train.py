@@ -2013,6 +2013,8 @@ def run_pass_v5_train(
     seed: int = 2026,
 ) -> dict[str, Any]:
     """Single-GPU (1xH100) PassV5 trainer + INT8 ARCH_ID_PASS_V4 student distillation."""
+    import torch
+
     vol.reload()
     sys.path.insert(0, "/app/ml")
 
