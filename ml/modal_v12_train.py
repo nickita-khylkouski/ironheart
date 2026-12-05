@@ -2565,7 +2565,9 @@ def run_gm_clone_refresh(
         shutil.copy2(summary["artifacts"]["human_bundle_pt"], pub_bundle)
         pub_extra: list[str] = []
         extra_pub_map: dict[str, str] = {}
-        for ep in summary["artifacts"].get("extra_gm_play_ihbns", []):
+        extra_raw = summary["artifacts"].get("extra_gm_play_ihbns", {})
+        extra_paths = list(extra_raw.values()) if isinstance(extra_raw, dict) else list(extra_raw)
+        for ep in extra_paths:
             ep_p = Path(ep)
             dst = Path("/vol/data") / ep_p.name
             shutil.copy2(ep_p, dst)
