@@ -251,6 +251,7 @@ class V12Config:
     human_bundle_path: str = ""           # e.g. /vol/data/human_play_v4_bundle.pt (contains updated EmpiricalHumanPassModel)
     out_dir: str = "ml/checkpoints/v12_online"
     resume: str = "auto"                  # "auto" | "never" | "<path/to/ckpt.pt>"
+    warm_start_ckpt: str = ""             # optional warm-start weights (resets step/opt; auto-pads V4C grid_in_proj 19->20 & resets util_res on 0->1)
 
     # Evaluation, profiling & checkpointing
     eval_every: int = 100
@@ -1221,7 +1222,7 @@ def _extract_v4_step_core(
     gap = (tgt_t - s_f) / 25.0
     rel_gap = gap - gap.mean(dim=1, keepdim=True)
     rel_s = (s_f - s_f.mean(dim=1, keepdim=True)) / 25.0
-    gap_slot = gap.clamp(-4.0, 6.0) if v13_mode else rel_gap
+    gap_slot = gap.clamp(-1.0, 4.0) if v13_mode else rel_gap
     my_suit_cnt = my_hand.view(B, 4, 13).sum(dim=2).float() / 13.0
     cur_leader_rel = (current_leader - my) & 3
     open_leader_rel = (opening_leader - my) & 3
@@ -1258,8 +1259,8 @@ def _extract_v4_step_core(
     bu = torch.full((B, 4), 0.25, device=s_f.device, dtype=torch.float32)
     rel_s_01 = 0.5 + 0.5 * torch.tanh(rel_s)
     if v13_mode:
-        bust_danger = ((s_f + hpts_rel.float() - tgt_t + 26.0) / 26.0).clamp(0.0, 2.0) * 0.5
-        score_ctx = torch.cat([bu, bust_danger, rel_s_01, ti_f, tl_f, hb_f, qs_live_f], dim=1)
+        bust_danger = 0.5 + 0.5 * torch.tanh((tgt_t - s_f - 26.0) / 20.0)
+        score_ctx = torch.cat([bu, rel_s_01, bust_danger, ti_f, tl_f, hb_f, qs_live_f], dim=1)
     else:
         rel_gap_01 = 0.5 + 0.5 * torch.tanh(rel_gap)
         score_ctx = torch.cat([bu, rel_gap_01, rel_s_01, ti_f, tl_f, hb_f, qs_live_f], dim=1)
@@ -3744,6 +3745,39 @@ def run_v12_online_training(
         best_score = float(ck.get("best_score", float("inf")))
         if is_main:
             print(f"[v12] Resumed from {ckpt_to_load} at step={start_step} best_score={best_score:.5f}", flush=True)
+    elif cfg.warm_start_ckpt and Path(cfg.warm_start_ckpt).is_file():
+        ws_ck = torch.load(cfg.warm_start_ckpt, map_location=device, weights_only=False)
+        ws_sd = {k.removeprefix("_orig_mod."): v for k, v in ws_ck["model"].items()}
+        cur_sd = model.state_dict()
+        # Handle V4C grid_in_proj 19 -> 20 channel expansion (zero-init ch19 is_2c_active for exact v12 identity)
+        gkey = "grid_in_proj.weight"
+        if gkey in ws_sd and gkey in cur_sd and ws_sd[gkey].shape != cur_sd[gkey].shape:
+            old_w = ws_sd[gkey]
+            new_w = cur_sd[gkey]
+            if old_w.ndim == 2 and new_w.ndim == 2 and old_w.shape[0] == new_w.shape[0] and old_w.shape[1] < new_w.shape[1]:
+                padded = torch.zeros_like(new_w)
+                padded[:, : old_w.shape[1]] = old_w.to(dtype=new_w.dtype, device=new_w.device)
+                ws_sd[gkey] = padded
+                if is_main:
+                    print(f"[v12] warm_start: zero-padded {gkey} {tuple(old_w.shape)} -> {tuple(new_w.shape)}", flush=True)
+        # When upgrading legacy util_res_flags=0 -> v13 util_res_flags=1, zero-init final utility_res_net layer
+        # so the clamped 2*tanh residual starts at exact base_u identity rather than v12 standalone logits.
+        ws_cfg = ws_ck.get("arch_meta", {}).get("config", {})
+        ws_ur_flags = int(ws_cfg.get("util_res_flags", 0)) if isinstance(ws_cfg, dict) else 0
+        cur_ur_flags = int(getattr(getattr(model, "cfg", None), "util_res_flags", 0))
+        if ws_ur_flags == 0 and cur_ur_flags != 0:
+            for ukey in ("utility_res_net.3.weight", "utility_res_net.3.bias"):
+                if ukey in ws_sd:
+                    ws_sd[ukey] = torch.zeros_like(ws_sd[ukey])
+            if is_main:
+                print("[v12] warm_start: zero-initialized utility_res_net.3 for v12(0)->v13(1) base_u residual upgrade", flush=True)
+        model.load_state_dict(ws_sd, strict=True)
+        if is_main:
+            print(
+                f"[v12] Warm-started model weights from {cfg.warm_start_ckpt} "
+                f"(src_step={ws_ck.get('step', '?')}, reset start_step=0)",
+                flush=True,
+            )
 
     # Keep clean BF16/FP32 template for EMA Magnet, LeaguePool shadow, & AsyncRolloutManager BEFORE FP8 conversion
     ema_magnet: nn.Module | None = None
@@ -5047,6 +5081,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--core-dir", default=str(REPO_ROOT / "src" / "core"))
     ap.add_argument("--out-dir", default="ml/checkpoints/v12_online")
     ap.add_argument("--resume", default="auto")
+    ap.add_argument("--warm-start-ckpt", default="", help="Warm-start model weights from prior checkpoint (resetting step/optimizer)")
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--ckpt-every", type=int, default=100)
     ap.add_argument("--log-every", type=int, default=20)
@@ -5176,6 +5211,7 @@ def build_v12_config_from_args(args: argparse.Namespace) -> V12Config:
         core_dir=args.core_dir,
         out_dir=args.out_dir,
         resume=args.resume,
+        warm_start_ckpt=args.warm_start_ckpt,
         eval_every=args.eval_every,
         ckpt_every=args.ckpt_every,
         log_every=args.log_every,
