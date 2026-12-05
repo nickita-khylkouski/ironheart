@@ -30,7 +30,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--boxes", nargs="+", default=DEFAULT_BOXES)
     ap.add_argument("--out", default=str(DEFAULT_OUT))
+    ap.add_argument(
+        "--keepalive",
+        action="store_true",
+        help="Also renew each box's rolling Boat TTL (--hours 5) so boxes stay alive overnight.",
+    )
     args = ap.parse_args()
+
+    from datetime import datetime
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -56,6 +64,16 @@ def main():
     per_box_stats = []
     with tempfile.TemporaryDirectory(prefix="ironheart_spec_sync_") as tmpdir:
         for box in args.boxes:
+            if args.keepalive:
+                try:
+                    subprocess.run(
+                        [BX_BIN, "extend", box, "--hours", "5"],
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                except Exception:
+                    pass
             dst = Path(tmpdir) / f"{box}.jsonl"
             res = subprocess.run(
                 [BX_BIN, "scp", f"{box}:/tmp/spectated_hands.jsonl", str(dst)],
@@ -92,7 +110,7 @@ def main():
             for line in added_lines:
                 f.write(line + "\n")
 
-    print(f"Synced {len(args.boxes)} Boat spectator boxes -> {out_path}")
+    print(f"[{ts}] Synced {len(args.boxes)} Boat spectator boxes -> {out_path}" + (" (keepalive=5h)" if args.keepalive else ""))
     for box, tot, new, st in per_box_stats:
         print(f"  {box}: {tot:4d} remote | +{new:4d} new unique ({st})")
     print(f"Corpus total: {existing_count} -> {existing_count + len(added_lines)} (+{len(added_lines)} new unique hands)")
