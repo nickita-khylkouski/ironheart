@@ -543,6 +543,59 @@
     return count;
   }
 
+  function countIdleRoomRatedAtLeast(minRating) {
+    let count = 0;
+    for (const uname of roomPlayers) {
+      if (uname === myUsername) continue;
+      const meta = playerMeta.get(uname);
+      if (meta && meta.isGuest) continue;
+      if (meta && meta.tableNum > 0) continue;
+      if (playerRatings.has(uname) && playerRatings.get(uname) >= minRating) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  function avgRoomRatedAtLeast(minRating) {
+    let sum = 0;
+    let count = 0;
+    for (const uname of roomPlayers) {
+      if (uname === myUsername) continue;
+      const meta = playerMeta.get(uname);
+      if (meta && meta.isGuest) continue;
+      if (playerRatings.has(uname)) {
+        const r = playerRatings.get(uname);
+        if (r >= minRating) {
+          sum += r;
+          count++;
+        }
+      }
+    }
+    return count > 0 ? Math.round(sum / count) : null;
+  }
+
+  function roomPrefers75PtStandard() {
+    let stdTotal = 0;
+    let std75 = 0;
+    let hiTotal = 0;
+    let hi75 = 0;
+    for (const lt of lobbyTables.values()) {
+      if (!lt || lt.isUnrated || lt.isJackMinus10) continue;
+      if (lt.filledCount <= 0) continue;
+      stdTotal++;
+      if (lt.targetScore === 75) std75++;
+      const stats = computeTableLiveStats(lt);
+      if (stats.avgRating !== null && stats.avgRating >= 1750) {
+        hiTotal++;
+        if (lt.targetScore === 75) hi75++;
+      }
+    }
+    if (hiTotal >= 3 && hi75 / hiTotal >= 0.65) return true;
+    if (stdTotal >= 4 && std75 / stdTotal >= 0.65) return true;
+    return false;
+  }
+
   function getCurrentRoomQuality() {
     let ratedCount = 0;
     let guestCount = 0;
@@ -1008,6 +1061,7 @@
         hostTtype: 0,
         hostGateRelaxed: false,
         hostGateRelaxedAt: 0,
+        hostSwitchedTo75: false,
       };
       tables.set(tableId, t);
     }
@@ -1208,6 +1262,44 @@
     lobbyIdleSince = 0;
   }
 
+  function findPlayOkTableCloseButton(allowGenericFallback = true) {
+    try {
+      const navBtns = Array.from(document.querySelectorAll(".ttlnav button"));
+      const navClose = navBtns.find(
+        (b) => b.textContent && b.textContent.trim() === "X" && b.offsetParent !== null
+      );
+      if (navClose) return navClose;
+      if (!allowGenericFallback) return null;
+      return (
+        Array.from(document.querySelectorAll("button")).find(
+          (b) => b.textContent && b.textContent.trim() === "X" && b.offsetParent !== null
+        ) || null
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function finalizeLocalTableClose(tid, closeStaleUi = false) {
+    if (tid == null) return;
+    recentLeaveAttempts.delete(tid);
+    if (createdByUsTableId === tid) createdByUsTableId = null;
+    if (currentOpenTableId === tid) currentOpenTableId = null;
+    if (activeTableId === tid) activeTableId = null;
+    if (cachedHand?.tableId === tid) storeHand(null);
+    tables.delete(tid);
+    if (closeStaleUi) {
+      try {
+        if ((window.location && window.location.hash) === `#${tid}`) {
+          const btn = findPlayOkTableCloseButton(false);
+          if (btn) btn.click();
+        }
+      } catch (_) {}
+    }
+    syncTabLease();
+    publishState(false);
+  }
+
   function handlePacket(pkt) {
     if (!pkt || !Array.isArray(pkt.i) || pkt.i.length < 1) return;
     const b = pkt.i;
@@ -1322,14 +1414,32 @@
 
     // 70 (Nb): single lobby table add/update (do NOT mark sawLobbySnapshotInRoom before op=71/op=27!)
     if (op === 70 && b.length >= 3 && s.length >= 1) {
-      upsertLobbyTable(b, s);
+      const entry = upsertLobbyTable(b, s);
+      if (entry && myUsername) {
+        const t = tables.get(entry.tableId);
+        if (
+          t &&
+          t.leaveAttemptedAt > 0 &&
+          (t.ja & 1) === 0 &&
+          !entry.players.includes(myUsername)
+        ) {
+          finalizeLocalTableClose(entry.tableId, true);
+          return;
+        }
+      }
       publishState(false);
       return;
     }
 
     // 72 (Rb): lobby table removed
     if (op === 72 && b.length >= 2) {
-      lobbyTables.delete(b[1]);
+      const tid = b[1];
+      lobbyTables.delete(tid);
+      const t = tables.get(tid);
+      if (t && t.leaveAttemptedAt > 0 && (t.ja & 1) === 0) {
+        finalizeLocalTableClose(tid, true);
+        return;
+      }
       publishState(false);
       return;
     }
@@ -1359,16 +1469,7 @@
 
     // 74 (Lb): table closed by server
     if (op === 74 && b.length >= 2) {
-      const tid = b[1];
-      // BUG 1 FIX: Table closed cleanly — clear leave attempt so rejoining #tid later never triggers reload!
-      recentLeaveAttempts.delete(tid);
-      if (createdByUsTableId === tid) createdByUsTableId = null;
-      if (currentOpenTableId === tid) currentOpenTableId = null;
-      if (activeTableId === tid) activeTableId = null;
-      if (cachedHand?.tableId === tid) storeHand(null);
-      tables.delete(tid);
-      syncTabLease();
-      publishState(false);
+      finalizeLocalTableClose(b[1]);
       return;
     }
 
@@ -1455,6 +1556,10 @@
       if (t.mySeat >= 0) {
         activeTableId = tableId;
         currentOpenTableId = tableId;
+      } else if (t.leaveAttemptedAt > 0 && !nowInGame) {
+        forgetHand(t);
+        finalizeLocalTableClose(tableId, true);
+        return;
       } else if (activeTableId === tableId && prevSeat >= 0) {
         forgetHand(t);
         resetHandState(t);
@@ -1991,19 +2096,18 @@
   // PlayOK 4-player Winner-Take-All (WTA) K=32 star-graph expected Elo model.
   // Each entry in oppSeats is { rating, ratedProb } (ratedProb=1 for rated, 0 for guest, roomRatedFrac for projected open).
   function estimateWtaMatchEloEv(myRatingVal, oppSeats, targetScore = 100) {
-    // Empirical Plackett-Luce win probs (beta=1000) calibrated to PlayOK K=32 WTA equilibrium.
-    // Maintaining consistent +220 (100pt) / +165 (75pt) margins above myRatingVal avoids the
-    // 1800-2200+ EV cliff where strong 1950-2150 75pt tables falsely dropped near 0/hr while
-    // keeping -200..-300 Elo low-anchor traps decisively negative EV.
+    // Empirical Plackett-Luce win probs (beta=750) calibrated to PlayOK K=32 WTA equilibrium.
+    // Maintaining consistent +285 (100pt) / +225 (75pt) margins above myRatingVal keeps real
+    // 1800-2150+ tables accurately positive EV at 2000+ Elo while keeping <=1750/low-anchor traps negative EV.
     const trueStrength =
-      targetScore >= 100 ? Math.max(myRatingVal + 220, 1720) : Math.max(myRatingVal + 165, 1660);
-    const w0 = Math.pow(10, trueStrength / 1000);
+      targetScore >= 100 ? Math.max(myRatingVal + 285, 2000) : Math.max(myRatingVal + 225, 1920);
+    const w0 = Math.pow(10, trueStrength / 750);
     const seatsList = Array.isArray(oppSeats) ? oppSeats : [];
     const weights = new Array(seatsList.length);
     let Z = w0;
     for (let i = 0; i < seatsList.length; i++) {
       const ri = seatsList[i] && typeof seatsList[i].rating === "number" ? seatsList[i].rating : 1200;
-      const wi = Math.pow(10, ri / 1000);
+      const wi = Math.pow(10, ri / 750);
       weights[i] = wi;
       Z += wi;
     }
@@ -2041,10 +2145,21 @@
       Boolean(alreadySeated) || (Boolean(myUsername) && players.includes(myUsername));
 
     const gateMin = lt.ttype >= 3 ? minRatingForTtype(lt.ttype) : 0;
-    const projectedOppR =
-      gateMin >= 1000 && gateMin < 99999
-        ? Math.max(gateMin + 30, roomAvg)
-        : Math.min(roomAvg, rating - 40);
+    let projectedOppR;
+    if (gateMin >= 1000 && gateMin < 99999) {
+      const gatePoolAvg = avgRoomRatedAtLeast(gateMin);
+      projectedOppR = Math.max(
+        gateMin + 60,
+        gatePoolAvg !== null ? gatePoolAvg : roomAvg
+      );
+    } else if (live.ratedCount >= 2 && live.avgRating !== null && live.avgRating > roomAvg) {
+      // Two+ strong players have already self-selected into this open table (only 1 seat left after us,
+      // and Case 2c guards against low-Elo sneak-ins), so the last filler trends toward the table's level.
+      const baseFill = Math.min(roomAvg, rating - 40);
+      projectedOppR = Math.round(live.avgRating * 0.65 + baseFill * 0.35);
+    } else {
+      projectedOppR = Math.min(roomAvg, rating - 40);
+    }
     const fillerRatedProb = lt.ttype >= 3 ? 1.0 : roomRatedFrac;
 
     const oppSeats = [];
@@ -2095,25 +2210,31 @@
 
   function configureHostTableForMaxElo(t) {
     if (!t) return;
-    // Standard Hearts (jr=0), Rated (gtype=1), 100pt max-Elo/hr (nop=100), fast 7m clock (tg=7)
+    // Standard Hearts (jr=0), Rated (gtype=1), fast 7m clock (tg=7).
+    // Default 100pt for max-Elo/match, or 75pt immediately when the live room's active
+    // Standard tables are predominantly 75pt (e.g. Amsterdam 1800+ meta) so tables actually fill.
     if (!autoJoinConfig.allowJack) {
       sendWsOption(t.tableId, "jr", 0);
     }
     sendWsOption(t.tableId, "gtype", 1);
-    t.targetScore = 100;
-    sendWsOption(t.tableId, "nop", 100);
+    const prefer75 = roomPrefers75PtStandard();
+    const hostNop = prefer75 ? 75 : 100;
+    t.targetScore = hostNop;
+    t.hostSwitchedTo75 = prefer75;
+    sendWsOption(t.tableId, "nop", hostNop);
     const fastTg = pickFastHostGameTime();
     t.timeMin = fastTg;
     sendWsOption(t.tableId, "tg", fastTg);
     const rating = readMyRatingFromDom();
     getCurrentRoomQuality();
-    // Dynamically unlock full PlayOK rating gates (ttype 3..9) whenever our Elo qualifies
-    // AND enough players in the room meet that exact gate so the table actually fills fast.
+    // Dynamically unlock PlayOK rating gates (ttype 3..9) based on IDLE eligible players in the room
+    // (players already locked in active 4/4 tables cannot join our new table).
+    // Require a deep idle pool (>= 12) for 1950+/2100+ (ttype >= 8) so we don't starve at 1/4.
     let targetTtype = 0;
     for (let tt = 9; tt >= 3; tt--) {
       const minR = minRatingForTtype(tt);
-      const minPool = tt >= 5 ? 4 : 5;
-      if (minR < 99999 && rating >= minR && countRoomRatedAtLeast(minR) >= minPool) {
+      const minIdlePool = tt >= 8 ? 12 : tt >= 5 ? 4 : 5;
+      if (minR < 99999 && rating >= minR && countIdleRoomRatedAtLeast(minR) >= minIdlePool) {
         targetTtype = tt;
         break;
       }
@@ -2139,19 +2260,36 @@
       return false;
     }
 
-    // 2. Hard opponent-Elo floor at 1400+ (relaxed slightly at 1650+)
+    // 2. Hard opponent-Elo floor at 1400+ (calibrated so 2000+ fills real 1800+ games while rejecting <1780 traps)
     if (rating >= 1400 && live.ratedCount > 0) {
-      const avgFloor = rating >= 1650 ? rating - 110 : rating - 75;
-      const minFloor = rating >= 1650 ? rating - 220 : rating - 180;
-      if (live.avgRating !== null && live.avgRating < avgFloor) return false;
+      let avgFloor;
+      let minFloor;
+      if (rating >= 2000) {
+        avgFloor = isSeated || idleMs > 25000 ? rating - 240 : rating - 190;
+        minFloor = Math.min(rating - 250, rating <= 2100 ? 1795 : rating - 280);
+      } else if (rating >= 1650) {
+        avgFloor = rating - 110;
+        minFloor = rating - 220;
+      } else {
+        avgFloor = rating - 75;
+        minFloor = rating - 180;
+      }
       if (live.minRating !== null && live.minRating < minFloor) return false;
+      // When seated on a rating-gated table (e.g. our own 1800+ hosted table) with open seats remaining,
+      // don't flee the moment one 1805 player sits in seat 2 before seats 3 & 4 arrive;
+      // minFloor + projected eloPerHour still protect the table, and full 3-opp avg is checked at 4/4!
+      const isPartialSeatedGated =
+        isSeated && lt.ttype >= 6 && live.ratedCount < 3 && (lt.filledCount || 0) < 4;
+      if (!isPartialSeatedGated && live.avgRating !== null && live.avgRating < avgFloor) {
+        return false;
+      }
     }
 
     // 3. Hard positive Elo/hour floor:
     // - Below 1850 Elo: 8/hr normally, 5/hr when idle >45s or already seated.
     // - 1850-1999 Elo: 6/hr normally, 3/hr when idle >30s or already seated.
     // - 2000+ Elo: 4/hr normally, 1.5/hr when idle >25s or already seated
-    //   (keeps strictly positive EV while allowing strong 1950-2150 75pt tables without stalling).
+    //   (keeps strictly positive EV while allowing strong 1800-2150+ 75pt tables without stalling).
     if (!allowSoloGuestFallback) {
       let minEloPerHour;
       if (rating >= 2000) {
@@ -2279,10 +2417,13 @@
       const hasOpenUpgrade = hasRatedAlternative || Boolean(strongerRoom);
       const lowAvg =
         live.avgRating !== null &&
-        (rating >= 1850
-          ? (hasOpenUpgrade ? live.avgRating < rating - 80 : live.avgRating < rating - 105)
-          : live.avgRating < rating - 80);
-      const lowMin = live.minRating !== null && live.minRating < rating - 240;
+        (rating >= 2000
+          ? (hasOpenUpgrade ? live.avgRating < rating - 120 : live.avgRating < rating - 220)
+          : rating >= 1850
+            ? (hasOpenUpgrade ? live.avgRating < rating - 80 : live.avgRating < rating - 105)
+            : live.avgRating < rating - 80);
+      const minCut = rating >= 2000 ? Math.min(rating - 250, rating <= 2100 ? 1795 : rating - 280) : rating - 240;
+      const lowMin = live.minRating !== null && live.minRating < minCut;
       if ((lowAvg || lowMin) && (hasOpenUpgrade || roomHasRatedPool)) {
         return true;
       }
@@ -2639,13 +2780,13 @@
     // Only click PlayOK's close-table button ("X") on retry if server [74] didn't close the UI,
     // so an in-flight rematch never has its table panel closed out from under it.
     if (retryUiClose) {
-      try {
-        const closeBtn = Array.from(document.querySelectorAll("button")).find(
-          (b) => b.textContent && b.textContent.trim() === "X" && b.offsetParent !== null
-        );
-        if (closeBtn) closeBtn.click();
-      } catch (_) {
-        // ignore
+      const closeBtn = findPlayOkTableCloseButton(true);
+      if (closeBtn) {
+        try {
+          closeBtn.click();
+        } catch (_) {
+          // ignore
+        }
       }
     }
   }
@@ -2969,9 +3110,21 @@
         return;
       }
 
-      // If we already asked the server to close this table, wait for op=74 (or retry every 4s)
-      // rather than double-booking into a second table while PlayOK may still seat us here.
+      // If we already asked the server to close this table, wait briefly for op=74/72/70/88
+      // (protecting against in-flight rematch starts) and click PlayOK's close-table X at 4s.
+      // PlayOK does not always echo op=74 on client-initiated [73, tid]; once the UI is closed
+      // or the lobby confirms we are no longer seated after 7.5s, finalize close locally.
       if (t.leaveAttemptedAt > 0) {
+        const ltAfterLeave = lobbyTables.get(t.tableId);
+        const uiAlreadyClosed =
+          !findPlayOkTableCloseButton(false) &&
+          (window.location?.hash || "") !== `#${t.tableId}`;
+        const lobbyConfirmsGone =
+          !ltAfterLeave || (Boolean(myUsername) && !ltAfterLeave.players.includes(myUsername));
+        if (firstLeaveAt > 0 && now - firstLeaveAt >= 7500 && (uiAlreadyClosed || lobbyConfirmsGone)) {
+          finalizeLocalTableClose(t.tableId, false);
+          return;
+        }
         if (now - t.leaveAttemptedAt >= 4000) {
           lastJoinActionAt = now;
           leaveTable(t.tableId, 30000, true);
@@ -3098,11 +3251,31 @@
       }
 
       // 2e-bis. Host waiting relaxation:
+      // - At 1850+ Elo: if a 100pt hosted table stays 1/4 after 20s, switch target to 75pt so it matches
+      //   Amsterdam's dominant 75pt Standard pool.
       // - At 1350+ Elo: after 40s still 1/4, step down ONE rating tier down to minStepTtype
       //   (4=1350+ at 1350-1849, 6=1650+ at 1850-1999, 7=1800+ at 2000+);
-      //   NEVER drop straight to public ttype=0! After another 35s at minStepTtype, leave and re-check lobby.
+      //   NEVER drop straight to public ttype=0! After timeout at minStepTtype, leave and re-check lobby.
       // - Below 1350 Elo: after 30s still 1/4, relax gate to public (ttype=0).
       const minStepTtype = rating >= 2000 ? 7 : rating >= 1850 ? 6 : 4;
+      const atFloorTimeoutMs =
+        lobbyTables.size >= 4 ? 75000 : (t.hostGateRelaxedAt > 0 ? 35000 : 40000);
+      if (
+        isHost &&
+        myFilled <= 1 &&
+        rating >= 1850 &&
+        t.targetScore === 100 &&
+        !t.hostSwitchedTo75 &&
+        waitedMs > 20000
+      ) {
+        t.hostSwitchedTo75 = true;
+        t.targetScore = 75;
+        lastJoinActionAt = now;
+        sendWsOption(t.tableId, "nop", 75);
+        autoJoinStatus = `Switched #${t.tableId} → 75pt (faster fill)`;
+        publishState(false);
+        return;
+      }
       if (isHost && myFilled <= 1 && t.hostTtype >= 3) {
         if (rating >= 1350) {
           const sinceStepMs = t.hostGateRelaxedAt > 0 ? now - t.hostGateRelaxedAt : waitedMs;
@@ -3117,7 +3290,6 @@
             publishState(false);
             return;
           }
-          const atFloorTimeoutMs = t.hostGateRelaxedAt > 0 ? 35000 : 40000;
           if (t.hostTtype <= minStepTtype && sinceStepMs > atFloorTimeoutMs) {
             autoJoinStatus = `Leaving unfilled gated #${t.tableId} → re-checking lobby`;
             lastJoinActionAt = now;
@@ -3153,7 +3325,7 @@
           isHost &&
           rating >= 1350 &&
           t.hostTtype >= minStepTtype &&
-          (!t.hostGateRelaxedAt || now - t.hostGateRelaxedAt <= 35000);
+          (!t.hostGateRelaxedAt || now - t.hostGateRelaxedAt <= atFloorTimeoutMs);
         if (!hostSteppingLadderActive && waitedMs > roomHopThresholdMs && now - lastRoomSwitchAt >= 18000) {
           const altRoom = findBestAlternateRoom(4);
           if (altRoom) {
@@ -3198,6 +3370,13 @@
         return;
       }
       if (t.leaveAttemptedAt > 0) {
+        const uiAlreadyClosed =
+          !findPlayOkTableCloseButton(false) &&
+          (window.location?.hash || "") !== `#${t.tableId}`;
+        if (firstLeaveAt > 0 && now - firstLeaveAt >= 7500 && uiAlreadyClosed) {
+          finalizeLocalTableClose(t.tableId, false);
+          return;
+        }
         if (now - t.leaveAttemptedAt >= 4000) {
           lastJoinActionAt = now;
           leaveTable(t.tableId, 35000, true);
@@ -3320,13 +3499,14 @@
       }
     }
 
-    // 4c. Already in the best available room (or only 1 room exists) -> create our own standard rated 100pt table!
+    // 4c. Already in the best available room (or only 1 room exists) -> create our own standard rated table!
     if (sawLobbySnapshotInRoom || timeInRoomMs >= 6000) {
       lastJoinActionAt = now;
       pendingCreateTableAt = now;
       createdByUsTableId = null;
       lobbyIdleSince = 0;
-      autoJoinStatus = `${roomTag}Creating standard rated 100pt table…`;
+      const createPts = roomPrefers75PtStandard() ? 75 : 100;
+      autoJoinStatus = `${roomTag}Creating standard rated ${createPts}pt table…`;
       sendWsInts([71]);
       publishState(false);
     } else {

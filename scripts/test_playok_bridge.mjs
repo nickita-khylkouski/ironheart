@@ -2767,4 +2767,156 @@ const playState = {
   assert.ok(hHost.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 965), "2000+ host must leave unfilled ttype=7 table after 40s to re-check lobby");
   console.log("PASS Test 58: 2000-2200 Elo EV math, 100pt vs 75pt selection, seated stability, and 1800+ host floor");
 }
-console.log("All 58 PlayOK simulation tests passed");
+{
+  // Test 59: Live Amsterdam lobby & leaveTable fixes:
+  // A) Client-initiated leaveTable finalizes on op=72 / op=70 without op=74 and never triggers 30s leave_table_stuck reload.
+  // B) 2042 Elo joins real Amsterdam 75pt 1800+ tables (3/4 1846/1911/1827 & 2/4 2066/1827) while rejecting 1706/1708 traps.
+  // C) Host counts IDLE eligible players (picks ttype=7 over dead ttype=8 when <12 idle 1950+), adopts 75pt in >=65% 75pt rooms,
+  //    and stays seated when an 1815 player sits in seat 2 of its 1800+ table.
+
+  // Part A1: op=72 table removal after client [73, tid] finalizes cleanly with zero reload
+  const hLeave = createHarness();
+  hLeave.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hLeave.serverSend({ i: [31], s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3", "set_tab_gt", "5 7 10 15"] });
+  hLeave.serverSend({ i: [33, 2042] });
+  hLeave.serverSend({ i: [32, 0], s: ["#100... (140)"] });
+  hLeave.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 2042,
+      0, 0, 1850, 0, 0, 1910, 0, 0, 1980, 0, 0, 2060,
+    ],
+    s: ["nickitak", "p1", "p2", "p3", "p4"],
+  });
+  hLeave.serverSend({ i: [71, -1, 0], s: [] });
+  hLeave.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hLeave.serverSend({ i: [73, 970] });
+  hLeave.serverSend({ i: [70, 970, 7, 1, 0, 0, 0], s: ["100, 7m", "nickitak", "", "", ""] });
+  hLeave.serverSend({ i: [88, 970, 5, 4, 0] });
+  hLeave.clearSent();
+  hLeave.advance(42000);
+  assert.ok(hLeave.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 970), "host must send [73, 970] on timeout");
+  // PlayOK server does NOT echo op=74 for client-initiated leave; it removes empty table via op=72!
+  hLeave.serverSend({ i: [72, 970] });
+  hLeave.advance(35000);
+  assert.equal(hLeave.reloadCount, 0, "op=72 after client [73] must finalize cleanly with ZERO leave_table_stuck reloads");
+  assert.equal(
+    hLeave.postedEvents.some((e) => e.event === "watchdog_recovery" && e.reason === "leave_table_stuck"),
+    false,
+    "must never fire leave_table_stuck after op=72"
+  );
+
+  // Part A2: op=70 removing nickitak from a multi-player table after client [73, tid] finalizes cleanly with zero reload
+  const hLeaveMulti = createHarness();
+  hLeaveMulti.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hLeaveMulti.serverSend({ i: [31], s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3"] });
+  hLeaveMulti.serverSend({ i: [33, 2042] });
+  hLeaveMulti.serverSend({ i: [32, 0], s: ["#100... (140)"] });
+  hLeaveMulti.serverSend({
+    i: [27, 3, 0, 0, 972, 2042, 0, 972, 1650],
+    s: ["nickitak", "low1"],
+  });
+  hLeaveMulti.serverSend({ i: [70, 972, 0, 1, 1, 0, 0], s: ["75, 7m", "nickitak", "low1", "", ""] });
+  hLeaveMulti.serverSend({ i: [73, 972] });
+  hLeaveMulti.serverSend({ i: [88, 972, 4, 4, 0] });
+  hLeaveMulti.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.ok(hLeaveMulti.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 972), "must leave low-Elo #972");
+  // Server updates #972 via op=70 without nickitak (and no op=74!)
+  hLeaveMulti.serverSend({ i: [70, 972, 0, 0, 1, 0, 0], s: ["75, 7m", "", "low1", "", ""] });
+  hLeaveMulti.advance(35000);
+  assert.equal(hLeaveMulti.reloadCount, 0, "op=70 removing us after [73] must finalize cleanly with ZERO reload");
+
+  // Part B: 2042 Elo in Amsterdam (~1575 avg room) joins real 75pt 1846/1911/1827 (3/4) and 2066/1827 (2/4), rejects 1706/1708
+  const hLive = createHarness();
+  hLive.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hLive.serverSend({ i: [31], s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3"] });
+  hLive.serverSend({ i: [33, 2042] });
+  hLive.serverSend({ i: [32, 0], s: ["#100... (268)"] });
+  hLive.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 2042,
+      0, 114, 1706, 0, 114, 1708,
+      0, 130, 1846, 0, 130, 1911, 0, 130, 1827,
+      0, 0, 1420, 0, 0, 1480, 0, 0, 1510, 0, 0, 1550, 0, 0, 1490,
+    ],
+    s: ["nickitak", "lowA", "lowB", "m1", "m2", "m3", "r1", "r2", "r3", "r4", "r5"],
+  });
+  hLive.serverSend({ i: [70, 114, 0, 1, 1, 0, 0], s: ["75, 7m", "lowA", "lowB", "", ""] });
+  hLive.serverSend({ i: [70, 130, 0, 1, 1, 1, 0], s: ["75, 7m", "m1", "m2", "m3", ""] });
+  hLive.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.equal(hLive.latestState.lobby_std_open, 1, "must accept real 3/4 1846/1911/1827 #130 and reject 1706/1708 #114");
+  assert.equal(hLive.sentPackets.find((p) => p.i[0] === 72)?.i[1], 130, "must join #130 (1846/1911/1827 75pt 7m)");
+
+  const hLive2 = createHarness();
+  hLive2.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hLive2.serverSend({ i: [31], s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3"] });
+  hLive2.serverSend({ i: [33, 2042] });
+  hLive2.serverSend({ i: [32, 0], s: ["#100... (268)"] });
+  hLive2.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 2042,
+      0, 130, 2066, 0, 130, 1827,
+      0, 0, 1420, 0, 0, 1480, 0, 0, 1510, 0, 0, 1550, 0, 0, 1490,
+    ],
+    s: ["nickitak", "g1", "g2", "r1", "r2", "r3", "r4", "r5"],
+  });
+  hLive2.serverSend({ i: [70, 130, 0, 1, 1, 0, 0], s: ["75, 7m", "g1", "g2", "", ""] });
+  hLive2.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.equal(hLive2.sentPackets.find((p) => p.i[0] === 72)?.i[1], 130, "must join 2/4 2066/1827 #130 instead of projecting 1575 roomAvg");
+
+  // Part C: Amsterdam host meta — 20 busy 1950+ players + only 8 idle 1950+ + 13 idle 1800+, 5/6 active std tables are 75pt
+  // -> host MUST pick ttype=7 (1800+) & nop=75, AND MUST NOT flee when an 1815 player sits in seat 2!
+  const hMeta = createHarness();
+  hMeta.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hMeta.serverSend({ i: [31], s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3", "set_tab_gt", "5 7 10 15"] });
+  hMeta.serverSend({ i: [33, 2042] });
+  hMeta.serverSend({ i: [32, 0], s: ["#100... (268)"] });
+  const op27i = [27, 3, 0, 0, 0, 2042];
+  const op27s = ["nickitak"];
+  hMeta.serverSend({ i: [71, -1, 0], s: [] });
+  // 20 busy 2000+ players at 5 full 75pt tables (#101..#105) + 4 busy at 1 full 100pt table (#106)
+  for (let t = 0; t < 6; t++) {
+    const tid = 101 + t;
+    const names = [];
+    for (let s = 0; s < 4; s++) {
+      const nm = `busy_${tid}_${s}`;
+      op27i.push(0, tid, 1980 + s * 20);
+      op27s.push(nm);
+      names.push(nm);
+    }
+    const pts = t < 5 ? "75, 7m" : "100, 7m";
+    hMeta.serverSend({ i: [70, tid, 0, 1, 1, 1, 1], s: [pts, ...names] });
+  }
+  // 8 idle 1950+ players + 5 idle 1800-1949 players (total 13 idle 1800+, only 8 idle 1950+ < 12)
+  for (let k = 0; k < 8; k++) {
+    op27i.push(0, 0, 1960 + k * 15);
+    op27s.push(`idleHi${k}`);
+  }
+  for (let k = 0; k < 5; k++) {
+    op27i.push(0, 0, 1815 + k * 25);
+    op27s.push(`idleMid${k}`);
+  }
+  hMeta.serverSend({ i: op27i, s: op27s });
+  hMeta.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hMeta.advance(3000);
+  hMeta.clearSent();
+  hMeta.serverSend({ i: [73, 199] });
+  hMeta.serverSend({ i: [70, 199, 0, 1, 0, 0, 0], s: ["100, 10m", "nickitak", "", "", ""] });
+  hMeta.serverSend({ i: [88, 199, 5, 4, 0] });
+  const metaOpts = new Map(hMeta.sentPackets.filter((p) => p.i[0] === 82 && p.i[1] === 199).map((p) => [p.s[0], p.i[2]]));
+  assert.equal(metaOpts.get("ttype"), 7, "with 24 busy + only 8 idle 1950+, host must pick ttype=7 (1800+), not dead ttype=8 (1950+)");
+  assert.equal(metaOpts.get("nop"), 75, "in >=65% 75pt room, host must immediately choose 75pt");
+  // Now 1815 player sits in seat 2 of our 1800+ gated table -> MUST STAY SEATED!
+  hMeta.clearSent();
+  hMeta.serverSend({ i: [70, 199, 7, 1, 1, 0, 0], s: ["75, 7m", "nickitak", "idleMid0", "", ""] });
+  hMeta.advance(5000);
+  assert.equal(
+    hMeta.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 199),
+    false,
+    "host at 1800+ gated table must NOT flee when first 1815 opponent sits in seat 2"
+  );
+  console.log("PASS Test 59: Live Amsterdam leaveTable op=72/op=70 close, 2042 75pt joins, and idle-pool 1800+/75pt hosting");
+}
+console.log("All 59 PlayOK simulation tests passed");
