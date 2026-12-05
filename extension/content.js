@@ -850,7 +850,16 @@
       const stillSameKey = expectedKey === null || lastEvalKey === expectedKey;
       if (!stillSamePhase || !stillSameKey) return;
 
-      const wantDeal = settings.autoDeal && !latestState.auto_join_paused && (expectedPhase === "deal" || expectedPhase === "hand_over");
+      const blockPlayOkDeal =
+        latestState.site === "playok" &&
+        expectedPhase === "deal" &&
+        (Boolean(latestState.auto_start_blocked) ||
+          (Boolean(latestState.jack_minus_10) && !settings.allowJack));
+      const wantDeal =
+        settings.autoDeal &&
+        !latestState.auto_join_paused &&
+        !blockPlayOkDeal &&
+        (expectedPhase === "deal" || expectedPhase === "hand_over");
       const wantPlay =
         settings.autoPlay &&
         (expectedPhase === "pass" ||
@@ -875,10 +884,29 @@
     const phase = latestState.phase;
 
     if (settings.autoDeal && (phase === "deal" || phase === "hand_over")) {
-      if (latestState.auto_join_paused) return;
+      const blockPlayOkDeal =
+        latestState.site === "playok" &&
+        phase === "deal" &&
+        (Boolean(latestState.auto_start_blocked) ||
+          (Boolean(latestState.jack_minus_10) && !settings.allowJack));
+      if (latestState.auto_join_paused || blockPlayOkDeal) return;
       autoTimer = setTimeout(() => {
         autoTimer = null;
-        if (!settings.autoDeal || !latestState || latestState.phase !== phase || latestState.auto_join_paused) return;
+        const stillBlocked =
+          latestState &&
+          latestState.site === "playok" &&
+          phase === "deal" &&
+          (Boolean(latestState.auto_start_blocked) ||
+            (Boolean(latestState.jack_minus_10) && !settings.allowJack));
+        if (
+          !settings.autoDeal ||
+          !latestState ||
+          latestState.phase !== phase ||
+          latestState.auto_join_paused ||
+          stillBlocked
+        ) {
+          return;
+        }
         sendToPage("DEAL_OR_NEXT");
         scheduleAutoRetry(phase, null);
       }, Math.max(400, settings.delayMs));

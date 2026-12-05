@@ -779,6 +779,13 @@ def _scale_playnet_policy_temp(net: PlayNetGPU, temp: float) -> None:
         net.policy_tactical.bias.mul_(inv_t)
 
 
+DEFAULT_ELO_ZOO_BANDS: tuple[dict[str, Any], ...] = (
+    {"tag": "elo1300_1550", "min_elo": 1300, "max_elo": 1550},
+    {"tag": "elo1600_1799", "min_elo": 1600, "max_elo": 1799},
+    {"tag": "elo1800p", "min_elo": 1800, "max_elo": 0},
+)
+
+
 def train_human_meta_play(
     bundle_path: str | Path,
     init_play_path: str | Path,
@@ -802,7 +809,9 @@ def train_human_meta_play(
     elo_w1800: float = 1.0,
     elo_w1900: float = 1.0,
     min_elo: int = 0,
+    max_elo: int = 0,
     min_elo_fallback_rows: int = 256,
+    val_min_elo_rows: int = 32,
     cd_symmetry_aug: bool = False,
     out_filename: str = "human_meta_play.ihbn",
 ) -> dict[str, Any]:
@@ -820,32 +829,63 @@ def train_human_meta_play(
 
     anchor = frozen_ihbn(init_raw, device)
 
-    # Optional GM Elo filtering (`min_elo > 0`) on train pool only (locked val split untouched).
+    def _elo_band_mask(pool: torch.Tensor) -> torch.Tensor:
+        elos = bundle.play["opp_rating"][pool]
+        mask = torch.ones_like(elos, dtype=torch.bool)
+        if min_elo > 0:
+            mask = mask & (elos >= int(min_elo))
+        if max_elo > 0:
+            mask = mask & (elos <= int(max_elo))
+        return mask
+
+    # Optional Elo band filtering (`min_elo > 0` and/or `max_elo > 0`) on train pool.
     base_train_pool = bundle.play_train_idx
     n_train_before_elo = int(base_train_pool.numel())
     min_elo_applied = 0
+    max_elo_applied = 0
     elo_fallback_boost = 1.0
-    if min_elo > 0 and "opp_rating" in bundle.play:
-        pool_elo_all = bundle.play["opp_rating"][base_train_pool]
-        gm_mask = pool_elo_all >= int(min_elo)
-        n_gm_rows = int(gm_mask.sum().item())
-        if n_gm_rows >= max(1, int(min_elo_fallback_rows)):
-            base_train_pool = base_train_pool[gm_mask]
+    if (min_elo > 0 or max_elo > 0) and "opp_rating" in bundle.play:
+        band_mask = _elo_band_mask(base_train_pool)
+        n_band_rows = int(band_mask.sum().item())
+        if n_band_rows >= max(1, int(min_elo_fallback_rows)):
+            base_train_pool = base_train_pool[band_mask]
             min_elo_applied = int(min_elo)
-        elif n_gm_rows > 0 and int(min_elo_fallback_rows) <= 0:
-            base_train_pool = base_train_pool[gm_mask]
+            max_elo_applied = int(max_elo)
+        elif n_band_rows > 0 and int(min_elo_fallback_rows) <= 0:
+            base_train_pool = base_train_pool[band_mask]
             min_elo_applied = int(min_elo)
+            max_elo_applied = int(max_elo)
         else:
-            # Graceful fallback when strict >= min_elo corpus is still small: keep all train plays
-            # and heavily upweight any rows >= min_elo so the model stays well-regularized.
+            # Graceful fallback when strict Elo band corpus is still small: keep all train plays
+            # and heavily upweight in-band rows so the model stays well-regularized.
             elo_fallback_boost = max(4.0, float(elo_w1700) * 2.0)
             print(
-                f"[human-meta-play] WARN: only {n_gm_rows} train plays have opp_rating >= {min_elo} "
+                f"[human-meta-play] WARN: only {n_band_rows} train plays in Elo band [{min_elo}, {max_elo or 'inf'}] "
                 f"(< fallback threshold {min_elo_fallback_rows}); keeping all {n_train_before_elo} train plays "
-                f"and upweighting >= {min_elo} by {elo_fallback_boost:.1f}x.",
+                f"and upweighting in-band rows by {elo_fallback_boost:.1f}x.",
                 flush=True,
             )
     n_train_after_elo = int(base_train_pool.numel())
+
+    # Phase 0C-1 P1: Elo-matched validation split so checkpoint selection aligns with the
+    # target clone Elo band (safe fallback to unfiltered val if filtered val < val_min_elo_rows).
+    val_pool_all = bundle.play_val_idx
+    n_val_before_elo = int(val_pool_all.numel())
+    val_pool = val_pool_all
+    val_elo_matched = False
+    if (min_elo > 0 or max_elo > 0) and "opp_rating" in bundle.play and n_val_before_elo > 0:
+        val_mask = _elo_band_mask(val_pool_all)
+        n_val_band = int(val_mask.sum().item())
+        if n_val_band >= max(1, int(val_min_elo_rows)):
+            val_pool = val_pool_all[val_mask]
+            val_elo_matched = True
+        else:
+            print(
+                f"[human-meta-play] WARN: only {n_val_band} val plays in Elo band [{min_elo}, {max_elo or 'inf'}] "
+                f"(< {val_min_elo_rows}); falling back to unfiltered val split ({n_val_before_elo} rows).",
+                flush=True,
+            )
+    n_val_after_elo = int(val_pool.numel())
 
     def _make_net() -> PlayNetGPU:
         m = PlayNetGPU(arch=arch, with_aux=False).to(device)
@@ -900,9 +940,10 @@ def train_human_meta_play(
                         torch.maximum(sample_weights, torch.full_like(sample_weights, float(w))),
                         sample_weights,
                     )
-            if elo_fallback_boost > 1.0 and min_elo > 0:
+            if elo_fallback_boost > 1.0 and (min_elo > 0 or max_elo > 0):
+                in_band = _elo_band_mask(train_pool)
                 sample_weights = torch.where(
-                    pool_elo >= int(min_elo),
+                    in_band,
                     torch.maximum(sample_weights, torch.full_like(sample_weights, float(elo_fallback_boost))),
                     sample_weights,
                 )
@@ -933,7 +974,8 @@ def train_human_meta_play(
             print(
                 f"[human-meta-play] device={device} arch={arch} freeze_trunk={freeze_trunk} "
                 f"ema={ema_decay} cal_T={calibrate_temp} cd_sym={cd_symmetry_aug} "
-                f"min_elo={min_elo_applied}/{min_elo} elo_w=({elo_w1600},{elo_w1700},{elo_w1800},{elo_w1900}) "
+                f"elo_band=[{min_elo_applied}/{min_elo}, {max_elo_applied}/{max_elo}] val_matched={val_elo_matched} "
+                f"elo_w=({elo_w1600},{elo_w1700},{elo_w1800},{elo_w1900}) "
                 f"train_n={train_pool.numel()} val_n={eval_data['action'].numel()} | "
                 f"base val_nll={base_m['val_nll']:.4f} val_top1={base_m['val_top1']*100:.2f}%"
             )
@@ -1023,7 +1065,7 @@ def train_human_meta_play(
         ihbn_mod.read_ihbn(latest_raw_local)
         return best_raw_local, latest_raw_local, best_step_local, base_m
 
-    val_data = bundle.get_play_split("val", model_rules_id=rules_id)
+    val_data = bundle._gather_play(val_pool, model_rules_id=rules_id)
     best_raw, latest_raw, best_step, base_metrics = _run_loop(
         base_train_pool, val_data, steps, seed, verbose=True
     )
@@ -1067,22 +1109,30 @@ def train_human_meta_play(
     out_best.write_bytes(best_raw)
     out_latest.write_bytes(latest_raw)
 
-    # Verify quantized exported `.ihbn` on held-out PlayOK val split!
+    # Verify quantized exported `.ihbn` on Elo-matched (and unfiltered) held-out PlayOK val split!
     best_qnet = frozen_ihbn(best_raw, device)
-    if int(val_data["action"].numel()) > 0:
-        with torch.no_grad():
-            pol, _ = best_qnet(val_data["dense_208"], val_data["sparse_106"], val_data["tactical_24"], policy_only=True)
-            masked = pol.float().masked_fill(~val_data["legal_mask"], -1e9)
-            logp = F.log_softmax(masked, dim=1)
-            act = val_data["action"]
-            best_q_metrics = {
-                "val_nll": float(-logp.gather(1, act.unsqueeze(1)).mean().item()),
-                "val_top1": float((masked.argmax(dim=1) == act).float().mean().item()),
-                "val_top2": float((masked.topk(2, dim=1).indices == act.unsqueeze(1)).any(dim=1).float().mean().item()),
-                "val_n": int(act.numel()),
-            }
-    else:
-        best_q_metrics = {"val_nll": 0.0, "val_top1": 0.0, "val_top2": 0.0, "val_n": 0}
+
+    @torch.no_grad()
+    def _eval_q_dict(ev: dict[str, torch.Tensor]) -> dict[str, float]:
+        if int(ev["action"].numel()) <= 0:
+            return {"val_nll": 0.0, "val_top1": 0.0, "val_top2": 0.0, "val_n": 0}
+        pol, _ = best_qnet(ev["dense_208"], ev["sparse_106"], ev["tactical_24"], policy_only=True)
+        masked = pol.float().masked_fill(~ev["legal_mask"], -1e9)
+        logp = F.log_softmax(masked, dim=1)
+        act = ev["action"]
+        return {
+            "val_nll": float(-logp.gather(1, act.unsqueeze(1)).mean().item()),
+            "val_top1": float((masked.argmax(dim=1) == act).float().mean().item()),
+            "val_top2": float((masked.topk(2, dim=1).indices == act.unsqueeze(1)).any(dim=1).float().mean().item()),
+            "val_n": int(act.numel()),
+        }
+
+    best_q_metrics = _eval_q_dict(val_data)
+    best_q_all_val = (
+        _eval_q_dict(bundle._gather_play(val_pool_all, model_rules_id=rules_id))
+        if val_elo_matched
+        else best_q_metrics
+    )
     summary = {
         "recipe": "train-human-play",
         "base": base_metrics,
@@ -1092,16 +1142,23 @@ def train_human_meta_play(
         "cd_symmetry_aug": cd_symmetry_aug,
         "min_elo_requested": int(min_elo),
         "min_elo_applied": int(min_elo_applied),
+        "max_elo_requested": int(max_elo),
+        "max_elo_applied": int(max_elo_applied),
+        "val_elo_matched": bool(val_elo_matched),
         "n_train_rows_before_elo": n_train_before_elo,
         "n_train_rows_after_elo": n_train_after_elo,
+        "n_val_rows_before_elo": n_val_before_elo,
+        "n_val_rows_after_elo": n_val_after_elo,
         "elo_w1600": elo_w1600,
         "elo_w1700": elo_w1700,
         "elo_w1800": elo_w1800,
         "elo_w1900": elo_w1900,
         "best_quantized": best_q_metrics,
+        "best_quantized_all_val": best_q_all_val,
         "exported_ihbn": str(out_best),
         "latest_ihbn": str(out_latest),
     }
+    (out_p / f"{Path(out_filename).stem}_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (out_p / "train_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
@@ -1114,11 +1171,15 @@ def refresh_gm_human_clones(
     init_play_path: str | Path = REPO_ROOT / "models" / "play.ihbn",
     out_dir: str | Path = REPO_ROOT / "ml" / "checkpoints" / "gm_human_clones",
     min_elo: int = 1700,
+    max_elo: int = 0,
     min_elo_fallback_rows: int = 256,
+    val_min_elo_rows: int = 32,
     elo_w1600: float = 1.5,
     elo_w1700: float = 2.5,
     elo_w1800: float = 3.5,
     elo_w1900: float = 4.5,
+    train_elo_zoo: bool = False,
+    elo_zoo_bands: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
     cd_symmetry_aug: bool = True,
     steps: int = 600,
     batch_size: int = 512,
@@ -1134,7 +1195,7 @@ def refresh_gm_human_clones(
     device_str: str = "cuda",
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Automatic zero-leakage GM Human Clone refresh hook (for pre-8xB200 v13 League runs).
+    """Automatic zero-leakage GM Human Clone & 3-Clone Elo Zoo refresh hook.
 
     1. Ingests latest `playok_spectated_hands.jsonl` + `live_hands*.jsonl` via read-only
        `ml/human_data_pipeline.py` (`merge_human_logs`, `load_or_build_locked_val_uids`,
@@ -1143,8 +1204,10 @@ def refresh_gm_human_clones(
     2. Fits fresh `EmpiricalHumanPassModel` on non-val real passes (preserving fallback pass
        model if spectator-only inputs contain zero seat-0 passes).
     3. Retrains a fresh GM-filtered (`min_elo`, Elo-weighted) `HumanPlayNet` with exact
-       post-trick-0 `C<->D` suit-symmetry augmentation, EMA, and train-only temperature
-       calibration (`human_meta_play_gm{min_elo}.ihbn`).
+       post-trick-0 `C<->D` suit-symmetry augmentation, EMA, Elo-matched validation selection,
+       and train-only temperature calibration (`human_meta_play_gm{min_elo}.ihbn`).
+    4. When `train_elo_zoo=True`, also trains the 3-clone Elo zoo (`1300-1550`, `1600-1799`,
+       `1800+`) so `GPUHumanCloneZoo` gets realistic multi-skill human diversity.
     """
     import human_data_pipeline as hdp
 
@@ -1256,10 +1319,60 @@ def refresh_gm_human_clones(
         elo_w1800=elo_w1800,
         elo_w1900=elo_w1900,
         min_elo=min_elo,
+        max_elo=max_elo,
         min_elo_fallback_rows=min_elo_fallback_rows,
+        val_min_elo_rows=val_min_elo_rows,
         cd_symmetry_aug=cd_symmetry_aug,
         out_filename=f"human_meta_play_{tag}.ihbn",
     )
+
+    elo_zoo_summaries: dict[str, Any] = {}
+    elo_zoo_ihbns: list[str] = []
+    if train_elo_zoo:
+        bands = list(elo_zoo_bands) if elo_zoo_bands is not None else list(DEFAULT_ELO_ZOO_BANDS)
+        for bi, band in enumerate(bands):
+            b_tag = str(band["tag"])
+            b_min = int(band.get("min_elo", 0))
+            b_max = int(band.get("max_elo", 0))
+            # Bounded lower/mid bands use uniform sampling within band; top open-ended band keeps GM Elo weighting
+            use_gm_w = (b_max == 0 and b_min >= 1700)
+            b_sum = train_human_meta_play(
+                bundle_path=out_bundle_pt,
+                init_play_path=init_play_path,
+                out_dir=out_p,
+                device_str=device_str,
+                steps=steps,
+                batch_size=batch_size,
+                lr=lr,
+                kl_anchor=kl_anchor,
+                label_smoothing=label_smoothing,
+                qat=qat,
+                eval_every=eval_every,
+                seed=seed + 101 * (bi + 1),
+                ema_decay=ema_decay,
+                calibrate_temp=calibrate_temp,
+                elo_w1600=elo_w1600 if use_gm_w else 1.0,
+                elo_w1700=elo_w1700 if use_gm_w else 1.0,
+                elo_w1800=elo_w1800 if use_gm_w else 1.0,
+                elo_w1900=elo_w1900 if use_gm_w else 1.0,
+                min_elo=b_min,
+                max_elo=b_max,
+                min_elo_fallback_rows=min_elo_fallback_rows,
+                val_min_elo_rows=val_min_elo_rows,
+                cd_symmetry_aug=cd_symmetry_aug,
+                out_filename=f"human_meta_play_{b_tag}.ihbn",
+            )
+            elo_zoo_summaries[b_tag] = b_sum
+            elo_zoo_ihbns.append(str(b_sum["exported_ihbn"]))
+
+    artifacts: dict[str, Any] = {
+        "human_play_ihbn": play_summary["exported_ihbn"],
+        "human_bundle_pt": str(out_bundle_pt),
+        "human_train_jsonl": str(out_train_jsonl),
+    }
+    if elo_zoo_ihbns:
+        artifacts["elo_zoo_play_ihbns"] = elo_zoo_ihbns
+        artifacts["human_play_paths"] = ",".join(elo_zoo_ihbns)
 
     summary = {
         "recipe": "refresh-gm-clones",
@@ -1272,11 +1385,8 @@ def refresh_gm_human_clones(
         "dataset_stats": stats,
         "bundle_meta": bundle_meta,
         "play_summary": play_summary,
-        "artifacts": {
-            "human_play_ihbn": play_summary["exported_ihbn"],
-            "human_bundle_pt": str(out_bundle_pt),
-            "human_train_jsonl": str(out_train_jsonl),
-        },
+        "elo_zoo_summaries": elo_zoo_summaries,
+        "artifacts": artifacts,
     }
     (out_p / "gm_refresh_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
@@ -1652,7 +1762,8 @@ def main(argv: list[str] | None = None) -> int:
     p_hp.add_argument("--ema-decay", type=float, default=0.0)
     p_hp.add_argument("--calibrate-temp", action="store_true")
     p_hp.add_argument("--cd-sym", action="store_true", help="Enable exact post-trick-0 C<->D suit-symmetry augmentation")
-    p_hp.add_argument("--min-elo", type=int, default=0, help="Filter training human plays to opp_rating >= min_elo")
+    p_hp.add_argument("--min-elo", type=int, default=0, help="Filter human plays to opp_rating >= min_elo")
+    p_hp.add_argument("--max-elo", type=int, default=0, help="Optional upper Elo bound (opp_rating <= max_elo)")
     p_hp.add_argument("--elo-w1600", type=float, default=1.0)
     p_hp.add_argument("--elo-w1700", type=float, default=1.0)
     p_hp.add_argument("--elo-w1800", type=float, default=1.0)
@@ -1661,7 +1772,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_gm = sub.add_parser(
         "refresh-gm-clones",
-        help="Zero-leakage GM corpus merge + EmpiricalHumanPassModel refit + fresh GM HumanPlayNet retrain",
+        help="Zero-leakage GM corpus merge + EmpiricalHumanPassModel refit + fresh GM HumanPlayNet / 3-Clone Elo Zoo retrain",
     )
     p_gm.add_argument("--input", action="append", default=None, help="Input PlayOK JSONL file(s)")
     p_gm.add_argument("--val-manifest", default=str(REPO_ROOT / "ml" / "data" / "locked_playok_val_uids.json"))
@@ -1669,6 +1780,8 @@ def main(argv: list[str] | None = None) -> int:
     p_gm.add_argument("--init-play", default=str(REPO_ROOT / "models" / "play.ihbn"))
     p_gm.add_argument("--out-dir", default=str(REPO_ROOT / "ml" / "checkpoints" / "gm_human_clones"))
     p_gm.add_argument("--min-elo", type=int, default=1700)
+    p_gm.add_argument("--max-elo", type=int, default=0)
+    p_gm.add_argument("--elo-zoo", action="store_true", help="Also train 3-clone Elo zoo (1300-1550, 1600-1799, 1800+)")
     p_gm.add_argument("--min-elo-fallback-rows", type=int, default=256)
     p_gm.add_argument("--elo-w1600", type=float, default=1.5)
     p_gm.add_argument("--elo-w1700", type=float, default=2.5)
@@ -1728,7 +1841,7 @@ def main(argv: list[str] | None = None) -> int:
             ema_decay=args.ema_decay, calibrate_temp=args.calibrate_temp,
             elo_w1600=args.elo_w1600, elo_w1700=args.elo_w1700,
             elo_w1800=args.elo_w1800, elo_w1900=args.elo_w1900,
-            min_elo=args.min_elo, cd_symmetry_aug=args.cd_sym,
+            min_elo=args.min_elo, max_elo=args.max_elo, cd_symmetry_aug=args.cd_sym,
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -1740,6 +1853,8 @@ def main(argv: list[str] | None = None) -> int:
             init_play_path=args.init_play,
             out_dir=args.out_dir,
             min_elo=args.min_elo,
+            max_elo=args.max_elo,
+            train_elo_zoo=args.elo_zoo,
             min_elo_fallback_rows=args.min_elo_fallback_rows,
             elo_w1600=args.elo_w1600,
             elo_w1700=args.elo_w1700,

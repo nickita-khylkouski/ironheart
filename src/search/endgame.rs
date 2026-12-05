@@ -51,9 +51,64 @@ pub const DEFAULT_NODE_LIMIT: u64 = 2_000_000;
 /// Maximum possible utility of any seat (a guaranteed match win).
 pub const MAX_UTILITY: f32 = 100.0;
 
-/// Prefer the acting seat, then the next seats clockwise on exact utility ties.
+#[inline(always)]
+fn sort3_desc(mut a: f32, mut b: f32, mut c: f32) -> [f32; 3] {
+    if a < b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if b < c {
+        std::mem::swap(&mut b, &mut c);
+    }
+    if a < b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    [a, b, c]
+}
+
+#[inline(always)]
+fn norm_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline(always)]
+fn utility_tie_hash(u: [f32; 4], player: usize) -> u64 {
+    let w0 = (norm_f32_bits(u[0]) as u64) | ((norm_f32_bits(u[1]) as u64) << 32);
+    let w1 = (norm_f32_bits(u[2]) as u64) | ((norm_f32_bits(u[3]) as u64) << 32);
+    let h = mix64(w0 ^ ((player as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+    mix64(h ^ w1.rotate_left(17))
+}
+
+/// Strict total order for Max^n utility vectors from `player`'s perspective:
+/// 1. Strictly higher `u[player]` wins.
+/// 2. On exact tie, prefer lexicographically SMALLER sorted-descending opponent
+///    utilities `[hi, mid, lo]` (anti-kingmaker, 100% permutation-invariant).
+/// 3. On exact seat-permutation ties, break deterministically via SplitMix64
+///    without systematically favoring the clockwise seat `(player + 1) & 3`.
+#[inline]
 fn prefers(candidate: [f32; 4], current: [f32; 4], player: usize) -> bool {
-    for offset in 0..4 {
+    if candidate[player] != current[player] {
+        return candidate[player] > current[player];
+    }
+    let o1 = (player + 1) & 3;
+    let o2 = (player + 2) & 3;
+    let o3 = (player + 3) & 3;
+    let cand_opps = sort3_desc(candidate[o1], candidate[o2], candidate[o3]);
+    let curr_opps = sort3_desc(current[o1], current[o2], current[o3]);
+    for i in 0..3 {
+        if cand_opps[i] != curr_opps[i] {
+            return cand_opps[i] < curr_opps[i];
+        }
+    }
+    let hc = utility_tie_hash(candidate, player);
+    let hb = utility_tie_hash(current, player);
+    if hc != hb {
+        return hc > hb;
+    }
+    for offset in 1..4 {
         let seat = (player + offset) & 3;
         if candidate[seat] != current[seat] {
             return candidate[seat] > current[seat];
@@ -2440,11 +2495,7 @@ mod tests {
             let child = st.apply(c);
             let (v, uq) = oracle_search(&child);
             unique = unique && uq;
-            let mut candidate_order = v;
-            let mut incumbent_order = best;
-            candidate_order.rotate_left(player);
-            incumbent_order.rotate_left(player);
-            if !have_best || candidate_order > incumbent_order {
+            if !have_best || prefers(v, best, player) {
                 best = v;
                 have_best = true;
             }
@@ -3430,10 +3481,13 @@ mod tests {
             }
 
             for p in 0..4 {
-                let maximum = allocations.iter().max_by_key(|u| {
-                    std::array::from_fn::<_, 4, _>(|i| u[(p + i) & 3].to_bits())
-                }).unwrap();
-                assert_eq!(lex[p], *maximum);
+                let mut maximum = allocations[0];
+                for &u in &allocations[1..] {
+                    if prefers(u, maximum, p) {
+                        maximum = u;
+                    }
+                }
+                assert_eq!(lex[p], maximum);
                 assert!(
                     (ub[p] - true_max[p]).abs() < 1e-5,
                     "case {case} ub[{p}]: got {} vs true {}",

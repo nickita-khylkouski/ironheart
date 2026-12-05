@@ -304,6 +304,17 @@ def _preflight_and_resolve_vol_assets(
     )
 
 
+def _discover_elo_zoo_play_paths() -> str:
+    """Auto-discover published 3-clone Elo zoo IHBNs on /vol/data when present."""
+    cands = (
+        "/vol/data/human_meta_play_elo1300_1550.ihbn",
+        "/vol/data/human_meta_play_elo1600_1799.ihbn",
+        "/vol/data/human_meta_play_elo1800p.ihbn",
+    )
+    found = [p for p in cands if Path(p).is_file()]
+    return ",".join(found) if len(found) >= 2 else ""
+
+
 def _resolve_v13_league_params(
     *,
     v13_league: bool,
@@ -318,15 +329,39 @@ def _resolve_v13_league_params(
     trick_stratified_adv: bool,
     w_aux_hand_pts: float,
     w_aux_moon_brier: float,
+    v13_mode: bool = False,
+    mixed_targets: bool = False,
+    pass_mask_frac: float | None = None,
+    cohort_oracle: bool = False,
+    w_rnad_kl: float | None = None,
+    w_distill_end: float | None = None,
 ) -> dict[str, Any]:
-    """Apply `--v13-league` preset defaults cleanly without overriding explicit flags."""
+    """Apply `--v13-league` Phase 0C-1 preset defaults cleanly without overriding explicit flags."""
+    eff_rnad_eta = multistep_rnad_eta if multistep_rnad_eta > 0.0 else (0.05 if v13_league else 0.0)
+    if w_rnad_kl is not None:
+        eff_w_rnad_kl = float(w_rnad_kl)
+    else:
+        eff_w_rnad_kl = 0.0 if (v13_league and eff_rnad_eta > 0.0) else 0.10
+    if w_distill_end is not None:
+        eff_w_distill_end = float(w_distill_end)
+    else:
+        eff_w_distill_end = 0.0 if v13_league else 0.05
+    eff_pass_mask_frac = (
+        float(pass_mask_frac)
+        if pass_mask_frac is not None
+        else (0.15 if v13_league else 0.0)
+    )
     return {
+        "v13_mode": bool(v13_mode or v13_league),
+        "mixed_targets": bool(mixed_targets or v13_league),
+        "pass_mask_frac": eff_pass_mask_frac,
+        "cohort_oracle": bool(cohort_oracle or v13_league),
         "human_zoo_frac": human_zoo_frac if human_zoo_frac > 0.0 else (0.30 if v13_league else 0.0),
         "human_zoo_mixed_frac": float(human_zoo_mixed_frac),
         "human_play_paths": human_play_paths,
         "human_pass_paths": human_pass_paths,
         "pfsp_beta": pfsp_beta if pfsp_beta > 0.0 else (1.5 if v13_league else 0.0),
-        "multistep_rnad_eta": multistep_rnad_eta if multistep_rnad_eta > 0.0 else (0.05 if v13_league else 0.0),
+        "multistep_rnad_eta": eff_rnad_eta,
         "value_target_mode": (
             value_target_mode
             if value_target_mode != "mc"
@@ -336,6 +371,8 @@ def _resolve_v13_league_params(
         "trick_stratified_adv": bool(trick_stratified_adv or v13_league),
         "w_aux_hand_pts": w_aux_hand_pts if w_aux_hand_pts > 0.0 else (0.50 if v13_league else 0.0),
         "w_aux_moon_brier": w_aux_moon_brier if w_aux_moon_brier > 0.0 else (0.35 if v13_league else 0.0),
+        "w_rnad_kl": eff_w_rnad_kl,
+        "w_distill_end": eff_w_distill_end,
     }
 
 
@@ -359,6 +396,10 @@ def _run_v12_single_impl(
     frac_human: float = 0.45,
     frac_heur: float = 0.15,
     v13_league: bool = False,
+    v13_mode: bool = False,
+    mixed_targets: bool = False,
+    pass_mask_frac: float | None = None,
+    cohort_oracle: bool = False,
     human_zoo_frac: float = 0.0,
     human_zoo_mixed_frac: float = 0.30,
     human_play_paths: str = "",
@@ -375,9 +416,9 @@ def _run_v12_single_impl(
     real_playok_frac: float = 0.01,
     w_ppo: float = 0.50,
     moon_threat_weight: float = 2.0,
-    w_rnad_kl: float = 0.10,
+    w_rnad_kl: float | None = None,
     w_distill_start: float = 0.50,
-    w_distill_end: float = 0.05,
+    w_distill_end: float | None = None,
     exact_dp_every: int = 64,
     exact_dp_rows: int = 32,
     eval_every: int = 100,
@@ -431,11 +472,16 @@ def _run_v12_single_impl(
     if n_heads > 0:
         arch_kwargs["n_heads"] = int(n_heads)
 
+    eff_human_play_paths = human_play_paths or (_discover_elo_zoo_play_paths() if v13_league else "")
     v13_kw = _resolve_v13_league_params(
         v13_league=v13_league,
+        v13_mode=v13_mode,
+        mixed_targets=mixed_targets,
+        pass_mask_frac=pass_mask_frac,
+        cohort_oracle=cohort_oracle,
         human_zoo_frac=human_zoo_frac,
         human_zoo_mixed_frac=human_zoo_mixed_frac,
-        human_play_paths=human_play_paths,
+        human_play_paths=eff_human_play_paths,
         human_pass_paths=human_pass_paths,
         pfsp_beta=pfsp_beta,
         multistep_rnad_eta=multistep_rnad_eta,
@@ -444,6 +490,8 @@ def _run_v12_single_impl(
         trick_stratified_adv=trick_stratified_adv,
         w_aux_hand_pts=w_aux_hand_pts,
         w_aux_moon_brier=w_aux_moon_brier,
+        w_rnad_kl=w_rnad_kl,
+        w_distill_end=w_distill_end,
     )
 
     eff_wall_min = max_wall_minutes if max_wall_minutes > 0.0 else default_wall_minutes
@@ -469,6 +517,10 @@ def _run_v12_single_impl(
         frac_league=frac_league,
         frac_human=frac_human,
         frac_heur=frac_heur,
+        v13_mode=v13_kw["v13_mode"],
+        mixed_targets=v13_kw["mixed_targets"],
+        pass_mask_frac=v13_kw["pass_mask_frac"],
+        cohort_oracle=v13_kw["cohort_oracle"],
         human_zoo_frac=v13_kw["human_zoo_frac"],
         human_zoo_mixed_frac=v13_kw["human_zoo_mixed_frac"],
         human_play_paths=v13_kw["human_play_paths"],
@@ -485,9 +537,9 @@ def _run_v12_single_impl(
         real_playok_frac=real_playok_frac,
         w_ppo=w_ppo,
         moon_threat_weight=moon_threat_weight,
-        w_rnad_kl=w_rnad_kl,
+        w_rnad_kl=v13_kw["w_rnad_kl"],
         w_distill_start=w_distill_start,
-        w_distill_end=w_distill_end,
+        w_distill_end=v13_kw["w_distill_end"],
         exact_dp_every=exact_dp_every,
         exact_dp_rows=exact_dp_rows,
         eval_every=eval_every,
@@ -563,6 +615,10 @@ def _build_ddp_torchrun_cmd(
     frac_human: float,
     frac_heur: float,
     v13_league: bool = False,
+    v13_mode: bool = False,
+    mixed_targets: bool = False,
+    pass_mask_frac: float | None = None,
+    cohort_oracle: bool = False,
     human_zoo_frac: float = 0.0,
     human_zoo_mixed_frac: float = 0.30,
     human_play_paths: str = "",
@@ -579,9 +635,9 @@ def _build_ddp_torchrun_cmd(
     real_playok_frac: float,
     w_ppo: float,
     moon_threat_weight: float,
-    w_rnad_kl: float,
+    w_rnad_kl: float | None,
     w_distill_start: float,
-    w_distill_end: float,
+    w_distill_end: float | None,
     exact_dp_every: int,
     exact_dp_rows: int,
     eval_every: int,
@@ -607,6 +663,10 @@ def _build_ddp_torchrun_cmd(
 ) -> list[str]:
     v13_kw = _resolve_v13_league_params(
         v13_league=v13_league,
+        v13_mode=v13_mode,
+        mixed_targets=mixed_targets,
+        pass_mask_frac=pass_mask_frac,
+        cohort_oracle=cohort_oracle,
         human_zoo_frac=human_zoo_frac,
         human_zoo_mixed_frac=human_zoo_mixed_frac,
         human_play_paths=human_play_paths,
@@ -618,6 +678,8 @@ def _build_ddp_torchrun_cmd(
         trick_stratified_adv=trick_stratified_adv,
         w_aux_hand_pts=w_aux_hand_pts,
         w_aux_moon_brier=w_aux_moon_brier,
+        w_rnad_kl=w_rnad_kl,
+        w_distill_end=w_distill_end,
     )
     cmd = [
         "torchrun",
@@ -642,9 +704,9 @@ def _build_ddp_torchrun_cmd(
         "--real-playok-frac", str(real_playok_frac),
         "--w-ppo", str(w_ppo),
         "--moon-threat-weight", str(moon_threat_weight),
-        "--w-rnad-kl", str(w_rnad_kl),
+        "--w-rnad-kl", str(v13_kw["w_rnad_kl"]),
         "--w-distill-start", str(w_distill_start),
-        "--w-distill-end", str(w_distill_end),
+        "--w-distill-end", str(v13_kw["w_distill_end"]),
         "--exact-dp-every", str(exact_dp_every),
         "--exact-dp-rows", str(exact_dp_rows),
         "--eval-every", str(eval_every),
@@ -667,6 +729,14 @@ def _build_ddp_torchrun_cmd(
         cmd += ["--fp8-linear", "--fp8-recipe", fp8_recipe]
     if async_rollout:
         cmd.append("--async-rollout")
+    if v13_kw["v13_mode"]:
+        cmd.append("--v13-mode")
+    if v13_kw["mixed_targets"]:
+        cmd.append("--mixed-targets")
+    if v13_kw["cohort_oracle"]:
+        cmd.append("--cohort-oracle")
+    if v13_kw["pass_mask_frac"] > 0.0:
+        cmd += ["--pass-mask-frac", str(v13_kw["pass_mask_frac"])]
     if v13_kw["human_zoo_frac"] > 0.0:
         cmd += [
             "--human-zoo-frac", str(v13_kw["human_zoo_frac"]),
@@ -1182,6 +1252,282 @@ def run_v12_single_b200(
 
 
 @app.function(
+    image=image_blackwell,
+    gpu="B200",
+    timeout=14400,
+    volumes={"/vol": vol},
+)
+def run_v13_b200_1(
+    arch: str = "v4c",
+    d_model: int = 384,
+    n_heads: int = 6,
+    run_name: str = "v13_b200_1_v4c",
+    total_steps: int = 3000,
+    batch_games: int = 4096,
+    minibatch_size: int = 8192,
+    steps_per_rollout: int = 24,
+    lr: float = 4e-4,
+    lr_min: float = 3e-5,
+    warmup_steps: int = 50,
+    auto_scale_lr: bool = True,
+    weight_decay: float = 3e-2,
+    frac_self: float = 0.25,
+    frac_league: float = 0.15,
+    frac_human: float = 0.45,
+    frac_heur: float = 0.15,
+    human_zoo_frac: float = 0.30,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 1.5,
+    multistep_rnad_eta: float = 0.05,
+    value_target_mode: str = "td_lambda_mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = True,
+    w_aux_hand_pts: float = 0.50,
+    w_aux_moon_brier: float = 0.35,
+    pass_mask_frac: float = 0.15,
+    dropout: float = 0.08,
+    belief_logit_l2: float = 1e-4,
+    real_playok_frac: float = 0.05,
+    w_ppo: float = 0.50,
+    moon_threat_weight: float = 2.0,
+    w_rnad_kl: float = 0.0,
+    w_distill_start: float = 0.50,
+    w_distill_end: float = 0.0,
+    exact_dp_every: int = 64,
+    exact_dp_rows: int = 32,
+    eval_every: int = 100,
+    ckpt_every: int = 200,
+    log_every: int = 25,
+    compile_train: bool = True,
+    compile_env: bool = True,
+    fp8_linear: bool = False,
+    fp8_recipe: str = "rowwise",
+    async_rollout: bool = True,
+    cd_symmetry_aug: bool = True,
+    profile_steady: bool = True,
+    resume: str = "auto",
+    max_wall_minutes: float = 220.0,
+    playok_jsonl: str = "",
+    human_train_jsonl: str = "",
+    locked_val_uids_json: str = "",
+    self_play_pass_ckpt: str = "",
+    human_play_path: str = "",
+    human_bundle_path: str = "",
+    export_mode: str = "none",
+    export_steps: int = 0,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Clean single-GPU (1xB200) Phase 0C-1 v13 League entrypoint (MB=8192, async rollout, sm_100-safe SDPA)."""
+    return _run_v12_single_impl(
+        arch=arch,
+        d_model=d_model,
+        n_heads=n_heads,
+        run_name=run_name,
+        total_steps=total_steps,
+        batch_games=batch_games,
+        minibatch_size=minibatch_size,
+        steps_per_rollout=steps_per_rollout,
+        lr=lr,
+        lr_min=lr_min,
+        warmup_steps=warmup_steps,
+        auto_scale_lr=auto_scale_lr,
+        weight_decay=weight_decay,
+        frac_self=frac_self,
+        frac_league=frac_league,
+        frac_human=frac_human,
+        frac_heur=frac_heur,
+        v13_league=True,
+        v13_mode=True,
+        mixed_targets=True,
+        pass_mask_frac=pass_mask_frac,
+        cohort_oracle=True,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=human_zoo_mixed_frac,
+        human_play_paths=human_play_paths,
+        human_pass_paths=human_pass_paths,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        value_target_mode=value_target_mode,
+        value_mc_blend=value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
+        dropout=dropout,
+        belief_logit_l2=belief_logit_l2,
+        real_playok_frac=real_playok_frac,
+        w_ppo=w_ppo,
+        moon_threat_weight=moon_threat_weight,
+        w_rnad_kl=w_rnad_kl,
+        w_distill_start=w_distill_start,
+        w_distill_end=w_distill_end,
+        exact_dp_every=exact_dp_every,
+        exact_dp_rows=exact_dp_rows,
+        eval_every=eval_every,
+        ckpt_every=ckpt_every,
+        log_every=log_every,
+        compile_train=compile_train,
+        compile_env=compile_env,
+        fp8_linear=fp8_linear,
+        fp8_recipe=fp8_recipe,
+        async_rollout=async_rollout,
+        cd_symmetry_aug=cd_symmetry_aug,
+        profile_steady=profile_steady,
+        resume=resume,
+        max_wall_minutes=max_wall_minutes,
+        default_wall_minutes=220.0,
+        playok_jsonl=playok_jsonl,
+        human_train_jsonl=human_train_jsonl,
+        locked_val_uids_json=locked_val_uids_json,
+        self_play_pass_ckpt=self_play_pass_ckpt,
+        human_play_path=human_play_path,
+        human_bundle_path=human_bundle_path,
+        export_mode=export_mode,
+        export_steps=export_steps,
+        seed=seed,
+    )
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    timeout=14400,
+    volumes={"/vol": vol},
+)
+def run_v13_h100_1(
+    arch: str = "v4c",
+    d_model: int = 384,
+    n_heads: int = 6,
+    run_name: str = "v13_h100_1_v4c",
+    total_steps: int = 3000,
+    batch_games: int = 2048,
+    minibatch_size: int = 8192,
+    steps_per_rollout: int = 24,
+    lr: float = 4e-4,
+    lr_min: float = 3e-5,
+    warmup_steps: int = 50,
+    auto_scale_lr: bool = True,
+    weight_decay: float = 3e-2,
+    frac_self: float = 0.25,
+    frac_league: float = 0.15,
+    frac_human: float = 0.45,
+    frac_heur: float = 0.15,
+    human_zoo_frac: float = 0.30,
+    human_zoo_mixed_frac: float = 0.30,
+    human_play_paths: str = "",
+    human_pass_paths: str = "",
+    pfsp_beta: float = 1.5,
+    multistep_rnad_eta: float = 0.05,
+    value_target_mode: str = "td_lambda_mc",
+    value_mc_blend: float = 0.50,
+    trick_stratified_adv: bool = True,
+    w_aux_hand_pts: float = 0.50,
+    w_aux_moon_brier: float = 0.35,
+    pass_mask_frac: float = 0.15,
+    dropout: float = 0.08,
+    belief_logit_l2: float = 1e-4,
+    real_playok_frac: float = 0.05,
+    w_ppo: float = 0.50,
+    moon_threat_weight: float = 2.0,
+    w_rnad_kl: float = 0.0,
+    w_distill_start: float = 0.50,
+    w_distill_end: float = 0.0,
+    exact_dp_every: int = 64,
+    exact_dp_rows: int = 32,
+    eval_every: int = 100,
+    ckpt_every: int = 200,
+    log_every: int = 25,
+    compile_train: bool = True,
+    compile_env: bool = True,
+    fp8_linear: bool = False,
+    fp8_recipe: str = "rowwise",
+    async_rollout: bool = True,
+    cd_symmetry_aug: bool = True,
+    profile_steady: bool = True,
+    resume: str = "auto",
+    max_wall_minutes: float = 220.0,
+    playok_jsonl: str = "",
+    human_train_jsonl: str = "",
+    locked_val_uids_json: str = "",
+    self_play_pass_ckpt: str = "",
+    human_play_path: str = "",
+    human_bundle_path: str = "",
+    export_mode: str = "none",
+    export_steps: int = 0,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Clean single-GPU (1xH100) Phase 0C-1 v13 League entrypoint (MB=8192, async rollout)."""
+    return _run_v12_single_impl(
+        arch=arch,
+        d_model=d_model,
+        n_heads=n_heads,
+        run_name=run_name,
+        total_steps=total_steps,
+        batch_games=batch_games,
+        minibatch_size=minibatch_size,
+        steps_per_rollout=steps_per_rollout,
+        lr=lr,
+        lr_min=lr_min,
+        warmup_steps=warmup_steps,
+        auto_scale_lr=auto_scale_lr,
+        weight_decay=weight_decay,
+        frac_self=frac_self,
+        frac_league=frac_league,
+        frac_human=frac_human,
+        frac_heur=frac_heur,
+        v13_league=True,
+        v13_mode=True,
+        mixed_targets=True,
+        pass_mask_frac=pass_mask_frac,
+        cohort_oracle=True,
+        human_zoo_frac=human_zoo_frac,
+        human_zoo_mixed_frac=human_zoo_mixed_frac,
+        human_play_paths=human_play_paths,
+        human_pass_paths=human_pass_paths,
+        pfsp_beta=pfsp_beta,
+        multistep_rnad_eta=multistep_rnad_eta,
+        value_target_mode=value_target_mode,
+        value_mc_blend=value_mc_blend,
+        trick_stratified_adv=trick_stratified_adv,
+        w_aux_hand_pts=w_aux_hand_pts,
+        w_aux_moon_brier=w_aux_moon_brier,
+        dropout=dropout,
+        belief_logit_l2=belief_logit_l2,
+        real_playok_frac=real_playok_frac,
+        w_ppo=w_ppo,
+        moon_threat_weight=moon_threat_weight,
+        w_rnad_kl=w_rnad_kl,
+        w_distill_start=w_distill_start,
+        w_distill_end=w_distill_end,
+        exact_dp_every=exact_dp_every,
+        exact_dp_rows=exact_dp_rows,
+        eval_every=eval_every,
+        ckpt_every=ckpt_every,
+        log_every=log_every,
+        compile_train=compile_train,
+        compile_env=compile_env,
+        fp8_linear=fp8_linear,
+        fp8_recipe=fp8_recipe,
+        async_rollout=async_rollout,
+        cd_symmetry_aug=cd_symmetry_aug,
+        profile_steady=profile_steady,
+        resume=resume,
+        max_wall_minutes=max_wall_minutes,
+        default_wall_minutes=220.0,
+        playok_jsonl=playok_jsonl,
+        human_train_jsonl=human_train_jsonl,
+        locked_val_uids_json=locked_val_uids_json,
+        self_play_pass_ckpt=self_play_pass_ckpt,
+        human_play_path=human_play_path,
+        human_bundle_path=human_bundle_path,
+        export_mode=export_mode,
+        export_steps=export_steps,
+        seed=seed,
+    )
+
+
+@app.function(
     image=image,
     gpu="H100:4",
     timeout=10800,
@@ -1597,19 +1943,29 @@ def run_v12_export(
     run_name: str = "v12_export",
     arch_override: str = "",
     mode: str = "both",
-    steps: int = 300,
+    steps: int = 4000,
     rollout_games: int = 512,
-    minibatch_size: int = 1024,
-    lr: float = 3e-4,
+    minibatch_size: int = 2048,
+    lr: float = 6e-4,
     playok_jsonl: str = "",
+    human_train_jsonl: str = "",
+    locked_val_uids_json: str = "",
     human_play_path: str = "",
+    human_bundle_path: str = "",
     seed: int = 42,
 ) -> dict[str, Any]:
     vol.reload()
     sys.path.insert(0, "/app/ml")
 
-    resolved_jsonl, _, _, _, resolved_human_play, _ = _preflight_and_resolve_vol_assets(
-        playok_jsonl, "", "", "", human_play_path, ""
+    resolved_jsonl, resolved_htrain, resolved_locked, _, resolved_human_play, resolved_bundle = (
+        _preflight_and_resolve_vol_assets(
+            playok_jsonl,
+            human_train_jsonl,
+            locked_val_uids_json,
+            "",
+            human_play_path,
+            human_bundle_path,
+        )
     )
     from export_v4_ihbn import distill_and_export
 
@@ -1626,9 +1982,64 @@ def run_v12_export(
         models_dir="/app/models",
         core_dir="/app/src/core",
         playok_jsonl=resolved_jsonl,
+        human_train_jsonl=resolved_htrain,
+        locked_val_uids_json=resolved_locked,
+        human_bundle_path=resolved_bundle,
         human_play_path=resolved_human_play,
         device_str="cuda",
         seed=seed,
+    )
+    vol.commit()
+    return summary
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    timeout=3600,
+    volumes={"/vol": vol},
+)
+def run_pass_v5_train(
+    teacher_v4_ckpt: str,
+    run_name: str = "v13_pass_v5",
+    steps: int = 600,
+    deals_per_step: int = 32,
+    n_worlds: int = 32,
+    n_mc_worlds: int = 4,
+    distill_steps: int = 2000,
+    lr: float = 4e-4,
+    human_bundle_path: str = "",
+    warm_start_ihbn: str = "",
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Single-GPU (1xH100) PassV5 trainer + INT8 ARCH_ID_PASS_V4 student distillation."""
+    vol.reload()
+    sys.path.insert(0, "/app/ml")
+
+    _, _, _, _, _, resolved_bundle = _preflight_and_resolve_vol_assets(
+        "", "", "", "", "", human_bundle_path
+    )
+    from train_pass_v5 import PassV5TrainConfig, train_pass_v5
+
+    out_dir = Path("/vol/runs") / run_name
+    cfg = PassV5TrainConfig(
+        steps=int(steps),
+        deals_per_step=int(deals_per_step),
+        n_worlds=int(n_worlds),
+        n_mc_worlds=int(n_mc_worlds),
+        distill_steps=int(distill_steps),
+        lr=float(lr),
+        seed=int(seed),
+    )
+    summary = train_pass_v5(
+        cfg,
+        v4c_ckpt=teacher_v4_ckpt,
+        human_bundle_path=resolved_bundle or "/vol/data/human_play_v4_bundle.pt",
+        warm_start_ihbn=warm_start_ihbn or "/app/models/pass.ihbn",
+        out_dir=out_dir,
+        out_ihbn=out_dir / "pass_v5.ihbn",
+        smoke=False,
+        device=torch.device("cuda"),
     )
     vol.commit()
     return summary
@@ -1643,6 +2054,7 @@ def run_v12_export(
 def run_gm_clone_refresh(
     run_name: str = "v13_gm_clones",
     min_elo: int = 1700,
+    train_elo_zoo: bool = True,
     steps: int = 600,
     batch_size: int = 512,
     lr: float = 1e-4,
@@ -1653,7 +2065,7 @@ def run_gm_clone_refresh(
     publish_to_vol_data: bool = True,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Zero-leakage GM human-clone refresh on Modal 1xH100 before 8xB200 v13 League training."""
+    """Zero-leakage GM + 3-Clone Elo Zoo human-clone refresh on Modal 1xH100 before v13 League training."""
     import shutil
 
     vol.reload()
@@ -1690,6 +2102,7 @@ def run_gm_clone_refresh(
         init_play_path="/app/models/play.ihbn",
         out_dir=out_dir,
         min_elo=min_elo,
+        train_elo_zoo=train_elo_zoo,
         steps=steps,
         batch_size=batch_size,
         lr=lr,
@@ -1708,11 +2121,24 @@ def run_gm_clone_refresh(
         pub_play.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(summary["artifacts"]["human_play_ihbn"], pub_play)
         shutil.copy2(summary["artifacts"]["human_bundle_pt"], pub_bundle)
+        pub_zoo: list[str] = []
+        for zp in summary["artifacts"].get("elo_zoo_play_ihbns", []):
+            zp_p = Path(zp)
+            dst = Path("/vol/data") / zp_p.name
+            shutil.copy2(zp_p, dst)
+            pub_zoo.append(str(dst))
         summary["published"] = {
             "human_play_ihbn": str(pub_play),
             "human_bundle_pt": str(pub_bundle),
         }
-        print(f"[modal_gm_refresh] published GM clones -> {pub_play} & {pub_bundle}", flush=True)
+        if pub_zoo:
+            summary["published"]["elo_zoo_play_ihbns"] = pub_zoo
+            summary["published"]["human_play_paths"] = ",".join(pub_zoo)
+        print(
+            f"[modal_gm_refresh] published GM clones -> {pub_play} & {pub_bundle}"
+            + (f" + {len(pub_zoo)} Elo zoo clones" if pub_zoo else ""),
+            flush=True,
+        )
 
     vol.commit()
     return summary

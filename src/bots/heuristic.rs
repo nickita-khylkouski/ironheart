@@ -1249,7 +1249,8 @@ impl HeuristicBot {
         let max_s = *match_scores.iter().max().unwrap() as f64;
         let behind = (my - min_s).max(0.0);
         let urgency = ((max_s / target_score.max(1) as f64) - 0.55).max(0.0) / 0.45;
-        ((behind / 35.0) * urgency).clamp(0.0, 1.0)
+        let denom = (target_score.max(1) as f64 * 0.35).max(1.0);
+        ((behind / denom) * urgency).clamp(0.0, 1.0)
     }
 
     #[inline]
@@ -1408,22 +1409,6 @@ impl HeuristicBot {
 
     /// Precompute endgame passing marginals `(ramp, u_qs, u_h1)` once per pass decision.
     #[inline]
-    fn endgame_pass_marginals(
-        seat: usize,
-        pass_dir: PassDirection,
-        match_scores: [i16; 4],
-        target_score: u16,
-    ) -> (f64, f64, f64) {
-        Self::endgame_pass_marginals_for(
-            seat,
-            pass_dir,
-            match_scores,
-            target_score,
-            MatchObjective::WinnerTakeAll,
-        )
-    }
-
-    #[inline]
     fn endgame_pass_marginals_for(
         seat: usize,
         pass_dir: PassDirection,
@@ -1483,10 +1468,32 @@ impl HeuristicBot {
         match_scores: [i16; 4],
         target_score: u16,
     ) -> (f64, f64, f64) {
+        self.evaluate_pass_components_for(
+            seat,
+            kept,
+            passed,
+            pass_dir,
+            match_scores,
+            target_score,
+            MatchObjective::WinnerTakeAll,
+        )
+    }
+
+    pub fn evaluate_pass_components_for(
+        &self,
+        seat: usize,
+        kept: CardSet,
+        passed: CardSet,
+        pass_dir: PassDirection,
+        match_scores: [i16; 4],
+        target_score: u16,
+        objective: MatchObjective,
+    ) -> (f64, f64, f64) {
         let w = &self.w;
         let desp = Self::desperation(seat, match_scores, target_score);
         let protecting = Self::is_protecting_lead(seat, match_scores, target_score);
-        let eg = Self::endgame_pass_marginals(seat, pass_dir, match_scores, target_score);
+        let eg =
+            Self::endgame_pass_marginals_for(seat, pass_dir, match_scores, target_score, objective);
 
         let moon_pot = Self::moon_hand_potential(kept);
         let ql = Self::quick_losers_10card(kept) as f64;
@@ -1507,9 +1514,31 @@ impl HeuristicBot {
         match_scores: [i16; 4],
         target_score: u16,
     ) -> (f64, bool) {
+        self.evaluate_pass_candidate_for(
+            seat,
+            kept,
+            passed,
+            pass_dir,
+            match_scores,
+            target_score,
+            MatchObjective::WinnerTakeAll,
+        )
+    }
+
+    pub fn evaluate_pass_candidate_for(
+        &self,
+        seat: usize,
+        kept: CardSet,
+        passed: CardSet,
+        pass_dir: PassDirection,
+        match_scores: [i16; 4],
+        target_score: u16,
+        objective: MatchObjective,
+    ) -> (f64, bool) {
         let desp = Self::desperation(seat, match_scores, target_score);
         let protecting = Self::is_protecting_lead(seat, match_scores, target_score);
-        let eg = Self::endgame_pass_marginals(seat, pass_dir, match_scores, target_score);
+        let eg =
+            Self::endgame_pass_marginals_for(seat, pass_dir, match_scores, target_score, objective);
         self.evaluate_pass_candidate_inner(kept, passed, pass_dir, desp, protecting, eg)
     }
 
@@ -1557,7 +1586,7 @@ impl HeuristicBot {
         let mut score = 0.0f64;
         let (eg_ramp, eg_u_qs, eg_u_h1) = eg;
 
-        // 1. Spade structure (concave Q♠ guard curve + Pass-Left asymmetry)
+        // 1. Spade structure (concave Q♠ guard curve + Pass-Left/Right asymmetry)
         let s_bits = kept.suit_bits(Suit::Spades);
         let low_spades_u32 = (s_bits & ((1u16 << 10) - 1)).count_ones();
         let low_spades = low_spades_u32 as f64;
@@ -1597,7 +1626,7 @@ impl HeuristicBot {
                 match pass_dir {
                     PassDirection::Left => score += w.pass_qs_left_penalty,
                     PassDirection::Right => {
-                        if eg_u_qs >= -5.0 {
+                        if eg_u_qs >= -5.0 && ((!has_as && !has_ks) || low_spades_u32 >= 2) {
                             score += w.pass_qs_right_bonus;
                         }
                     }
@@ -1611,6 +1640,13 @@ impl HeuristicBot {
                 if passed.contains(Card::KING_SPADES) {
                     score += w.pass_ak_spade_left_pen * 0.8;
                 }
+            } else if pass_dir == PassDirection::Right {
+                if passed.contains(Card::ACE_SPADES) {
+                    score += w.pass_ak_spade_left_pen * 0.60;
+                }
+                if passed.contains(Card::KING_SPADES) {
+                    score += w.pass_ak_spade_left_pen * 0.48;
+                }
             }
             if has_as {
                 let mut effective =
@@ -1621,6 +1657,9 @@ impl HeuristicBot {
                 score += effective;
                 if passed.has_qs() && pass_dir == PassDirection::Left {
                     score -= 4.2;
+                } else if passed.has_qs() && pass_dir == PassDirection::Right && low_spades_u32 < 2
+                {
+                    score -= 2.8;
                 }
             }
             if has_ks {
@@ -1632,6 +1671,9 @@ impl HeuristicBot {
                 score += effective;
                 if passed.has_qs() && pass_dir == PassDirection::Left {
                     score -= 3.2;
+                } else if passed.has_qs() && pass_dir == PassDirection::Right && low_spades_u32 < 2
+                {
+                    score -= 2.2;
                 }
             }
         }

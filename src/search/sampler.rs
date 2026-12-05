@@ -72,7 +72,7 @@ impl SearchWeights {
 
             mh_steps: 32.0,
             prior_blend: 0.20,
-            dd_uncertain_blend: 1.0,
+            dd_uncertain_blend: 0.72,
         }
     }
 }

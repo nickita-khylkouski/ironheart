@@ -141,6 +141,7 @@ class V4BConfig:
     use_tactical_modulation: bool = True
     with_pass_head: bool = False
     pad_seq_multiple: int = 8
+    util_res_flags: int = 0
 
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
@@ -153,6 +154,8 @@ class V4BConfig:
             raise ValueError(f"Unsupported utility_mode={self.utility_mode!r}")
         if self.pad_seq_multiple < 1:
             raise ValueError(f"pad_seq_multiple must be >= 1, got {self.pad_seq_multiple}")
+        if self.util_res_flags not in (0, 1):
+            raise ValueError(f"util_res_flags must be 0 or 1, got {self.util_res_flags}")
 
     @property
     def n_global_tokens(self) -> int:
@@ -461,6 +464,7 @@ class CardActionCrossTransformer(nn.Module):
         *,
         policy_only: bool = False,
         return_dict: bool = False,
+        base_u_fn=None,
     ) -> V4ModelOutput | dict[str, torch.Tensor | None]:
         card_seq, act_seq, act_valid_f, act_attn_bias = self._encode_streams(inp)
         rope_cos = self._rope_cos if self.cfg.use_rope else None
@@ -502,10 +506,20 @@ class CardActionCrossTransformer(nn.Module):
             return out.__dict__ if return_dict else out
 
         value_logits = self.value_factored_head(pooled)
-        util_in = torch.cat([pooled, inp.score_ctx.to(pooled.dtype)], dim=-1)
+        eff_base_u = inp.base_u
+        score_ctx = inp.score_ctx.to(pooled.dtype)
+        if base_u_fn is not None:
+            eff_base_u = base_u_fn(value_logits.detach())
+            if self.cfg.util_res_flags != 0 and eff_base_u is not None:
+                score_ctx = torch.cat(
+                    [eff_base_u.clamp(0.0, 1.0).to(pooled.dtype), score_ctx[:, 4:]], dim=-1
+                )
+        util_in = torch.cat([pooled, score_ctx], dim=-1)
         utility_residual = self.utility_res_net(util_in)
+        if self.cfg.util_res_flags != 0:
+            utility_residual = 2.0 * torch.tanh(utility_residual)
         utility_pred = compose_utility_residual(
-            utility_residual, base_u=inp.base_u, mode=self.cfg.utility_mode
+            utility_residual, base_u=eff_base_u, mode=self.cfg.utility_mode
         )
         belief_logits = self.belief_card_head(card_toks)
         masked_belief = mask_belief_logits(belief_logits, inp.domain_mask)
@@ -549,6 +563,8 @@ class V4CConfig:
     use_tactical_modulation: bool = True
     with_pass_head: bool = False
     pad_seq_multiple: int = 8
+    util_res_flags: int = 0  # 0 = legacy v12 unclamped, 1 = v13 detached base_u + 2*tanh clamp + abs_gap/bust_danger
+    grid_feat_dim: int = 19  # 19 = legacy v12, 20 = v13 (+ ch19 is_2c_active = (card==0) & (trick_idx==0))
 
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
@@ -559,6 +575,10 @@ class V4CConfig:
             raise ValueError(f"Unsupported utility_mode={self.utility_mode!r}")
         if self.pad_seq_multiple < 1:
             raise ValueError(f"pad_seq_multiple must be >= 1, got {self.pad_seq_multiple}")
+        if self.util_res_flags not in (0, 1):
+            raise ValueError(f"util_res_flags must be 0 or 1, got {self.util_res_flags}")
+        if self.grid_feat_dim not in (19, 20):
+            raise ValueError(f"grid_feat_dim must be 19 or 20, got {self.grid_feat_dim}")
 
     @property
     def n_global_tokens(self) -> int:
@@ -766,6 +786,9 @@ class SuitEquivariantAxialHybrid(nn.Module):
         grid_static[0, 3, :, 2] = 1.0   # Hearts
         grid_static[0, :, :, 3] = torch.arange(13, dtype=torch.float32) / 12.0
         self.register_buffer("_grid_static", grid_static, persistent=False)
+        grid_is_2c = torch.zeros((1, 4, 13, 1), dtype=torch.float32)
+        grid_is_2c[0, 0, 0, 0] = 1.0  # 2♣ (suit 0, rank 0)
+        self.register_buffer("_grid_is_2c", grid_is_2c, persistent=False)
 
         # Shared suit-role & rank embeddings
         self.suit_role_emb = nn.Embedding(n_suit_roles, D, padding_idx=suit_pad_idx)
@@ -775,8 +798,8 @@ class SuitEquivariantAxialHybrid(nn.Module):
         self.card_actor_emb = nn.Embedding(5, D)
         self.card_trick_emb = nn.Embedding(14, D)
         self.card_pos_emb = nn.Embedding(5, D)
-        # card_bin(7) + domain_mask(3) + suit_feats(5) + grid_static(4) = 19 continuous grid channels
-        self.grid_in_proj = nn.Linear(19, D)
+        # card_bin(7) + domain_mask(3) + suit_feats(5) + grid_static(4) [+ is_2c_active(1)] = 19 or 20 channels
+        self.grid_in_proj = nn.Linear(self.cfg.grid_feat_dim, D)
 
         # Suit-invariant global encoder (46 dims -> D)
         self.global_inv_encoder = nn.Sequential(
@@ -1050,6 +1073,7 @@ class SuitEquivariantAxialHybrid(nn.Module):
         *,
         policy_only: bool = False,
         return_dict: bool = False,
+        base_u_fn=None,
     ) -> V4ModelOutput | dict[str, torch.Tensor | None]:
         B = inp.card_bin.shape[0]
         g_inv, suit_feats = self._split_global_feats(inp.global_feats)
@@ -1062,7 +1086,14 @@ class SuitEquivariantAxialHybrid(nn.Module):
         sf_grid = suit_feats.to(comp_dtype).unsqueeze(2).expand(B, 4, 13, 5)
         st_grid = self._grid_static.to(comp_dtype).expand(B, 4, 13, 4)
 
-        grid_in = torch.cat([cb_grid, dm_grid, sf_grid, st_grid], dim=-1)  # [B, 4, 13, 19]
+        if self.cfg.grid_feat_dim == 20:
+            # Channel 19: is_2c_active = (card == 0) & (trick_idx == 0).
+            # Zero for all trick_idx >= 1 (exact C <-> D equivariance preserved on tricks 1..12).
+            is_t0 = (inp.global_feats[:, 53] < (0.5 / 12.0)).to(comp_dtype).view(B, 1, 1, 1)
+            is_2c_grid = self._grid_is_2c.to(comp_dtype) * is_t0
+            grid_in = torch.cat([cb_grid, dm_grid, sf_grid, st_grid, is_2c_grid], dim=-1)  # [B, 4, 13, 20]
+        else:
+            grid_in = torch.cat([cb_grid, dm_grid, sf_grid, st_grid], dim=-1)  # [B, 4, 13, 19]
         grid = self.grid_in_proj(grid_in)
 
         suit_roles_4 = self._suit_role_lut[:4]  # [4]
@@ -1134,10 +1165,20 @@ class SuitEquivariantAxialHybrid(nn.Module):
             return out.__dict__ if return_dict else out
 
         value_logits = self.value_factored_head(pooled)
-        util_in = torch.cat([pooled, inp.score_ctx.to(pooled.dtype)], dim=-1)
+        eff_base_u = inp.base_u
+        score_ctx = inp.score_ctx.to(pooled.dtype)
+        if base_u_fn is not None:
+            eff_base_u = base_u_fn(value_logits.detach())
+            if self.cfg.util_res_flags != 0 and eff_base_u is not None:
+                score_ctx = torch.cat(
+                    [eff_base_u.clamp(0.0, 1.0).to(pooled.dtype), score_ctx[:, 4:]], dim=-1
+                )
+        util_in = torch.cat([pooled, score_ctx], dim=-1)
         utility_residual = self.utility_res_net(util_in)
+        if self.cfg.util_res_flags != 0:
+            utility_residual = 2.0 * torch.tanh(utility_residual)
         utility_pred = compose_utility_residual(
-            utility_residual, base_u=inp.base_u, mode=self.cfg.utility_mode
+            utility_residual, base_u=eff_base_u, mode=self.cfg.utility_mode
         )
         belief_logits = self.belief_card_head(card_toks)
         masked_belief = mask_belief_logits(belief_logits, inp.domain_mask)
@@ -1283,7 +1324,7 @@ def estimate_variant_flops(model: nn.Module, hist_len: int = 52) -> dict[str, fl
             + 2 * S_c * (3 * D * F_dim)
         )
         enc = (
-            2 * 52 * (19 * D)
+            2 * 52 * (cfg.grid_feat_dim * D)
             + 2 * hist_len * (4 * D)
             + 2 * (SuitEquivariantAxialHybrid.NUM_GLOBAL_INV * D + D * D)
             + 2 * (4 * D * D)

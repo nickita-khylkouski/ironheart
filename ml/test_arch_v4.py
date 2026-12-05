@@ -947,4 +947,159 @@ def test_v4c_d384_flagship_v12_integration():
         assert torch.allclose(out_full.belief_logits, out_fast.belief_logits, atol=1e-4)
 
 
+# ---------------------------------------------------------------------------
+# 7. Phase 0C-1 P0-1 & P0-5 Parity Tests (v13 live base_u, 2*tanh, is_2c_active, abs_gap, trick_rel[1024..1600))
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_v13_live_base_u_2tanh_clamp_and_v12_backward_compat():
+    """Verify P0-1:
+    - util_res_flags=1 clamps raw utility residual with 2.0*tanh and injects detached live base_u
+      into both score_ctx[:, :4] and compose_utility_residual.
+    - util_res_flags=0 preserves legacy unclamped v12 behavior identically.
+    """
+    import arch_v4_variants as v4v
+
+    torch.manual_seed(77)
+    st = _make_game_batch(batch_size=4, plies=19, seed=101)
+    _, _, tac24, _ = encode_play_obs_gpu(st)
+    static_base_u = torch.full((4, 4), 0.25)
+    t_inp, _ = v4.extract_v4_teacher_inputs_from_state(st, tactical_24=tac24, base_u=static_base_u, v13_mode=True)
+
+    # (1) Legacy v12 (util_res_flags=0) is NOT 2*tanh clamped
+    m_v12 = v4v.build_v4_model("V4C", d_model=64, n_heads=2, util_res_flags=0, grid_feat_dim=19)
+    with torch.no_grad():
+        m_v12.utility_res_net[-1].bias.fill_(10.0)
+    out_v12 = m_v12(t_inp)
+    assert float(out_v12.utility_residual.abs().min().item()) > 5.0
+
+    # (2) v13 (util_res_flags=1) strictly clamps residual to (-2.0, +2.0) via 2*tanh
+    m_v13 = v4v.build_v4_model("V4C", d_model=64, n_heads=2, util_res_flags=1, grid_feat_dim=20)
+    with torch.no_grad():
+        m_v13.utility_res_net[-1].weight.normal_(0.0, 0.2)
+        m_v13.utility_res_net[-1].bias.copy_(torch.tensor([25.0, -25.0, 12.0, -12.0]))
+
+    live_u_a = torch.tensor([[0.60, 0.20, 0.15, 0.05]]).expand(4, 4).clone()
+    live_u_b = torch.tensor([[0.05, 0.15, 0.20, 0.60]]).expand(4, 4).clone()
+    seen_requires_grad: list[bool] = []
+
+    def _cb_a(val_logits: torch.Tensor) -> torch.Tensor:
+        seen_requires_grad.append(bool(val_logits.requires_grad))
+        return live_u_a
+
+    def _cb_b(val_logits: torch.Tensor) -> torch.Tensor:
+        return live_u_b
+
+    out_a = m_v13(t_inp, base_u_fn=_cb_a)
+
+    assert seen_requires_grad == [False], "base_u_fn must receive detached value_logits"
+    assert float(out_a.utility_residual.abs().max().item()) <= 2.0 + 1e-6
+    assert float(out_a.utility_residual.abs().min().item()) > 1.9
+    expected_pred_a = v4.compose_utility_residual(out_a.utility_residual, live_u_a, mode="simplex")
+    assert torch.allclose(out_a.utility_pred, expected_pred_a, atol=1e-6)
+
+    # Backprop flows into utility_res_net with finite grads
+    out_a.utility_pred.square().mean().backward()
+    assert m_v13.utility_res_net[-1].weight.grad is not None
+    assert torch.isfinite(m_v13.utility_res_net[-1].weight.grad).all()
+
+    # In unsaturated regime, changing live base_u changes utility_residual via score_ctx[:, :4]
+    with torch.no_grad():
+        m_v13.utility_res_net[-1].bias.zero_()
+        out_u1 = m_v13(t_inp, base_u_fn=_cb_a)
+        out_u2 = m_v13(t_inp, base_u_fn=_cb_b)
+    assert not torch.allclose(out_u1.utility_residual, out_u2.utility_residual, atol=1e-4)
+
+    # (3) Student with util_res_flags=1 also enforces 2*tanh clamp & live base_u_fn
+    d208, s106, tac24, _ = encode_play_obs_gpu(st)
+    _, tr_sp = v4.extract_v4_teacher_inputs_from_state(st, tactical_24=tac24, base_u=static_base_u, v13_mode=True)
+    stu = v4.PlayNetV4Student(v4.V4StudentConfig(util_res_flags=1))
+    with torch.no_grad():
+        stu.util_res_out.bias.copy_(torch.tensor([30.0, -30.0, 0.0, 0.0]))
+    sout = stu(
+        d208, s106, tac24,
+        trick_rel_sparse=tr_sp,
+        score_ctx=t_inp.score_ctx,
+        base_u=static_base_u,
+        base_u_fn=_cb_a,
+        legal_mask=t_inp.legal_mask,
+        domain_mask=t_inp.domain_mask,
+    )
+    assert float(sout.utility_residual.abs().max().item()) <= 2.0 + 1e-6
+    assert torch.allclose(
+        sout.utility_pred,
+        v4.compose_utility_residual(sout.utility_residual, live_u_a, mode="simplex"),
+        atol=1e-6,
+    )
+
+
+def test_p0_5_v4c_is_2c_active_abs_gap_pass_masking_and_trick_rel_1024_1600():
+    """Verify P0-5:
+    - V4C channel 19 (`is_2c_active`) is active ONLY on trick 0 for card 2C, preserving exact C<->D
+      equivariance on trick >= 1 while distinguishing 2C on trick 0.
+    - `v13_mode=True` populates `abs_gap` in `score_ctx[:, 8:12]` (not redundant `-rel_s`).
+    - `trick_rel_sparse` populates the `[1024..1600)` interaction/void/penalty-dump range.
+    - Per-row Tensor `out_known`/`in_known` masks pass visibility selectively per row.
+    """
+    import arch_v4_variants as v4v
+
+    torch.manual_seed(91)
+    m_v4c = v4v.build_v4_model("V4C", d_model=64, n_heads=2, util_res_flags=1, grid_feat_dim=20).eval()
+    assert m_v4c.cfg.grid_feat_dim == 20
+
+    # On trick 0 (ply=0): 2C active channel distinguishes Clubs from Diamonds
+    st0 = _make_game_batch(batch_size=4, plies=0, seed=13)
+    _, _, tac0, _ = encode_play_obs_gpu(st0)
+    inp0, _ = v4.extract_v4_teacher_inputs_from_state(st0, tactical_24=tac0, v13_mode=True)
+    swp0 = _swap_cd_inputs(inp0)
+    cd_perm = torch.cat([torch.arange(13, 26), torch.arange(0, 13), torch.arange(26, 52)], dim=0)
+    with torch.no_grad():
+        o0 = m_v4c(inp0)
+        o0_sw = m_v4c(swp0)
+    assert not torch.allclose(o0.policy_logits[:, cd_perm], o0_sw.policy_logits, atol=1e-5)
+
+    # On trick >= 1 (ply=21): is_2c_active == 0 everywhere -> exact C<->D equivariance preserved
+    st5 = _make_game_batch(batch_size=4, plies=21, seed=77)
+    _, _, tac5, _ = encode_play_obs_gpu(st5)
+    inp5, _ = v4.extract_v4_teacher_inputs_from_state(st5, tactical_24=tac5, v13_mode=True)
+    swp5 = _swap_cd_inputs(inp5)
+    with torch.no_grad():
+        o5 = m_v4c(inp5)
+        o5_sw = m_v4c(swp5)
+    assert torch.allclose(o5.policy_logits[:, cd_perm], o5_sw.policy_logits, atol=1e-5)
+    assert torch.allclose(o5.value_logits, o5_sw.value_logits, atol=1e-5)
+
+    # Verify legacy v12 score_ctx[:, 4:8] + score_ctx[:, 8:12] == 1.0 (redundant rel_gap_01 vs rel_s_01),
+    # while v13_mode=True replaces it with non-redundant rel_s_01 and abs bust_danger!
+    st_mid = _make_game_batch(batch_size=4, plies=28, seed=202)
+    st_mid.match_scores.copy_(torch.tensor([[10, 40, 60, 25]] * 4, dtype=torch.long))
+    inp_v12, _ = v4.extract_v4_teacher_inputs_from_state(st_mid, v13_mode=False)
+    inp_v13, _ = v4.extract_v4_teacher_inputs_from_state(st_mid, v13_mode=True)
+    assert torch.allclose(inp_v12.score_ctx[:, 4:8] + inp_v12.score_ctx[:, 8:12], torch.ones(4, 4), atol=1e-6)
+    assert not torch.allclose(inp_v13.score_ctx[:, 4:8] + inp_v13.score_ctx[:, 8:12], torch.ones(4, 4), atol=1e-3)
+    my_s = st_mid.match_scores[st_mid.b_idx, st_mid.current_actor].float()
+    expected_bd0 = 0.5 + 0.5 * torch.tanh((75.0 - my_s - 26.0) / 20.0)
+    assert torch.allclose(inp_v13.score_ctx[:, 8], expected_bd0, atol=1e-5)
+
+    # Verify trick_rel_sparse populates [1024..1600) across a batch of late-hand states
+    st_late = _make_game_batch(batch_size=32, plies=36, seed=303)
+    _, tr_sp_late = v4.extract_v4_teacher_inputs_from_state(st_late, v13_mode=True)
+    valid_sp = tr_sp_late[tr_sp_late < v4.TRICK_REL_BAG_ROWS]
+    assert int(valid_sp.max().item()) < 1600
+    assert int(((valid_sp >= 1024) & (valid_sp < 1600)).sum().item()) > 0, (
+        "Expected trick_rel_sparse to populate [1024..1600) range"
+    )
+
+    # Verify per-row Tensor out_known / in_known masks pass visibility selectively per row
+    ok_mask = torch.tensor([True, False, True, False], dtype=torch.bool)
+    ik_mask = torch.tensor([True, False, False, True], dtype=torch.bool)
+    inp_m, _ = v4.extract_v4_teacher_inputs_from_state(st5, out_known=ok_mask, in_known=ik_mask, v13_mode=True)
+    # card_bin channel 1 = my_out (passed_out), channel 2 = my_in (passed_in)
+    assert float(inp_m.card_bin[1, :, 1].sum().item()) == 0.0
+    assert float(inp_m.card_bin[1, :, 2].sum().item()) == 0.0
+    assert float(inp_m.card_bin[2, :, 2].sum().item()) == 0.0
+    assert float(inp_m.card_bin[3, :, 1].sum().item()) == 0.0
+
+
+
 

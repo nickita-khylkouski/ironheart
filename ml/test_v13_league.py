@@ -598,6 +598,348 @@ class TestV13League(unittest.TestCase):
             self.assertEqual(summ2["steps_completed"], 6)
             self.assertEqual(summ2["throughput"]["nan_steps"], 0)
 
+    def test_p0_2_unweighted_proper_live_moon_head_and_class_allowed(self) -> None:
+        from gpu_models import ValueLossGPU, value_head_expected_u01_gpu
+        from gpu_utility import GPUUtilityTable
+
+        dev = torch.device("cpu")
+        vl = ValueLossGPU().to(dev)
+
+        # Row 0: no hearts/QS taken yet -> all 5 classes allowed
+        # Row 1: seat 0 took 3 hearts and QS -> only {no_moon, seat0} allowed
+        # Row 2: seat 0 took 2 hearts, seat 1 took 1 heart -> only {no_moon} allowed
+        h = torch.tensor([[0, 0, 0, 0], [3, 0, 0, 0], [2, 1, 0, 0]], dtype=torch.long, device=dev)
+        table_hearts = torch.zeros(3, dtype=torch.long, device=dev)
+        candidate_w = torch.ones((3, 4), dtype=torch.bool, device=dev)
+        queen_completed = torch.tensor([-1, 0, -1], dtype=torch.long, device=dev)
+        queen_bundled = torch.zeros(3, dtype=torch.bool, device=dev)
+        allowed = vl.compute_class_allowed(h, table_hearts, candidate_w, queen_completed, queen_bundled)
+        self.assertEqual(allowed[0].tolist(), [True, True, True, True, True])
+        self.assertEqual(allowed[1].tolist(), [True, True, False, False, False])
+        self.assertEqual(allowed[2].tolist(), [True, False, False, False, False])
+
+        # Strictly proper unweighted live Brier check:
+        # With true moon probability p=0.10 (class 1 vs class 0), an unweighted proper scoring rule
+        # has minimum at q=0.10, whereas a 4x moon-upweighted loss would have minimum at q=4p/(3p+1)=0.3077!
+        aux = AuxHandValueHeads(hidden_dim=32)
+        N = 100
+        t_moon = torch.zeros(N, dtype=torch.long)
+        t_moon[:10] = 1  # exact 10% positive rate
+        t_raw = torch.full((N, 4), 0.25)
+        t_eff = torch.full((N, 4), 0.25)
+        u_res = torch.zeros((N, 4))
+        s_ctx = torch.zeros((N, 16))
+        w = torch.ones(N)
+        ca = torch.zeros((N, 5), dtype=torch.bool)
+        ca[:, 0] = True
+        ca[:, 1] = True
+
+        def _live_moon_loss_at_prob(q: float) -> float:
+            vl_in = torch.zeros((N, 149))
+            vl_in[:, 0] = 0.0
+            vl_in[:, 1] = float(np.log(q / (1.0 - q)))
+            _, l_moon = compute_v13_aux_value_losses(
+                aux, vl_in, u_res, s_ctx, t_raw, t_eff, t_moon, w,
+                class_allowed=ca,
+            )
+            return float(l_moon.item())
+
+        with torch.no_grad():
+            for p in aux.parameters():
+                p.zero_()
+        loss_at_true_p = _live_moon_loss_at_prob(0.10)
+        loss_at_biased_4x = _live_moon_loss_at_prob(0.3077)
+        self.assertLess(loss_at_true_p, loss_at_biased_4x)
+
+        # Vectorized value_head_expected_u01_gpu works for target_score up to 150 and sums to 1.0
+        util_tbl = GPUUtilityTable(REPO_ROOT / "src" / "core").to(dev)
+        v_logits = torch.randn(3, 149)
+        scores_rel = torch.tensor([[10, 20, 30, 40], [60, 70, 80, 90], [110, 120, 130, 140]], dtype=torch.long)
+        tgt_scores = torch.tensor([75, 100, 150], dtype=torch.long)
+        u01 = value_head_expected_u01_gpu(
+            v_logits, scores_rel, h, table_hearts, candidate_w, queen_completed, queen_bundled,
+            util_tbl, target_score=tgt_scores, rules_id=3,
+        )
+        self.assertEqual(tuple(u01.shape), (3, 4))
+        self.assertTrue(torch.isfinite(u01).all())
+        self.assertTrue(((u01 >= 0.0) & (u01 <= 1.0)).all())
+        self.assertTrue(torch.allclose(u01.sum(dim=1), torch.ones(3), atol=2.5e-3))
+
+    def test_p0_3_unified_moon_eff_pts_and_moon_minus26_head(self) -> None:
+        from gpu_utility import GPUUtilityTable
+
+        dev = torch.device("cpu")
+        util_tbl = GPUUtilityTable(REPO_ROOT / "src" / "core").to(dev)
+        B, P = 4, 48
+        buf_actor = torch.arange(P).remainder(4).unsqueeze(1).expand(P, B).clone()
+        buf_v_all4 = torch.full((P, B, 4), 0.25)
+        buf_v_base = torch.full((P, B), 0.25)
+        buf_logp = torch.full((P, B), -1.0)
+        buf_is_lrn = torch.ones((P, B), dtype=torch.bool)
+        is_self = torch.ones(B, dtype=torch.bool)
+        u_end = torch.full((B, 4), 0.25)
+
+        # Game 0: seat 0 shoots moon with match_scores=[65, 20, 20, 20] @ target=75 -> -26 strictly beats +26!
+        # Game 1: seat 0 shoots moon with match_scores=[10, 60, 60, 60] @ target=75 -> +26 busts all opps (wins)!
+        # Game 2/3: no moon
+        final_hearts = torch.tensor([[13, 0, 0, 0], [13, 0, 0, 0], [5, 3, 3, 2], [4, 4, 3, 2]], dtype=torch.long)
+        final_queen = torch.tensor([0, 0, 1, 2], dtype=torch.long)
+        final_hp = torch.tensor([[0, 26, 26, 26], [0, 26, 26, 26], [5, 16, 3, 2], [4, 4, 16, 2]], dtype=torch.long)
+        mscores = torch.tensor([[65, 20, 20, 20], [10, 60, 60, 60], [20, 20, 20, 20], [30, 30, 30, 30]], dtype=torch.long)
+
+        res = compute_multistep_rnad_targets(
+            u_end=u_end,
+            final_hearts_abs=final_hearts,
+            final_queen_abs=final_queen,
+            final_hand_pts_abs=final_hp,
+            buf_actor=buf_actor,
+            buf_v_base=buf_v_base,
+            buf_v_all4=buf_v_all4,
+            buf_logp_old=buf_logp,
+            buf_logp_mag=buf_logp,
+            buf_is_learner=buf_is_lrn,
+            is_self_game=is_self,
+            match_scores_abs=mscores,
+            target_score=75,
+            util_table=util_tbl,
+        )
+        # Unified moon-adjusted eff_pts_rel: shooter gets 0.0, others get 1.0 (26/26)
+        self.assertAlmostEqual(float(res["eff_pts_rel"][0, 0, 0].item()), 0.0, places=6)
+        self.assertAlmostEqual(float(res["eff_pts_rel"][0, 0, 1].item()), 1.0, places=6)
+        # Moon choice target: game 0 prefers -26 (1.0), game 1 prefers +26 (0.0)
+        self.assertAlmostEqual(float(res["moon_minus26"][0, 0].item()), 1.0, places=6)
+        self.assertAlmostEqual(float(res["moon_minus26"][0, 1].item()), 0.0, places=6)
+
+        # AuxHandValueHeads moon_minus26_head forward & gradient flow
+        aux = AuxHandValueHeads(hidden_dim=32)
+        v_logits = torch.randn(B, 149, requires_grad=True)
+        u_res = torch.randn(B, 4, requires_grad=True)
+        s_ctx = torch.randn(B, 16)
+        raw_p, eff_p, moon_l, m26_l = aux(v_logits, u_res, s_ctx, return_minus26=True)
+        self.assertEqual(tuple(m26_l.shape), (B,))
+        lp, lm = compute_v13_aux_value_losses(
+            aux, v_logits, u_res, s_ctx,
+            res["raw_pts_rel"][0], res["eff_pts_rel"][0], res["moon_cls"][0],
+            torch.ones(B),
+            moon_minus26_target=res["moon_minus26"][0],
+        )
+        (lp + lm).backward()
+        self.assertIsNotNone(aux.moon_minus26_head.weight.grad)
+        self.assertGreater(float(aux.moon_minus26_head.weight.grad.abs().sum().item()), 0.0)
+
+    def test_p0_4_td_lambda_no_self_bootstrap_leak(self) -> None:
+        """Verify TD(lambda) target g_abs[t] NEVER depends on v_abs_all[t] (only t+1..P-1 and u_end)."""
+        B, P = 4, 48
+        torch.manual_seed(2025)
+        buf_actor = torch.arange(P).remainder(4).unsqueeze(1).expand(P, B).clone()
+        buf_v_all4 = torch.rand(P, B, 4) * 0.4 + 0.1
+        buf_v_base = buf_v_all4[:, :, 0].clone()
+        buf_logp = torch.full((P, B), -1.0)
+        buf_is_lrn = torch.ones((P, B), dtype=torch.bool)
+        is_self = torch.ones(B, dtype=torch.bool)
+        u_raw = torch.rand(B, 4) + 0.1
+        u_end = u_raw / u_raw.sum(dim=1, keepdim=True)
+        fh = torch.tensor([[5, 3, 3, 2]] * B, dtype=torch.long)
+        fq = torch.zeros(B, dtype=torch.long)
+        fhp = torch.tensor([[18, 3, 3, 2]] * B, dtype=torch.long)
+
+        res_a = compute_multistep_rnad_targets(
+            u_end=u_end, final_hearts_abs=fh, final_queen_abs=fq, final_hand_pts_abs=fhp,
+            buf_actor=buf_actor, buf_v_base=buf_v_base, buf_v_all4=buf_v_all4,
+            buf_logp_old=buf_logp, buf_logp_mag=buf_logp, buf_is_learner=buf_is_lrn,
+            is_self_game=is_self, value_target_mode="td_lambda", gae_lambda=0.80,
+        )
+
+        # Perturb ONLY ply t=5 massively in buf_v_all4!
+        buf_v_all4_pert = buf_v_all4.clone()
+        buf_v_all4_pert[5] = 0.99
+        res_b = compute_multistep_rnad_targets(
+            u_end=u_end, final_hearts_abs=fh, final_queen_abs=fq, final_hand_pts_abs=fhp,
+            buf_actor=buf_actor, buf_v_base=buf_v_base, buf_v_all4=buf_v_all4_pert,
+            buf_logp_old=buf_logp, buf_logp_mag=buf_logp, buf_is_learner=buf_is_lrn,
+            is_self_game=is_self, value_target_mode="td_lambda", gae_lambda=0.80,
+        )
+
+        # Target at ply 5 MUST be strictly invariant to buf_v_all4[5] (zero self-bootstrap leak!)
+        self.assertEqual(float((res_a["target_u01_v13"][5] - res_b["target_u01_v13"][5]).abs().max().item()), 0.0)
+        # Target at ply 4 MUST bootstrap from ply 5 (strictly changes when buf_v_all4[5] changes!)
+        self.assertGreater(float((res_a["target_u01_v13"][4] - res_b["target_u01_v13"][4]).abs().max().item()), 1e-3)
+        # Last ply (P-1) MUST equal exact terminal MC u_end (zero self-bootstrap, within fp32 simplex rounding!)
+        self.assertLess(float((res_a["target_u01_v13"][P - 1] - res_a["target_u01_mc"][P - 1]).abs().max().item()), 1e-6)
+
+    def test_p1_mixed_targets_cohort_oracle_and_v13_cli_preset(self) -> None:
+        from gpu_env import ORACLE_DIM, sample_mixed_target_scores_gpu
+        from gpu_models import ORACLE_COHORT_DIM, OracleCriticGPU
+        from v12_online_train import build_v12_config_from_args, parse_args
+
+        dev = torch.device("cpu")
+        gen = torch.Generator(device=dev).manual_seed(1234)
+        tgts = sample_mixed_target_scores_gpu(2000, dev, generator=gen)
+        uniq = set(tgts.tolist())
+        self.assertEqual(uniq, {75, 100, 150})
+        f75 = float((tgts == 75).float().mean().item())
+        f100 = float((tgts == 100).float().mean().item())
+        f150 = float((tgts == 150).float().mean().item())
+        self.assertAlmostEqual(f75, 0.60, delta=0.05)
+        self.assertAlmostEqual(f100, 0.34, delta=0.05)
+        self.assertAlmostEqual(f150, 0.06, delta=0.03)
+
+        # Tensor target_score up to 150 works cleanly through deal -> pass -> obs encode
+        pre_h, pdir, mscores = deal_hands_gpu(12, dev, rules_id=3, target_score=tgts[:12], generator=gen)
+        st = apply_passes_gpu(pre_h, pdir, None, mscores, rules_id=3, target_score=tgts[:12])
+        d208, s106, tac24, _ = encode_play_obs_gpu(st)
+        self.assertTrue(torch.isfinite(d208).all())
+        self.assertTrue(torch.isfinite(tac24).all())
+
+        # Cohort-conditioned OracleCriticGPU: 536-dim input & 0.25 output bias init
+        self.assertEqual(ORACLE_DIM + ORACLE_COHORT_DIM, 536)
+        oc = OracleCriticGPU(in_dim=ORACLE_DIM + ORACLE_COHORT_DIM, hidden=64, init_bias=0.25)
+        self.assertTrue(torch.allclose(oc.head.bias, torch.full((4,), 0.25), atol=1e-6))
+        out0 = oc(torch.zeros((4, 536)))
+        self.assertEqual(tuple(out0.shape), (4, 4))
+        self.assertAlmostEqual(float(out0.mean().item()), 0.25, delta=0.10)
+
+        # CLI --v13-league preset resolution (eliminates double R-NaD & sets w_distill_end=0.0)
+        cfg_v13 = build_v12_config_from_args(parse_args(["--v13-league"]))
+        self.assertTrue(cfg_v13.v13_mode)
+        self.assertTrue(cfg_v13.mixed_targets)
+        self.assertTrue(cfg_v13.cohort_oracle)
+        self.assertAlmostEqual(cfg_v13.pass_mask_frac, 0.15, places=6)
+        self.assertAlmostEqual(cfg_v13.multistep_rnad_eta, 0.05, places=6)
+        self.assertAlmostEqual(cfg_v13.w_rnad_kl, 0.0, places=6)
+        self.assertAlmostEqual(cfg_v13.w_distill_end, 0.0, places=6)
+
+        # Explicit overrides respected
+        cfg_ovr = build_v12_config_from_args(
+            parse_args(["--v13-league", "--w-rnad-kl", "0.04", "--w-distill-end", "0.02", "--pass-mask-frac", "0.0"])
+        )
+        self.assertAlmostEqual(cfg_ovr.w_rnad_kl, 0.04, places=6)
+        self.assertAlmostEqual(cfg_ovr.w_distill_end, 0.02, places=6)
+        self.assertAlmostEqual(cfg_ovr.pass_mask_frac, 0.0, places=6)
+
+        # Legacy non-v13 defaults unchanged
+        cfg_v12 = build_v12_config_from_args(parse_args([]))
+        self.assertFalse(cfg_v12.v13_mode)
+        self.assertAlmostEqual(cfg_v12.w_rnad_kl, 0.10, places=6)
+        self.assertAlmostEqual(cfg_v12.w_distill_end, 0.05, places=6)
+
+    def test_p1_elo_matched_val_and_3clone_elo_zoo_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            spec_jsonl = td_p / "spectated_zoo.jsonl"
+            uids = _make_synthetic_spectator_jsonl(spec_jsonl, n_hands=18, seed=88)
+            locked_uids = uids[:4]
+            val_manifest = td_p / "locked_val.json"
+            val_manifest.write_text(json.dumps({"locked_val_uids": locked_uids}), encoding="utf-8")
+
+            res = refresh_gm_human_clones(
+                input_paths=[spec_jsonl],
+                val_manifest_path=val_manifest,
+                init_play_path=REPO_ROOT / "models" / "play.ihbn",
+                out_dir=td_p / "zoo_out",
+                min_elo=1700,
+                train_elo_zoo=True,
+                min_elo_fallback_rows=1,
+                val_min_elo_rows=1,
+                cd_symmetry_aug=True,
+                steps=2,
+                batch_size=8,
+                eval_every=2,
+                ema_decay=0.95,
+                calibrate_temp=False,
+                qat=False,
+                device_str="cpu",
+                seed=42,
+            )
+            self.assertEqual(res["zero_leakage_overlap"], 0)
+            ps = res["play_summary"]
+            self.assertTrue(ps["val_elo_matched"])
+            self.assertLess(ps["n_val_rows_after_elo"], ps["n_val_rows_before_elo"])
+            self.assertEqual(len(res["elo_zoo_summaries"]), 3)
+            self.assertEqual(
+                set(res["elo_zoo_summaries"].keys()),
+                {"elo1300_1550", "elo1600_1799", "elo1800p"},
+            )
+            zoo_paths = res["artifacts"]["elo_zoo_play_ihbns"]
+            self.assertEqual(len(zoo_paths), 3)
+            for zp in zoo_paths:
+                self.assertTrue(Path(zp).is_file())
+                _ = frozen_ihbn(Path(zp).read_bytes(), torch.device("cpu"))
+            self.assertEqual(res["artifacts"]["human_play_paths"], ",".join(zoo_paths))
+
+    def test_v12_online_training_cpu_e2e_v13_phase0c1_full(self) -> None:
+        from v12_online_train import V12Config, run_v12_online_training
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "v13_phase0c1_smoke"
+            cfg = V12Config(
+                arch="v4c",
+                arch_kwargs={
+                    "d_model": 64,
+                    "n_heads": 2,
+                    "d_ff": 128,
+                    "n_stem_blocks": 1,
+                    "n_axial_layers": 1,
+                    "n_hist_layers": 1,
+                    "n_card_layers": 1,
+                },
+                bf16=False,
+                compile_train=False,
+                compile_env=False,
+                async_rollout=False,
+                total_steps=4,
+                batch_games=16,
+                minibatch_size=32,
+                steps_per_rollout=2,
+                v13_mode=True,
+                mixed_targets=True,
+                pass_mask_frac=0.25,
+                cohort_oracle=True,
+                human_zoo_frac=0.30,
+                human_zoo_mixed_frac=0.35,
+                pfsp_beta=1.5,
+                multistep_rnad_eta=0.05,
+                w_rnad_kl=0.0,
+                w_distill_end=0.0,
+                value_target_mode="td_lambda_mc",
+                value_mc_blend=0.50,
+                trick_stratified_adv=True,
+                w_aux_hand_pts=0.50,
+                w_aux_moon_brier=0.35,
+                aux_hidden_dim=32,
+                league_snapshot_every=2,
+                exact_dp_every=100,
+                eval_every=4,
+                self_val_games=8,
+                ckpt_every=2,
+                log_every=2,
+                profile_steady=False,
+                resume="never",
+                models_dir=str(REPO_ROOT / "models"),
+                core_dir=str(REPO_ROOT / "src" / "core"),
+                out_dir=str(out_dir),
+                seed=123,
+            )
+            summ = run_v12_online_training(cfg)
+            self.assertEqual(summ["steps_completed"], 4)
+            self.assertEqual(summ["throughput"]["nan_steps"], 0)
+            self.assertEqual(summ["arch_meta"]["config"]["util_res_flags"], 1)
+            self.assertEqual(summ["arch_meta"]["config"]["grid_feat_dim"], 20)
+            self.assertTrue(summ["v13_league"]["v13_mode"])
+            self.assertTrue(summ["v13_league"]["mixed_targets"])
+            self.assertTrue(summ["v13_league"]["cohort_oracle"])
+            self.assertAlmostEqual(summ["v13_league"]["pass_mask_frac"], 0.25, places=6)
+            self.assertAlmostEqual(summ["v13_league"]["w_rnad_kl"], 0.0, places=6)
+
+            ckpt = torch.load(out_dir / "latest_v12.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(ckpt["oracle"]["in_proj.weight"].shape[1], 536)
+
+            # Verify clean resume with 536-dim oracle + v13_mode + aux_heads
+            cfg2 = V12Config(**{**cfg.__dict__, "total_steps": 6, "eval_every": 6, "resume": "auto"})
+            summ2 = run_v12_online_training(cfg2)
+            self.assertEqual(summ2["steps_completed"], 6)
+            self.assertEqual(summ2["throughput"]["nan_steps"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

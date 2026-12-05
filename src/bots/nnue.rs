@@ -29,15 +29,15 @@ use crate::core::rules::MatchObjective;
 use crate::core::{Bot, PlayerView};
 use crate::ml::ihbn::{
     ARCH_ID_PASS_V3, ARCH_ID_PASS_V4, ARCH_ID_PLAY_V1, ARCH_ID_PLAY_V2, ARCH_ID_PLAY_V3,
-    ARCH_ID_PLAY_V4, IhbnModel, MODEL_KIND_PASS, MODEL_KIND_PLAY, OP_AFFINE, OP_EMBED_BAG, crelu,
-    dot_i8, dot4_i8_signed_rhs127, dot4x2_i8_signed_rhs127, dot4x4_i8_signed_rhs127,
-    quantize_activation,
+    ARCH_ID_PLAY_V4, IhbnModel, MODEL_KIND_PASS, MODEL_KIND_PLAY, OP_AFFINE, OP_EMBED_BAG,
+    OP_META_U32, crelu, dot_i8, dot4_i8_signed_rhs127, dot4x2_i8_signed_rhs127,
+    dot4x4_i8_signed_rhs127, quantize_activation,
 };
 use crate::ml::obs::{
     CanonicalObs, MAX_PASS_SPARSE_INDICES, MAX_TRICK_REL_SPARSE_INDICES, ModelRules,
     NUM_STUDENT_SCORE_CTX, PASS_BAG_ROWS, PLAY_BAG_ROWS, TRICK_REL_BAG_ROWS,
-    build_student_score_ctx, sparse_indices_pass_buf, sparse_indices_play,
-    trick_rel_sparse_indices_buf, u01_hand_outcome,
+    build_student_score_ctx, build_student_score_ctx_v13, sparse_indices_pass_buf,
+    sparse_indices_play, trick_rel_sparse_indices_buf, u01_hand_outcome,
 };
 use crate::ml::v4_infer::{UtilityComposeMode, compose_utility_residual};
 
@@ -1415,6 +1415,7 @@ pub struct PlayNet {
     pub has_tactical: bool,
     pub kind: PlayNetKind,
     pub has_belief: bool,
+    pub util_res_flags: u32,
 }
 
 impl PlayNet {
@@ -1499,16 +1500,34 @@ impl PlayNet {
                 "util_res_h",
             )?;
             check_desc_op(&model, 9, OP_AFFINE, 4, util_h, "util_res_out")?;
-            let has_belief = n_desc == 11;
-            if has_belief {
-                check_desc_op(&model, 10, OP_AFFINE, NUM_BELIEF_LOGITS, h3, "belief")?;
-            }
+            let (has_belief, util_res_flags) = if n_desc == 11 {
+                let d10 = model
+                    .descriptor(10)
+                    .map_err(|e| format!("ihbn: desc 10: {e}"))?;
+                if d10.op == OP_META_U32 {
+                    let meta = model.meta_u32(10).map_err(|e| e.0)?;
+                    if meta.is_empty() {
+                        return Err("play v4: OP_META_U32 must have at least 1 word".into());
+                    }
+                    let flags = match meta[0] {
+                        0 | 1 => meta[0],
+                        v => return Err(format!("play v4: invalid util_res_flags {v}")),
+                    };
+                    (false, flags)
+                } else {
+                    check_desc_op(&model, 10, OP_AFFINE, NUM_BELIEF_LOGITS, h3, "belief")?;
+                    (true, 1)
+                }
+            } else {
+                (false, 1)
+            };
             return Ok(Self {
                 model,
                 rules,
                 has_tactical: true,
                 kind: PlayNetKind::V4Student,
                 has_belief,
+                util_res_flags,
             });
         }
 
@@ -1518,7 +1537,7 @@ impl PlayNet {
             (ARCH_ID_PLAY_V3, 6) => (PlayNetKind::V3, true, true),
             _ => {
                 return Err(format!(
-                    "play: expected 5 (v1), 6 (v2/v3), or 10/11 (v4) descriptors, got arch={:#x} n={n_desc}",
+                    "play: expected 5 (v1), 6 (v2/v3), or 10..=12 (v4) descriptors, got arch={:#x} n={n_desc}",
                     model.arch_id
                 ));
             }
@@ -1563,12 +1582,18 @@ impl PlayNet {
             has_tactical,
             kind,
             has_belief: false,
+            util_res_flags: 0,
         })
     }
 
     #[inline]
     pub fn is_v4(&self) -> bool {
         self.kind == PlayNetKind::V4Student
+    }
+
+    #[inline]
+    pub fn util_res_flags(&self) -> u32 {
+        self.util_res_flags
     }
 
     #[inline]
@@ -1755,7 +1780,12 @@ impl PlayNet {
         let h3 = q_z.len();
         let util_h = self.model.descriptors()[8].rows;
         let in_d = h3 + NUM_STUDENT_SCORE_CTX;
-        let s_ctx = build_student_score_ctx(obs, base_u);
+        let is_v13 = self.util_res_flags != 0;
+        let s_ctx = if is_v13 {
+            build_student_score_ctx_v13(obs, base_u)
+        } else {
+            build_student_score_ctx(obs, None)
+        };
         let mut delta = [0.0f32; 4];
         if in_d <= 528 && util_h <= 512 {
             let mut q_in = [0i8; 528];
@@ -1783,6 +1813,11 @@ impl PlayNet {
             self.model
                 .affine_q_into(9, &q_uh, &mut delta)
                 .expect("play v4 util_res_out");
+        }
+        if is_v13 {
+            for d in &mut delta {
+                *d = 2.0 * d.tanh();
+            }
         }
         delta
     }
@@ -1984,13 +2019,22 @@ impl PlayNet {
         comp.copy_from_slice(&vlogits[5..]);
         let ctx = outcome_context_from_obs(obs);
         let base_u = compose_value(&class, &comp, &ctx, cache, my_seat);
-        let value = if self.is_v4() && cache.objective() == self.rules.objective() {
-            let delta = self.eval_utility_residual_from_qz(obs, q_z, Some(base_u));
-            compose_utility_residual(
-                delta,
-                base_u,
-                UtilityComposeMode::for_objective(cache.objective()),
-            )
+        let value = if self.is_v4()
+            && UtilityComposeMode::for_objective(cache.objective())
+                == UtilityComposeMode::for_objective(self.rules.objective())
+        {
+            let mode = UtilityComposeMode::for_objective(cache.objective());
+            if self.util_res_flags != 0 {
+                let delta = self.eval_utility_residual_from_qz(obs, q_z, Some(base_u));
+                compose_utility_residual(delta, base_u, mode)
+            } else {
+                let delta = self.eval_utility_residual_from_qz(obs, q_z, None);
+                let uniform_base = match mode {
+                    UtilityComposeMode::Simplex => [0.25; 4],
+                    UtilityComposeMode::Logit => [0.5; 4],
+                };
+                compose_utility_residual(delta, uniform_base, mode)
+            }
         } else {
             base_u
         };
@@ -2088,13 +2132,22 @@ impl PlayNet {
         comp.copy_from_slice(&vlogits[5..]);
         let ctx = outcome_context_from_obs(obs);
         let base_u = compose_value(&class, &comp, &ctx, cache, my_seat);
-        if self.is_v4() && cache.objective() == self.rules.objective() {
-            let delta = self.eval_utility_residual_from_qz(obs, q_z, Some(base_u));
-            compose_utility_residual(
-                delta,
-                base_u,
-                UtilityComposeMode::for_objective(cache.objective()),
-            )
+        if self.is_v4()
+            && UtilityComposeMode::for_objective(cache.objective())
+                == UtilityComposeMode::for_objective(self.rules.objective())
+        {
+            let mode = UtilityComposeMode::for_objective(cache.objective());
+            if self.util_res_flags != 0 {
+                let delta = self.eval_utility_residual_from_qz(obs, q_z, Some(base_u));
+                compose_utility_residual(delta, base_u, mode)
+            } else {
+                let delta = self.eval_utility_residual_from_qz(obs, q_z, None);
+                let uniform_base = match mode {
+                    UtilityComposeMode::Simplex => [0.25; 4],
+                    UtilityComposeMode::Logit => [0.5; 4],
+                };
+                compose_utility_residual(delta, uniform_base, mode)
+            }
         } else {
             base_u
         }
@@ -4088,6 +4141,34 @@ pub(crate) mod tests {
         zero_util_out: bool,
         with_belief: bool,
     ) -> Vec<u8> {
+        build_synthetic_v4_student_ihbn_with_flags(
+            seed,
+            rules,
+            bag_d,
+            trick_bag_d,
+            h1,
+            h2,
+            h3,
+            util_h,
+            zero_util_out,
+            with_belief,
+            None,
+        )
+    }
+
+    fn build_synthetic_v4_student_ihbn_with_flags(
+        seed: u64,
+        rules: ModelRules,
+        bag_d: usize,
+        trick_bag_d: usize,
+        h1: usize,
+        h2: usize,
+        h3: usize,
+        util_h: usize,
+        zero_util_out: bool,
+        with_belief: bool,
+        util_res_flags: Option<u32>,
+    ) -> Vec<u8> {
         use crate::ml::ihbn::{IhbnWriteDesc, write_ihbn_bytes};
         let mut rng = Rng(seed);
         let mk_bag = |rng: &mut Rng, rows: usize, cols: usize| -> IhbnWriteDesc {
@@ -4137,6 +4218,11 @@ pub(crate) mod tests {
         if with_belief {
             descs.push(mk_aff(&mut rng, NUM_BELIEF_LOGITS, h3, false));
         }
+        if let Some(flags) = util_res_flags {
+            descs.push(IhbnWriteDesc::MetaU32 {
+                values: vec![flags, 0, 0, 0],
+            });
+        }
         write_ihbn_bytes(MODEL_KIND_PLAY, rules.as_u32(), ARCH_ID_PLAY_V4, &descs)
             .expect("synthetic v4 student write_ihbn_bytes")
     }
@@ -4146,7 +4232,32 @@ pub(crate) mod tests {
         let obs = encode_view_play(&test_view());
         let cache = test_cache();
 
-        // 1. 10-descriptor V4 Student with zero-initialized util_res_out -> exact 144-bucket base identity
+        // 1a. Legacy standalone V4 Student (11-desc with OP_META_U32 util_res_flags=0) -> standalone sigmoid/softmax(delta)
+        let bytes11_legacy = build_synthetic_v4_student_ihbn_with_flags(
+            4201,
+            ModelRules::PlayOk75Pairwise,
+            256,
+            64,
+            256,
+            192,
+            128,
+            64,
+            true,
+            false,
+            Some(0),
+        );
+        let net11_legacy = PlayNet::from_ihbn_bytes(&bytes11_legacy)
+            .expect("legacy OP_META_U32 v4 student must load");
+        assert!(net11_legacy.is_v4());
+        assert_eq!(net11_legacy.util_res_flags(), 0);
+        assert!(!net11_legacy.has_belief_head());
+        let pv_leg = net11_legacy.policy_value(&obs, cache, 0);
+        for s in 0..4 {
+            // Standalone logit mode with zero residual -> sigmoid(0) = 0.5
+            assert!((pv_leg.value_rel[s] - 0.5).abs() < 1e-5);
+        }
+
+        // 1b. v13 10-descriptor V4 Student (default util_res_flags=1) with zero util_res_out -> exact 144-bucket base_u identity
         let bytes10 = build_synthetic_v4_student_ihbn(
             4201,
             ModelRules::PlayOk75Pairwise,
@@ -4161,6 +4272,7 @@ pub(crate) mod tests {
         );
         let net10 = PlayNet::from_ihbn_bytes(&bytes10).expect("10-desc v4 student must load");
         assert!(net10.is_v4());
+        assert_eq!(net10.util_res_flags(), 1);
         assert_eq!(net10.kind, PlayNetKind::V4Student);
         assert!(!net10.has_belief_head());
         assert_eq!(net10.widths(), (256, 256, 128));
@@ -4189,7 +4301,7 @@ pub(crate) mod tests {
         for s in 0..4 {
             assert!(
                 (pv10.value_rel[s] - base_u[s]).abs() < 1e-5,
-                "zero util_res_out must preserve 144-bucket base_u[{s}]: {} vs {}",
+                "v13 zero util_res_out must preserve 144-bucket base_u[{s}]: {} vs {}",
                 pv10.value_rel[s],
                 base_u[s]
             );
@@ -4197,6 +4309,31 @@ pub(crate) mod tests {
         }
         let mut b_buf = [0.0f32; NUM_BELIEF_LOGITS];
         assert!(!net10.belief_logits_into(&obs, &mut b_buf));
+
+        // 1c. v13 11-descriptor V4 Student (belief + default util_res_flags=1):
+        //     Simplex cross-objective compatibility (PlayOk75Wta <-> CardGamesIo100) + 2*tanh clamp!
+        let bytes11_wta = build_synthetic_v4_student_ihbn(
+            4203,
+            ModelRules::PlayOk75Wta,
+            256,
+            64,
+            256,
+            192,
+            128,
+            64,
+            false,
+            true,
+        );
+        let net11_wta =
+            PlayNet::from_ihbn_bytes(&bytes11_wta).expect("v13 11-desc belief v4 student must load");
+        assert!(net11_wta.is_v4() && net11_wta.has_belief_head() && net11_wta.util_res_flags() == 1);
+        let cache_wta100 =
+            UtilityExpectationCache::new([25, 42, 68, 55], 100, ModelRules::CardGamesIo100);
+        let delta11 = net11_wta.utility_residual(&obs, Some([0.25; 4])).unwrap();
+        assert!(delta11.iter().all(|&x| x.abs() <= 2.0 + 1e-6));
+        let pv11_wta = net11_wta.policy_value(&obs, &cache_wta100, 0);
+        let sum11_wta: f32 = pv11_wta.value_rel.iter().sum();
+        assert!((sum11_wta - 1.0).abs() < 1e-5);
 
         // 2. 11-descriptor V4 Student with active util_res_out + unified belief head
         let bytes11 = build_synthetic_v4_student_ihbn(

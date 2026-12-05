@@ -89,6 +89,7 @@ class V4TeacherConfig:
     use_tactical_modulation: bool = True
     with_pass_head: bool = False
     pad_seq_multiple: int = 8  # Pads card & history seq lens to multiple of 8 (56) or 16 (64)
+    util_res_flags: int = 0    # 0 = legacy v12 unclamped, 1 = v13 detached base_u + 2*tanh clamp + abs_gap/bust_danger
 
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
@@ -99,6 +100,8 @@ class V4TeacherConfig:
             raise ValueError(f"Unsupported utility_mode={self.utility_mode!r}")
         if self.pad_seq_multiple < 1:
             raise ValueError(f"pad_seq_multiple must be >= 1, got {self.pad_seq_multiple}")
+        if self.util_res_flags not in (0, 1):
+            raise ValueError(f"util_res_flags must be 0 or 1, got {self.util_res_flags}")
 
     @property
     def n_global_tokens(self) -> int:
@@ -129,6 +132,7 @@ class V4StudentConfig:
     score_ctx_dim: int = NUM_STUDENT_SCORE_CTX
     utility_mode: Literal["simplex", "logit"] = "simplex"
     with_belief_head: bool = True
+    util_res_flags: int = 0
 
     def __post_init__(self) -> None:
         for name, val in (
@@ -143,6 +147,8 @@ class V4StudentConfig:
                 raise ValueError(f"{name}={val} must be 64-aligned for NEON/AVX2 cache lines & H100 wgmma")
         if self.utility_mode not in ("simplex", "logit"):
             raise ValueError(f"Unsupported utility_mode={self.utility_mode!r}")
+        if self.util_res_flags not in (0, 1):
+            raise ValueError(f"util_res_flags must be 0 or 1, got {self.util_res_flags}")
 
 
 @dataclass
@@ -276,11 +282,16 @@ def build_student_score_ctx(
     hearts_broken: torch.Tensor,
     qs_live: torch.Tensor,
     base_u: torch.Tensor | None = None,
+    *,
+    v13_mode: bool = False,
 ) -> torch.Tensor:
     """Construct quantization-friendly `[B, 16]` score/tempo context strictly in `[0, 1]`.
 
-    Because every element is normalized into `[0, 1]`, it maps identically onto IronHeart's
-    `quantize_activation(x) = round_ties_even(127 * x)` (`[0..127]`) with zero `ihbn.rs` changes.
+    - Legacy (`v13_mode=False`, `util_res_flags=0`):
+      `[base_u(4), rel_gap_01(4), rel_s_01(4), trick_idx/12, trick_len/3, hearts_broken, qs_live]`.
+    - v13 (`v13_mode=True`, `util_res_flags=1`, mirrors `obs.rs::build_student_score_ctx_v13`):
+      `[base_u(4), rel_s_01(4), bust_danger(4), trick_idx/12, trick_len/3, hearts_broken, qs_live]`,
+      where `bust_danger = 0.5 + 0.5 * tanh((target_score - s - 26.0) / 20.0)`.
     """
     B = scores_rel.shape[0]
     dev = scores_rel.device
@@ -290,12 +301,7 @@ def build_student_score_ctx(
     else:
         tgt = torch.full((B, 1), float(target_score), device=dev, dtype=torch.float32)
 
-    gap = (tgt - s) / 25.0
-    rel_gap = gap - gap.mean(dim=1, keepdim=True)
     rel_s = (s - s.mean(dim=1, keepdim=True)) / 25.0
-
-    # Smooth squashing to [0, 1] (shift-invariant on relative terms, exact quantization range)
-    rel_gap_01 = 0.5 + 0.5 * torch.tanh(rel_gap)
     rel_s_01 = 0.5 + 0.5 * torch.tanh(rel_s)
 
     if base_u is None:
@@ -315,6 +321,12 @@ def build_student_score_ctx(
 
     hb = hearts_broken.float().to(dev).view(B, 1).clamp(0.0, 1.0)
     ql = qs_live.float().to(dev).view(B, 1).clamp(0.0, 1.0)
+    if v13_mode:
+        bust_danger = 0.5 + 0.5 * torch.tanh((tgt - s - 26.0) / 20.0)
+        return torch.cat([bu, rel_s_01, bust_danger, t_idx, t_len, hb, ql], dim=1)
+    gap = (tgt - s) / 25.0
+    rel_gap = gap - gap.mean(dim=1, keepdim=True)
+    rel_gap_01 = 0.5 + 0.5 * torch.tanh(rel_gap)
     return torch.cat([bu, rel_gap_01, rel_s_01, t_idx, t_len, hb, ql], dim=1)
 
 
@@ -825,6 +837,7 @@ class PlayBeliefTransformerV4(nn.Module):
         *,
         policy_only: bool = False,
         return_dict: bool = False,
+        base_u_fn=None,
     ) -> V4ModelOutput | dict[str, torch.Tensor | None]:
         hist_seq, hist_attn_bias = self._encode_history(inp)
         card_seq = self._encode_cards(inp)
@@ -869,10 +882,20 @@ class PlayBeliefTransformerV4(nn.Module):
         value_logits = self.value_factored_head(pooled)
 
         # Unfrozen Direct Match-Utility Residual
-        util_in = torch.cat([pooled, inp.score_ctx.to(pooled.dtype)], dim=-1)
+        eff_base_u = inp.base_u
+        score_ctx = inp.score_ctx.to(pooled.dtype)
+        if base_u_fn is not None:
+            eff_base_u = base_u_fn(value_logits.detach())
+            if self.cfg.util_res_flags != 0 and eff_base_u is not None:
+                score_ctx = torch.cat(
+                    [eff_base_u.clamp(0.0, 1.0).to(pooled.dtype), score_ctx[:, 4:]], dim=-1
+                )
+        util_in = torch.cat([pooled, score_ctx], dim=-1)
         utility_residual = self.utility_res_net(util_in)
+        if self.cfg.util_res_flags != 0:
+            utility_residual = 2.0 * torch.tanh(utility_residual)
         utility_pred = compose_utility_residual(
-            utility_residual, base_u=inp.base_u, mode=self.cfg.utility_mode
+            utility_residual, base_u=eff_base_u, mode=self.cfg.utility_mode
         )
 
         # Per-card Opponent Ownership / Belief logits [B, 52, 3]
@@ -1044,6 +1067,7 @@ class PlayNetV4Student(nn.Module):
         trick_rel_sparse: torch.Tensor | None = None,
         score_ctx: torch.Tensor | None = None,
         base_u: torch.Tensor | None = None,
+        base_u_fn=None,
         legal_mask: torch.Tensor | None = None,
         domain_mask: torch.Tensor | None = None,
         policy_only: bool = False,
@@ -1076,16 +1100,26 @@ class PlayNetV4Student(nn.Module):
 
         val = self._lin(z, self.value)
 
+        eff_base_u = base_u
+        if base_u_fn is not None:
+            eff_base_u = base_u_fn(val.detach())
+
         if score_ctx is None:
             s_ctx = torch.full(
                 (B, self.cfg.score_ctx_dim), 0.5, device=z.device, dtype=z.dtype
             )
+            if eff_base_u is not None and self.cfg.util_res_flags != 0:
+                s_ctx = torch.cat([eff_base_u.clamp(0.0, 1.0).to(z.dtype), s_ctx[:, 4:]], dim=1)
         else:
             s_ctx = score_ctx.to(z.dtype).clamp(0.0, 1.0)
+            if base_u_fn is not None and eff_base_u is not None and self.cfg.util_res_flags != 0:
+                s_ctx = torch.cat([eff_base_u.clamp(0.0, 1.0).to(z.dtype), s_ctx[:, 4:]], dim=1)
         util_in = torch.cat([z, s_ctx], dim=1)
         u_h = crelu(self._lin(util_in, self.util_res_h))
         util_res = self._lin(u_h, self.util_res_out)
-        util_pred = compose_utility_residual(util_res, base_u=base_u, mode=self.cfg.utility_mode)
+        if self.cfg.util_res_flags != 0:
+            util_res = 2.0 * torch.tanh(util_res)
+        util_pred = compose_utility_residual(util_res, base_u=eff_base_u, mode=self.cfg.utility_mode)
 
         belief_logits = None
         masked_belief = None
@@ -1371,9 +1405,10 @@ def extract_v4_teacher_inputs_from_state(
     legal_mask: torch.Tensor | None = None,
     tactical_24: torch.Tensor | None = None,
     base_u: torch.Tensor | None = None,
-    out_known: bool = True,
-    in_known: bool = True,
+    out_known: bool | torch.Tensor = True,
+    in_known: bool | torch.Tensor = True,
     max_history_len: int = 52,
+    v13_mode: bool = False,
 ) -> tuple[V4TeacherInputs, torch.Tensor]:
     """Extract lossless `V4TeacherInputs` AND Student `trick_rel_sparse [B, L_rel]` from `GPUHeartsState`.
 
@@ -1405,8 +1440,23 @@ def extract_v4_teacher_inputs_from_state(
             else torch.zeros_like(my_hand)
         )
 
-    my_out = state.out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
-    my_in = state.in_cards[b_idx, my] if in_known else torch.zeros_like(my_hand)
+    if isinstance(out_known, torch.Tensor):
+        out_k_mask = out_known.to(device=dev, dtype=torch.bool).view(B, 1)
+        my_out = state.out_cards[b_idx, my] & out_k_mask
+        out_k_feat = out_k_mask.float()
+        has_out_known = True
+    else:
+        my_out = state.out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
+        out_k_feat = torch.full((B, 1), 1.0 if out_known else 0.0, device=dev)
+        has_out_known = bool(out_known)
+
+    if isinstance(in_known, torch.Tensor):
+        in_k_mask = in_known.to(device=dev, dtype=torch.bool).view(B, 1)
+        my_in = state.in_cards[b_idx, my] & in_k_mask
+        in_k_feat = in_k_mask.float()
+    else:
+        my_in = state.in_cards[b_idx, my] if in_known else torch.zeros_like(my_hand)
+        in_k_feat = torch.full((B, 1), 1.0 if in_known else 0.0, device=dev)
 
     voids_rel = state.voids.gather(1, abs_of_rel[:, :, None].expand(B, 4, 4))  # [B, 4, 4]
     pen_rel = state.penalty_only.gather(1, abs_of_rel)                        # [B, 4]
@@ -1426,7 +1476,7 @@ def extract_v4_teacher_inputs_from_state(
     qs_ok = base_ok[:, :, 2].unsqueeze(1)                                     # [B, 1, 3]
     card_ok = torch.where(tb.is_qs.view(1, 52, 1), qs_ok, card_ok)
     domain_mask = card_ok & unseen.unsqueeze(-1)
-    if out_known:
+    if has_out_known:
         recip = tb.recip_rel_of_dir[state.pass_dir]                           # [B] in {1,2,3,-1}
         known_out = unseen & my_out & (recip[:, None] > 0)                    # [B, 52]
         out_oh = F.one_hot((recip - 1).clamp(0, 2), num_classes=3).bool()     # [B, 3]
@@ -1526,7 +1576,7 @@ def extract_v4_teacher_inputs_from_state(
         tgt_t = torch.full((B, 1), float(state.target_score), device=dev, dtype=torch.float32)
     s_f = scores_rel.float()
     gap = (tgt_t - s_f) / 25.0
-    rel_gap = gap - gap.mean(dim=1, keepdim=True)
+    gap_feat = gap.clamp(-1.0, 4.0) if v13_mode else (gap - gap.mean(dim=1, keepdim=True))
     rel_s = (s_f - s_f.mean(dim=1, keepdim=True)) / 25.0
     my_suit_cnt = my_hand.view(B, 4, 13).sum(dim=2).float() / 13.0
 
@@ -1547,7 +1597,7 @@ def extract_v4_teacher_inputs_from_state(
         [
             s_f / tgt_t.clamp_min(1.0),                                          # 4
             rel_s,                                                               # 4
-            rel_gap,                                                             # 4
+            gap_feat,                                                            # 4 (v12: rel_gap; v13: abs_gap)
             tgt_t / 100.0,                                                       # 1
             voids_rel.reshape(B, 16).float(),                                    # 16
             pen_rel.float(),                                                     # 4
@@ -1559,8 +1609,8 @@ def extract_v4_teacher_inputs_from_state(
             torch.full((B, 1), state.trick_idx / 12.0, device=dev),              # 1
             torch.full((B, 1), state.trick_len / 3.0, device=dev),               # 1
             state.hearts_broken.float().unsqueeze(1),                            # 1
-            torch.full((B, 1), 1.0 if out_known else 0.0, device=dev),           # 1
-            torch.full((B, 1), 1.0 if in_known else 0.0, device=dev),            # 1
+            out_k_feat,                                                          # 1
+            in_k_feat,                                                           # 1
             F.one_hot(cur_leader_rel, 4).float(),                                # 4
             F.one_hot(open_leader_rel, 4).float(),                               # 4 (total = 66!)
         ],
@@ -1578,11 +1628,19 @@ def extract_v4_teacher_inputs_from_state(
         state.hearts_broken,
         qs_live,
         base_u=base_u,
+        v13_mode=v13_mode,
     )
 
-    # Compact Student trick-relation sparse indices [B, 2 * L_pad] (padded with TRICK_REL_BAG_ROWS)
+    # Compact Student trick-relation sparse indices [B, L_rel] (padded with TRICK_REL_BAG_ROWS)
     trick_rel_sparse = extract_trick_rel_sparse_from_history(
-        hist_card, hist_actor, hist_trick, hist_pos, hist_flags, hist_valid
+        hist_card,
+        hist_actor,
+        hist_trick,
+        hist_pos,
+        hist_flags,
+        hist_valid,
+        passed_out_mask=my_out,
+        passed_in_mask=my_in,
     )
 
     teacher_inp = V4TeacherInputs(
@@ -1613,18 +1671,26 @@ def extract_trick_rel_sparse_from_history(
     hist_pos: torch.Tensor,
     hist_flags: torch.Tensor,
     hist_valid: torch.Tensor,
+    *,
+    passed_out_mask: torch.Tensor | None = None,
+    passed_in_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Build `[B, 2 * L]` compact relational trick-event bag indices in `[0, 2048)` (+ `2048` PAD).
+    """Build compact relational trick-event bag indices in `[0, 2048)` (+ `2048` PAD).
 
-    Each played card emits 2 shared relational tokens:
-      - Token A `[0..512)`: `(rel_actor[4], lead_suit[4], played_suit[4], trick_pos[4], followed[2])`
-      - Token B `[512..1024)`: `(rel_actor[4], trick_bucket[4], suit[4], rank_bucket[4], is_slough[2])`
-    giving `PlayNetV4Student` chronological slough/response awareness in just `2048 × 64` INT8 weights!
+    Bit-exact mirror of `trick_rel_sparse_indices_buf` in `src/ml/obs.rs`:
+      - `[0..512)`:     per-play `(rel_actor[4], lead_suit[4], play_suit[4], trick_pos[4], followed[2])`
+      - `[512..1024)`:  per-play `(rel_actor[4], trick_bucket[4], suit[4], rank_bucket[4], is_slough[2])`
+      - `[1024..1280)`: completed trick `(trick_bucket[4], winner_rel[4], pts_bucket[4], lead_suit[4])`
+      - `[1280..1408)`: off-suit sloughs `(rel_actor[4], sloughed_suit[4], sloughed_tier[4], is_qs[2])`
+      - `[1408..1536)`: current in-progress trick `(rel_actor[4], cur_trick_pos[4], role[6])`
+      - `[1536..1600)`: passed-out (dir=0) / passed-in (dir=1) played cards `(dir[2], actor[4], suit[4], is_high[2])`
     """
     B, L = hist_card.shape
     dev = hist_card.device
-    valid = hist_valid.bool()
+    if L == 0:
+        return torch.full((B, 1), TRICK_REL_BAG_ROWS, device=dev, dtype=torch.long)
 
+    valid = hist_valid.bool()
     safe_card = hist_card.clamp(0, 51)
     safe_actor = hist_actor.clamp(0, 3)
     safe_trick = hist_trick.clamp(0, 12)
@@ -1632,11 +1698,12 @@ def extract_trick_rel_sparse_from_history(
 
     slots = torch.arange(L, device=dev, dtype=torch.long)
     lead_slots = (slots // 4) * 4
+    lead_valid = valid & valid[:, lead_slots]
     lead_suit = hist_card[:, lead_slots].clamp(0, 51) // 13
     play_suit = safe_card // 13
     play_rank = safe_card % 13
 
-    followed = (hist_flags[:, :, 0] > 0.5).long()
+    followed = (play_suit == lead_suit).long()
     is_slough = 1 - followed
     trick_bucket = (safe_trick * 4) // 13       # 0..3 (opening / early / mid / endgame)
     rank_bucket = (play_rank * 4) // 13         # 0..3 (low / mid-low / mid-high / high)
@@ -1644,9 +1711,97 @@ def extract_trick_rel_sparse_from_history(
     tok_a = (((safe_actor * 4 + lead_suit) * 4 + play_suit) * 4 + safe_pos) * 2 + followed
     tok_b = 512 + (((safe_actor * 4 + trick_bucket) * 4 + play_suit) * 4 + rank_bucket) * 2 + is_slough
 
-    tok_a = torch.where(valid, tok_a, TRICK_REL_BAG_ROWS)
-    tok_b = torch.where(valid, tok_b, TRICK_REL_BAG_ROWS)
-    return torch.cat([tok_a, tok_b], dim=1)
+    # [1280..1408): off-suit sloughs
+    sloughed_tier = torch.where(
+        play_rank <= 3,
+        0,
+        torch.where(play_rank <= 7, 1, torch.where(play_rank <= 10, 2, 3)),
+    )
+    is_qs_slough = (safe_card == QS_INDEX).long()
+    tok_slough = 1280 + (((safe_actor * 4 + play_suit) * 4 + sloughed_tier) * 2 + is_qs_slough)
+
+    tok_a = torch.where(lead_valid, tok_a, TRICK_REL_BAG_ROWS)
+    tok_b = torch.where(lead_valid, tok_b, TRICK_REL_BAG_ROWS)
+    tok_slough = torch.where(lead_valid & (is_slough == 1), tok_slough, TRICK_REL_BAG_ROWS)
+
+    # [1024..1280): completed tricks & [1408..1536): current in-progress trick order
+    rem = L % 4
+    if rem != 0:
+        pad_n = 4 - rem
+        c4 = F.pad(safe_card, (0, pad_n), value=0)
+        a4 = F.pad(safe_actor, (0, pad_n), value=0)
+        v4 = F.pad(valid, (0, pad_n), value=False)
+    else:
+        c4, a4, v4 = safe_card, safe_actor, valid
+    n_tricks = c4.shape[1] // 4
+    c4 = c4.view(B, n_tricks, 4)
+    a4 = a4.view(B, n_tricks, 4)
+    v4 = v4.view(B, n_tricks, 4)
+
+    t_cnt = v4.sum(dim=2)                                       # [B, n_tricks]
+    lead_suit_t = c4[:, :, 0] // 13                             # [B, n_tricks]
+    s4 = c4 // 13
+    r4 = c4 % 13
+    follows4 = v4 & (s4 == lead_suit_t.unsqueeze(2))
+    eff_r4 = torch.where(follows4, r4, -1)
+    win_pos = eff_r4.argmax(dim=2)                              # [B, n_tricks]
+    winner_rel = a4.gather(2, win_pos.unsqueeze(2)).squeeze(2)  # [B, n_tricks]
+    pts4 = torch.where(v4, (s4 == 3).long() + (c4 == QS_INDEX).long() * 13, 0).sum(dim=2)
+    pts_bucket = torch.where(
+        pts4 == 0, 0, torch.where(pts4 <= 2, 1, torch.where(pts4 <= 4, 2, 3))
+    )
+    trick_idx_t = torch.arange(n_tricks, device=dev, dtype=torch.long).unsqueeze(0)
+    t_bucket = (trick_idx_t * 4) // 13
+    is_done = (t_cnt == 4) & v4[:, :, 0]
+    tok_done = torch.where(
+        is_done,
+        1024 + (((t_bucket * 4 + winner_rel) * 4 + pts_bucket) * 4 + lead_suit_t),
+        TRICK_REL_BAG_ROWS,
+    )
+
+    is_inprog = (t_cnt >= 1) & (t_cnt < 4) & v4[:, :, 0]
+    pos_3 = torch.arange(3, device=dev, dtype=torch.long).view(1, 1, 3)
+    s3 = s4[:, :, :3]
+    c3 = c4[:, :, :3]
+    a3 = a4[:, :, :3]
+    is_win_3 = pos_3 == win_pos.unsqueeze(2)
+    role_3 = torch.where(
+        pos_3 == 0,
+        0,
+        torch.where(
+            s3 == lead_suit_t.unsqueeze(2),
+            torch.where(is_win_3, 1, 2),
+            torch.where(c3 == QS_INDEX, 3, torch.where(s3 == 3, 4, 5)),
+        ),
+    )
+    cur_valid = is_inprog.unsqueeze(2) & v4[:, :, :3]
+    tok_cur = torch.where(
+        cur_valid,
+        1408 + ((a3 * 4 + pos_3) * 6 + role_3),
+        TRICK_REL_BAG_ROWS,
+    ).reshape(B, n_tricks * 3)
+
+    # [1536..1600): passed-out (dir=0) / passed-in (dir=1) played cards
+    is_high = ((play_rank >= 9) | (safe_card == QS_INDEX)).long()
+    parts = [tok_a, tok_b, tok_slough, tok_done, tok_cur]
+    if passed_out_mask is not None:
+        played_out = valid & passed_out_mask.bool().gather(1, safe_card)
+        tok_pout = torch.where(
+            played_out,
+            1536 + (((0 * 4 + safe_actor) * 4 + play_suit) * 2 + is_high),
+            TRICK_REL_BAG_ROWS,
+        )
+        parts.append(tok_pout)
+    if passed_in_mask is not None:
+        played_in = valid & passed_in_mask.bool().gather(1, safe_card)
+        tok_pin = torch.where(
+            played_in,
+            1536 + (((1 * 4 + safe_actor) * 4 + play_suit) * 2 + is_high),
+            TRICK_REL_BAG_ROWS,
+        )
+        parts.append(tok_pin)
+
+    return torch.cat(parts, dim=1)
 
 
 # ---------------------------------------------------------------------------

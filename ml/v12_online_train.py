@@ -102,11 +102,18 @@ from gpu_env import (  # noqa: E402
     outcome_context_gpu,
     pack_tactical_bits_core,
     precompute_oracle_hand_baselines,
+    sample_mixed_target_scores_gpu,
     sparse_for_rules_id,
     step_gpu,
     unpack_tactical_bits_gpu,
 )
-from gpu_models import OracleCriticGPU, ValueLossGPU, frozen_ihbn  # noqa: E402
+from gpu_models import (  # noqa: E402
+    ORACLE_COHORT_DIM,
+    OracleCriticGPU,
+    ValueLossGPU,
+    frozen_ihbn,
+    value_head_expected_u01_gpu,
+)
 from gpu_utility import GPUUtilityTable  # noqa: E402
 from human_meta import (  # noqa: E402
     EmpiricalHumanPassModel,
@@ -180,6 +187,10 @@ class V12Config:
     league_snapshot_every: int = 100      # push new frozen learner snapshot every N optimizer steps
 
     # v13 GPU Human-Clone Zoo + Multi-Step R-NaD / TD(λ) Value Targets (0/False preserves exact v12 behavior)
+    v13_mode: bool = False                # P0-1/P0-5: util_res_flags=1 (detached base_u + 2*tanh), abs_gap/bust_danger, V4C grid_feat_dim=20
+    mixed_targets: bool = False           # sample per-game target_score in {75: 0.60, 100: 0.34, 150: 0.06}
+    pass_mask_frac: float = 0.0           # fraction of synthetic hands with pass visibility masked (out_known=in_known=False)
+    cohort_oracle: bool = False           # append 8 cohort/learner-seat dims to OracleCriticGPU (528 -> 536)
     human_zoo_frac: float = 0.0           # >0 activates v13 GPUHumanCloneZoo & rebalances cohorts cleanly
     human_zoo_mixed_frac: float = 0.30    # fraction of human-zoo games using 2v2 opposite/adjacent learner+human seats
     human_play_paths: str = ""            # comma-separated frozen HumanPlayNet .ihbn paths (defaults to human_play_path)
@@ -1056,6 +1067,61 @@ def concat_v4_inputs(parts: list[V4TeacherInputs]) -> V4TeacherInputs:
     )
 
 
+class _LiveBaseUCallback:
+    """Reusable dynamo-safe callback computing detached live `base_u` from `value_logits` (P0-1).
+
+    Instantiated once and updated via `set_context(...)` before each forward call so
+    `torch.compile(train_model)` sees the exact same Python callable object (zero recompilations).
+    """
+
+    def __init__(self, util_table: GPUUtilityTable, rules_id: int = 3):
+        self.util_table = util_table
+        self.rules_id = int(rules_id)
+        self.scores_rel: torch.Tensor | None = None
+        self.h: torch.Tensor | None = None
+        self.table_hearts: torch.Tensor | None = None
+        self.candidate_w: torch.Tensor | None = None
+        self.queen_completed: torch.Tensor | None = None
+        self.queen_bundled: torch.Tensor | None = None
+        self.target_score: int | torch.Tensor = 75
+
+    def set_context(
+        self,
+        scores_rel: torch.Tensor,
+        h: torch.Tensor,
+        table_hearts: torch.Tensor,
+        candidate_w: torch.Tensor,
+        queen_completed: torch.Tensor,
+        queen_bundled: torch.Tensor,
+        target_score: int | torch.Tensor,
+    ) -> None:
+        self.scores_rel = scores_rel
+        self.h = h
+        self.table_hearts = table_hearts
+        self.candidate_w = candidate_w
+        self.queen_completed = queen_completed
+        self.queen_bundled = queen_bundled
+        self.target_score = target_score
+
+    @torch._dynamo.disable
+    def __call__(self, val_logits: torch.Tensor) -> torch.Tensor:
+        assert self.scores_rel is not None and self.h is not None
+        assert self.table_hearts is not None and self.candidate_w is not None
+        assert self.queen_completed is not None and self.queen_bundled is not None
+        return value_head_expected_u01_gpu(
+            val_logits.detach(),
+            self.scores_rel,
+            self.h,
+            self.table_hearts,
+            self.candidate_w,
+            self.queen_completed,
+            self.queen_bundled,
+            self.util_table,
+            self.target_score,
+            self.rules_id,
+        )
+
+
 def _extract_v4_step_core(
     b_idx: torch.Tensor,
     my: torch.Tensor,
@@ -1094,6 +1160,7 @@ def _extract_v4_step_core(
     slots_52: torch.Tensor,
     slot_trick_52: torch.Tensor,
     slot_pos_52: torch.Tensor,
+    v13_mode: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
@@ -1154,6 +1221,7 @@ def _extract_v4_step_core(
     gap = (tgt_t - s_f) / 25.0
     rel_gap = gap - gap.mean(dim=1, keepdim=True)
     rel_s = (s_f - s_f.mean(dim=1, keepdim=True)) / 25.0
+    gap_slot = gap.clamp(-4.0, 6.0) if v13_mode else rel_gap
     my_suit_cnt = my_hand.view(B, 4, 13).sum(dim=2).float() / 13.0
     cur_leader_rel = (current_leader - my) & 3
     open_leader_rel = (opening_leader - my) & 3
@@ -1166,7 +1234,7 @@ def _extract_v4_step_core(
         [
             s_f / tgt_t.clamp_min(1.0),
             rel_s,
-            rel_gap,
+            gap_slot,
             tgt_t / 100.0,
             voids_rel.reshape(B, 16).float(),
             pen_rel.float(),
@@ -1188,9 +1256,13 @@ def _extract_v4_step_core(
 
     qs_live_f = (~played_bool[:, QS_INDEX]).float().unsqueeze(1)
     bu = torch.full((B, 4), 0.25, device=s_f.device, dtype=torch.float32)
-    rel_gap_01 = 0.5 + 0.5 * torch.tanh(rel_gap)
     rel_s_01 = 0.5 + 0.5 * torch.tanh(rel_s)
-    score_ctx = torch.cat([bu, rel_gap_01, rel_s_01, ti_f, tl_f, hb_f, qs_live_f], dim=1)
+    if v13_mode:
+        bust_danger = ((s_f + hpts_rel.float() - tgt_t + 26.0) / 26.0).clamp(0.0, 2.0) * 0.5
+        score_ctx = torch.cat([bu, bust_danger, rel_s_01, ti_f, tl_f, hb_f, qs_live_f], dim=1)
+    else:
+        rel_gap_01 = 0.5 + 0.5 * torch.tanh(rel_gap)
+        score_ctx = torch.cat([bu, rel_gap_01, rel_s_01, ti_f, tl_f, hb_f, qs_live_f], dim=1)
 
     return (
         card_bin, domain_mask, card_played_actor, card_played_trick, card_played_pos,
@@ -1201,10 +1273,18 @@ def _extract_v4_step_core(
 class _IncrementalV4Tracker:
     """O(B)-per-ply chronological history tracker with bit-for-bit parity vs `extract_v4_teacher_inputs_from_state`."""
 
-    def __init__(self, B: int, device: torch.device, extract_core: Callable | None = None):
+    def __init__(
+        self,
+        B: int,
+        device: torch.device,
+        extract_core: Callable | None = None,
+        *,
+        v13_mode: bool = False,
+    ):
         self.B = B
         self.device = device
         self.extract_core = extract_core or _extract_v4_step_core
+        self.v13_mode = bool(v13_mode)
         self.hist_card = torch.full((B, 52), 52, device=device, dtype=torch.long)
         self.hist_actor_abs = torch.zeros((B, 52), device=device, dtype=torch.long)
         self.hist_f0 = torch.zeros((B, 52), device=device, dtype=torch.float32)  # followed_suit
@@ -1243,8 +1323,8 @@ class _IncrementalV4Tracker:
         tactical_24: torch.Tensor | None,
         dom_mask_u8: torch.Tensor,
         *,
-        out_known: bool = True,
-        in_known: bool = True,
+        out_known: bool | torch.Tensor = True,
+        in_known: bool | torch.Tensor = True,
         tgt_buf: torch.Tensor | None = None,
     ) -> V4TeacherInputs:
         """Build exact `V4TeacherInputs` for current `state.current_actor` via compiled static-shape core."""
@@ -1259,6 +1339,15 @@ class _IncrementalV4Tracker:
         else:
             tgt_t = torch.full((B, 1), float(state.target_score), device=dev, dtype=torch.float32)
 
+        if isinstance(out_known, torch.Tensor):
+            ok_f = out_known.to(device=dev, dtype=torch.float32).view(B, 1)
+        else:
+            ok_f = self._one_f if out_known else self._zero_f
+        if isinstance(in_known, torch.Tensor):
+            ik_f = in_known.to(device=dev, dtype=torch.float32).view(B, 1)
+        else:
+            ik_f = self._one_f if in_known else self._zero_f
+
         rules_oh = st.rules_oh_4[min(max(int(state.rules_id), 0), 3)].unsqueeze(0)
         (
             card_bin, domain_mask, card_played_actor, card_played_trick, card_played_pos,
@@ -1271,10 +1360,9 @@ class _IncrementalV4Tracker:
             state.hearts_broken, legal_mask, dom_mask_u8, self.hist_actor_abs,
             self.hist_f0, self.hist_f1, self.hist_f2,
             st.ply_vals[ply], st.ti_vals[ply], st.tl_vals[ply],
-            tgt_t, rules_oh,
-            self._one_f if out_known else self._zero_f,
-            self._one_f if in_known else self._zero_f,
+            tgt_t, rules_oh, ok_f, ik_f,
             st.arange4, st.arange52, st.slots_52, st.slot_trick_52, st.slot_pos_52,
+            self.v13_mode,
         )
 
         return V4TeacherInputs(
@@ -1330,6 +1418,9 @@ class PlayOKV4Cache:
     octx_qb: torch.Tensor      # [M] bool
     hearts_rel: torch.Tensor   # [M, 4] uint8
     queen_rel: torch.Tensor    # [M] long
+    scores_rel: torch.Tensor | None = None    # [M, 4] int16
+    target_score: torch.Tensor | None = None  # [M] int16
+    moon_minus26: torch.Tensor | None = None  # [M] int8 (-1=non-moon, 0=+26 opt, 1=-26 opt)
     _cdf_cache: dict[float, torch.Tensor] = field(default_factory=dict, repr=False)
 
     def _get_cdf(self, qs_oversample: float) -> torch.Tensor:
@@ -1371,6 +1462,9 @@ class PlayOKV4Cache:
             "octx_qb": self.octx_qb[idx],
             "hearts_rel": self.hearts_rel[idx],
             "queen_rel": self.queen_rel[idx],
+            "scores_rel": self.scores_rel[idx] if self.scores_rel is not None else None,
+            "target_score": self.target_score[idx] if self.target_score is not None else None,
+            "moon_minus26": self.moon_minus26[idx] if self.moon_minus26 is not None else None,
         }
 
 
@@ -1544,6 +1638,7 @@ def build_playok_v4_cache(
     device: torch.device,
     *,
     seat0_only: bool,
+    v13_mode: bool = False,
 ) -> PlayOKV4Cache:
     """Replay clean PlayOK hands into exact `V4TeacherInputs` + labels (zero pass leakage!)."""
     N = len(hands)
@@ -1562,11 +1657,32 @@ def build_playok_v4_cache(
     term_u_abs = util_table.u01_hand_outcome(
         state.match_scores, raw_pts, target_score=state.target_score, rules_id=3
     )  # [N, 4]
+    tgt_per_hand = (
+        state.target_score.to(device=device, dtype=torch.int16)
+        if isinstance(state.target_score, torch.Tensor)
+        else torch.full((N,), int(state.target_score), device=device, dtype=torch.int16)
+    )
+
+    # Exact optimal -26 vs +26 moon-choice target per hand (-1 when non-moon, 0 if +26 opt, 1 if -26 opt)
+    q_abs = final_queen.long().clamp(0, 3)
+    is_moon_hand = final_hearts.gather(1, q_abs.unsqueeze(1)).squeeze(1) >= 13
+    q_oh_abs = F.one_hot(q_abs, 4).to(torch.int32)
+    ms_i32 = state.match_scores.to(torch.int32)
+    s_plus = ms_i32 + (1 - q_oh_abs) * 26
+    s_minus = ms_i32 - q_oh_abs * 26
+    u_plus_s = util_table.u01_from_scores(s_plus, state.target_score, rules_id=3).gather(1, q_abs.unsqueeze(1)).squeeze(1)
+    u_minus_s = util_table.u01_from_scores(s_minus, state.target_score, rules_id=3).gather(1, q_abs.unsqueeze(1)).squeeze(1)
+    hand_moon_m26 = torch.where(
+        is_moon_hand,
+        (u_minus_s > u_plus_s).to(torch.int8),
+        torch.full((N,), -1, device=device, dtype=torch.int8),
+    )
 
     inps: list[V4TeacherInputs] = []
     d208_l, s106_l = [], []
     own_l, dom_l, qsf_l, ti_l, act_l, u01_l = [], [], [], [], [], []
     oh_l, oth_l, ocw_l, oqc_l, oqb_l, hr_l, qr_l = [], [], [], [], [], [], []
+    sr_l, ts_l, mm26_l = [], [], []
 
     for ply in range(48):
         ti = ply // 4
@@ -1580,14 +1696,14 @@ def build_playok_v4_cache(
         if sel_mask.any():
             d_k, s_k, tac_k, _ = encode_play_obs_gpu(state, seat=None, legal_mask=legal, out_known=True, in_known=True)
             t_k, _ = extract_v4_teacher_inputs_from_state(
-                state, seat=None, legal_mask=legal, tactical_24=tac_k, out_known=True, in_known=True
+                state, seat=None, legal_mask=legal, tactical_24=tac_k, out_known=True, in_known=True, v13_mode=v13_mode
             )
             if not seat0_only or not bool(s0_pass_known.all().item()):
                 d_u, s_u, tac_u, _ = encode_play_obs_gpu(
                     state, seat=None, legal_mask=legal, out_known=False, in_known=False
                 )
                 t_u, _ = extract_v4_teacher_inputs_from_state(
-                    state, seat=None, legal_mask=legal, tactical_24=tac_u, out_known=False, in_known=False
+                    state, seat=None, legal_mask=legal, tactical_24=tac_u, out_known=False, in_known=False, v13_mode=v13_mode
                 )
                 exact_pk = ((actor == 0) & s0_pass_known) | hold_mask
                 m1 = exact_pk.unsqueeze(1)
@@ -1648,6 +1764,9 @@ def build_playok_v4_cache(
             oqb_l.append(octx["queen_bundled"][idx])
             hr_l.append(final_hearts[idx].gather(1, abs_of_rel).to(torch.uint8))
             qr_l.append((final_queen[idx] - my_idx) & 3)
+            sr_l.append(state.match_scores[idx].gather(1, abs_of_rel).to(torch.int16))
+            ts_l.append(tgt_per_hand[idx])
+            mm26_l.append(hand_moon_m26[idx])
 
         step_gpu(state, act)
 
@@ -1670,6 +1789,9 @@ def build_playok_v4_cache(
         octx_qb=torch.cat(oqb_l, dim=0),
         hearts_rel=torch.cat(hr_l, dim=0),
         queen_rel=torch.cat(qr_l, dim=0),
+        scores_rel=torch.cat(sr_l, dim=0),
+        target_score=torch.cat(ts_l, dim=0),
+        moon_minus26=torch.cat(mm26_l, dim=0),
     )
 
 
@@ -1778,8 +1900,16 @@ def load_strict_playok_splits(
         val_hands_local = val_hands
         val_sharded = False
 
-    train_cache = build_playok_v4_cache(train_hands_local, util_table, device, seat0_only=False) if train_hands_local else None
-    val_cache = build_playok_v4_cache(val_hands_local, util_table, device, seat0_only=True) if val_hands_local else None
+    train_cache = (
+        build_playok_v4_cache(train_hands_local, util_table, device, seat0_only=False, v13_mode=cfg.v13_mode)
+        if train_hands_local
+        else None
+    )
+    val_cache = (
+        build_playok_v4_cache(val_hands_local, util_table, device, seat0_only=True, v13_mode=cfg.v13_mode)
+        if val_hands_local
+        else None
+    )
     val_sig = hashlib.sha256(",".join(sorted(val_uids)).encode()).hexdigest()[:12]
 
     info = {
@@ -2009,7 +2139,7 @@ def _choose_passes_with_net(
     pre_hands: torch.Tensor,
     pass_dir: torch.Tensor,
     match_scores: torch.Tensor,
-    target_score: int,
+    target_score: int | torch.Tensor,
     rules_id: int,
     explore_eps: float = 0.12,
     generator: torch.Generator | None = None,
@@ -2072,6 +2202,9 @@ class OnlineZooRolloutEngine:
         self.human_play = human_play
         self.human_pass = human_pass
         self.device = device
+        self.v13_mode = bool(cfg.v13_mode)
+        self.cohort_oracle = bool(cfg.cohort_oracle)
+        self.oracle_in_dim = ORACLE_DIM + ORACLE_COHORT_DIM if self.cohort_oracle else ORACLE_DIM
         self.v10_rid = int(getattr(play_v10, "ihbn_rules_id", cfg.rules_id))
         self.hp_rid = int(getattr(human_play, "ihbn_rules_id", cfg.rules_id)) if human_play is not None else cfg.rules_id
 
@@ -2106,6 +2239,16 @@ class OnlineZooRolloutEngine:
         self.league_sl = self.seat_layout.league_sl
         self.human_sl = self.seat_layout.human_sl
         self.heur_sl = self.seat_layout.heur_sl
+        cohort_oh = torch.zeros((B, 4), device=device, dtype=torch.float16)
+        if self.n_self > 0:
+            cohort_oh[: self.n_self, 0] = 1.0
+        if self.n_league > 0:
+            cohort_oh[self.league_sl, 1] = 1.0
+        if self.n_human > 0:
+            cohort_oh[self.human_sl, 2] = 1.0
+        if self.n_heur > 0:
+            cohort_oh[self.heur_sl, 3] = 1.0
+        self._cohort_oh = cohort_oh
         self._use_hm_heur = (
             (torch.arange(self.n_human, device=device) >= int(self.n_human * 0.85))
             if self.n_human >= 8
@@ -2274,8 +2417,18 @@ class OnlineZooRolloutEngine:
         ev_dp0 = _mark()
 
         # 1. Deal hands & contiguous opponent-zoo cohorts (static slices -> zero-copy views!)
+        hand_target: int | torch.Tensor = (
+            sample_mixed_target_scores_gpu(B, dev, generator=generator)
+            if cfg.mixed_targets
+            else cfg.target_score
+        )
+        tgt_buf_cur = (
+            hand_target.to(device=dev, dtype=torch.float32).view(B, 1)
+            if isinstance(hand_target, torch.Tensor)
+            else self._tgt_buf
+        )
         pre_hands, pass_dir, match_scores = deal_hands_gpu(
-            B, dev, rules_id=cfg.rules_id, target_score=cfg.target_score, generator=generator
+            B, dev, rules_id=cfg.rules_id, target_score=hand_target, generator=generator
         )
         n_self = self.n_self
         n_league = self.n_league
@@ -2291,7 +2444,7 @@ class OnlineZooRolloutEngine:
             pre_hands,
             pass_dir,
             match_scores,
-            cfg.target_score,
+            hand_target,
             cfg.rules_id,
             explore_eps=0.12,
             generator=generator,
@@ -2299,11 +2452,12 @@ class OnlineZooRolloutEngine:
         if n_human > 0:
             if self.v13_human_zoo is not None:
                 self.v13_human_zoo.sample_hand_profiles(generator=generator)
+                human_tgt = hand_target[human_sl] if isinstance(hand_target, torch.Tensor) else hand_target
                 hp = self.v13_human_zoo.sample_passes(
                     pre_hands[human_sl],
                     pass_dir[human_sl],
                     match_scores[human_sl],
-                    cfg.target_score,
+                    human_tgt,
                     generator=generator,
                 )
                 hum_opp_mask = (~learner_seat_mask[human_sl]).unsqueeze(-1)
@@ -2321,13 +2475,21 @@ class OnlineZooRolloutEngine:
 
         state = apply_passes_gpu(
             pre_hands, pass_dir, chosen_passes, match_scores,
-            rules_id=cfg.rules_id, target_score=cfg.target_score,
+            rules_id=cfg.rules_id, target_score=hand_target,
         )
-        tracker = _IncrementalV4Tracker(B, dev, extract_core=self.extract_v4_core)
+        tracker = _IncrementalV4Tracker(B, dev, extract_core=self.extract_v4_core, v13_mode=self.v13_mode)
+
+        # Random pass-visibility masking (e.g. 15% in v13 -> matches PlayOK spectator/unknown-pass states!)
+        if float(cfg.pass_mask_frac) > 0.0:
+            pass_vis_known: bool | torch.Tensor = (
+                torch.rand((B,), device=dev, generator=generator) >= float(cfg.pass_mask_frac)
+            ) | (state.pass_dir == 3)
+        else:
+            pass_vis_known = True
 
         pass_features = oracle_pass_features(state)
         precomputed_u = precompute_oracle_hand_baselines(
-            state.match_scores, self.util_table, target_score=cfg.target_score, rules_id=cfg.rules_id
+            state.match_scores, self.util_table, target_score=hand_target, rules_id=cfg.rules_id
         )
         u_live_buf = precomputed_u[0].clone()
 
@@ -2356,7 +2518,11 @@ class OnlineZooRolloutEngine:
         buf_legal = torch.empty((P, B, 52), device=dev, dtype=torch.bool)
         buf_tac_bits = torch.empty((P, B, 52), device=dev, dtype=torch.int32)
 
-        buf_oracle_x = torch.empty((P, B, ORACLE_DIM), device=dev, dtype=torch.float16) if oracle_critic is not None else None
+        buf_oracle_x = (
+            torch.empty((P, B, self.oracle_in_dim), device=dev, dtype=torch.float16)
+            if oracle_critic is not None
+            else None
+        )
         buf_action = torch.empty((P, B), device=dev, dtype=torch.long)
         buf_actor = torch.empty((P, B), device=dev, dtype=torch.long)
         buf_is_learner = torch.empty((P, B), device=dev, dtype=torch.bool)
@@ -2372,6 +2538,7 @@ class OnlineZooRolloutEngine:
         buf_ctx_cw = torch.empty((P, B, 4), device=dev, dtype=torch.bool)
         buf_ctx_qc = torch.empty((P, B), device=dev, dtype=torch.int8)
         buf_ctx_qb = torch.empty((P, B), device=dev, dtype=torch.bool)
+        buf_scores_rel = torch.empty((P, B, 4), device=dev, dtype=torch.int16)
         buf_trick_idx = torch.empty((P, B), device=dev, dtype=torch.uint8)
 
         _rec("deal_pass", ev_dp0)
@@ -2385,7 +2552,7 @@ class OnlineZooRolloutEngine:
                 u_live_buf.copy_(
                     self.util_table.u01_from_scores(
                         state.match_scores.to(torch.int32) + state.hand_points.to(torch.int32),
-                        cfg.target_score,
+                        hand_target,
                         cfg.rules_id,
                     )
                 )
@@ -2402,6 +2569,8 @@ class OnlineZooRolloutEngine:
             legal, dense_208, sparse_106, tactical_24, tac_bits, oracle_x, octx, owner_lbl, dom_u8 = (
                 encode_rollout_step_gpu(
                     state,
+                    out_known=pass_vis_known,
+                    in_known=pass_vis_known,
                     tactical_dtype=torch.float32,
                     return_tactical_bits=True,
                     unpack_tactical=True,
@@ -2417,7 +2586,13 @@ class OnlineZooRolloutEngine:
             ev_s1 = _rec("env_encode", ev_s0)
 
             v4_in = tracker.extract_step(
-                state, legal, tactical_24, dom_u8, out_known=True, in_known=True, tgt_buf=self._tgt_buf
+                state,
+                legal,
+                tactical_24,
+                dom_u8,
+                out_known=pass_vis_known,
+                in_known=pass_vis_known,
+                tgt_buf=tgt_buf_cur,
             )
             is_learner = learner_seat_mask[b_idx, actor]
             ev_s2 = _rec("v4_extract", ev_s1)
@@ -2587,7 +2762,12 @@ class OnlineZooRolloutEngine:
             buf_tac_bits[step] = tac_bits
 
             if buf_oracle_x is not None:
-                buf_oracle_x[step] = oracle_x
+                if self.cohort_oracle:
+                    abs_of_rel_s = (actor[:, None] + tb.arange4[None, :]) & 3
+                    lrn_rel = learner_seat_mask.gather(1, abs_of_rel_s).to(oracle_x.dtype)
+                    buf_oracle_x[step] = torch.cat([oracle_x, self._cohort_oh.to(oracle_x.dtype), lrn_rel], dim=1)
+                else:
+                    buf_oracle_x[step] = oracle_x
             buf_action[step] = act
             buf_actor[step] = actor
             buf_is_learner[step] = is_lrn_dec
@@ -2603,6 +2783,7 @@ class OnlineZooRolloutEngine:
             buf_ctx_cw[step] = octx["candidate_w"]
             buf_ctx_qc[step] = octx["queen_completed"].to(torch.int8)
             buf_ctx_qb[step] = octx["queen_bundled"]
+            buf_scores_rel[step] = state.match_scores.gather(1, (actor[:, None] + tb.arange4[None, :]) & 3).to(torch.int16)
             buf_trick_idx[step] = step // 4
 
             tracker.record_play(state, act, step)
@@ -2613,8 +2794,13 @@ class OnlineZooRolloutEngine:
 
         # 4. Exact terminal WTA match utility [B, 4] & GAE / Multi-Step R-NaD + TD(λ)/MC targets over plies 0..47
         u_end = self.util_table.u01_hand_outcome(
-            state.match_scores, state.hand_points, target_score=cfg.target_score, rules_id=cfg.rules_id
+            state.match_scores, state.hand_points, target_score=hand_target, rules_id=cfg.rules_id
         )  # [B, 4]
+        buf_target_score = (
+            hand_target.to(device=dev, dtype=torch.int16).unsqueeze(0).expand(P, B).contiguous()
+            if isinstance(hand_target, torch.Tensor)
+            else torch.full((P, B), int(cfg.target_score), device=dev, dtype=torch.int16)
+        )
 
         buf_v_base = torch.empty((P, B), device=dev, dtype=torch.float32)
         buf_v_all4: torch.Tensor | None = None
@@ -2623,7 +2809,7 @@ class OnlineZooRolloutEngine:
             oracle_raw = _unwrap_model(oracle_critic)
             oracle_raw.eval()
             for c0 in range(0, P, 12):
-                x_ch = buf_oracle_x[c0 : c0 + 12].reshape(-1, ORACLE_DIM)
+                x_ch = buf_oracle_x[c0 : c0 + 12].reshape(-1, self.oracle_in_dim)
                 with ac_ctx:
                     v_ch = oracle_raw(x_ch if amp_dtype is not None else x_ch.float()).float()
                 buf_v_all4[c0 : c0 + 12] = v_ch.view(-1, B, 4)
@@ -2656,6 +2842,10 @@ class OnlineZooRolloutEngine:
                 rnad_eta=cfg.multistep_rnad_eta,
                 rnad_clip=cfg.rnad_log_ratio_clip,
                 zero_sum_center=True,
+                match_scores_abs=state.match_scores,
+                util_table=self.util_table,
+                target_score=hand_target,
+                rules_id=cfg.rules_id,
             )
             buf_adv = v13_t["adv"]
             buf_target_u01 = v13_t["target_u01_v13"]
@@ -2665,6 +2855,7 @@ class OnlineZooRolloutEngine:
             buf_raw_pts_rel: torch.Tensor | None = v13_t["raw_pts_rel"].half()
             buf_eff_pts_rel: torch.Tensor | None = v13_t["eff_pts_rel"].half()
             buf_moon_cls: torch.Tensor | None = v13_t["moon_cls"].to(torch.uint8)
+            buf_moon_minus26: torch.Tensor | None = v13_t.get("moon_minus26")
         else:
             # Exact per-seat GAE backward over tricks 0..11 (bootstrap trick 12 from exact terminal u_end)
             actors_12x4 = buf_actor.view(12, 4, B)
@@ -2695,6 +2886,7 @@ class OnlineZooRolloutEngine:
             buf_raw_pts_rel = None
             buf_eff_pts_rel = None
             buf_moon_cls = None
+            buf_moon_minus26 = None
 
         _rec("gae_post", ev_g0)
         moon_rate_t = (state.hand_points == 26).any(dim=1).float().mean()
@@ -2762,7 +2954,7 @@ class OnlineZooRolloutEngine:
             "sctx": buf_sctx.reshape(-1, 16),
             "legal": buf_legal.reshape(-1, 52),
             "tac_bits": buf_tac_bits.reshape(-1, 52),
-            "oracle_x": buf_oracle_x.reshape(-1, ORACLE_DIM) if buf_oracle_x is not None else None,
+            "oracle_x": buf_oracle_x.reshape(-1, self.oracle_in_dim) if buf_oracle_x is not None else None,
             "action": buf_action.reshape(-1),
             "is_learner": buf_is_learner.reshape(-1),
             "logp_old": buf_logp_old.reshape(-1),
@@ -2776,6 +2968,8 @@ class OnlineZooRolloutEngine:
             "ctx_cw": buf_ctx_cw.reshape(-1, 4),
             "ctx_qc": buf_ctx_qc.reshape(-1),
             "ctx_qb": buf_ctx_qb.reshape(-1),
+            "scores_rel": buf_scores_rel.reshape(-1, 4),
+            "target_score": buf_target_score.reshape(-1),
             "hearts_rel": buf_hearts_rel.reshape(-1, 4),
             "queen_rel": buf_queen_rel.reshape(-1),
             "target_u01": buf_target_u01.reshape(-1, 4),
@@ -2783,6 +2977,7 @@ class OnlineZooRolloutEngine:
             "raw_pts_rel": buf_raw_pts_rel.reshape(-1, 4) if buf_raw_pts_rel is not None else None,
             "eff_pts_rel": buf_eff_pts_rel.reshape(-1, 4) if buf_eff_pts_rel is not None else None,
             "moon_cls": buf_moon_cls.reshape(-1) if buf_moon_cls is not None else None,
+            "moon_minus26": buf_moon_minus26.reshape(-1) if buf_moon_minus26 is not None else None,
             "trick_idx": buf_trick_idx.reshape(-1),
         }
 
@@ -2983,6 +3178,8 @@ def gather_rollout_minibatch(
         "ctx_cw": buf["ctx_cw"][idx],
         "ctx_qc": buf["ctx_qc"][idx],
         "ctx_qb": buf["ctx_qb"][idx],
+        "scores_rel": buf["scores_rel"][idx] if "scores_rel" in buf else None,
+        "target_score": buf["target_score"][idx] if "target_score" in buf else None,
         "hearts_rel": buf["hearts_rel"][idx],
         "queen_rel": buf["queen_rel"][idx],
         "target_u01": buf["target_u01"][idx],
@@ -2990,6 +3187,7 @@ def gather_rollout_minibatch(
         "raw_pts_rel": buf["raw_pts_rel"][idx].float() if buf.get("raw_pts_rel") is not None else None,
         "eff_pts_rel": buf["eff_pts_rel"][idx].float() if buf.get("eff_pts_rel") is not None else None,
         "moon_cls": buf["moon_cls"][idx].long() if buf.get("moon_cls") is not None else None,
+        "moon_minus26": buf["moon_minus26"][idx] if buf.get("moon_minus26") is not None else None,
         "trick_idx": buf["trick_idx"][idx],
     }
 
@@ -3014,6 +3212,7 @@ def build_selfplay_val_set(
     plies: tuple[int, ...] = (8, 16, 24, 32, 40),
     rank: int = 0,
     world_size: int = 1,
+    v13_mode: bool = False,
 ) -> dict[str, Any]:
     """Fixed-seed held-out validation benchmark mixing self-play & Human-Meta passes across 5 plies.
 
@@ -3063,8 +3262,9 @@ def build_selfplay_val_set(
             is_dom = (c_sp >= 208) & (c_sp < 572)
             dom_u8 = torch.where(is_dom, c_sp - tb.card_dom_base[None, :], 0).to(torch.uint8)
             v4_in, _ = extract_v4_teacher_inputs_from_state(
-                state, seat=None, legal_mask=legal, tactical_24=tac24, out_known=True, in_known=True
+                state, seat=None, legal_mask=legal, tactical_24=tac24, out_known=True, in_known=True, v13_mode=v13_mode
             )
+            octx = outcome_context_gpu(state, seat=None)
             snaps.append(
                 {
                     "inp": v4_in,
@@ -3075,6 +3275,13 @@ def build_selfplay_val_set(
                     "owner": own,
                     "dom_u8": dom_u8,
                     "abs_of_rel": abs_of_rel.clone(),
+                    "scores_rel": state.match_scores.gather(1, abs_of_rel).to(torch.int16),
+                    "target_score": torch.full((state.batch_size,), int(target_score), device=device, dtype=torch.int16),
+                    "octx_h": octx["h"].to(torch.uint8),
+                    "octx_th": octx["table_hearts"].to(torch.uint8),
+                    "octx_cw": octx["candidate_w"],
+                    "octx_qc": octx["queen_completed"].to(torch.int8),
+                    "octx_qb": octx["queen_bundled"],
                 }
             )
         act = pol.masked_fill(~legal, -1e9).argmax(dim=1)
@@ -3093,6 +3300,13 @@ def build_selfplay_val_set(
         "owner": torch.cat([s["owner"] for s in snaps], dim=0),
         "dom_u8": torch.cat([s["dom_u8"] for s in snaps], dim=0),
         "gt_u": torch.cat([s["gt_u"] for s in snaps], dim=0),
+        "scores_rel": torch.cat([s["scores_rel"] for s in snaps], dim=0),
+        "target_score": torch.cat([s["target_score"] for s in snaps], dim=0),
+        "octx_h": torch.cat([s["octx_h"] for s in snaps], dim=0),
+        "octx_th": torch.cat([s["octx_th"] for s in snaps], dim=0),
+        "octx_cw": torch.cat([s["octx_cw"] for s in snaps], dim=0),
+        "octx_qc": torch.cat([s["octx_qc"] for s in snaps], dim=0),
+        "octx_qb": torch.cat([s["octx_qb"] for s in snaps], dim=0),
     }
 
 
@@ -3170,14 +3384,31 @@ def evaluate_v12_model(
     world_size: int = 1,
     has_playok_val: bool | None = None,
     total_playok_val_hands: int | None = None,
+    util_table: GPUUtilityTable | None = None,
+    rules_id: int = 3,
 ) -> dict[str, Any]:
     """Evaluate `self_val` & `playok_val` (sharded across all ranks with exact `all_reduce` when `world_size > 1`)."""
     raw = _unwrap_model(model)
     raw.eval()
     dev = self_val["owner"].device
     ac_ctx = torch.amp.autocast(device_type=dev.type, dtype=amp_dtype) if amp_dtype is not None else nullcontext()
+    use_live_bu = (
+        int(getattr(getattr(raw, "cfg", None), "util_res_flags", 0)) != 0
+        and util_table is not None
+    )
+    bu_cb = _LiveBaseUCallback(util_table, rules_id=rules_id) if use_live_bu and util_table is not None else None
 
-    def _run_batched(inp: V4TeacherInputs) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _run_batched(
+        inp: V4TeacherInputs,
+        *,
+        scores_rel: torch.Tensor | None = None,
+        octx_h: torch.Tensor | None = None,
+        octx_th: torch.Tensor | None = None,
+        octx_cw: torch.Tensor | None = None,
+        octx_qc: torch.Tensor | None = None,
+        octx_qb: torch.Tensor | None = None,
+        target_score: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         M = inp.card_bin.shape[0]
         if M == 0:
             return (
@@ -3185,18 +3416,50 @@ def evaluate_v12_model(
                 torch.empty((0, 4), device=dev, dtype=torch.float32),
                 torch.empty((0, 156), device=dev, dtype=torch.float32),
             )
+        can_bu = (
+            bu_cb is not None
+            and scores_rel is not None
+            and octx_h is not None
+            and octx_th is not None
+            and octx_cw is not None
+            and octx_qc is not None
+            and octx_qb is not None
+            and target_score is not None
+        )
         pols, utils, bels = [], [], []
         for s0 in range(0, M, chunk_size):
             idx = torch.arange(s0, min(M, s0 + chunk_size), device=dev)
-            with ac_ctx:
-                out = normalize_v4_output(raw(slice_v4_inputs(inp, idx), policy_only=False))
+            if can_bu and bu_cb is not None:
+                bu_cb.set_context(
+                    scores_rel[idx],
+                    octx_h[idx],
+                    octx_th[idx],
+                    octx_cw[idx],
+                    octx_qc[idx],
+                    octx_qb[idx],
+                    target_score[idx],
+                )
+                with ac_ctx:
+                    out = normalize_v4_output(raw(slice_v4_inputs(inp, idx), policy_only=False, base_u_fn=bu_cb))
+            else:
+                with ac_ctx:
+                    out = normalize_v4_output(raw(slice_v4_inputs(inp, idx), policy_only=False))
             pols.append(out.policy_logits.float())
             utils.append(out.utility_pred.float())
             bels.append(out.belief_logits.float().reshape(-1, 156))
         return torch.cat(pols, dim=0), torch.cat(utils, dim=0), torch.cat(bels, dim=0)
 
     # 1. Held-out self-play / mixed-pass validation (local shard sums)
-    sp_pol, sp_u, sp_bel = _run_batched(self_val["inp"])
+    sp_pol, sp_u, sp_bel = _run_batched(
+        self_val["inp"],
+        scores_rel=self_val.get("scores_rel"),
+        octx_h=self_val.get("octx_h"),
+        octx_th=self_val.get("octx_th"),
+        octx_cw=self_val.get("octx_cw"),
+        octx_qc=self_val.get("octx_qc"),
+        octx_qb=self_val.get("octx_qb"),
+        target_score=self_val.get("target_score"),
+    )
     sp_nll, sp_cards, sp_qbr, sp_qt1, sp_qn = _exact_belief_sums(sp_bel, self_val["owner"], self_val["dom_u8"])
     sp_u_sq = float((sp_u - self_val["gt_u"]).square().double().sum().item())
     sp_u_n = float(sp_u.numel())
@@ -3225,7 +3488,16 @@ def evaluate_v12_model(
     eval_pk = (playok_val is not None) if has_playok_val is None else bool(has_playok_val)
     pk_nll = pk_cards = pk_qbr = pk_qt1 = pk_qn = pk_u_sq = pk_u_n = pk_states = pk_hands = 0.0
     if playok_val is not None and playok_val.owner.shape[0] > 0:
-        _, pk_u, pk_bel = _run_batched(playok_val.inp)
+        _, pk_u, pk_bel = _run_batched(
+            playok_val.inp,
+            scores_rel=playok_val.scores_rel,
+            octx_h=playok_val.octx_h,
+            octx_th=playok_val.octx_th,
+            octx_cw=playok_val.octx_cw,
+            octx_qc=playok_val.octx_qc,
+            octx_qb=playok_val.octx_qb,
+            target_score=playok_val.target_score,
+        )
         pk_nll, pk_cards, pk_qbr, pk_qt1, pk_qn = _exact_belief_sums(pk_bel, playok_val.owner, playok_val.dom_mask)
         pk_u_sq = float((pk_u - playok_val.target_u01).square().double().sum().item())
         pk_u_n = float(pk_u.numel())
@@ -3425,15 +3697,26 @@ def run_v12_online_training(
     # 3. Build pluggable v12/v13 model (+ optional training-only OracleCriticGPU & AuxHandValueHeads)
     arch_kw = dict(cfg.arch_kwargs)
     arch_kw.setdefault("dropout", float(cfg.dropout))
+    if cfg.v13_mode:
+        arch_kw.setdefault("util_res_flags", 1)
+        if cfg.arch.lower().strip().startswith("v4c"):
+            arch_kw.setdefault("grid_feat_dim", 20)
     model, arch_meta = build_v12_model(cfg.arch, **arch_kw)
     model = model.to(device)
-    oracle_critic = OracleCriticGPU().to(device) if cfg.use_oracle_critic else None
+    oracle_in_dim = ORACLE_DIM + ORACLE_COHORT_DIM if cfg.cohort_oracle else ORACLE_DIM
+    oracle_critic = OracleCriticGPU(in_dim=oracle_in_dim).to(device) if cfg.use_oracle_critic else None
     aux_heads: AuxHandValueHeads | None = (
         AuxHandValueHeads(hidden_dim=cfg.aux_hidden_dim).to(device)
-        if float(cfg.w_aux_hand_pts) > 0.0
+        if (float(cfg.w_aux_hand_pts) > 0.0 or float(cfg.w_aux_moon_brier) > 0.0)
         else None
     )
-    value_loss_fn = ValueLossGPU().to(device)
+    raw_value_loss_fn = ValueLossGPU().to(device)
+    value_loss_fn: nn.Module = raw_value_loss_fn
+    live_base_u_cb: _LiveBaseUCallback | None = (
+        _LiveBaseUCallback(util_table, rules_id=cfg.rules_id)
+        if int(getattr(getattr(model, "cfg", None), "util_res_flags", 0)) != 0
+        else None
+    )
     tb = _EnvTables.get(device)
 
     # 4. Resume model/oracle/aux weights BEFORE optional FP8 conversion, optimizer construction, & DDP wrap
@@ -3450,9 +3733,13 @@ def run_v12_online_training(
         ck = torch.load(ckpt_to_load, map_location=device, weights_only=False)
         model.load_state_dict(ck["model"])
         if oracle_critic is not None and "oracle" in ck and ck["oracle"] is not None:
-            oracle_critic.load_state_dict(ck["oracle"])
+            try:
+                oracle_critic.load_state_dict(ck["oracle"])
+            except RuntimeError as exc:
+                if is_main:
+                    print(f"[v12] warning: skipping oracle_critic resume due to shape change ({exc})", flush=True)
         if aux_heads is not None and ck.get("aux_heads") is not None:
-            aux_heads.load_state_dict(ck["aux_heads"])
+            aux_heads.load_state_dict(ck["aux_heads"], strict=False)
         start_step = int(ck.get("step", 0))
         best_score = float(ck.get("best_score", float("inf")))
         if is_main:
@@ -3498,7 +3785,11 @@ def run_v12_online_training(
                 if is_main:
                     print(f"[v12] warning: could not restore optimizer state ({exc}); continuing fresh opt", flush=True)
         if opt_oracle is not None and "opt_oracle" in ck and ck["opt_oracle"] is not None:
-            opt_oracle.load_state_dict(ck["opt_oracle"])
+            try:
+                opt_oracle.load_state_dict(ck["opt_oracle"])
+            except Exception as exc:
+                if is_main:
+                    print(f"[v12] warning: could not restore oracle optimizer state ({exc}); continuing fresh opt_oracle", flush=True)
 
     # Wrap model, oracle_critic, & aux_heads in DDP (broadcasts rank-0 weights & buffers to all ranks),
     # with overlapped bucket sizing + BF16 gradient compression hook!
@@ -3637,6 +3928,7 @@ def run_v12_online_training(
         seed=cfg.seed + 7777,
         rank=rank,
         world_size=world_size,
+        v13_mode=cfg.v13_mode,
     )
     v10_base = evaluate_v10_baselines(
         bel_v10,
@@ -3696,14 +3988,21 @@ def run_v12_online_training(
             flush=True,
         )
         if (
-            cfg.multistep_rnad_eta > 0.0
+            cfg.v13_mode
+            or cfg.mixed_targets
+            or cfg.pass_mask_frac > 0.0
+            or cfg.cohort_oracle
+            or cfg.multistep_rnad_eta > 0.0
             or cfg.value_target_mode != "mc"
             or cfg.trick_stratified_adv
             or cfg.w_aux_hand_pts > 0.0
             or cfg.w_aux_moon_brier > 0.0
         ):
             print(
-                f"[v13] Multi-Step R-NaD & Value Engine: rnad_eta={cfg.multistep_rnad_eta:.3f} "
+                f"[v13] Engine: v13_mode={cfg.v13_mode} mixed_tgt={cfg.mixed_targets} "
+                f"pass_mask={cfg.pass_mask_frac:.2f} cohort_oracle={cfg.cohort_oracle} "
+                f"rnad_eta={cfg.multistep_rnad_eta:.3f} w_rnad_kl={cfg.w_rnad_kl:.3f} "
+                f"distill={cfg.w_distill_start:.2f}->{cfg.w_distill_end:.2f} "
                 f"val_mode={cfg.value_target_mode}(mc={cfg.value_mc_blend:.2f}) "
                 f"trick_adv={cfg.trick_stratified_adv} "
                 f"w_aux_pts={cfg.w_aux_hand_pts:.2f} w_aux_moon_br={cfg.w_aux_moon_brier:.2f}",
@@ -3736,6 +4035,8 @@ def run_v12_online_training(
         world_size=world_size,
         has_playok_val=has_playok_val,
         total_playok_val_hands=total_playok_val_hands,
+        util_table=util_table,
+        rules_id=cfg.rules_id,
     )
     if is_main:
         ev0["step"] = start_step
@@ -3757,6 +4058,7 @@ def run_v12_online_training(
     ss_rollout_wait_n = 0
     n_rollouts = 0
     nan_count = 0
+    last_zoo_u = 0.25
     last_human_u = 0.25
     last_league_u = 0.25
 
@@ -3845,6 +4147,7 @@ def run_v12_online_training(
                     )
                     async_mgr.launch_next(ls0, amp_dtype=amp_dtype, profile=False)
                 rollout_buf, wait_ms = async_mgr.take_ready()
+                last_zoo_u = float(rollout_buf.get("learner_u_zoo", last_zoo_u))
                 last_human_u = float(rollout_buf.get("human_u", last_human_u))
                 last_league_u = float(rollout_buf.get("league_u", last_league_u))
                 if collector.n_league > 0 and len(league) > 0:
@@ -3892,6 +4195,7 @@ def run_v12_online_training(
                     profile=do_r_prof,
                     ema_magnet=ema_magnet,
                 )
+                last_zoo_u = float(rollout_buf.get("learner_u_zoo", last_zoo_u))
                 last_human_u = float(rollout_buf.get("human_u", last_human_u))
                 last_league_u = float(rollout_buf.get("league_u", last_league_u))
                 if collector.n_league > 0 and len(league) > 0:
@@ -3972,6 +4276,16 @@ def run_v12_online_training(
             ctx_cw = torch.cat([mb["ctx_cw"], rb["octx_cw"]], dim=0)
             ctx_qc = torch.cat([mb["ctx_qc"], rb["octx_qc"]], dim=0)
             ctx_qb = torch.cat([mb["ctx_qb"], rb["octx_qb"]], dim=0)
+            scores_rel: torch.Tensor | None = (
+                torch.cat([mb["scores_rel"], rb["scores_rel"]], dim=0)
+                if (mb["scores_rel"] is not None and rb["scores_rel"] is not None)
+                else None
+            )
+            target_score_mb: torch.Tensor | None = (
+                torch.cat([mb["target_score"], rb["target_score"]], dim=0)
+                if (mb["target_score"] is not None and rb["target_score"] is not None)
+                else None
+            )
             hearts_rel = torch.cat([mb["hearts_rel"], rb["hearts_rel"]], dim=0)
             queen_rel = torch.cat([mb["queen_rel"], rb["queen_rel"]], dim=0)
             # Zero out PPO / R-NaD / v10-distill masks on real PlayOK rows so policy stays purely GM!
@@ -3989,9 +4303,15 @@ def run_v12_online_training(
                 eff_rb = torch.where(is_m_rb.unsqueeze(1), 1.0 - q_oh_rb, raw_rb)
                 raw_pts_rel: torch.Tensor | None = torch.cat([mb["raw_pts_rel"], raw_rb], dim=0)
                 eff_pts_rel: torch.Tensor | None = torch.cat([mb["eff_pts_rel"], eff_rb], dim=0)
+                moon_minus26: torch.Tensor | None = (
+                    torch.cat([mb["moon_minus26"], rb["moon_minus26"]], dim=0)
+                    if (mb["moon_minus26"] is not None and rb["moon_minus26"] is not None)
+                    else None
+                )
             else:
                 raw_pts_rel = None
                 eff_pts_rel = None
+                moon_minus26 = None
         else:
             inp = mb["inp"]
             owner = mb["owner"]
@@ -4004,6 +4324,8 @@ def run_v12_online_training(
             ctx_cw = mb["ctx_cw"]
             ctx_qc = mb["ctx_qc"]
             ctx_qb = mb["ctx_qb"]
+            scores_rel = mb["scores_rel"]
+            target_score_mb = mb["target_score"]
             hearts_rel = mb["hearts_rel"]
             queen_rel = mb["queen_rel"]
             is_learner = mb["is_learner"]
@@ -4014,6 +4336,7 @@ def run_v12_online_training(
             v10_pol = mb["v10_pol"]
             raw_pts_rel = mb["raw_pts_rel"]
             eff_pts_rel = mb["eff_pts_rel"]
+            moon_minus26 = mb["moon_minus26"]
 
         # Zero-cost post-trick-0 C<->D suit-symmetry augmentation (50% flip where trick_idx >= 1)
         if cfg.cd_symmetry_aug:
@@ -4029,8 +4352,13 @@ def run_v12_online_training(
         if train_aux_heads is not None:
             train_aux_heads.train()
         opt.zero_grad(set_to_none=True)
-        with ac_ctx:
-            out = normalize_v4_output(train_model(inp, policy_only=False))
+        if live_base_u_cb is not None and scores_rel is not None and target_score_mb is not None:
+            live_base_u_cb.set_context(scores_rel, ctx_h, ctx_th, ctx_cw, ctx_qc, ctx_qb, target_score_mb)
+            with ac_ctx:
+                out = normalize_v4_output(train_model(inp, policy_only=False, base_u_fn=live_base_u_cb))
+        else:
+            with ac_ctx:
+                out = normalize_v4_output(train_model(inp, policy_only=False))
         ev_t2 = _trec("model_fwd", ev_t1)
 
         # --- (A) Capacity-constrained Implicit-Diff Sinkhorn + Exact-DP Belief Loss + Q♠-Owner Aux ---
@@ -4094,11 +4422,13 @@ def run_v12_online_training(
         )
         loss_val_nll = (val_nll_row * mt_w).sum() / mt_denom
 
+        # P0-2: Strictly proper masked NLL on LIVE value_logits[:, :5] (NO 4x moon-positive bias!)
         is_moon_h = hearts_rel.gather(1, queen_rel.clamp(0, 3).unsqueeze(1)).squeeze(1) >= 13
         moon_cls = torch.where(is_moon_h, queen_rel.clamp(0, 3) + 1, 0)
-        moon_ce_raw = F.cross_entropy(val_logits[:, :5], moon_cls, reduction="none")
-        moon_w = torch.where(is_moon_h, 4.0, 1.0) * mt_w
-        loss_moon_aux = (moon_ce_raw * moon_w).sum() / moon_w.sum().clamp_min(1.0)
+        class_allowed = raw_value_loss_fn.compute_class_allowed(ctx_h, ctx_th, ctx_cw, ctx_qc, ctx_qb)
+        masked_m_logits = val_logits[:, :5].masked_fill(~class_allowed, -1e9)
+        moon_ce_raw = F.cross_entropy(masked_m_logits, moon_cls, reduction="none")
+        loss_moon_aux = (moon_ce_raw * mt_w).sum() / mt_denom
         loss_util_mse = ((out.utility_pred.float() - target_u01.float()).square().mean(dim=1) * mt_w).sum() / mt_denom
 
         if use_aux_v13:
@@ -4120,6 +4450,8 @@ def run_v12_online_training(
                 eff_pts_rel,
                 moon_cls,
                 mt_w,
+                class_allowed=class_allowed,
+                moon_minus26_target=moon_minus26,
             )
         else:
             loss_aux_pts = val_logits.new_zeros(())
@@ -4341,18 +4673,40 @@ def run_v12_online_training(
                 world_size=world_size,
                 has_playok_val=has_playok_val,
                 total_playok_val_hands=total_playok_val_hands,
+                util_table=util_table,
+                rules_id=cfg.rules_id,
             )
             if is_main:
                 ev["step"] = step
                 eval_history.append(ev)
 
+                sv = ev["self_val"]
+                sv_qbr = 0.0 if math.isnan(sv["qs_brier"]) else sv["qs_brier"]
                 if "playok_val" in ev:
                     pv = ev["playok_val"]
-                    sv = ev["self_val"]
-                    score = pv["dp_nll"] + 0.5 * pv["qs_brier"] + 0.35 * sv["dp_nll"] + 5.0 * sv["util_mse"]
+                    pv_qbr = 0.0 if math.isnan(pv["qs_brier"]) else pv["qs_brier"]
+                    bv_score = pv["dp_nll"] + 0.5 * pv_qbr + 0.35 * sv["dp_nll"] + 5.0 * sv["util_mse"]
                 else:
-                    sv = ev["self_val"]
-                    score = sv["dp_nll"] + 0.5 * sv["qs_brier"] + 5.0 * sv["util_mse"]
+                    bv_score = sv["dp_nll"] + 0.5 * sv_qbr + 5.0 * sv["util_mse"]
+
+                # Policy-aware checkpoint selection: reward higher learner WTA winrate vs zoo/human/league
+                pol_bonus = 0.0
+                if n_rollouts > 0:
+                    if collector.use_v13_human_zoo or collector.n_human > 0:
+                        pol_bonus = (
+                            0.6 * (last_human_u - 0.25)
+                            + 0.4 * (last_league_u - 0.25)
+                            + 0.5 * (last_zoo_u - 0.25)
+                        )
+                    else:
+                        pol_bonus = 1.0 * (last_zoo_u - 0.25)
+                score = bv_score - pol_bonus
+                ev["rollout_policy"] = {
+                    "zoo_u": round(last_zoo_u, 4),
+                    "human_u": round(last_human_u, 4),
+                    "league_u": round(last_league_u, 4),
+                }
+                ev["selection_score"] = round(score, 6)
 
                 tag = ""
                 if score < best_score:
@@ -4433,6 +4787,12 @@ def run_v12_online_training(
         "sdpa": sdpa_info,
         "async_rollout": bool(cfg.async_rollout),
         "v13_league": {
+            "v13_mode": bool(cfg.v13_mode),
+            "mixed_targets": bool(cfg.mixed_targets),
+            "pass_mask_frac": float(cfg.pass_mask_frac),
+            "cohort_oracle": bool(cfg.cohort_oracle),
+            "w_rnad_kl": float(cfg.w_rnad_kl),
+            "w_distill_end": float(cfg.w_distill_end),
             "human_zoo_active": collector.use_v13_human_zoo,
             "effective_fracs": [round(x, 4) for x in collector.effective_fracs],
             "human_1v3_games": collector.seat_layout.n_human_1v3,
@@ -4447,6 +4807,7 @@ def run_v12_online_training(
             "trick_stratified_adv": cfg.trick_stratified_adv,
             "w_aux_hand_pts": cfg.w_aux_hand_pts,
             "w_aux_moon_brier": cfg.w_aux_moon_brier,
+            "last_zoo_u": round(last_zoo_u, 4),
             "last_human_u": round(last_human_u, 4),
             "last_league_u": round(last_league_u, 4),
         },
@@ -4620,7 +4981,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--v13-league",
         action="store_true",
-        help="Enable recommended v13 GPU League preset (human_zoo_frac=0.30, pfsp=1.5, rnad_eta=0.05, td_lambda_mc, trick_adv, aux heads)",
+        help=(
+            "Enable recommended v13 GPU League preset (v13_mode, mixed_targets, cohort_oracle, "
+            "pass_mask_frac=0.15, human_zoo_frac=0.30, pfsp=1.5, rnad_eta=0.05, w_rnad_kl=0.0, "
+            "w_distill_end=0.0, td_lambda_mc, trick_adv, aux heads)"
+        ),
+    )
+    ap.add_argument(
+        "--v13-mode",
+        action="store_true",
+        help="Enable v13 Phase 0C-1 live detached base_u + 2*tanh residual, abs_gap, and V4C is_2c_active",
+    )
+    ap.add_argument(
+        "--mixed-targets",
+        action="store_true",
+        help="Sample mixed match target_score in {75: 0.60, 100: 0.34, 150: 0.06} for online rollouts",
+    )
+    ap.add_argument(
+        "--pass-mask-frac",
+        type=float,
+        default=None,
+        help="Fraction of synthetic rollout hands masking pass visibility (out_known=False, in_known=False; 0.15 under --v13-league)",
+    )
+    ap.add_argument(
+        "--cohort-oracle",
+        action="store_true",
+        help="Condition OracleCriticGPU on 8-dim opponent cohort / game-mode context (536-dim input)",
     )
     ap.add_argument("--human-zoo-frac", type=float, default=0.0, help="v13 GPU Human-Clone Zoo cohort fraction (e.g. 0.30)")
     ap.add_argument("--human-zoo-mixed-frac", type=float, default=0.30, help="Fraction of human-zoo games with 2v2 learner+human seats")
@@ -4644,10 +5030,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--belief-logit-l2", type=float, default=1e-4)
     ap.add_argument("--w-ppo", type=float, default=0.50)
     ap.add_argument("--moon-threat-weight", type=float, default=2.0)
-    ap.add_argument("--w-rnad-kl", type=float, default=0.10)
+    ap.add_argument("--w-rnad-kl", type=float, default=None, help="Explicit KL magnet weight (defaults to 0.0 when --v13-league uses multistep R-NaD, else 0.10)")
     ap.add_argument("--ema-magnet-decay", type=float, default=0.995)
     ap.add_argument("--w-distill-start", type=float, default=0.50)
-    ap.add_argument("--w-distill-end", type=float, default=0.05)
+    ap.add_argument("--w-distill-end", type=float, default=None, help="Final teacher distillation weight (defaults to 0.0 under --v13-league, else 0.05)")
     ap.add_argument("--exact-dp-every", type=int, default=64)
     ap.add_argument("--exact-dp-rows", type=int, default=32)
     ap.add_argument("--real-playok-frac", type=float, default=0.01)
@@ -4688,13 +5074,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    if args.self_test:
-        res = run_parity_checks("cpu")
-        print(json.dumps(res, indent=2))
-        return 0
-
+def build_v12_config_from_args(args: argparse.Namespace) -> V12Config:
     arch_kw = json.loads(args.arch_kwargs)
     if args.d_model > 0:
         arch_kw["d_model"] = int(args.d_model)
@@ -4702,6 +5082,14 @@ def main(argv: list[str] | None = None) -> int:
         arch_kw["n_heads"] = int(args.n_heads)
 
     # Apply --v13-league preset defaults without overriding explicit user CLI flags
+    v13_mode = bool(args.v13_mode or args.v13_league)
+    mixed_targets = bool(args.mixed_targets or args.v13_league)
+    cohort_oracle = bool(args.cohort_oracle or args.v13_league)
+    pass_mask_frac = (
+        float(args.pass_mask_frac)
+        if args.pass_mask_frac is not None
+        else (0.15 if args.v13_league else 0.0)
+    )
     human_zoo_frac = args.human_zoo_frac if args.human_zoo_frac > 0.0 else (0.30 if args.v13_league else 0.0)
     pfsp_beta = args.pfsp_beta if args.pfsp_beta > 0.0 else (1.5 if args.v13_league else 0.0)
     multistep_rnad_eta = args.multistep_rnad_eta if args.multistep_rnad_eta > 0.0 else (0.05 if args.v13_league else 0.0)
@@ -4713,8 +5101,18 @@ def main(argv: list[str] | None = None) -> int:
     trick_stratified_adv = bool(args.trick_stratified_adv or args.v13_league)
     w_aux_hand_pts = args.w_aux_hand_pts if args.w_aux_hand_pts > 0.0 else (0.50 if args.v13_league else 0.0)
     w_aux_moon_brier = args.w_aux_moon_brier if args.w_aux_moon_brier > 0.0 else (0.35 if args.v13_league else 0.0)
+    # Phase 0C-1 P1: eliminate double R-NaD (disable explicit w_rnad_kl when trajectory-level multistep R-NaD is active)
+    # and allow teacher distillation to anneal cleanly to 0.0 under --v13-league.
+    if args.w_rnad_kl is not None:
+        w_rnad_kl = float(args.w_rnad_kl)
+    else:
+        w_rnad_kl = 0.0 if (args.v13_league and multistep_rnad_eta > 0.0) else 0.10
+    if args.w_distill_end is not None:
+        w_distill_end = float(args.w_distill_end)
+    else:
+        w_distill_end = 0.0 if args.v13_league else 0.05
 
-    cfg = V12Config(
+    return V12Config(
         arch=args.arch,
         arch_kwargs=arch_kw,
         bf16=not args.no_bf16,
@@ -4736,6 +5134,10 @@ def main(argv: list[str] | None = None) -> int:
         frac_league=args.frac_league,
         frac_human=args.frac_human,
         frac_heur=args.frac_heur,
+        v13_mode=v13_mode,
+        mixed_targets=mixed_targets,
+        pass_mask_frac=pass_mask_frac,
+        cohort_oracle=cohort_oracle,
         human_zoo_frac=human_zoo_frac,
         human_zoo_mixed_frac=args.human_zoo_mixed_frac,
         human_play_paths=args.human_play_paths,
@@ -4757,10 +5159,10 @@ def main(argv: list[str] | None = None) -> int:
         belief_logit_l2=args.belief_logit_l2,
         w_ppo=args.w_ppo,
         moon_threat_weight=args.moon_threat_weight,
-        w_rnad_kl=args.w_rnad_kl,
+        w_rnad_kl=w_rnad_kl,
         ema_magnet_decay=args.ema_magnet_decay,
         w_distill_start=args.w_distill_start,
-        w_distill_end=args.w_distill_end,
+        w_distill_end=w_distill_end,
         exact_dp_every=args.exact_dp_every,
         exact_dp_rows=args.exact_dp_rows,
         real_playok_frac=args.real_playok_frac,
@@ -4783,6 +5185,16 @@ def main(argv: list[str] | None = None) -> int:
         cd_symmetry_aug=not args.no_cd_aug,
         use_oracle_critic=not args.no_oracle,
     )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        res = run_parity_checks("cpu")
+        print(json.dumps(res, indent=2))
+        return 0
+
+    cfg = build_v12_config_from_args(args)
     summary = run_v12_online_training(cfg)
     if int(os.environ.get("RANK", "0")) == 0:
         print(json.dumps(summary, indent=2, default=str))

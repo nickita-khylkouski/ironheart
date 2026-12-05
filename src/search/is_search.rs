@@ -1,6 +1,6 @@
 //! Anytime root PIMC with a separately fitted, frozen next-decision policy.
 //! All maps, streams and caches are local to a single root.
-use super::endgame::{EndgameState, with_thread_local_solver};
+use super::endgame::{EndgameState, equivalent_representative, with_thread_local_solver};
 use super::neural_belief::{InconsistentObservation, PreparedBelief};
 use super::pimc::rollout_observation;
 use super::sampler::{SampledWorld, SearchWeights, prepare_sampler};
@@ -1683,6 +1683,54 @@ pub trait AlphaMuOracle {
 /// heuristic fallback, exact sweep settlement, and 2/3-trick DD rollout leaves).
 pub struct GmAlphaMuOracle<'a>(pub &'a GrandmasterBot);
 
+#[inline]
+fn followup_equivalence_blockers(view: &PlayerView) -> CardSet {
+    let mut blockers = view.unseen_cards().union(view.hand);
+    if let Some(lead_suit) = view.lead_suit() {
+        if view.hand.has_suit(lead_suit) {
+            if let Some((_, best_rank, _)) = view.current_trick_status() {
+                blockers.insert(Card::new(lead_suit, Rank::from_u8(best_rank)));
+            }
+        }
+    }
+    blockers
+}
+
+/// Rank legal moves by descending score, then deduplicate exact equivalence classes
+/// (keeping the highest-scoring representative per class) before truncating to `max_k`.
+#[inline]
+pub(crate) fn canonical_top_k_followups(
+    view: &PlayerView,
+    scores: &[f32; 52],
+    max_k: usize,
+) -> Vec<Card> {
+    let legal_set = view.legal_moves();
+    let mut legal = legal_set.to_vec();
+    if legal.len() <= 1 {
+        return legal;
+    }
+    legal.sort_by(|a, b| {
+        scores[b.index()]
+            .total_cmp(&scores[a.index()])
+            .then(a.cmp(b))
+    });
+    let blockers = followup_equivalence_blockers(view);
+    let cap = max_k.max(1);
+    let mut seen_reps = CardSet::EMPTY;
+    let mut out = Vec::with_capacity(cap.min(legal.len()));
+    for c in legal {
+        let rep = equivalent_representative(c, legal_set, blockers);
+        if !seen_reps.contains(rep) {
+            seen_reps.insert(rep);
+            out.push(c);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    out
+}
+
 impl AlphaMuOracle for GmAlphaMuOracle<'_> {
     fn opponent_play(
         &self,
@@ -1701,9 +1749,13 @@ impl AlphaMuOracle for GmAlphaMuOracle<'_> {
         if legal.len() == 1 {
             return legal.first().unwrap();
         }
-        let use_neural = self.0.cfg.neural_opp_rollout
+        let (sharp_moon_alert, co_def_realistic) =
+            GrandmasterBot::opp_moon_alert_for(state, seat, root.seat, self.0.cfg.moon_safe_def);
+        let use_neural = !sharp_moon_alert
+            && self.0.cfg.neural_opp_rollout
             && self.0.play_net.is_some()
-            && (self.0.cfg.full_neural_opp_rollout || ((world_idx + seat) & 1 == 0));
+            && ((self.0.cfg.full_neural_opp_rollout && !co_def_realistic)
+                || ((world_idx + seat) & 1 == 0));
         if use_neural {
             let obs_view = observation(state, seat, root);
             if let Some(c) = self.0.neural_play(&obs_view) {
@@ -1712,13 +1764,19 @@ impl AlphaMuOracle for GmAlphaMuOracle<'_> {
                 }
             }
         }
-        self.0.rollout_bot.choose_play_from_state(state, seat)
+        if sharp_moon_alert {
+            self.0.opp_bots[1].choose_play_from_state(state, seat)
+        } else {
+            self.0
+                .bot_for_seat(seat, root.seat, world_idx)
+                .choose_play_from_state(state, seat)
+        }
     }
 
     fn rank_focal_followups(&self, view: &PlayerView, max_k: usize) -> Vec<Card> {
-        let mut legal = view.legal_moves().to_vec();
-        if legal.len() <= 1 {
-            return legal;
+        let legal_set = view.legal_moves();
+        if legal_set.len() <= 1 {
+            return legal_set.to_vec();
         }
         let scores: [f32; 52] = if self.0.cfg.neural_rollout_policy {
             if let Some(ref net) = self.0.play_net {
@@ -1730,13 +1788,7 @@ impl AlphaMuOracle for GmAlphaMuOracle<'_> {
         } else {
             self.0.rollout_bot.policy_scores(view)
         };
-        legal.sort_by(|a, b| {
-            scores[b.index()]
-                .total_cmp(&scores[a.index()])
-                .then(a.cmp(b))
-        });
-        legal.truncate(max_k.max(1));
-        legal
+        canonical_top_k_followups(view, &scores, max_k)
     }
 
     fn evaluate_continuation(
@@ -1773,18 +1825,12 @@ impl<P: PolicyValueProvider> AlphaMuOracle for PolicyValueAlphaMuOracle<'_, P> {
     }
 
     fn rank_focal_followups(&self, view: &PlayerView, max_k: usize) -> Vec<Card> {
-        let mut legal = view.legal_moves().to_vec();
-        if legal.len() <= 1 {
-            return legal;
+        let legal_set = view.legal_moves();
+        if legal_set.len() <= 1 {
+            return legal_set.to_vec();
         }
         let logits = self.policy.policy_scores(view);
-        legal.sort_by(|a, b| {
-            logits[b.index()]
-                .total_cmp(&logits[a.index()])
-                .then(a.cmp(b))
-        });
-        legal.truncate(max_k.max(1));
-        legal
+        canonical_top_k_followups(view, &logits, max_k)
     }
 
     fn evaluate_continuation(
@@ -4062,6 +4108,72 @@ mod tests {
         assert!(
             (s_base - s_shifted).abs() < 1e-6,
             "sharpness must be invariant to column gauge shift: base={s_base} vs shifted={s_shifted}"
+        );
+    }
+
+    #[test]
+    fn canonical_top_k_followups_deduplicates_equivalents() {
+        // Hand holds 4 contiguous diamonds (5♦, 6♦, 7♦, 8♦) plus 2♣, with all other cards
+        // unseen, leading trick 1: 5♦/6♦/7♦/8♦ are a single exact equivalence class!
+        let d5 = Card::new(Suit::Diamonds, Rank::Five);
+        let d6 = Card::new(Suit::Diamonds, Rank::Six);
+        let d7 = Card::new(Suit::Diamonds, Rank::Seven);
+        let d8 = Card::new(Suit::Diamonds, Rank::Eight);
+        let c2 = Card::new(Suit::Clubs, Rank::Two);
+        let hand = CardSet::from_card(d5)
+            .with(d6)
+            .with(d7)
+            .with(d8)
+            .with(c2);
+        let mut view = PlayerView {
+            seat: 0,
+            hand,
+            initial_hand: hand,
+            pass_dir: PassDirection::Hold,
+            passed_out: CardSet::EMPTY,
+            passed_to: None,
+            received: CardSet::EMPTY,
+            received_from: None,
+            played: CardSet::EMPTY,
+            played_by: [CardSet::EMPTY; 4],
+            void_mask: [0; 4],
+            only_penalty_trick0: [false; 4],
+            hand_sizes: [5, 5, 5, 5],
+            trick_idx: 8,
+            trick_leader: 0,
+            trick_cards: [Card::TWO_CLUBS; 4],
+            trick_len: 0,
+            hearts_broken: true,
+            hand_points: [0; 4],
+            match_scores: [0; 4],
+            target_score: 100,
+            objective: MatchObjective::WinnerTakeAll,
+            allow_moon_minus_26: false,
+            qs_breaks_hearts: false,
+            history: [crate::core::CompletedTrick::default(); 13],
+            history_len: 0,
+        };
+        let mut scores = [0.0f32; 52];
+        scores[d8.index()] = 10.0;
+        scores[d7.index()] = 9.9;
+        scores[d6.index()] = 9.8;
+        scores[d5.index()] = 9.7;
+        scores[c2.index()] = 5.0;
+
+        let top2 = canonical_top_k_followups(&view, &scores, 2);
+        assert_eq!(
+            top2,
+            vec![d8, c2],
+            "equivalent diamonds should collapse to one class so distinct 2♣ gets slot 2"
+        );
+
+        // If 6♦ is NOT in hand (still unseen), then 5♦ and {7♦, 8♦} become two distinct classes.
+        view.hand = view.hand.without(d6);
+        let top2_split = canonical_top_k_followups(&view, &scores, 2);
+        assert_eq!(
+            top2_split,
+            vec![d8, d5],
+            "unseen 6♦ splits {{7♦, 8♦}} from 5♦ into two distinct equivalence classes"
         );
     }
 }

@@ -1162,15 +1162,22 @@ pub fn sparse_indices_pass_buf(
 
 /// Compact trick-relation sparse bag rows for `PlayNetV4Student` (`ARCH_ID_PLAY_V4`).
 pub const TRICK_REL_BAG_ROWS: usize = 2048;
-/// Maximum trick-relation tokens emitted per state (`2 * 52 = 104`).
-pub const MAX_TRICK_REL_SPARSE_INDICES: usize = 104;
+/// Maximum trick-relation tokens emitted per state (up to 104 base + 13 completed tricks
+/// + 52 off-suit sloughs + 3 current-trick plays + 6 passed-out/in plays = 178; 256 for headroom).
+pub const MAX_TRICK_REL_SPARSE_INDICES: usize = 256;
 /// Quantization-friendly `[0, 1]` score/tempo context width for V4 utility residual head.
 pub const NUM_STUDENT_SCORE_CTX: usize = 16;
 /// Continuous + one-hot global feature width for `PlayBeliefTransformerV4`.
 pub const NUM_TEACHER_GLOBAL_FEATURES: usize = 66;
 
 /// Zero-allocation stack-buffer extraction of V4 Student trick-relation bag indices (`[0, 2048)`).
-/// Bit-exact mirror of `extract_trick_rel_sparse_from_history` in `ml/arch_v4_transformer.py`.
+/// Bit-exact mirror of `extract_trick_rel_sparse_from_history` in `ml/arch_v4_transformer.py`:
+/// - `[0..512)`:     per-play `(actor, lead_suit, play_suit, pos, followed)`
+/// - `[512..1024)`:  per-play `(actor, trick_bucket, play_suit, rank_bucket, is_slough)`
+/// - `[1024..1280)`: completed trick `(trick_bucket, winner_rel, pts_bucket, lead_suit)`
+/// - `[1280..1408)`: off-suit sloughs `(actor_rel, sloughed_suit, sloughed_tier, is_qs_slough)`
+/// - `[1408..1536)`: current in-progress trick `(actor_rel, cur_trick_pos, cur_trick_role[0..6])`
+/// - `[1536..1600)`: passed-out / received card played `(dir_bit, actor_rel, suit, is_high)`
 pub fn trick_rel_sparse_indices_buf(
     obs: &CanonicalObs,
     out: &mut [usize; MAX_TRICK_REL_SPARSE_INDICES],
@@ -1214,7 +1221,117 @@ pub fn trick_rel_sparse_indices_buf(
         len += 1;
         out[len] = tok_b;
         len += 1;
+
+        // [1280..1408): off-suit sloughs (actor_rel[4], sloughed_suit[4], sloughed_tier[4], is_qs[2])
+        if is_slough == 1 {
+            let sloughed_tier = if play_rank <= 3 {
+                0
+            } else if play_rank <= 7 {
+                1
+            } else if play_rank <= 10 {
+                2
+            } else {
+                3
+            };
+            let is_qs_slough = usize::from(play_card == 36);
+            out[len] =
+                1280 + (((actor * 4 + play_suit) * 4 + sloughed_tier) * 2 + is_qs_slough);
+            len += 1;
+        }
     }
+
+    // [1024..1280): completed tricks & [1408..1536): current in-progress trick order
+    for trick in 0..13usize {
+        let base = trick * 4;
+        let c0 = slot_card[base] as usize;
+        if c0 >= 52 {
+            continue;
+        }
+        let lead_suit = c0 / 13;
+        let mut win_pos = 0usize;
+        let mut win_rank = c0 % 13;
+        let mut pts = usize::from(lead_suit == 3) + if c0 == 36 { 13 } else { 0 };
+        let mut count = 1usize;
+        for pos in 1..4usize {
+            let c = slot_card[base + pos] as usize;
+            if c >= 52 {
+                break;
+            }
+            count += 1;
+            let s = c / 13;
+            let r = c % 13;
+            if s == lead_suit && r > win_rank {
+                win_rank = r;
+                win_pos = pos;
+            }
+            if s == 3 {
+                pts += 1;
+            }
+            if c == 36 {
+                pts += 13;
+            }
+        }
+        if count == 4 {
+            let trick_bucket = (trick * 4) / 13;
+            let winner_rel = slot_actor[base + win_pos] as usize;
+            let pts_bucket = if pts == 0 {
+                0
+            } else if pts <= 2 {
+                1
+            } else if pts <= 4 {
+                2
+            } else {
+                3
+            };
+            out[len] = 1024 + (((trick_bucket * 4 + winner_rel) * 4 + pts_bucket) * 4 + lead_suit);
+            len += 1;
+        } else {
+            // In-progress current trick (1..=3 cards played)
+            for pos in 0..count {
+                let c = slot_card[base + pos] as usize;
+                let actor = slot_actor[base + pos] as usize;
+                let s = c / 13;
+                let role = if pos == 0 {
+                    0
+                } else if s == lead_suit {
+                    if pos == win_pos { 1 } else { 2 }
+                } else if c == 36 {
+                    3
+                } else if s == 3 {
+                    4
+                } else {
+                    5
+                };
+                out[len] = 1408 + ((actor * 4 + pos) * 6 + role);
+                len += 1;
+            }
+        }
+    }
+
+    // [1536..1600): passed-out (dir=0) / passed-in (dir=1) cards that have been played
+    for card in 0..52usize {
+        let ord = obs.cards[card][3];
+        if ord == 0 || ord > 52 {
+            continue;
+        }
+        let passed_out = obs.cards[card][1] != 0;
+        let passed_in = obs.cards[card][2] != 0;
+        if !passed_out && !passed_in {
+            continue;
+        }
+        let actor = obs.cards[card][4].saturating_sub(1) as usize & 3;
+        let suit = card / 13;
+        let is_high = usize::from((card % 13) >= 9 || card == 36);
+        if passed_out {
+            out[len] = 1536 + (((0 * 4 + actor) * 4 + suit) * 2 + is_high);
+            len += 1;
+        }
+        if passed_in {
+            out[len] = 1536 + (((1 * 4 + actor) * 4 + suit) * 2 + is_high);
+            len += 1;
+        }
+    }
+
     len
 }
 
@@ -1230,8 +1347,8 @@ pub fn decode_scores_rel_and_target(obs: &CanonicalObs) -> ([f32; 4], f32) {
     (scores, target)
 }
 
-/// Construct quantization-friendly 16-dim score/tempo context strictly in `[0, 1]`.
-/// Exact mirror of `build_student_score_ctx` in `ml/arch_v4_transformer.py`:
+/// Construct legacy quantization-friendly 16-dim score/tempo context strictly in `[0, 1]`
+/// (`util_res_flags == 0`, preserving v12 `.ihbn` bit-for-bit compatibility):
 /// `[base_u(4), rel_gap_01(4), rel_s_01(4), trick_idx/12, trick_len/3, hearts_broken, qs_live]`.
 pub fn build_student_score_ctx(
     obs: &CanonicalObs,
@@ -1271,8 +1388,46 @@ pub fn build_student_score_ctx(
     out
 }
 
-/// Build the 66-dim continuous + one-hot global feature vector for `PlayBeliefTransformerV4`.
-/// Exact mirror of `global_feats` in `extract_v4_teacher_inputs_from_state` (`ml/arch_v4_transformer.py`).
+/// Construct v13 quantization-friendly 16-dim score/tempo context strictly in `[0, 1]`
+/// (`util_res_flags == 1`), replacing redundant `rel_gap == -rel_s` with `bust_danger`:
+/// `[base_u(4), rel_s_01(4), bust_danger(4), trick_idx/12, trick_len/3, hearts_broken, qs_live]`,
+/// where `bust_danger[r] = 0.5 + 0.5 * tanh((target_score - s[r] - 26.0) / 20.0)`.
+/// Exact mirror of `build_student_score_ctx(..., v13_mode=True)` in `ml/arch_v4_transformer.py`.
+pub fn build_student_score_ctx_v13(
+    obs: &CanonicalObs,
+    base_u: Option<[f32; 4]>,
+) -> [f32; NUM_STUDENT_SCORE_CTX] {
+    let (s, tgt) = decode_scores_rel_and_target(obs);
+    let mut mean_s = 0.0f32;
+    for r in 0..4 {
+        mean_s += s[r];
+    }
+    mean_s *= 0.25;
+
+    let bu = match base_u {
+        Some(u) => [
+            u[0].clamp(0.0, 1.0),
+            u[1].clamp(0.0, 1.0),
+            u[2].clamp(0.0, 1.0),
+            u[3].clamp(0.0, 1.0),
+        ],
+        None => [0.25; 4],
+    };
+    let mut out = [0.0f32; NUM_STUDENT_SCORE_CTX];
+    for r in 0..4 {
+        out[r] = bu[r];
+        out[4 + r] = 0.5 + 0.5 * ((s[r] - mean_s) / 25.0).tanh();
+        out[8 + r] = 0.5 + 0.5 * ((tgt - s[r] - 26.0) / 20.0).tanh();
+    }
+    out[12] = (obs.globals[45] as f32 / 12.0).clamp(0.0, 1.0);
+    out[13] = (obs.globals[46] as f32 / 3.0).clamp(0.0, 1.0);
+    out[14] = (obs.globals[47] as f32).clamp(0.0, 1.0);
+    out[15] = if obs.cards[36][3] == 0 { 1.0 } else { 0.0 }; // QS_INDEX = 36
+    out
+}
+
+/// Build the legacy 66-dim continuous + one-hot global feature vector (`util_res_flags == 0`).
+/// Exact mirror of `global_feats` in `extract_v4_teacher_inputs_from_state(..., v13_mode=False)`.
 pub fn build_v4_teacher_global_feats(obs: &CanonicalObs) -> [f32; NUM_TEACHER_GLOBAL_FEATURES] {
     let (s, tgt) = decode_scores_rel_and_target(obs);
     let tgt_safe = tgt.max(1.0);
@@ -1360,6 +1515,18 @@ pub fn build_v4_teacher_global_feats(obs: &CanonicalObs) -> [f32; NUM_TEACHER_GL
     }
     idx += 4;
     debug_assert_eq!(idx, NUM_TEACHER_GLOBAL_FEATURES);
+    out
+}
+
+/// Build the v13 66-dim global feature vector (`util_res_flags == 1`), replacing redundant
+/// `rel_gap == -rel_s` at `[8..12]` with `abs_gap[r] = clamp((target_score - s[r]) / 25.0, -1.0, 4.0)`.
+/// Exact mirror of `global_feats` in `extract_v4_teacher_inputs_from_state(..., v13_mode=True)`.
+pub fn build_v4_teacher_global_feats_v13(obs: &CanonicalObs) -> [f32; NUM_TEACHER_GLOBAL_FEATURES] {
+    let mut out = build_v4_teacher_global_feats(obs);
+    let (s, tgt) = decode_scores_rel_and_target(obs);
+    for r in 0..4 {
+        out[8 + r] = ((tgt - s[r]) / 25.0).clamp(-1.0, 4.0);
+    }
     out
 }
 

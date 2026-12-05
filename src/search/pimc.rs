@@ -283,10 +283,10 @@ impl PimcConfig {
             belief_mix_lambda: 0.08,
             alpha_mu_v2: false,
             belief_mix_adaptive: false,
-            belief_mix_linear: true,
+            belief_mix_linear: false,
             full_neural_opp_pass: false,
             pass_prior_blend: 0.0,
-            moon_safe_def: false,
+            moon_safe_def: true,
             root_transformer_prior_blend: 0.85,
             root_transformer_prior_non_diluting: false,
             root_transformer_belief_temp: 1.0,
@@ -323,10 +323,10 @@ impl PimcConfig {
             belief_mix_lambda: 0.08,
             alpha_mu_v2: false,
             belief_mix_adaptive: false,
-            belief_mix_linear: true,
+            belief_mix_linear: false,
             full_neural_opp_pass: false,
             pass_prior_blend: 0.0,
-            moon_safe_def: false,
+            moon_safe_def: true,
             root_transformer_prior_blend: 0.85,
             root_transformer_prior_non_diluting: false,
             root_transformer_belief_temp: 1.0,
@@ -365,10 +365,10 @@ impl PimcConfig {
                 belief_mix_lambda: 0.08,
                 alpha_mu_v2: false,
                 belief_mix_adaptive: false,
-                belief_mix_linear: true,
+                belief_mix_linear: false,
                 full_neural_opp_pass: false,
                 pass_prior_blend: 0.0,
-                moon_safe_def: false,
+                moon_safe_def: true,
                 root_transformer_prior_blend: 0.85,
                 root_transformer_prior_non_diluting: false,
                 root_transformer_belief_temp: 1.0,
@@ -404,10 +404,10 @@ impl PimcConfig {
                 belief_mix_lambda: 0.08,
                 alpha_mu_v2: false,
                 belief_mix_adaptive: false,
-                belief_mix_linear: true,
+                belief_mix_linear: false,
                 full_neural_opp_pass: false,
                 pass_prior_blend: 0.0,
-                moon_safe_def: false,
+                moon_safe_def: true,
                 root_transformer_prior_blend: 0.85,
                 root_transformer_prior_non_diluting: false,
                 root_transformer_belief_temp: 1.0,
@@ -416,6 +416,100 @@ impl PimcConfig {
             }
         }
     }
+}
+
+/// Numerically stable 5-class moon probability softmax masked by `OutcomeContext::moon_eligible()`.
+/// Class 0 = normal hand, classes 1..=4 = relative seats 0..=3 shooting the moon.
+#[inline]
+pub(crate) fn masked_moon_class_probs(
+    value_logits: &[f32],
+    ctx: &crate::bots::nnue::OutcomeContext,
+) -> [f64; 5] {
+    if value_logits.len() < 5 {
+        return [0.0; 5];
+    }
+    let moon_elig = ctx.moon_eligible();
+    let any_moon_done = ctx.queen_completed.is_some_and(|s| ctx.h[s] >= 13);
+    let allow = [
+        !any_moon_done,
+        moon_elig[0],
+        moon_elig[1],
+        moon_elig[2],
+        moon_elig[3],
+    ];
+    let mut max_l = f32::NEG_INFINITY;
+    for i in 0..5 {
+        if allow[i] && value_logits[i].is_finite() && value_logits[i] > max_l {
+            max_l = value_logits[i];
+        }
+    }
+    if !max_l.is_finite() {
+        return [0.0; 5];
+    }
+    let mut exps = [0.0f64; 5];
+    let mut sum = 0.0f64;
+    for i in 0..5 {
+        if allow[i] && value_logits[i].is_finite() {
+            let e = f64::from((value_logits[i] - max_l).exp());
+            exps[i] = e;
+            sum += e;
+        }
+    }
+    if sum <= 0.0 {
+        return [0.0; 5];
+    }
+    for e in &mut exps {
+        *e /= sum;
+    }
+    exps
+}
+
+/// Sum neural policy probabilities over exact equivalence classes before taking `ln`,
+/// eliminating the artificial `-ln(k)` penalty on `k`-card equivalent runs.
+/// Returns `(log_prior_per_card, summed_prob_by_rep)`.
+#[inline]
+pub(crate) fn eq_class_log_prior(
+    probs: &[f32; 52],
+    legal: CardSet,
+    blockers: CardSet,
+) -> ([f32; 52], [f64; 52]) {
+    let mut eq_prob = [0.0f64; 52];
+    for c in legal.iter() {
+        let rep = equivalent_representative(c, legal, blockers);
+        let p = (probs[c.index()] as f64).max(0.0);
+        if p.is_finite() {
+            eq_prob[rep.index()] += p;
+        }
+    }
+    let mut p_max = 0.0f64;
+    for c in legal.iter() {
+        let rep = equivalent_representative(c, legal, blockers);
+        let p = eq_prob[rep.index()];
+        if p > p_max {
+            p_max = p;
+        }
+    }
+    let p_max = p_max.max(1e-9);
+    let mut lp = [f32::NEG_INFINITY; 52];
+    for c in legal.iter() {
+        let rep = equivalent_representative(c, legal, blockers);
+        lp[c.index()] = ((eq_prob[rep.index()] / p_max).max(1e-6).ln()) as f32;
+    }
+    (lp, eq_prob)
+}
+
+/// Smooth Empirical-Bayes variance gate `1 / (1 + (gap / (1.5 * se))^4)`.
+/// Equals 1.0 on ties (`gap == 0`), smoothly decays to 0 when `gap >> se`.
+#[inline]
+pub(crate) fn eb_variance_gate(gap: f64, se: f64) -> f64 {
+    if gap <= 1e-6 || !se.is_finite() {
+        return 1.0;
+    }
+    if se <= 1e-6 {
+        return 0.0;
+    }
+    let z = gap / se;
+    1.0 / (1.0 + (z / 1.5).powi(4))
 }
 
 #[inline]
@@ -1051,17 +1145,7 @@ impl GrandmasterBot {
 
     #[inline(always)]
     pub(crate) fn has_active_moon_run_cfg(&self, st: &HandState) -> bool {
-        if self.cfg.v10_moon_and_pass_fixes {
-            let mut scorers = 0u32;
-            for s in 0..4 {
-                if st.hand_points[s] > 0 {
-                    scorers += 1;
-                }
-            }
-            scorers <= 1
-        } else {
-            Self::has_active_moon_run(st)
-        }
+        Self::has_active_moon_run(st)
     }
 
     /// Build a determinized `HandState` from an imperfect-information `PlayerView` and sampled `hands`.
@@ -1373,7 +1457,11 @@ impl GrandmasterBot {
 
         // Zero-point root exit: all 26 penalty points are already scored!
         if view.remaining_points_in_deck() == 0 {
-            return self.rollout_bot.explain_play(view);
+            let mut evals = self.rollout_bot.explain_play(view);
+            for mv in &mut evals {
+                mv.reason = format!("ZeroPoints-Forced | {}", mv.reason);
+            }
+            return evals;
         }
 
         let my = view.seat;
@@ -1382,7 +1470,11 @@ impl GrandmasterBot {
         let blockers = Self::root_equivalence_blockers(view);
         let pruned = prune_equivalent_moves(legal, blockers);
         if pruned.len() <= 1 {
-            return self.rollout_bot.explain_play(view);
+            let mut evals = self.rollout_bot.explain_play(view);
+            for mv in &mut evals {
+                mv.reason = format!("Equivalent-Forced | {}", mv.reason);
+            }
+            return evals;
         }
 
         let moves: Vec<Card> = pruned.iter().collect();
@@ -1402,28 +1494,34 @@ impl GrandmasterBot {
                     tf.eval_root_tl(&obs, slot.as_ref(), my)
                 })
             });
+        // Equivalence-class summed root policy prior (eliminates -ln(k) penalty on k-card runs).
+        let root_v4_eq_prior: Option<([f32; 52], [f64; 52])> = root_v4.as_ref().map(|o| {
+            let probs = o.legal_policy_probs(legal.bits());
+            eq_class_log_prior(&probs, legal, blockers)
+        });
+        // Mask 5-way moon class logits with exact OutcomeContext::moon_eligible() so dead/busted
+        // moons never spuriously trigger WatchMoon.
         let neural_opp_moon_seat: Option<usize> = root_v4.as_ref().and_then(|o| {
-            let vl = &o.value_logits[..5];
-            let m = vl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            if !m.is_finite() {
-                return None;
-            }
-            let mut sum = 0.0f32;
-            let mut opp_max = 0.0f32;
+            let ctx = crate::bots::nnue::outcome_context_from_view_precise(view);
+            let probs = masked_moon_class_probs(&o.value_logits[..5], &ctx);
+            let mut opp_max = 0.0f64;
             let mut best_rel = 1usize;
-            for (i, &v) in vl.iter().enumerate() {
-                let e = (v - m).exp();
-                sum += e;
-                if i >= 2 && e > opp_max {
-                    opp_max = e;
-                    best_rel = i - 1; // value_logits[2..5] = rel opponents 1, 2, 3
+            for rel in 1..4usize {
+                let p = probs[1 + rel];
+                if p > opp_max {
+                    opp_max = p;
+                    best_rel = rel;
                 }
             }
-            (sum > 0.0 && (opp_max / sum) >= 0.08).then_some((my + best_rel) & 3)
+            (opp_max >= 0.08).then_some((my + best_rel) & 3)
         });
 
         // Precompute heuristic scores for calibrated prior shrinkage & equivalent-card tiebreaks
         let (mode, priors) = self.rollout_bot.root_priors(view);
+        let effective_mode = match (mode, neural_opp_moon_seat) {
+            (PlayMode::Normal, Some(seat)) => PlayMode::WatchMoon(seat),
+            _ => mode,
+        };
         let h_scores = priors.map(|(score, _)| score);
         let h_max = h_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
@@ -1461,7 +1559,27 @@ impl GrandmasterBot {
             0u8
         };
         let exact_threshold = self.cfg.endgame_exact_cards.saturating_add(bonus_cards);
-        let use_exact = cards_left <= exact_threshold;
+        // T6-T7 Moon-Threat DD Trigger: when a sole opponent scorer has >= 5 pts and <= 28 cards
+        // remain (Tricks 6-7+), escalate to bounded DD with moon-safe strategy-fusion blending.
+        let opp_sole_moon_pts: u8 = {
+            let mut scorers = 0u8;
+            let mut sole = 0usize;
+            for s in 0..4 {
+                if view.hand_points[s] > 0 {
+                    scorers += 1;
+                    sole = s;
+                }
+            }
+            if scorers == 1 && sole != my {
+                view.hand_points[sole]
+            } else {
+                0
+            }
+        };
+        let moon_threat_dd = self.cfg.endgame_exact_cards > 0
+            && opp_sole_moon_pts >= 5
+            && cards_left <= 28;
+        let use_exact = cards_left <= exact_threshold || moon_threat_dd;
 
         let mut rng = self.decision_rng_for_view(view);
 
@@ -1469,6 +1587,8 @@ impl GrandmasterBot {
         let eff_worlds_used: f64;
         let mut method_tag: String;
         let mut is_pure_exact_dd = false;
+        let mut eval_world_scores: Vec<Vec<f64>> = vec![Vec::new(); num_moves];
+        let mut eval_world_weights: Vec<f64> = Vec::new();
 
         if use_exact {
             let raw_worlds = self.sample_worlds_with_prepared(
@@ -1490,6 +1610,7 @@ impl GrandmasterBot {
             // pre-deduplication random draws (never on a lexicographic bitboard prefix!).
             let mut active_indices: Vec<usize> = (0..num_moves).collect();
             let mut screen_ev: Option<Vec<f64>> = None;
+            let mut screen_scores_saved: Option<(Vec<Vec<f64>>, Vec<f64>)> = None;
             let mut screen_worlds_used = 0usize;
             let mut screen_leader_idx = 0usize;
 
@@ -1547,11 +1668,13 @@ impl GrandmasterBot {
                     active_indices = survivors;
                     screen_worlds_used = screen_weights.len();
                     screen_ev = Some(means);
+                    screen_scores_saved = Some((screen_scores, screen_weights));
                 }
             }
 
             let worlds = deduplicate_worlds(raw_worlds);
             let uniq_count = worlds.len();
+            let all_worlds_w: f64 = worlds.iter().map(|w| w.weight).sum();
 
             let mut active_moves = CardSet::EMPTY;
             for &m_idx in &active_indices {
@@ -1559,15 +1682,19 @@ impl GrandmasterBot {
             }
 
             // Mitigate omniscient-DD strategy fusion on uncertain 6+ trick Q♠ / ShootMoon / StopMoon states.
-            // Under `moon_safe_def`, also blend DD (0.65) with realistic imperfect-co-defender rollouts
-            // (0.35) whenever defending against an opponent moon threat (`StopMoon` / `WatchMoon`, >= 4 tricks left).
+            // Under `moon_safe_def`, also blend DD (<= 0.65) with realistic imperfect-co-defender rollouts
+            // whenever defending against an opponent moon threat (`StopMoon` / `WatchMoon` / `opp_sole_moon_pts >= 5`, >= 4 tricks left).
             let moon_safe_blend = self.cfg.moon_safe_def
                 && cards_left >= 16
-                && matches!(mode, PlayMode::StopMoon(_) | PlayMode::WatchMoon(_));
+                && (opp_sole_moon_pts >= 5
+                    || matches!(
+                        effective_mode,
+                        PlayMode::StopMoon(_) | PlayMode::WatchMoon(_)
+                    ));
             let blend_rollout = moon_safe_blend
                 || (cards_left >= 21
                     && (view.qs_still_out()
-                        || matches!(mode, PlayMode::ShootMoon | PlayMode::StopMoon(_))));
+                        || matches!(effective_mode, PlayMode::ShootMoon | PlayMode::StopMoon(_))));
             let base_dd_alpha = self.search_weights.dd_uncertain_blend.clamp(0.0, 1.0);
             let dd_alpha = if moon_safe_blend {
                 base_dd_alpha.min(0.65)
@@ -1648,6 +1775,8 @@ impl GrandmasterBot {
             let mut rep_sum = [0.0f64; 52];
             let mut total_w = 0.0f64;
             let mut exact_worlds_count = 0usize;
+            let mut dd_world_scores: Vec<Vec<f64>> = vec![Vec::new(); num_moves];
+            let mut dd_world_weights: Vec<f64> = Vec::new();
 
             let mut order: Vec<_> = (0..worlds.len()).collect();
             if has_deadline {
@@ -1687,10 +1816,13 @@ impl GrandmasterBot {
                         for item in results {
                             if let Some((loc, ww, ex)) = item {
                                 completed += 1;
+                                let inv_ww = if ww > 0.0 { 1.0 / ww } else { 1.0 };
                                 for &m_idx in &active_indices {
                                     let idx = moves[m_idx].index();
                                     rep_sum[idx] += loc[idx];
+                                    dd_world_scores[m_idx].push(loc[idx] * inv_ww);
                                 }
+                                dd_world_weights.push(ww);
                                 total_w += ww;
                                 exact_worlds_count += ex;
                             } else {
@@ -1706,10 +1838,13 @@ impl GrandmasterBot {
                         };
                         completed += done_block.len();
                         for (loc, ww, ex) in done_block {
+                            let inv_ww = if ww > 0.0 { 1.0 / ww } else { 1.0 };
                             for &m_idx in &active_indices {
                                 let idx = moves[m_idx].index();
                                 rep_sum[idx] += loc[idx];
+                                dd_world_scores[m_idx].push(loc[idx] * inv_ww);
                             }
+                            dd_world_weights.push(ww);
                             total_w += ww;
                             exact_worlds_count += ex;
                         }
@@ -1722,9 +1857,38 @@ impl GrandmasterBot {
                         for (m_idx, &c) in moves.iter().enumerate() {
                             rep_ev[c.index()] = s_ev[m_idx];
                         }
+                        if let Some((ss, sw)) = screen_scores_saved {
+                            eval_world_scores = ss;
+                            eval_world_weights = sw;
+                        }
                         eff_worlds_used = (screen_worlds_used as f64).max(1.0);
                         method_tag =
                             format!("DD deadline (pre-screen rollout, {}w)", screen_worlds_used);
+                    } else if !self.play_budget_ms.is_some_and(|ms| ms <= 15) {
+                        // Bounded CRN PIMC fallback instead of pure 1-ply heuristic collapse on 0-world DD timeout.
+                        let fb_worlds: Vec<SampledWorld> =
+                            order.iter().take(16).map(|&i| worlds[i]).collect();
+                        let fb_scores = self.rollout_moves_on_worlds(
+                            view,
+                            &fb_worlds,
+                            &active_indices,
+                            &moves,
+                            0,
+                        );
+                        let fb_weights: Vec<f64> = fb_worlds.iter().map(|w| w.weight).collect();
+                        let fb_total_w: f64 = fb_weights.iter().sum();
+                        for (slot, &m_idx) in active_indices.iter().enumerate() {
+                            rep_ev[moves[m_idx].index()] =
+                                weighted_mean(&fb_scores[slot], &fb_weights);
+                            eval_world_scores[m_idx] = fb_scores[slot].clone();
+                        }
+                        eval_world_weights = fb_weights;
+                        eff_worlds_used = if all_worlds_w > 0.0 {
+                            ((raw_count as f64) * (fb_total_w / all_worlds_w)).max(1.0)
+                        } else {
+                            (fb_worlds.len() as f64).max(1.0)
+                        };
+                        method_tag = format!("DD-Timeout->PIMC ({:.0}w)", eff_worlds_used);
                     } else {
                         let mut fallback = self.rollout_bot.explain_play(view);
                         for m in &mut fallback {
@@ -1776,6 +1940,9 @@ impl GrandmasterBot {
                     }
                 }
 
+                eval_world_scores = dd_world_scores;
+                eval_world_weights = dd_world_weights;
+
                 let uses_rollout = blend_rollout && dd_alpha < 0.999;
                 is_pure_exact_dd = if self.cfg.dd_clean_prior {
                     exact_worlds_count == completed && completed >= 12 && !uses_rollout
@@ -1784,7 +1951,11 @@ impl GrandmasterBot {
                         && !uses_rollout
                         && active_indices.len() == num_moves
                 };
-                eff_worlds_used = if completed == uniq_count { raw_count } else { completed } as f64;
+                eff_worlds_used = if all_worlds_w > 0.0 {
+                    ((raw_count as f64) * (total_w / all_worlds_w)).max(completed as f64)
+                } else {
+                    (completed as f64).max(1.0)
+                };
                 let method = if is_pure_exact_dd {
                     "DD-Exact"
                 } else if uses_rollout {
@@ -1792,7 +1963,7 @@ impl GrandmasterBot {
                 } else {
                     "DD-Mixed"
                 };
-                method_tag = format!("{method} ({exact_worlds_count}/{completed}u, {eff_worlds_used}w)");
+                method_tag = format!("{method} ({exact_worlds_count}/{completed}u, {eff_worlds_used:.0}w)");
             }
         } else {
             // 3-Stage CRN Paired Racing (Successive Halving) PIMC
@@ -1806,13 +1977,22 @@ impl GrandmasterBot {
             #[cfg(target_arch = "wasm32")]
             let play_expired = || false;
 
-            let effective_mode = match (mode, neural_opp_moon_seat) {
-                (PlayMode::Normal, Some(seat)) => PlayMode::WatchMoon(seat),
-                _ => mode,
-            };
             let adaptive_worlds =
                 self.adaptive_world_count(view, effective_mode, self.cfg.play_worlds);
             let total_rollout_budget = adaptive_worlds * num_moves.min(5);
+
+            // Protect the Root Transformer's top-2 equivalence classes through Round 1 so
+            // noisy 8-12 world screening never prematurely eliminates the neural favorite.
+            let v4_protected: [Option<usize>; 2] =
+                if let Some((_, ref eq_prob)) = root_v4_eq_prior {
+                    let mut order_v4: Vec<usize> = (0..num_moves).collect();
+                    order_v4.sort_by(|&a, &b| {
+                        eq_prob[moves[b].index()].total_cmp(&eq_prob[moves[a].index()])
+                    });
+                    [order_v4.first().copied(), order_v4.get(1).copied()]
+                } else {
+                    [None, None]
+                };
 
             let mut active: Vec<usize> = (0..num_moves).collect();
             let mut world_scores: Vec<Vec<f64>> = vec![Vec::new(); num_moves];
@@ -1861,20 +2041,29 @@ impl GrandmasterBot {
             if !done && total_worlds_used >= 8 {
                 let l = active[0];
                 let r = active[1];
-                let gap12 = weighted_mean(&world_scores[l], &world_weights)
-                    - weighted_mean(&world_scores[r], &world_weights);
+                let mean_l = weighted_mean(&world_scores[l], &world_weights);
+                let gap12 = mean_l - weighted_mean(&world_scores[r], &world_weights);
                 let se12 = paired_se(&world_scores[l], &world_scores[r], &world_weights);
-                if gap12 > 0.35 * obj_ev_scale && gap12 > 3.2 * se12.max(1e-6) {
+                let beats_r = gap12 > 0.35 * obj_ev_scale && gap12 > 3.2 * se12.max(1e-6);
+                let beats_v4 = match v4_protected[0] {
+                    Some(p0) if p0 != l => {
+                        let gap_v4 = mean_l - weighted_mean(&world_scores[p0], &world_weights);
+                        let se_v4 = paired_se(&world_scores[l], &world_scores[p0], &world_weights);
+                        gap_v4 > 0.35 * obj_ev_scale && gap_v4 > 3.2 * se_v4.max(1e-6)
+                    }
+                    _ => true,
+                };
+                if beats_r && beats_v4 {
                     done = true;
                 }
             }
 
-            // Prune Round 1 survivors (min 2, max ceil(M/2).min(4))
+            // Prune Round 1 survivors (min 2, max ceil(M/2).min(4)) + V4C top-2 protection
             if !done && active.len() > 2 {
                 let l = active[0];
                 let mean_l = weighted_mean(&world_scores[l], &world_weights);
                 let max_keep = num_moves.div_ceil(2).clamp(2, 4);
-                let mut next_active = Vec::with_capacity(max_keep);
+                let mut next_active = Vec::with_capacity(max_keep + 2);
                 next_active.push(l);
                 for &m_idx in active.iter().skip(1) {
                     if next_active.len() >= max_keep {
@@ -1884,6 +2073,13 @@ impl GrandmasterBot {
                     let se = paired_se(&world_scores[l], &world_scores[m_idx], &world_weights);
                     if next_active.len() < 2 || gap <= 2.2 * se.max(0.05) {
                         next_active.push(m_idx);
+                    }
+                }
+                for p_opt in v4_protected {
+                    if let Some(p_idx) = p_opt {
+                        if !next_active.contains(&p_idx) {
+                            next_active.push(p_idx);
+                        }
                     }
                 }
                 active = next_active;
@@ -2110,6 +2306,9 @@ impl GrandmasterBot {
                     }
                 }
             }
+
+            eval_world_scores = world_scores;
+            eval_world_weights = world_weights;
         }
 
         // Calibrated heuristic prior shrinkage for noisy PIMC rollouts; skipped on pure exact DD
@@ -2140,34 +2339,87 @@ impl GrandmasterBot {
             (effective_neural_prior_blend * obj_ev_scale) / neural_prior_denom
         };
         let neural_prior: Option<([f32; 52], f64)> = if neural_prior_scale > 0.0 {
-            if let Some(ref o) = root_v4 {
-                let probs = o.legal_policy_probs(legal.bits());
-                let p_max = legal
-                    .iter()
-                    .map(|c| probs[c.index()] as f64)
-                    .fold(0.0f64, f64::max)
-                    .max(1e-9);
-                let mut lp = [f32::NEG_INFINITY; 52];
-                for c in legal.iter() {
-                    lp[c.index()] = ((probs[c.index()] as f64 / p_max).max(1e-6).ln()) as f32;
-                }
+            if let Some((lp, _)) = root_v4_eq_prior {
                 Some((lp, 0.0))
             } else {
                 self.play_net.as_ref().map(|net| {
                     let obs = rollout_observation(view, net.rules);
                     let out = net.policy_only(&obs);
-                    let mut n_max = f64::NEG_INFINITY;
+                    let mut n_max = f32::NEG_INFINITY;
                     for c in legal.iter() {
-                        let l = out.logits[c.index()] as f64;
-                        if l > n_max {
+                        let l = out.logits[c.index()];
+                        if l.is_finite() && l > n_max {
                             n_max = l;
                         }
                     }
-                    (out.logits, n_max)
+                    let mut probs = [0.0f32; 52];
+                    if n_max.is_finite() {
+                        let mut sum = 0.0f32;
+                        for c in legal.iter() {
+                            let l = out.logits[c.index()];
+                            if l.is_finite() {
+                                let e = (l - n_max).exp();
+                                probs[c.index()] = e;
+                                sum += e;
+                            }
+                        }
+                        if sum > 0.0 {
+                            for c in legal.iter() {
+                                probs[c.index()] /= sum;
+                            }
+                        }
+                    }
+                    let (lp, _) = eq_class_log_prior(&probs, legal, blockers);
+                    (lp, 0.0)
                 })
             }
         } else {
             None
+        };
+
+        // Smooth Empirical-Bayes variance gate per equivalence-class representative:
+        // attenuates the neural prior on moves decisively separated from the EV leader
+        // (`gap >> se`) while preserving full prior strength on close/noisy decisions.
+        let mut ev_leader_idx = 0usize;
+        let mut ev_leader_val = f64::NEG_INFINITY;
+        for m_idx in 0..num_moves {
+            let v = rep_ev[moves[m_idx].index()];
+            if v > ev_leader_val {
+                ev_leader_val = v;
+                ev_leader_idx = m_idx;
+            }
+        }
+        let leader_card = moves[ev_leader_idx];
+        let mut rep_eb_gate = [1.0f64; 52];
+        if neural_prior.is_some() && !eval_world_weights.is_empty() {
+            let leader_ws = &eval_world_scores[ev_leader_idx];
+            for m_idx in 0..num_moves {
+                if m_idx == ev_leader_idx {
+                    continue;
+                }
+                let n_shared = leader_ws
+                    .len()
+                    .min(eval_world_scores[m_idx].len())
+                    .min(eval_world_weights.len());
+                if n_shared >= 4 {
+                    let gap = (ev_leader_val - rep_ev[moves[m_idx].index()]).max(0.0);
+                    let se = paired_se(
+                        &leader_ws[..n_shared],
+                        &eval_world_scores[m_idx][..n_shared],
+                        &eval_world_weights[..n_shared],
+                    );
+                    rep_eb_gate[moves[m_idx].index()] = eb_variance_gate(gap, se);
+                }
+            }
+        }
+        let leader_n_norm = if let Some((ref n_logits, n_max)) = neural_prior {
+            if n_max.is_finite() {
+                (n_logits[leader_card.index()] as f64 - n_max).clamp(-3.0, 0.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
         };
 
         let mut evals = Vec::with_capacity(legal.len() as usize);
@@ -2176,16 +2428,18 @@ impl GrandmasterBot {
             let ev = rep_ev[rep.index()];
             let hs = h_scores[c.index()];
             let h_norm = ((hs - h_max) / 15.0).clamp(-3.0, 0.0);
-            let n_norm = if let Some((ref n_logits, n_max)) = neural_prior {
+            let n_adj = if let Some((ref n_logits, n_max)) = neural_prior {
                 if n_max.is_finite() {
-                    (n_logits[c.index()] as f64 - n_max).clamp(-3.0, 0.0)
+                    let n_norm = (n_logits[c.index()] as f64 - n_max).clamp(-3.0, 0.0);
+                    let gate = rep_eb_gate[rep.index()];
+                    neural_prior_scale * (leader_n_norm + gate * (n_norm - leader_n_norm))
                 } else {
                     0.0
                 }
             } else {
                 0.0
             };
-            let score = ev + prior_scale * h_norm + neural_prior_scale * n_norm;
+            let score = ev + prior_scale * h_norm + n_adj;
             evals.push(MoveEval {
                 card: c,
                 score,
@@ -3801,8 +4055,8 @@ mod pass_tests {
             evals[0].reason
         );
         assert!(
-            (1..=3).any(|k| evals[0].reason.contains(&format!("({k}/{k}u, {k}w)"))),
-            "expected 1..=3 retained worlds in reason, got: {}",
+            (1..=3).any(|k| evals[0].reason.contains(&format!("({k}/{k}u, "))),
+            "expected 1..=3 retained unique worlds in reason, got: {}",
             evals[0].reason
         );
 
@@ -3887,5 +4141,85 @@ mod pass_tests {
             assert_eq!(a.card, b.card);
             assert_eq!(a.score.to_bits(), b.score.to_bits());
         }
+    }
+
+    #[test]
+    fn eq_class_log_prior_no_ln_k_penalty() {
+        use crate::core::card::{Rank, Suit};
+        let c4 = Card::new(Suit::Clubs, Rank::Four);
+        let c5 = Card::new(Suit::Clubs, Rank::Five);
+        let c6 = Card::new(Suit::Clubs, Rank::Six);
+        let d2 = Card::new(Suit::Diamonds, Rank::Two);
+        let mut legal = CardSet::EMPTY;
+        for c in [c4, c5, c6, d2] {
+            legal.insert(c);
+        }
+        // No blockers between 4♣, 5♣, 6♣ -> single equivalence class of size 3; 2♦ is singleton.
+        let blockers = CardSet::EMPTY;
+        let mut probs = [0.0f32; 52];
+        // Split 0.60 across the 3 equivalent clubs (0.20 each) vs 0.40 on singleton 2♦.
+        probs[c4.index()] = 0.20;
+        probs[c5.index()] = 0.20;
+        probs[c6.index()] = 0.20;
+        probs[d2.index()] = 0.40;
+
+        let (lp, eq_prob) = eq_class_log_prior(&probs, legal, blockers);
+        let rep_c = equivalent_representative(c4, legal, blockers);
+        assert!((eq_prob[rep_c.index()] - 0.60).abs() < 1e-6);
+        assert!((eq_prob[d2.index()] - 0.40).abs() < 1e-6);
+        // The 3-card club run must have log-prior 0.0 (highest class), beating singleton 2♦!
+        assert!((lp[c4.index()] as f64).abs() < 1e-6);
+        assert!((lp[c5.index()] as f64).abs() < 1e-6);
+        assert!((lp[c6.index()] as f64).abs() < 1e-6);
+        assert!(
+            ((lp[d2.index()] as f64) - (0.40f64 / 0.60f64).ln()).abs() < 1e-5,
+            "unexpected singleton log prior: {}",
+            lp[d2.index()]
+        );
+    }
+
+    #[test]
+    fn masked_moon_class_probs_blocks_ineligible_seats() {
+        // Two different seats have already scored hearts -> nobody is moon-eligible.
+        let ctx = crate::bots::nnue::OutcomeContext::new(
+            [2, 3, 0, 0],
+            None,
+            0,
+            false,
+            [true; 4],
+            false,
+        );
+        let logits = [0.0f32, 10.0, 12.0, 11.0, 9.0];
+        let probs = masked_moon_class_probs(&logits, &ctx);
+        assert!((probs[0] - 1.0).abs() < 1e-12);
+        for rel in 0..4 {
+            assert_eq!(probs[1 + rel], 0.0, "ineligible seat {rel} leaked moon prob");
+        }
+
+        // Only relative seat 2 has scored -> only class 0 (normal) and class 3 (rel=2) allowed.
+        let ctx2 = crate::bots::nnue::OutcomeContext::new(
+            [0, 0, 8, 0],
+            None,
+            0,
+            false,
+            [true; 4],
+            false,
+        );
+        let probs2 = masked_moon_class_probs(&[1.0f32, 20.0, 20.0, 1.0, 20.0], &ctx2);
+        assert_eq!(probs2[1], 0.0);
+        assert_eq!(probs2[2], 0.0);
+        assert_eq!(probs2[4], 0.0);
+        assert!((probs2[0] - 0.5).abs() < 1e-6);
+        assert!((probs2[3] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn eb_variance_gate_smooth_transition() {
+        assert_eq!(eb_variance_gate(0.0, 1.0), 1.0);
+        let at_half = eb_variance_gate(1.5, 1.0);
+        assert!((at_half - 0.5).abs() < 1e-12, "at z=1.5 gate should be 0.5, got {at_half}");
+        let decisive = eb_variance_gate(6.0, 1.0); // z=6 -> 1 / (1 + 4^4) = 1/257
+        assert!(decisive < 0.005, "expected decisive gap to gate near 0, got {decisive}");
+        assert_eq!(eb_variance_gate(0.5, 0.0), 0.0);
     }
 }

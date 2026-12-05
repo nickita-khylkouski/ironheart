@@ -501,10 +501,13 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
     let mode = req.mode.trim().to_ascii_lowercase();
     let bot_name = req.bot.trim().to_ascii_lowercase();
     let pass_dir = parse_pass_dir(&req.pass_dir);
-    let (objective, target, playok) = api_table_rules(&req.objective, req.target_score);
+    let (objective, mut target, playok) = api_table_rules(&req.objective, req.target_score);
 
     let moon_request = matches!(mode.as_str(), "moon_choice" | "moon");
     let allow_moon_minus_26 = req.allow_moon_minus_26.unwrap_or(moon_request || playok);
+    if req.target_score == 0 && allow_moon_minus_26 {
+        target = 75;
+    }
     let qs_breaks_hearts = req.qs_breaks_hearts.unwrap_or(allow_moon_minus_26);
     let objective = effective_wta(objective, qs_breaks_hearts);
     if moon_request {
@@ -885,13 +888,16 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
         );
     }
 
-    let unplayed_cards: u8 = hand_sizes.iter().sum();
-    let is_endgame_dd = dd_cards_thresh > 0 && unplayed_cards <= dd_cards_thresh;
-
+    let _ = dd_cards_thresh;
     let ranked = bot.explain_play(&view);
     if ranked.is_empty() {
         return EvalResponse::err(mode, bot_name, "No move candidates returned");
     }
+    let is_endgame_dd = ranked.first().is_some_and(|m| {
+        m.reason.starts_with("DD-Exact")
+            || m.reason.starts_with("DD-Blend")
+            || m.reason.starts_with("DD-Mixed")
+    });
     let best_card = card_to_ascii(ranked[0].card);
     let move_candidates: Vec<MoveCandidateDto> = ranked
         .into_iter()
@@ -929,8 +935,11 @@ pub fn evaluate_request(req: &EvalRequest) -> EvalResponse {
 
 /// Evaluate an optimal PlayOK moon choice (`-26` vs `+26`) from a JSON request.
 pub fn evaluate_moon_choice(req: &MoonChoiceRequest) -> MoonChoiceResponse {
-    let (objective, target, _) = api_table_rules(&req.objective, req.target_score);
+    let (objective, mut target, _) = api_table_rules(&req.objective, req.target_score);
     let minus = req.allow_moon_minus_26.unwrap_or(true);
+    if req.target_score == 0 && minus {
+        target = 75;
+    }
     let objective = effective_wta(objective, req.qs_breaks_hearts.unwrap_or(minus));
     let shooter = req.seat.unwrap_or(req.shooter) & 3;
     let (minus_u, plus_u) = moon_choice_utilities(req.match_scores, shooter, target, objective);

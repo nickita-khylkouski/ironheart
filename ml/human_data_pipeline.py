@@ -580,12 +580,22 @@ def compute_dataset_stats(
     n_hash_val_extra = 0
     n_train = 0
     human_ratings: list[int] = []
+    human_ratings_train: list[int] = []
     unique_human_players: set[str] = set()
     unique_rated_players: set[str] = set()
     unique_guest_players: set[str] = set()
     seat_type_counts: Counter = Counter()
     human_play_turns_train = 0
     human_play_turns_val = 0
+    train_uids: set[str] = set()
+
+    # Spectated GM table summary
+    n_spec_hands = 0
+    n_spec_ge1700_any = 0
+    n_spec_ge1700_avg = 0
+    n_spec_ge1400_any = 0
+    spec_players: set[str] = set()
+    spec_ratings: list[int] = []
 
     for h in all_hands:
         uid = h.clean.hand_uid
@@ -597,12 +607,28 @@ def compute_dataset_stats(
             n_hash_val_extra += 1
         else:
             n_train += 1
+            train_uids.add(uid)
 
         n_human_seats = sum(1 for x in h.seat_is_human if x)
         if is_val:
             human_play_turns_val += n_human_seats * 12
         else:
             human_play_turns_train += n_human_seats * 12
+
+        if h.source_kind == "spectator":
+            n_spec_hands += 1
+            hand_r = [r for s, r in enumerate(h.seat_ratings) if h.seat_is_human[s] and r is not None]
+            for s in range(4):
+                if h.seat_is_human[s] and h.seat_usernames[s]:
+                    spec_players.add(h.seat_usernames[s])
+            if hand_r:
+                spec_ratings.extend(hand_r)
+                if max(hand_r) >= 1700:
+                    n_spec_ge1700_any += 1
+                if (sum(hand_r) / len(hand_r)) >= 1700.0:
+                    n_spec_ge1700_avg += 1
+                if max(hand_r) >= 1400:
+                    n_spec_ge1400_any += 1
 
         for s in range(4):
             if not h.seat_is_human[s]:
@@ -620,16 +646,27 @@ def compute_dataset_stats(
             elif r is not None:
                 seat_type_counts["rated_human_seat"] += 1
                 human_ratings.append(r)
+                if not is_val:
+                    human_ratings_train.append(r)
                 if uname:
                     unique_rated_players.add(uname)
             else:
                 seat_type_counts["unrated_or_unknown_human_seat"] += 1
 
-    elo_stats: dict[str, Any] = {"n_rated_seats": len(human_ratings)}
+    val_overlap = len(train_uids & locked_val_uids)
+    elo_stats: dict[str, Any] = {
+        "n_rated_seats": len(human_ratings),
+        "n_rated_seats_train": len(human_ratings_train),
+        "n_gm_seats_ge1700": 0,
+        "n_gm_seats_ge1700_train": 0,
+    }
     if human_ratings:
         arr = np.asarray(human_ratings, dtype=np.float64)
+        arr_tr = np.asarray(human_ratings_train, dtype=np.float64) if human_ratings_train else np.empty((0,), dtype=np.float64)
         elo_stats.update(
             {
+                "n_gm_seats_ge1700": int((arr >= 1700).sum()),
+                "n_gm_seats_ge1700_train": int((arr_tr >= 1700).sum()),
                 "min": int(arr.min()),
                 "p10": round(float(np.percentile(arr, 10)), 1),
                 "p25": round(float(np.percentile(arr, 25)), 1),
@@ -643,10 +680,22 @@ def compute_dataset_stats(
                     "1100-1249": int(((arr >= 1100) & (arr < 1250)).sum()),
                     "1250-1399": int(((arr >= 1250) & (arr < 1400)).sum()),
                     "1400-1549": int(((arr >= 1400) & (arr < 1550)).sum()),
+                    "1550-1699": int(((arr >= 1550) & (arr < 1700)).sum()),
                     "1550+": int((arr >= 1550).sum()),
+                    "1700+": int((arr >= 1700).sum()),
                 },
             }
         )
+
+    spectated_summary: dict[str, Any] = {
+        "n_spectated_hands": n_spec_hands,
+        "n_spectated_ge1700_any_seat": n_spec_ge1700_any,
+        "n_spectated_ge1700_table_avg": n_spec_ge1700_avg,
+        "n_spectated_ge1400_any_seat": n_spec_ge1400_any,
+        "n_unique_spectated_players": len(spec_players),
+        "mean_spectated_seat_elo": round(sum(spec_ratings) / len(spec_ratings), 1) if spec_ratings else None,
+        "max_spectated_seat_elo": max(spec_ratings) if spec_ratings else None,
+    }
 
     return {
         "n_total_unique_clean_hands": len(all_hands),
@@ -654,6 +703,7 @@ def compute_dataset_stats(
         "n_locked_val_hands": n_locked_val,
         "n_extra_hash_val_hands": n_hash_val_extra,
         "n_total_val_hands": n_locked_val + n_hash_val_extra,
+        "train_val_overlap": val_overlap,
         "by_source": dict(src_counts),
         "by_rated": dict(rated_hand_counts),
         "by_pass_dir": dict(pass_dir_counts),
@@ -665,6 +715,7 @@ def compute_dataset_stats(
         "human_play_turns_t0_11_train": human_play_turns_train,
         "human_play_turns_t0_11_val": human_play_turns_val,
         "elo_distribution": elo_stats,
+        "spectated_summary": spectated_summary,
     }
 
 
@@ -1010,12 +1061,16 @@ def main(argv: list[str] | None = None) -> int:
         device=torch.device(args.device),
     )
 
+    assert stats["train_val_overlap"] == 0, f"DATA LEAKAGE: train_val_overlap={stats['train_val_overlap']}"
     full_report = {
+        "refreshed_at_unix": int(time.time()),
         "inputs": [str(p) for p in input_paths],
         "locked_val_manifest": str(val_manifest),
         "n_locked_val_uids": len(locked_val_uids),
+        "train_val_overlap": int(stats["train_val_overlap"]),
         "merge_info": merge_info,
         "dataset_stats": stats,
+        "spectated_summary": stats["spectated_summary"],
         "bundle_meta": bundle_meta,
     }
     out_stats_p = Path(args.out_stats)
@@ -1026,7 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
     print("IRONHEART HUMAN DATA PIPELINE SUMMARY (ZERO-LEAKAGE VERIFIED)")
     print("=" * 80)
     print(f"Inputs ({len(input_paths)} files): {', '.join(p.name for p in input_paths)}")
-    print(f"Locked PlayOK Val UIDs: {len(locked_val_uids)} (manifest: {val_manifest})")
+    print(f"Locked PlayOK Val UIDs: {len(locked_val_uids)} | train_val_overlap={stats['train_val_overlap']} (manifest: {val_manifest})")
     print(
         f"Hands: {stats['n_total_unique_clean_hands']} unique clean | "
         f"TRAIN={stats['n_train_hands']} | LOCKED_VAL={stats['n_locked_val_hands']} | "
@@ -1047,7 +1102,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Human Elo (n={elo['n_rated_seats']}): min={elo['min']} p10={elo['p10']} "
             f"p25={elo['p25']} med={elo['median']} mean={elo['mean']} p75={elo['p75']} "
-            f"p90={elo['p90']} max={elo['max']}"
+            f"p90={elo['p90']} max={elo['max']} | GM>=1700={elo['n_gm_seats_ge1700']} "
+            f"(train={elo['n_gm_seats_ge1700_train']})"
         )
         print(f"Elo buckets: {elo['buckets']}")
     print(

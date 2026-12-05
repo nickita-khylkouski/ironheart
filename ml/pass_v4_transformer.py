@@ -57,8 +57,10 @@ from gpu_models import (
 NUM_PASS_TRIPLES = 286
 NUM_PASS_PAIRS = 78
 NUM_KEPT_PROFILE_FEATS = 24
+NUM_POST_PASS_DELTA_FEATS = 24
 NUM_CARD_CONT_FEATS = 12
-NUM_SCORE_CTX_FEATS = 16
+NUM_SCORE_CTX_FEATS = 20
+NUM_SCORE_CTX_FEATS_LEGACY = 16
 NUM_HAND_GLOBAL_FEATS = 12
 
 # Proposed V4 `.ihbn` arch_id for 8-descriptor `PassNetV4Student` (5 core + 3-way triple residual).
@@ -157,7 +159,7 @@ def swap_cd_hand_and_triple_perm(
 
 @dataclass(frozen=True)
 class PassV4TeacherConfig:
-    """Hyperparameters for `PassSetTransformerV4` (64-aligned for H100/B200 Tensor Cores)."""
+    """Hyperparameters for `PassSetTransformerV4` / `PassV5` (64-aligned for H100/B200 Tensor Cores)."""
 
     d_model: int = 256
     n_heads: int = 4  # head_dim = 64 (optimal for FA3 / cuDNN SDPA)
@@ -167,8 +169,12 @@ class PassV4TeacherConfig:
     pair_rank: int = 32
     dropout: float = 0.0
     qk_norm: bool = True
-    strict_cd_equivariant: bool = True  # True: bit-consistent C<->D equivariance; False: adds 2♣ flag
+    strict_cd_equivariant: bool = True  # Preserves structural C<->D equivariance on all non-2♣/2♦ cards
+    include_is_2c: bool = True          # PassV5 fix: expose 2♣ Trick-0 lead flag even with strict_cd_equivariant=True
+    use_abs_gap_score_ctx: bool = True  # PassV5 fix: replace redundant rel_gap==-rel_s with abs_gap + bust_danger
+    use_post_pass_deltas: bool = True   # PassV5: add exact 286-triple post-pass structural delta features Δ(i,j,k)
     with_util_head: bool = True
+    with_moon_heads: bool = True        # PassV5: auxiliary per-triple own_moon & conc_moon BCE heads
 
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
@@ -213,13 +219,15 @@ class PassTeacherInputs:
 
 @dataclass
 class PassModelOutput:
-    """Unified output for `PassSetTransformerV4` and `PassNetV4Student`."""
+    """Unified output for `PassSetTransformerV4` / `PassV5` and `PassNetV4Student`."""
 
     scores: torch.Tensor               # [B, 286] raw ranking logits
     centered_scores: torch.Tensor      # [B, 286] deal-centered logits (scores - mean)
     util_pred: torch.Tensor | None     # [B, 286] optional auxiliary expected utility residual
     ctx_emb: torch.Tensor | None       # [B, D] global hand/context representation
     card_emb: torch.Tensor | None      # [B, 13, D] contextualized hand card embeddings (Teacher)
+    own_moon_logit: torch.Tensor | None = None   # [B, 286] optional P(actor shoots moon) logit
+    conc_moon_logit: torch.Tensor | None = None  # [B, 286] optional P(opponent shoots moon) logit
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +340,188 @@ def compute_kept_profile_24(hand_cards_13: torch.Tensor) -> torch.Tensor:
             all_same,
             any_pair,
             same_minor_pair,
+        ],
+        dim=-1,
+    )
+
+
+def compute_post_pass_delta_features(
+    hand_cards_13: torch.Tensor,
+    *,
+    include_is_2c: bool = True,
+) -> torch.Tensor:
+    """Compute exact `[B, 286, 24]` post-pass structural delta features `Δ(i, j, k)` across all 286 triples.
+
+    Vectorized without materializing `[B, 286, 10]` kept-hand tensors. Preserves exact `C <-> D`
+    equivariance on all non-2♣/2♦ holdings; when `include_is_2c=False`, dims 4..6 are zeroed for
+    strict 52-card `C <-> D` equivariance.
+
+    Feature layout (`NUM_POST_PASS_DELTA_FEATS = 24`):
+      0..3:   Voids & short-suit creation:
+                0: n_voids_created / 3.0
+                1: minor_void_created (C or D newly void)
+                2: non_spade_void_created (C, D, or H newly void — Q♠ shedding)
+                3: min_kept_nonvoid_len / 10.0
+      4..6:   2♣ Trick-0 lead-control deltas (gated by `include_is_2c`):
+                4: kept_2c
+                5: passed_2c
+                6: kept_2c_singleton_club (keeping 2♣ as only club -> immediate Trick-1 club void)
+      7..12:  Q♠ & A♠/K♠ remaining spade-guard deltas:
+                7: passed_qs
+                8: kept_qs_unprotected (kept Q♠ with < 3 kept spades below Q♠)
+                9: kept_as_unprotected (kept A♠ without Q♠ and < 2 kept spades below Q♠)
+               10: kept_ks_unprotected (kept K♠ without Q♠ and < 2 kept spades below Q♠)
+               11: spade_guard_deficit = clamp((needed_guards - kept_spades_below_qs) / 3.0, 0, 1)
+               12: delta_spade_guards = (kept_spades_below_qs - hand_spades_below_qs) / 3.0  (in [-1, 0])
+      13..17: High-heart exposure deltas:
+               13: kept_hi_hearts_cnt / 3.0  ({Q♥, K♥, A♥})
+               14: kept_low_hearts_cnt / 5.0 ({2♥..6♥}, clamped to [0, 1])
+               15: kept_hi_heart_exposure = clamp((1.5 * kept_hi_hearts - kept_low_hearts) / 4.5, 0, 1)
+               16: delta_hi_hearts = (kept_hi_hearts_cnt - hand_hi_hearts_cnt) / 3.0  (in [-1, 0])
+               17: kept_hearts_all_high (kept_hearts > 0 and zero kept 2♥..8♥)
+      18..23: Moon-shot viability & control deltas:
+               18: kept_honors_cnt / 10.0     ({Q, K, A} across all suits)
+               19: kept_top_controls_cnt / 8.0 ({K, A} across all suits)
+               20: kept_max_suit_len / 10.0
+               21: kept_heart_honor_ctrl      ({J♥, Q♥, K♥, A♥} / 4.0)
+               22: kept_spade_boss_ctrl       ({Q♠, K♠, A♠} / 3.0)
+               23: moon_viability_score       (smooth composite control indicator in [0, 1])
+    """
+    dev = hand_cards_13.device
+    tb = _EnvTables.get(dev)
+    suit = hand_cards_13 // 13  # [B, 13]
+    rank = hand_cards_13 % 13   # [B, 13]
+
+    suit_oh = F.one_hot(suit, num_classes=4).to(torch.int32)  # [B, 13, 4]
+    count_h = suit_oh.sum(dim=1)                              # [B, 4]
+    count_t = suit_oh[:, tb.triples].sum(dim=2)               # [B, 286, 4]
+    count_k = count_h[:, None, :] - count_t                   # [B, 286, 4]
+
+    kc, kd, ks, kh = count_k[:, :, 0], count_k[:, :, 1], count_k[:, :, 2], count_k[:, :, 3]
+    hc, hd, hs, hh = count_h[:, None, 0], count_h[:, None, 1], count_h[:, None, 2], count_h[:, None, 3]
+
+    # 1) Voids & short-suit creation
+    void_c = (hc > 0) & (kc == 0)
+    void_d = (hd > 0) & (kd == 0)
+    void_s = (hs > 0) & (ks == 0)
+    void_h = (hh > 0) & (kh == 0)
+    n_voids_created = (void_c.float() + void_d.float() + void_s.float() + void_h.float()) / 3.0
+    minor_void_created = (void_c | void_d).float()
+    non_spade_void_created = (void_c | void_d | void_h).float()
+    count_k_pos = torch.where(count_k > 0, count_k, torch.full_like(count_k, 13))
+    min_kept_nonvoid_len = count_k_pos.amin(dim=2).clamp(0, 10).float() * 0.1
+
+    t_cards = hand_cards_13[:, tb.triples]  # [B, 286, 3]
+
+    # 2) 2♣ lead-control deltas
+    if include_is_2c:
+        h_has_2c = (hand_cards_13 == 0).any(dim=1, keepdim=True)  # [B, 1]
+        p_has_2c = (t_cards == 0).any(dim=2)                      # [B, 286]
+        kept_2c_b = h_has_2c & (~p_has_2c)
+        kept_2c = kept_2c_b.float()
+        passed_2c = p_has_2c.float()
+        kept_2c_sing = (kept_2c_b & (kc == 1)).float()
+    else:
+        z_tri = torch.zeros_like(n_voids_created)
+        kept_2c = z_tri
+        passed_2c = z_tri
+        kept_2c_sing = z_tri
+
+    # 3) Q♠ & A♠/K♠ remaining spade-guard deltas
+    h_has_qs = (hand_cards_13 == QS_INDEX).any(dim=1, keepdim=True)
+    h_has_ks = (hand_cards_13 == 37).any(dim=1, keepdim=True)
+    h_has_as = (hand_cards_13 == 38).any(dim=1, keepdim=True)
+    p_has_qs = (t_cards == QS_INDEX).any(dim=2)
+    p_has_ks = (t_cards == 37).any(dim=2)
+    p_has_as = (t_cards == 38).any(dim=2)
+    k_has_qs = h_has_qs & (~p_has_qs)
+    k_has_ks = h_has_ks & (~p_has_ks)
+    k_has_as = h_has_as & (~p_has_as)
+
+    is_sp_below = ((hand_cards_13 >= 26) & (hand_cards_13 < QS_INDEX)).to(torch.int32)
+    h_sp_below = is_sp_below.sum(dim=1, keepdim=True)           # [B, 1]
+    p_sp_below = is_sp_below[:, tb.triples].sum(dim=2)          # [B, 286]
+    k_sp_below = h_sp_below - p_sp_below                        # [B, 286]
+
+    passed_qs = p_has_qs.float()
+    kept_qs_unprot = (k_has_qs & (k_sp_below < 3)).float()
+    kept_as_unprot = (k_has_as & (~k_has_qs) & (k_sp_below < 2)).float()
+    kept_ks_unprot = (k_has_ks & (~k_has_qs) & (k_sp_below < 2)).float()
+
+    needed_guards = (
+        k_has_qs.float() * 3.0
+        + (k_has_as & (~k_has_qs)).float() * 2.0
+        + (k_has_ks & (~k_has_qs)).float() * 2.0
+    ).clamp(0.0, 4.0)
+    spade_guard_deficit = ((needed_guards - k_sp_below.float()) / 3.0).clamp(0.0, 1.0)
+    delta_spade_guards = (-p_sp_below.float()) / 3.0
+
+    # 4) High-heart exposure deltas
+    is_hi_heart = (hand_cards_13 >= 49).to(torch.int32)                                 # Q♥, K♥, A♥
+    is_low_heart = ((hand_cards_13 >= 39) & (hand_cards_13 <= 43)).to(torch.int32)      # 2♥..6♥
+    is_low_mid_heart = ((hand_cards_13 >= 39) & (hand_cards_13 <= 45)).to(torch.int32)  # 2♥..8♥
+
+    h_hi_h = is_hi_heart.sum(dim=1, keepdim=True)
+    p_hi_h = is_hi_heart[:, tb.triples].sum(dim=2)
+    k_hi_h = (h_hi_h - p_hi_h).float()
+
+    k_low_h = (is_low_heart.sum(dim=1, keepdim=True) - is_low_heart[:, tb.triples].sum(dim=2)).float()
+    k_low_mid_h = is_low_mid_heart.sum(dim=1, keepdim=True) - is_low_mid_heart[:, tb.triples].sum(dim=2)
+
+    kept_hi_hearts_norm = k_hi_h / 3.0
+    kept_low_hearts_norm = (k_low_h / 5.0).clamp(0.0, 1.0)
+    kept_hi_heart_exposure = ((1.5 * k_hi_h - k_low_h) / 4.5).clamp(0.0, 1.0)
+    delta_hi_hearts = (-p_hi_h.float()) / 3.0
+    kept_hearts_all_high = ((kh > 0) & (k_low_mid_h == 0)).float()
+
+    # 5) Moon-shot viability & control deltas
+    is_honor = (rank >= 10).to(torch.int32)           # Q, K, A
+    is_top_ctrl = (rank >= 11).to(torch.int32)        # K, A
+    is_heart_honor = (hand_cards_13 >= 48).to(torch.int32)  # J♥, Q♥, K♥, A♥
+
+    k_honors = (is_honor.sum(dim=1, keepdim=True) - is_honor[:, tb.triples].sum(dim=2)).float()
+    k_top_ctrl = (is_top_ctrl.sum(dim=1, keepdim=True) - is_top_ctrl[:, tb.triples].sum(dim=2)).float()
+    k_heart_honors = (is_heart_honor.sum(dim=1, keepdim=True) - is_heart_honor[:, tb.triples].sum(dim=2)).float()
+    k_max_suit = count_k.amax(dim=2).float()
+
+    kept_honors_norm = (k_honors / 10.0).clamp(0.0, 1.0)
+    kept_top_ctrl_norm = (k_top_ctrl / 8.0).clamp(0.0, 1.0)
+    kept_max_suit_norm = (k_max_suit / 10.0).clamp(0.0, 1.0)
+    kept_heart_honor_ctrl = k_heart_honors / 4.0
+    kept_spade_boss_ctrl = (k_has_as.float() + k_has_ks.float() + k_has_qs.float()) / 3.0
+    moon_viability = (
+        (k_top_ctrl / 5.0).clamp(0.0, 1.0) * 0.40
+        + kept_heart_honor_ctrl * 0.30
+        + kept_spade_boss_ctrl * 0.15
+        + (k_max_suit >= 5.0).float() * 0.15
+    ).clamp(0.0, 1.0)
+
+    return torch.stack(
+        [
+            n_voids_created,
+            minor_void_created,
+            non_spade_void_created,
+            min_kept_nonvoid_len,
+            kept_2c,
+            passed_2c,
+            kept_2c_sing,
+            passed_qs,
+            kept_qs_unprot,
+            kept_as_unprot,
+            kept_ks_unprot,
+            spade_guard_deficit,
+            delta_spade_guards,
+            kept_hi_hearts_norm,
+            kept_low_hearts_norm,
+            kept_hi_heart_exposure,
+            delta_hi_hearts,
+            kept_hearts_all_high,
+            kept_honors_norm,
+            kept_top_ctrl_norm,
+            kept_max_suit_norm,
+            kept_heart_honor_ctrl,
+            kept_spade_boss_ctrl,
+            moon_viability,
         ],
         dim=-1,
     )
@@ -575,8 +765,9 @@ class PassSetTransformerV4(nn.Module):
         self.rules_emb = nn.Embedding(4, D)     # 0..3 rules_id
         self.dir_flag_proj = nn.Linear(2, D)    # [allow_moon_minus_26, qs_breaks_hearts]
 
+        score_ctx_dim = NUM_SCORE_CTX_FEATS if self.cfg.use_abs_gap_score_ctx else NUM_SCORE_CTX_FEATS_LEGACY
         self.score_token_enc = nn.Sequential(
-            nn.Linear(NUM_SCORE_CTX_FEATS, D),
+            nn.Linear(score_ctx_dim, D),
             _FastRMSNorm(D),
             nn.SiLU(),
             nn.Linear(D, D),
@@ -605,12 +796,17 @@ class PassSetTransformerV4(nn.Module):
         # 2) Symmetric low-rank bilinear pairwise synergy P[i,j] + P[i,k] + P[j,k]
         self.pair_proj = nn.Linear(D, self.cfg.pair_rank, bias=False)
         self.pair_scale = 1.0 / math.sqrt(float(self.cfg.pair_rank))
-        # 3) DeepSets 3-way synergy MLP over pre-projected sum + max + global ctx + kept_profile_24
+        # 3) DeepSets 3-way synergy MLP over pre-projected sum + max + global ctx + kept_profile_24 + post_pass_deltas
         Dt = self.cfg.triple_dim
         self.tri_sum_proj = nn.Linear(D, Dt, bias=False)
         self.tri_max_proj = nn.Linear(D, Dt, bias=False)
         self.tri_ctx_proj = nn.Linear(D, Dt, bias=False)
         self.tri_kept_proj = nn.Linear(NUM_KEPT_PROFILE_FEATS, Dt, bias=True)
+        self.tri_delta_proj = (
+            nn.Linear(NUM_POST_PASS_DELTA_FEATS, Dt, bias=False)
+            if self.cfg.use_post_pass_deltas
+            else None
+        )
         self.tri_norm = _FastRMSNorm(Dt)
         self.tri_mlp = nn.Sequential(
             nn.SiLU(),
@@ -624,9 +820,19 @@ class PassSetTransformerV4(nn.Module):
             with torch.no_grad():
                 self.tri_util_out.weight.mul_(0.1)
                 self.tri_util_out.bias.zero_()
+        self.tri_own_moon_out = nn.Linear(Dt, 1) if self.cfg.with_moon_heads else None
+        self.tri_conc_moon_out = nn.Linear(Dt, 1) if self.cfg.with_moon_heads else None
+        for moon_head in (self.tri_own_moon_out, self.tri_conc_moon_out):
+            if moon_head is not None:
+                with torch.no_grad():
+                    moon_head.weight.mul_(0.1)
+                    moon_head.bias.fill_(-3.5)
+
+    def _expose_is_2c(self) -> bool:
+        return bool(self.cfg.include_is_2c) or (not bool(self.cfg.strict_cd_equivariant))
 
     def _build_card_tokens(self, hand_cards_13: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build `[B, 13, D]` strictly `C <-> D`-equivariant card tokens + `[B, 13]` suits."""
+        """Build `[B, 13, D]` card tokens (`C <-> D`-equivariant on all non-2♣/2♦ cards) + `[B, 13]` suits."""
         suit = hand_cards_13 // 13  # [B, 13] in 0..3
         rank = hand_cards_13 % 13   # [B, 13] in 0..12
         role = self._suit_to_role[suit]  # [B, 13] in {0, 1, 2}
@@ -640,9 +846,9 @@ class PassSetTransformerV4(nn.Module):
         min_rank = rank[:, None, :].masked_fill(~same_suit, 13).amin(dim=2).clamp(0, 12)
 
         is_2c = (
-            torch.zeros_like(rank, dtype=torch.float32)
-            if self.cfg.strict_cd_equivariant
-            else (hand_cards_13 == 0).float()
+            (hand_cards_13 == 0).float()
+            if self._expose_is_2c()
+            else torch.zeros_like(rank, dtype=torch.float32)
         )
         cont = torch.stack(
             [
@@ -672,6 +878,50 @@ class PassSetTransformerV4(nn.Module):
         )
         return tok, suit
 
+    def _build_score_context_feats(self, inp: PassTeacherInputs) -> torch.Tensor:
+        """Build match-score context features (`[B, 20]` for PassV5, `[B, 16]` for legacy v4)."""
+        s = inp.scores_rel.float()
+        tgt = inp.target_score.float().unsqueeze(1).clamp_min(1.0)
+        s_norm = s / tgt
+        rel_s = (s - s.mean(dim=1, keepdim=True)) / 25.0
+        opp_max_frac = s[:, 1:].amax(dim=1, keepdim=True) / tgt
+        my_min_gap = (s[:, 0:1] - s.amin(dim=1, keepdim=True)) / 25.0
+        is_leader = (s[:, 0:1] <= s.amin(dim=1, keepdim=True) + 1e-6).float()
+
+        if self.cfg.use_abs_gap_score_ctx:
+            # PassV5 fix: replace redundant rel_gap (== -rel_s!) with exact absolute distance-to-bust
+            # `abs_gap` AND explicit per-seat single-hand bust-danger flags.
+            abs_gap = ((tgt - s) / 25.0).clamp(-1.0, 4.0) / 4.0  # [B, 4]
+            bust_danger = ((tgt - s) <= 26.0).float()             # [B, 4]
+            return torch.cat(
+                [
+                    s_norm,                  # 4
+                    torch.tanh(rel_s),       # 4
+                    abs_gap,                 # 4 (non-redundant distance to target_score)
+                    bust_danger,             # 4 (1-hand bust danger per relative seat)
+                    tgt / 100.0,             # 1
+                    opp_max_frac,            # 1
+                    torch.tanh(my_min_gap),  # 1
+                    is_leader,               # 1 (total = 20)
+                ],
+                dim=-1,
+            )
+
+        gap = (tgt - s) / 25.0
+        rel_gap = gap - gap.mean(dim=1, keepdim=True)
+        return torch.cat(
+            [
+                s_norm,                  # 4
+                torch.tanh(rel_s),       # 4
+                torch.tanh(rel_gap),     # 4 (legacy v4)
+                tgt / 100.0,             # 1
+                opp_max_frac,            # 1
+                torch.tanh(my_min_gap),  # 1
+                is_leader,               # 1 (total = 16)
+            ],
+            dim=-1,
+        )
+
     def _build_global_tokens(self, inp: PassTeacherInputs) -> torch.Tensor:
         """Build `[B, 3, D]` strictly `C <-> D`-invariant global context tokens."""
         dtype = self.rank_emb.weight.dtype
@@ -683,28 +933,8 @@ class PassSetTransformerV4(nn.Module):
             + self.dir_flag_proj(dir_flags)
         )
 
-        # Token 14: [MATCH_SCORE] (16 smooth continuous features)
-        s = inp.scores_rel.float()
-        tgt = inp.target_score.float().unsqueeze(1).clamp_min(1.0)
-        s_norm = s / tgt
-        gap = (tgt - s) / 25.0
-        rel_gap = gap - gap.mean(dim=1, keepdim=True)
-        rel_s = (s - s.mean(dim=1, keepdim=True)) / 25.0
-        opp_max_frac = s[:, 1:].amax(dim=1, keepdim=True) / tgt
-        my_min_gap = (s[:, 0:1] - s.amin(dim=1, keepdim=True)) / 25.0
-        is_leader = (s[:, 0:1] <= s.amin(dim=1, keepdim=True) + 1e-6).float()
-        score_feats = torch.cat(
-            [
-                s_norm,                  # 4
-                torch.tanh(rel_s),       # 4
-                torch.tanh(rel_gap),     # 4
-                tgt / 100.0,             # 1
-                opp_max_frac,            # 1
-                torch.tanh(my_min_gap),  # 1
-                is_leader,               # 1 (total = 16)
-            ],
-            dim=-1,
-        ).to(dtype)
+        # Token 14: [MATCH_SCORE] (20 PassV5 continuous features with non-redundant abs_gap + bust_danger)
+        score_feats = self._build_score_context_feats(inp).to(dtype)
         tok_score = self.score_token_enc(score_feats)
 
         # Token 15: [HAND_GLOBAL] (12 strictly C<->D-invariant hand features)
@@ -748,6 +978,7 @@ class PassSetTransformerV4(nn.Module):
         inp: PassTeacherInputs,
         *,
         kept_profile_24: torch.Tensor | None = None,
+        post_pass_deltas: torch.Tensor | None = None,
         return_dict: bool = False,
     ) -> PassModelOutput | dict[str, torch.Tensor | None]:
         dev = inp.hand_cards_13.device
@@ -787,15 +1018,22 @@ class PassSetTransformerV4(nn.Module):
         s_max = z_max_card[:, tri].amax(dim=2)   # [B, 286, Dt]
 
         kp = compute_kept_profile_24(inp.hand_cards_13) if kept_profile_24 is None else kept_profile_24
-        tri_h = self.tri_norm(
-            s_sum + s_max + self.tri_ctx_proj(ctx).unsqueeze(1) + self.tri_kept_proj(kp.to(h_cards.dtype))
-        )
-        tri_h = self.tri_mlp(tri_h)
+        tri_in = s_sum + s_max + self.tri_ctx_proj(ctx).unsqueeze(1) + self.tri_kept_proj(kp.to(h_cards.dtype))
+        if self.tri_delta_proj is not None:
+            deltas = (
+                compute_post_pass_delta_features(inp.hand_cards_13, include_is_2c=self._expose_is_2c())
+                if post_pass_deltas is None
+                else post_pass_deltas
+            )
+            tri_in = tri_in + self.tri_delta_proj(deltas.to(h_cards.dtype))
+        tri_h = self.tri_mlp(self.tri_norm(tri_in))
         res_tri = self.tri_score_out(tri_h).squeeze(-1)  # [B, 286]
 
         scores = unary_tri + pair_tri + res_tri
         centered = scores - scores.mean(dim=1, keepdim=True)
         util_pred = self.tri_util_out(tri_h).squeeze(-1) if self.tri_util_out is not None else None
+        own_moon_logit = self.tri_own_moon_out(tri_h).squeeze(-1) if self.tri_own_moon_out is not None else None
+        conc_moon_logit = self.tri_conc_moon_out(tri_h).squeeze(-1) if self.tri_conc_moon_out is not None else None
 
         out = PassModelOutput(
             scores=scores,
@@ -803,6 +1041,8 @@ class PassSetTransformerV4(nn.Module):
             util_pred=util_pred,
             ctx_emb=ctx,
             card_emb=h_cards,
+            own_moon_logit=own_moon_logit,
+            conc_moon_logit=conc_moon_logit,
         )
         return out.__dict__ if return_dict else out
 
@@ -1329,6 +1569,96 @@ def pass_dmc_ranking_loss(
     return loss
 
 
+def plackett_luce_topk_kl(
+    pred_logits: torch.Tensor,
+    target_logits: torch.Tensor,
+    *,
+    topk: int = 4,
+) -> torch.Tensor:
+    """Listwise Plackett-Luce top-k ranking KL divergence over candidate triples `[B, K]`.
+
+    At each rank position `r = 0..topk-1`, takes the sequential choice distribution over the
+    remaining candidates after removing the top `r` target-ranked items, and accumulates the
+    KL(p_target^(r) || p_pred^(r)). Emphasizes ordering the top candidate triples accurately.
+    """
+    B, K = pred_logits.shape
+    m = min(int(topk), max(1, K - 1))
+    order = torch.argsort(target_logits.detach(), dim=1, descending=True)  # [B, K]
+    t_ord = target_logits.detach().gather(1, order)
+    p_ord = pred_logits.gather(1, order)
+    kl_sum = pred_logits.new_zeros(())
+    for r in range(m):
+        t_sub = t_ord[:, r:]
+        p_sub = p_ord[:, r:]
+        log_pt = F.log_softmax(t_sub, dim=1)
+        log_pp = F.log_softmax(p_sub, dim=1)
+        kl_r = (log_pt.exp() * (log_pt - log_pp)).sum(dim=1).mean()
+        kl_sum = kl_sum + kl_r
+    return kl_sum / float(m)
+
+
+def pass_v5_training_loss(
+    out: PassModelOutput,
+    cand_tri: torch.Tensor,
+    delta_u_star: torch.Tensor,
+    *,
+    own_moon_target: torch.Tensor | None = None,
+    conc_moon_target: torch.Tensor | None = None,
+    pass_temp: float = 0.06,
+    w_smooth_l1: float = 1.0,
+    w_pl_topk: float = 0.5,
+    pl_topk: int = 4,
+    w_util: float = 1.0,
+    w_own_moon: float = 0.15,
+    w_conc_moon: float = 0.15,
+) -> dict[str, torch.Tensor]:
+    """PassV5 multi-task counterfactual loss:
+      1) Centered Smooth-L1 on variance-reduced `ΔU* / pass_temp`
+      2) Plackett-Luce top-k ranking KL over the `K` candidates
+      3) Centered Smooth-L1 on auxiliary `util_pred` vs `ΔU*`
+      4) Auxiliary `own_moon` & `conc_moon` BCE losses
+    """
+    cand_scores = out.scores.float().gather(1, cand_tri)
+    pred_c = cand_scores - cand_scores.mean(dim=1, keepdim=True)
+    du_c = delta_u_star.float() - delta_u_star.float().mean(dim=1, keepdim=True)
+    scaled_target = du_c / max(1e-4, float(pass_temp))
+
+    loss_l1 = F.smooth_l1_loss(pred_c, scaled_target)
+    loss_pl = plackett_luce_topk_kl(pred_c, scaled_target, topk=pl_topk)
+
+    loss_util = pred_c.new_zeros(())
+    if out.util_pred is not None and w_util > 0.0:
+        u_cand = out.util_pred.float().gather(1, cand_tri)
+        u_pred_c = u_cand - u_cand.mean(dim=1, keepdim=True)
+        loss_util = F.smooth_l1_loss(u_pred_c, du_c)
+
+    loss_own_moon = pred_c.new_zeros(())
+    if out.own_moon_logit is not None and own_moon_target is not None and w_own_moon > 0.0:
+        own_l = out.own_moon_logit.float().gather(1, cand_tri)
+        loss_own_moon = F.binary_cross_entropy_with_logits(own_l, own_moon_target.float().clamp(0.0, 1.0))
+
+    loss_conc_moon = pred_c.new_zeros(())
+    if out.conc_moon_logit is not None and conc_moon_target is not None and w_conc_moon > 0.0:
+        conc_l = out.conc_moon_logit.float().gather(1, cand_tri)
+        loss_conc_moon = F.binary_cross_entropy_with_logits(conc_l, conc_moon_target.float().clamp(0.0, 1.0))
+
+    total = (
+        float(w_smooth_l1) * loss_l1
+        + float(w_pl_topk) * loss_pl
+        + float(w_util) * loss_util
+        + float(w_own_moon) * loss_own_moon
+        + float(w_conc_moon) * loss_conc_moon
+    )
+    return {
+        "total": total,
+        "smooth_l1": loss_l1,
+        "pl_topk_kl": loss_pl,
+        "util_l1": loss_util,
+        "own_moon_bce": loss_own_moon,
+        "conc_moon_bce": loss_conc_moon,
+    }
+
+
 def pass_v4_smoke_loss(
     teacher: PassSetTransformerV4,
     student: PassNetV4Student,
@@ -1340,7 +1670,7 @@ def pass_v4_smoke_loss(
     target_effect: torch.Tensor | None = None,
     distill_loss_fn: PassDistillationLossV4 | None = None,
 ) -> dict[str, torch.Tensor]:
-    """End-to-end smoke loss exercising Teacher DMC + Teacher->Student distillation in one call."""
+    """End-to-end smoke loss exercising Teacher DMC + Moon BCE + Teacher->Student distillation in one call."""
     kp = compute_kept_profile_24(teacher_inp.hand_cards_13)
     t_out = teacher(teacher_inp, kept_profile_24=kp)
     s_out = student(
@@ -1367,6 +1697,13 @@ def pass_v4_smoke_loss(
         target_effect,
         util_pred_286=t_out.util_pred,
     )
+    if t_out.own_moon_logit is not None:
+        own_t = torch.full((B, cand_tri.shape[1]), 0.02, device=dev, dtype=torch.float32)
+        t_dmc = t_dmc + 0.1 * F.binary_cross_entropy_with_logits(t_out.own_moon_logit.float().gather(1, cand_tri), own_t)
+    if t_out.conc_moon_logit is not None:
+        conc_t = torch.full((B, cand_tri.shape[1]), 0.04, device=dev, dtype=torch.float32)
+        t_dmc = t_dmc + 0.1 * F.binary_cross_entropy_with_logits(t_out.conc_moon_logit.float().gather(1, cand_tri), conc_t)
+
     d_fn = distill_loss_fn if distill_loss_fn is not None else PassDistillationLossV4()
     s_losses = d_fn(s_out, t_out)
     total = t_dmc + s_losses["total"]

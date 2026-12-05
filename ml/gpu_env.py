@@ -301,7 +301,7 @@ class GPUHeartsState:
     batch_size: int
     device: torch.device
     rules_id: int
-    target_score: int
+    target_score: int | torch.Tensor
 
     hands: torch.Tensor
     out_cards: torch.Tensor
@@ -367,7 +367,7 @@ class GPUHeartsState:
             device=self.device,
             rules_id=self.rules_id,
             qs_breaks_hearts=self.qs_breaks_hearts,
-            target_score=self.target_score,
+            target_score=self.target_score.clone() if isinstance(self.target_score, torch.Tensor) else self.target_score,
             hands=self.hands.clone(),
             out_cards=self.out_cards.clone(),
             in_cards=self.in_cards.clone(),
@@ -409,14 +409,34 @@ class GPUHeartsState:
         return (self.current_leader + self.trick_len) & 3
 
 
+def sample_mixed_target_scores_gpu(
+    batch_size: int,
+    device: torch.device,
+    generator: torch.Generator | None = None,
+    probs: tuple[float, float, float] = (0.60, 0.34, 0.06),
+) -> torch.Tensor:
+    """Sample per-game target_score in {75, 100, 150} (default 60% / 34% / 6%)."""
+    p75, p100, _p150 = probs
+    u = torch.rand(batch_size, device=device, generator=generator)
+    return torch.where(
+        u < p75,
+        torch.full((batch_size,), 75, device=device, dtype=torch.long),
+        torch.where(
+            u < (p75 + p100),
+            torch.full((batch_size,), 100, device=device, dtype=torch.long),
+            torch.full((batch_size,), 150, device=device, dtype=torch.long),
+        ),
+    )
+
+
 def sample_match_scores_gpu(
     batch_size: int,
     device: torch.device,
-    target_score: int = 75,
+    target_score: int | torch.Tensor = 75,
     generator: torch.Generator | None = None,
     rules_id: int = 2,
 ) -> torch.Tensor:
-    """Sample diverse PlayOK75 / CardGames100 pre-hand match score vectors [B, 4] int32.
+    """Sample diverse PlayOK75 / CardGames100 / 150-pt pre-hand match score vectors [B, 4] int32.
 
     Covers 6 strategic regimes:
     - 18% opening hands `[0, 0, 0, 0]`
@@ -429,59 +449,116 @@ def sample_match_scores_gpu(
         * CardGames100 (`rules_id == 1`): live sudden-death tied-lowest states (`max >= target`)
     """
     B = batch_size
-    T = int(target_score)
     u = torch.rand(B, device=device, generator=generator)
-
-    # 1. Mid-match
-    hi_mid = max(10, T - 12)
-    base_mid = torch.randint(0, max(1, hi_mid - 15), (B, 1), device=device, generator=generator, dtype=torch.int32)
-    spread_mid = torch.randint(0, 28, (B, 4), device=device, generator=generator, dtype=torch.int32)
-    s_mid = (base_mid + spread_mid).clamp(0, T - 1)
-
-    # 2. Standard endgame (at least one seat in target-26..target-1)
-    max_end = torch.randint(max(1, T - 26), T, (B, 1), device=device, generator=generator, dtype=torch.int32)
-    gaps = torch.randint(0, max(2, min(48, T)), (B, 4), device=device, generator=generator, dtype=torch.int32)
     zero_seat = torch.randint(0, 4, (B, 1), device=device, generator=generator)
-    gaps.scatter_(1, zero_seat, 0)
-    s_end = (max_end - gaps).clamp(0, T - 1)
-
-    # 3. Tight bubble / tie-break races (all 4 seats within 0..9 pts, 35% forced exact tie)
-    bubble_hi = torch.randint(max(1, T - 14), T, (B, 1), device=device, generator=generator, dtype=torch.int32)
-    tight_gaps = torch.randint(0, 10, (B, 4), device=device, generator=generator, dtype=torch.int32)
-    tight_gaps.scatter_(1, zero_seat, 0)
-    tie_seat = (zero_seat + torch.randint(1, 4, (B, 1), device=device, generator=generator)) & 3
-    force_tie = torch.rand((B, 1), device=device, generator=generator) < 0.35
-    tight_gaps = torch.where(force_tie, tight_gaps.scatter(1, tie_seat, 0), tight_gaps)
-    s_tight = (bubble_hi - tight_gaps).clamp(0, T - 1)
-
-    # 4. Extreme asymmetric (either 1 near-bust + 3 low, OR 1 runaway low + 3 near-bust)
-    runaway_low = torch.randint(0, max(2, T // 4), (B, 4), device=device, generator=generator, dtype=torch.int32)
-    near_bust = torch.randint(max(1, T - 18), T, (B, 4), device=device, generator=generator, dtype=torch.int32)
-    is_one_bust = (torch.rand(B, device=device, generator=generator) < 0.5).unsqueeze(1)
     solo_mask = torch.zeros((B, 4), device=device, dtype=torch.bool).scatter_(1, zero_seat, True)
-    s_asym = torch.where(
-        is_one_bust,
-        torch.where(solo_mask, near_bust, runaway_low),
-        torch.where(solo_mask, runaway_low, near_bust),
-    )
 
-    # 5. Rules-specific regime (PlayOK75 -26 moon negative scores vs WTA sudden death)
-    if rules_id in (2, 3):
-        neg_val = -torch.randint(1, 27, (B, 4), device=device, generator=generator, dtype=torch.int32)
-        other_val = torch.randint(0, max(2, T - 5), (B, 4), device=device, generator=generator, dtype=torch.int32)
-        s_negative = torch.where(solo_mask, neg_val, other_val)
-        s_special = s_negative
+    if isinstance(target_score, torch.Tensor):
+        T_col = target_score.to(device=device, dtype=torch.int32).view(B, 1).clamp_min(27)
+        t_max = T_col - 1
+
+        # 1. Mid-match
+        hi_mid = (T_col - 12).clamp_min(10)
+        base_mid = (torch.rand((B, 1), device=device, generator=generator) * (hi_mid - 15).clamp_min(1).float()).to(torch.int32)
+        spread_mid = torch.randint(0, 28, (B, 4), device=device, generator=generator, dtype=torch.int32)
+        s_mid = (base_mid + spread_mid).clamp_min(0).minimum(t_max)
+
+        # 2. Standard endgame (at least one seat in target-26..target-1)
+        end_lo = (T_col - 26).clamp_min(1)
+        max_end = (end_lo + (torch.rand((B, 1), device=device, generator=generator) * (T_col - end_lo).clamp_min(1).float()).to(torch.int32)).minimum(t_max)
+        gap_span = T_col.clamp(2, 48).float()
+        gaps = (torch.rand((B, 4), device=device, generator=generator) * gap_span).to(torch.int32)
+        gaps.scatter_(1, zero_seat, 0)
+        s_end = (max_end - gaps).clamp_min(0).minimum(t_max)
+
+        # 3. Tight bubble / tie-break races
+        bub_lo = (T_col - 14).clamp_min(1)
+        bubble_hi = (bub_lo + (torch.rand((B, 1), device=device, generator=generator) * (T_col - bub_lo).clamp_min(1).float()).to(torch.int32)).minimum(t_max)
+        tight_gaps = torch.randint(0, 10, (B, 4), device=device, generator=generator, dtype=torch.int32)
+        tight_gaps.scatter_(1, zero_seat, 0)
+        tie_seat = (zero_seat + torch.randint(1, 4, (B, 1), device=device, generator=generator)) & 3
+        force_tie = torch.rand((B, 1), device=device, generator=generator) < 0.35
+        tight_gaps = torch.where(force_tie, tight_gaps.scatter(1, tie_seat, 0), tight_gaps)
+        s_tight = (bubble_hi - tight_gaps).clamp_min(0).minimum(t_max)
+
+        # 4. Extreme asymmetric
+        runaway_low = (torch.rand((B, 4), device=device, generator=generator) * (T_col // 4).clamp_min(2).float()).to(torch.int32)
+        nb_lo = (T_col - 18).clamp_min(1)
+        near_bust = (nb_lo + (torch.rand((B, 4), device=device, generator=generator) * (T_col - nb_lo).clamp_min(1).float()).to(torch.int32)).minimum(t_max)
+        is_one_bust = (torch.rand(B, device=device, generator=generator) < 0.5).unsqueeze(1)
+        s_asym = torch.where(
+            is_one_bust,
+            torch.where(solo_mask, near_bust, runaway_low),
+            torch.where(solo_mask, runaway_low, near_bust),
+        )
+
+        # 5. Rules-specific regime
+        if rules_id in (2, 3):
+            neg_val = -torch.randint(1, 27, (B, 4), device=device, generator=generator, dtype=torch.int32)
+            other_val = (torch.rand((B, 4), device=device, generator=generator) * (T_col - 5).clamp_min(2).float()).to(torch.int32)
+            s_special = torch.where(solo_mask, neg_val, other_val)
+        else:
+            sd_lo = (T_col - 10).clamp_min(1)
+            sd_min = sd_lo + (torch.rand((B, 1), device=device, generator=generator) * 25.0).to(torch.int32)
+            sd_hi = torch.randint(0, 20, (B, 4), device=device, generator=generator, dtype=torch.int32)
+            s_special = sd_min + sd_hi
+            s0 = zero_seat
+            off = torch.randint(1, 3, (B, 1), device=device, generator=generator)
+            s1 = (s0 + off) & 3
+            s2 = (s0 + (3 - off)) & 3
+            s_special.scatter_(1, s0, sd_min)
+            s_special.scatter_(1, s1, sd_min)
+            s_special.scatter_(1, s2, torch.maximum(sd_min, T_col))
     else:
-        sd_min = torch.randint(max(1, T - 10), T + 15, (B, 1), device=device, generator=generator, dtype=torch.int32)
-        sd_hi = torch.randint(0, 20, (B, 4), device=device, generator=generator, dtype=torch.int32)
-        s_special = sd_min + sd_hi
-        s0 = zero_seat
-        off = torch.randint(1, 3, (B, 1), device=device, generator=generator)
-        s1 = (s0 + off) & 3
-        s2 = (s0 + (3 - off)) & 3
-        s_special.scatter_(1, s0, sd_min)
-        s_special.scatter_(1, s1, sd_min)
-        s_special.scatter_(1, s2, sd_min.clamp_min(T))
+        T = int(target_score)
+
+        # 1. Mid-match
+        hi_mid = max(10, T - 12)
+        base_mid = torch.randint(0, max(1, hi_mid - 15), (B, 1), device=device, generator=generator, dtype=torch.int32)
+        spread_mid = torch.randint(0, 28, (B, 4), device=device, generator=generator, dtype=torch.int32)
+        s_mid = (base_mid + spread_mid).clamp(0, T - 1)
+
+        # 2. Standard endgame (at least one seat in target-26..target-1)
+        max_end = torch.randint(max(1, T - 26), T, (B, 1), device=device, generator=generator, dtype=torch.int32)
+        gaps = torch.randint(0, max(2, min(48, T)), (B, 4), device=device, generator=generator, dtype=torch.int32)
+        gaps.scatter_(1, zero_seat, 0)
+        s_end = (max_end - gaps).clamp(0, T - 1)
+
+        # 3. Tight bubble / tie-break races (all 4 seats within 0..9 pts, 35% forced exact tie)
+        bubble_hi = torch.randint(max(1, T - 14), T, (B, 1), device=device, generator=generator, dtype=torch.int32)
+        tight_gaps = torch.randint(0, 10, (B, 4), device=device, generator=generator, dtype=torch.int32)
+        tight_gaps.scatter_(1, zero_seat, 0)
+        tie_seat = (zero_seat + torch.randint(1, 4, (B, 1), device=device, generator=generator)) & 3
+        force_tie = torch.rand((B, 1), device=device, generator=generator) < 0.35
+        tight_gaps = torch.where(force_tie, tight_gaps.scatter(1, tie_seat, 0), tight_gaps)
+        s_tight = (bubble_hi - tight_gaps).clamp(0, T - 1)
+
+        # 4. Extreme asymmetric (either 1 near-bust + 3 low, OR 1 runaway low + 3 near-bust)
+        runaway_low = torch.randint(0, max(2, T // 4), (B, 4), device=device, generator=generator, dtype=torch.int32)
+        near_bust = torch.randint(max(1, T - 18), T, (B, 4), device=device, generator=generator, dtype=torch.int32)
+        is_one_bust = (torch.rand(B, device=device, generator=generator) < 0.5).unsqueeze(1)
+        s_asym = torch.where(
+            is_one_bust,
+            torch.where(solo_mask, near_bust, runaway_low),
+            torch.where(solo_mask, runaway_low, near_bust),
+        )
+
+        # 5. Rules-specific regime (PlayOK75 -26 moon negative scores vs WTA sudden death)
+        if rules_id in (2, 3):
+            neg_val = -torch.randint(1, 27, (B, 4), device=device, generator=generator, dtype=torch.int32)
+            other_val = torch.randint(0, max(2, T - 5), (B, 4), device=device, generator=generator, dtype=torch.int32)
+            s_special = torch.where(solo_mask, neg_val, other_val)
+        else:
+            sd_min = torch.randint(max(1, T - 10), T + 15, (B, 1), device=device, generator=generator, dtype=torch.int32)
+            sd_hi = torch.randint(0, 20, (B, 4), device=device, generator=generator, dtype=torch.int32)
+            s_special = sd_min + sd_hi
+            s0 = zero_seat
+            off = torch.randint(1, 3, (B, 1), device=device, generator=generator)
+            s1 = (s0 + off) & 3
+            s2 = (s0 + (3 - off)) & 3
+            s_special.scatter_(1, s0, sd_min)
+            s_special.scatter_(1, s1, sd_min)
+            s_special.scatter_(1, s2, sd_min.clamp_min(T))
 
     scores = torch.where(
         (u < 0.18).unsqueeze(1),
@@ -507,7 +584,7 @@ def deal_hands_gpu(
     batch_size: int,
     device: torch.device,
     rules_id: int = 2,
-    target_score: int = 75,
+    target_score: int | torch.Tensor = 75,
     pass_dir: torch.Tensor | None = None,
     match_scores: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
@@ -540,7 +617,7 @@ def apply_passes_gpu(
     chosen_pass_cards: torch.Tensor | None,
     match_scores: torch.Tensor,
     rules_id: int = 2,
-    target_score: int = 75,
+    target_score: int | torch.Tensor = 75,
     qs_breaks_hearts: bool | None = None,
 ) -> GPUHeartsState:
     B = pre_hands.shape[0]
@@ -856,7 +933,7 @@ def _compute_domain_suit_level(
     unseen: torch.Tensor,
     my_out: torch.Tensor,
     pass_dir: torch.Tensor,
-    out_known: bool,
+    out_known: bool | torch.Tensor,
     tb: _EnvTables,
 ) -> torch.Tensor:
     B = unseen.shape[0]
@@ -867,7 +944,7 @@ def _compute_domain_suit_level(
     suit_m = torch.cat([nonpen_m[:, :3], pen_m[:, 3:4]], dim=1)
     dom_52 = torch.where(tb.is_qs[None, :], pen_m[:, 2:3], suit_m[:, :, None].expand(B, 4, 13).reshape(B, 52))
     domain = torch.where(unseen, dom_52, 0)
-    if out_known:
+    if isinstance(out_known, torch.Tensor) or out_known:
         out_bit = tb.out_mask_bit_of_dir[pass_dir][:, None]
         domain = torch.where(unseen & my_out & (out_bit > 0), out_bit, domain)
     return domain
@@ -890,10 +967,10 @@ def _build_globals_54(
     trick_idx_t: torch.Tensor,
     trick_len_t: torch.Tensor,
     trick_len: int,
-    target_score: int,
+    target_score: int | torch.Tensor,
     rules_id: int,
-    out_known: bool,
-    in_known: bool,
+    out_known: bool | torch.Tensor,
+    in_known: bool | torch.Tensor,
     tb: _EnvTables,
 ) -> torch.Tensor:
     B = my.shape[0]
@@ -902,6 +979,16 @@ def _build_globals_54(
     g52 = tb.get_scalar_long(4).expand(B) if trick_len == 0 else ((cur_trick_winner - my) & 3)
     g53 = tb.const_0.expand(B) if trick_len == 0 else cur_trick_pts
     g_target = _target_bytes(target_score, B, tb)
+    g_out_k = (
+        out_known.to(device=my.device, dtype=torch.long).view(B)
+        if isinstance(out_known, torch.Tensor)
+        else (tb.const_1 if out_known else tb.const_0).expand(B)
+    )
+    g_in_k = (
+        in_known.to(device=my.device, dtype=torch.long).view(B)
+        if isinstance(in_known, torch.Tensor)
+        else (tb.const_1 if in_known else tb.const_0).expand(B)
+    )
     g_tail = torch.stack(
         [
             tb.const_1.expand(B),
@@ -910,8 +997,8 @@ def _build_globals_54(
             trick_idx_t.expand(B),
             trick_len_t.expand(B),
             hearts_broken.long(),
-            (tb.const_1 if out_known else tb.const_0).expand(B),
-            (tb.const_1 if in_known else tb.const_0).expand(B),
+            g_out_k,
+            g_in_k,
             tb.get_scalar_long(rules_id).expand(B),
             (opening_leader - my) & 3,
             g52,
@@ -932,8 +1019,8 @@ def encode_play_obs_gpu(
     state: GPUHeartsState,
     seat: torch.Tensor | None = None,
     legal_mask: torch.Tensor | None = None,
-    out_known: bool = True,
-    in_known: bool = True,
+    out_known: bool | torch.Tensor = True,
+    in_known: bool | torch.Tensor = True,
     tactical_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B = state.batch_size
@@ -949,8 +1036,14 @@ def encode_play_obs_gpu(
             state.trick_len == 0, state.trick_idx == 0, tb, state.qs_breaks_hearts,
         ) if seat is None else torch.zeros_like(my_hand)
 
-    my_out = state.out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
-    my_in = state.in_cards[b_idx, my] if in_known else torch.zeros_like(my_hand)
+    if isinstance(out_known, torch.Tensor):
+        my_out = state.out_cards[b_idx, my] & out_known.to(device=state.device, dtype=torch.bool).view(B, 1)
+    else:
+        my_out = state.out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
+    if isinstance(in_known, torch.Tensor):
+        my_in = state.in_cards[b_idx, my] & in_known.to(device=state.device, dtype=torch.bool).view(B, 1)
+    else:
+        my_in = state.in_cards[b_idx, my] if in_known else torch.zeros_like(my_hand)
     dense_208 = torch.cat([my_hand, my_out, my_in, legal_mask], dim=1).float()
 
     voids_rel = state.voids.gather(1, abs_of_rel[:, :, None].expand(B, 4, 4))
@@ -1330,8 +1423,8 @@ def _encode_rollout_step_core(
     unpack_tactical: bool,
     rules_id: int,
     qs_breaks_hearts: bool,
-    out_known: bool,
-    in_known: bool,
+    out_known: bool | torch.Tensor,
+    in_known: bool | torch.Tensor,
     tactical_dtype: torch.dtype,
     oracle_dtype: torch.dtype,
     sparse_dtype: torch.dtype,
@@ -1362,8 +1455,20 @@ def _encode_rollout_step_core(
         slough = torch.where(is_t0_t, slough_t0, my_hand)
         legal = torch.where(has_follow, follow, slough)
 
-    my_out = out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
-    my_in = in_cards[b_idx, my] if in_known else torch.zeros_like(my_hand)
+    if isinstance(out_known, torch.Tensor):
+        ok_b = out_known.to(device=hands.device, dtype=torch.bool).view(B, 1)
+        my_out = out_cards[b_idx, my] & ok_b
+        ok_g = ok_b.squeeze(1).long()
+    else:
+        my_out = out_cards[b_idx, my] if out_known else torch.zeros_like(my_hand)
+        ok_g = (tb.const_1 if out_known else tb.const_0).expand(B)
+    if isinstance(in_known, torch.Tensor):
+        ik_b = in_known.to(device=hands.device, dtype=torch.bool).view(B, 1)
+        my_in = in_cards[b_idx, my] & ik_b
+        ik_g = ik_b.squeeze(1).long()
+    else:
+        my_in = in_cards[b_idx, my] if in_known else torch.zeros_like(my_hand)
+        ik_g = (tb.const_1 if in_known else tb.const_0).expand(B)
     dense_208 = torch.cat([my_hand, my_out, my_in, legal], dim=1).float()
 
     voids_rel = voids.gather(1, abs_of_rel[:, :, None].expand(B, 4, 4))
@@ -1387,7 +1492,7 @@ def _encode_rollout_step_core(
     uns_bits = packed[:, 4:8, 0].to(torch.int32)
     my_suit_cnt = packed[:, 8:12, 1].to(torch.long)
 
-    # Globals [B, 54] (target passed via 0-D tensors -> zero recompiles on mixed targets 75/100/150!)
+    # Globals [B, 54] (target passed via 0-D or [B] tensors -> zero recompiles on mixed targets 75/100/150!)
     u_scores = scores_rel.long() + 32768
     g_scores = torch.stack([u_scores & 0xFF, (u_scores >> 8) & 0xFF], dim=2).reshape(B, 8)
     g52 = tb.const_4.expand(B) if is_lead else ((cur_trick_winner - my) & 3)
@@ -1401,8 +1506,8 @@ def _encode_rollout_step_core(
             trick_idx_t.expand(B),
             trick_len_t.expand(B),
             hearts_broken.long(),
-            (tb.const_1 if out_known else tb.const_0).expand(B),
-            (tb.const_1 if in_known else tb.const_0).expand(B),
+            ok_g,
+            ik_g,
             tb.get_scalar_long(rules_id).expand(B),
             (opening_leader - my) & 3,
             g52,
@@ -1579,8 +1684,8 @@ def _encode_rollout_step_core(
 
 def encode_rollout_step_gpu(
     state: GPUHeartsState,
-    out_known: bool = True,
-    in_known: bool = True,
+    out_known: bool | torch.Tensor = True,
+    in_known: bool | torch.Tensor = True,
     tactical_dtype: torch.dtype = torch.float32,
     return_tactical_bits: bool = False,
     util_table=None,

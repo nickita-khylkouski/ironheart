@@ -1,7 +1,7 @@
 // IronHeart v5.0 — MAIN-world PlayOK Hearts WebSocket bridge (runs at document_start).
 // Strictly observes ONLY server-sent public / human-visible packets (PlayOK never sends opponents' hidden cards).
 // Includes Multi-Room/Multi-Server Auto-Hopper (op=32 / /join), Live Opponent Rating & Guest Detection (op=24/25/27/30/31/33),
-// Max-Elo Auto-Join, Auto-Create Standard Rated 75pt Table, Auto-Start, and Anti-Freeze Watchdogs.
+// WTA K=32 Elo/hr Max-Elo Auto-Join, Auto-Create Standard Rated 100pt Table, Auto-Start, and Anti-Freeze Watchdogs.
 (() => {
   if (window.__IRONHEART_PLAYOK_BRIDGE_LOADED__) return;
   window.__IRONHEART_PLAYOK_BRIDGE_LOADED__ = true;
@@ -310,6 +310,8 @@
   let roomEnteredAt = Date.now();
   let lastRoomSwitchAt = 0;
   let sawLobbySnapshotInRoom = false;
+  let sawPlayersSnapshotInRoom = false;
+  let awaitingPlayersSnapshot = false;
   let lobbyIdleSince = 0;
 
   const PASS_CYCLE = ["left", "right", "across", "hold"];
@@ -329,6 +331,7 @@
           cooldownUntil: Number(v.cooldownUntil) || 0,
           observedOpenTables: Number(v.observedOpenTables) || 0,
           observedRatedPlayers: Number(v.observedRatedPlayers) || 0,
+          observedGuestPlayers: Number(v.observedGuestPlayers) || 0,
           observedAvgElo: Number(v.observedAvgElo) || 1200,
           emptyStrikes: Number(v.emptyStrikes) || 0,
         });
@@ -362,6 +365,7 @@
         cooldownUntil: 0,
         observedOpenTables: 0,
         observedRatedPlayers: 0,
+        observedGuestPlayers: 0,
         observedAvgElo: 1200,
         emptyStrikes: 0,
       };
@@ -522,13 +526,22 @@
     for (const uname of roomPlayers) {
       if (uname === myUsername) continue;
       const meta = playerMeta.get(uname);
-      if (meta && meta.isGuest) {
+      if ((meta && meta.isGuest === true) || /^guest/i.test(uname)) {
         guestCount++;
       } else if (playerRatings.has(uname)) {
         const r = playerRatings.get(uname);
         ratedCount++;
         ratingSum += r;
         if (r >= Math.max(1200, myR - 50)) strongCount++;
+      }
+    }
+    if (roomPlayers.size > 0) {
+      currentRoomCount = Math.max(currentRoomCount, roomPlayers.size);
+      if (currentRoomName) {
+        const curEntry = roomsList.find((r) => r.name === currentRoomName);
+        if (curEntry && roomPlayers.size > curEntry.count) {
+          curEntry.count = roomPlayers.size;
+        }
       }
     }
     const avgRatedElo = ratedCount > 0 ? Math.round(ratingSum / ratedCount) : null;
@@ -538,14 +551,17 @@
       if (h) {
         const prevOpen = h.observedOpenTables;
         const prevRated = h.observedRatedPlayers;
+        const prevGuests = h.observedGuestPlayers;
         const prevAvg = h.observedAvgElo;
         h.lastVisitedAt = Date.now();
         h.observedOpenTables = openStd;
         h.observedRatedPlayers = ratedCount;
+        h.observedGuestPlayers = guestCount;
         if (ratedCount > 0 && avgRatedElo !== null) h.observedAvgElo = avgRatedElo;
         if (
           prevOpen !== h.observedOpenTables ||
           prevRated !== h.observedRatedPlayers ||
+          prevGuests !== h.observedGuestPlayers ||
           prevAvg !== h.observedAvgElo
         ) {
           saveRoomHistory();
@@ -564,13 +580,24 @@
       const firstToken = raw.split(/\s+/)[0] || "";
       const name = firstToken.replace(/\(.*$/, "").trim();
       if (!name || name === "-") continue;
-      const countMatch = raw.match(/\((\d+)\)\s*$/);
-      const count = countMatch ? parseInt(countMatch[1], 10) : 0;
+      const countMatch = raw.match(/\((\d+)\+?\)/);
+      const isFullMarker = /\((?:full|max)\)|\bfull\b|\bmax\b/i.test(raw);
+      const isCurrent = i === activeIdx;
+      const matchesCurrent = isCurrent || (Boolean(currentRoomName) && name === currentRoomName);
+      let count = countMatch ? parseInt(countMatch[1], 10) : 0;
+      if (count === 0) {
+        if (isFullMarker) {
+          count = Math.max(180, matchesCurrent ? roomPlayers.size : 0);
+        } else if (matchesCurrent) {
+          count = roomPlayers.size;
+        }
+      } else if (matchesCurrent) {
+        count = Math.max(count, roomPlayers.size);
+      }
       // PlayOK normal Hearts rooms include city names ("amsterdam") AND numbered lobby rooms ("#100...", "#200...").
       // Skip "-", explicit tournament labels, and 4+ digit tournament IDs ("#99999").
       const isTournament =
         name === "-" || /\btourn/i.test(raw) || /^#t\d/i.test(name) || /^#\d{4,}$/.test(name);
-      const isCurrent = i === activeIdx;
       parsed.push({ name, count, raw, isTournament, isCurrent });
       if (isCurrent) {
         if (currentRoomName !== name) {
@@ -578,7 +605,7 @@
           roomEnteredAt = Date.now();
           lobbyIdleSince = 0;
         }
-        currentRoomCount = count;
+        currentRoomCount = Math.max(count, roomPlayers.size);
         const h = getRoomHist(name);
         if (h) h.lastVisitedAt = Date.now();
       }
@@ -604,6 +631,7 @@
   function computePlayersLiveStats(players, seats = null) {
     let ratedCount = 0;
     let guestCount = 0;
+    let unknownCount = 0;
     let ratingSum = 0;
     let maxRating = 0;
     let minRating = 9999;
@@ -613,7 +641,7 @@
       const pName = list[i];
       if (!pName || pName === myUsername) continue;
       const meta = playerMeta.get(pName);
-      if (meta && meta.isGuest) {
+      if ((meta && meta.isGuest === true) || /^guest/i.test(pName)) {
         guestCount++;
       } else if (playerRatings.has(pName)) {
         const r = playerRatings.get(pName);
@@ -621,14 +649,14 @@
         ratingSum += r;
         if (r > maxRating) maxRating = r;
         if (r < minRating) minRating = r;
-      } else if (/[0-9]{3,}g$/i.test(pName)) {
-        // PlayOK guest naming fallback if op=27 hasn't arrived yet
-        guestCount++;
+      } else {
+        unknownCount++;
       }
     }
     return {
       ratedCount,
       guestCount,
+      unknownCount,
       avgRating: ratedCount > 0 ? Math.round(ratingSum / ratedCount) : null,
       maxRating: ratedCount > 0 ? maxRating : null,
       minRating: ratedCount > 0 ? minRating : null,
@@ -636,7 +664,16 @@
   }
 
   function computeTableLiveStats(lt) {
-    if (!lt) return { ratedCount: 0, guestCount: 0, avgRating: null, maxRating: null, minRating: null };
+    if (!lt) {
+      return {
+        ratedCount: 0,
+        guestCount: 0,
+        unknownCount: 0,
+        avgRating: null,
+        maxRating: null,
+        minRating: null,
+      };
+    }
     return computePlayersLiveStats(lt.players, lt.seats);
   }
 
@@ -937,6 +974,7 @@
         optionsConfigured: false,
         hostTtype: 0,
         hostGateRelaxed: false,
+        hostGateRelaxedAt: 0,
       };
       tables.set(tableId, t);
     }
@@ -1120,6 +1158,8 @@
     createdByUsTableId = null;
     pendingCreateTableAt = 0;
     sawLobbySnapshotInRoom = false;
+    sawPlayersSnapshotInRoom = false;
+    awaitingPlayersSnapshot = true;
     roomEnteredAt = Date.now();
     lobbyIdleSince = 0;
   }
@@ -1141,6 +1181,7 @@
       for (let i = 0; i + 1 < s.length; i += 2) {
         applyServerConfig(s[i], s[i + 1]);
       }
+      if (!sawPlayersSnapshotInRoom) awaitingPlayersSnapshot = true;
       return;
     }
 
@@ -1191,6 +1232,8 @@
     // 27 (ac): bulk player list [27, intStride, strExtra, ...ints], s = [name, ...]
     if (op === 27 && b.length >= 3) {
       roomPlayers.clear();
+      sawPlayersSnapshotInRoom = true;
+      awaitingPlayersSnapshot = false;
       const d = b[1];
       const e = b[2];
       let g = 3;
@@ -1233,9 +1276,8 @@
       return;
     }
 
-    // 70 (Nb): single lobby table add/update
+    // 70 (Nb): single lobby table add/update (do NOT mark sawLobbySnapshotInRoom before op=71/op=27!)
     if (op === 70 && b.length >= 3 && s.length >= 1) {
-      sawLobbySnapshotInRoom = true;
       upsertLobbyTable(b, s);
       publishState(false);
       return;
@@ -1795,71 +1837,113 @@
     return sendWsPacket([82, tableId, val], [key]);
   }
 
-  function estimatePairwiseEloEv(myRating, oppRating) {
-    // True strength lower bound while climbing so we hunt the optimal Elo/hr opponent sweet spot
-    // (against much weaker opponents PlayOK gives tiny upside & huge downside; against stronger
-    // rated opponents up to ~myRating+300 we maximize expected Elo gain per match).
-    const trueStrength = Math.max(myRating + 280, 1900);
-    const pTrue = 1 / (1 + Math.pow(10, (oppRating - trueStrength) / 400));
-    const pDisplayed = 1 / (1 + Math.pow(10, (oppRating - myRating) / 400));
-    return 16 * (pTrue - pDisplayed);
+  function getNumberedRoomTier(roomName) {
+    const m = String(roomName || "").match(/^#(\d{3})(?!\d)/);
+    return m ? parseInt(m[1], 10) : null;
   }
 
-  function estimateTableEloPerHour(lt, rating) {
+  function isTopRoom100(roomName) {
+    return getNumberedRoomTier(roomName) === 100;
+  }
+
+  function isLowerNumberedRoom(roomName) {
+    const tier = getNumberedRoomTier(roomName);
+    return tier !== null && tier >= 200;
+  }
+
+  // PlayOK 4-player Winner-Take-All (WTA) K=32 star-graph expected Elo model.
+  // Each entry in oppSeats is { rating, ratedProb } (ratedProb=1 for rated, 0 for guest, roomRatedFrac for projected open).
+  function estimateWtaMatchEloEv(myRatingVal, oppSeats, targetScore = 100) {
+    // Empirical Plackett-Luce win probs (beta=1000); 100pt exhibits +11pp WR boost over 75pt.
+    const trueStrength =
+      targetScore >= 100 ? Math.max(myRatingVal + 160, 1720) : Math.max(myRatingVal + 110, 1660);
+    const w0 = Math.pow(10, trueStrength / 1000);
+    const seatsList = Array.isArray(oppSeats) ? oppSeats : [];
+    const weights = new Array(seatsList.length);
+    let Z = w0;
+    for (let i = 0; i < seatsList.length; i++) {
+      const ri = seatsList[i] && typeof seatsList[i].rating === "number" ? seatsList[i].rating : 1200;
+      const wi = Math.pow(10, ri / 1000);
+      weights[i] = wi;
+      Z += wi;
+    }
+    const p0 = w0 / Z;
+    let winGain = 0;
+    let expLoss = 0;
+    for (let i = 0; i < seatsList.length; i++) {
+      const ratedProb = seatsList[i] && typeof seatsList[i].ratedProb === "number" ? seatsList[i].ratedProb : 0;
+      if (ratedProb <= 0) continue; // Guests contribute 0 to PlayOK Elo
+      const ri = typeof seatsList[i].rating === "number" ? seatsList[i].rating : 1200;
+      const Ei = 1 / (1 + Math.pow(10, (ri - myRatingVal) / 400));
+      const pi = weights[i] / Z;
+      winGain += ratedProb * 32 * (1 - Ei);
+      expLoss += ratedProb * 32 * pi * Ei;
+    }
+    return p0 * winGain - expLoss;
+  }
+
+  function estimateTableEloPerHour(lt, rating, alreadySeated = false) {
     const live = computeTableLiveStats(lt);
     const curHist = currentRoomName ? roomHistory.get(currentRoomName) : null;
     const roomAvg =
       curHist && curHist.observedRatedPlayers > 0 && curHist.observedAvgElo
         ? curHist.observedAvgElo
         : Math.max(1250, rating - 40);
+    const totalObsPlayers = curHist
+      ? (curHist.observedRatedPlayers || 0) + (curHist.observedGuestPlayers || 0)
+      : 0;
     const roomRatedFrac =
-      curHist && curHist.observedRatedPlayers + (curHist.observedGuestPlayers || 0) > 0
-        ? curHist.observedRatedPlayers /
-          (curHist.observedRatedPlayers + (curHist.observedGuestPlayers || 0))
-        : 0.85;
+      totalObsPlayers > 0 ? curHist.observedRatedPlayers / totalObsPlayers : 0.85;
 
-    let expectedMatchElo = 0;
     const players = Array.isArray(lt.players) ? lt.players : [];
     const seats = Array.isArray(lt.seats) ? lt.seats : null;
-    let countedRated = 0;
-    for (let i = 0; i < players.length; i++) {
-      if (seats && (!seats[i] || seats[i] <= 0)) continue;
+    const isAlreadySeated =
+      Boolean(alreadySeated) || (Boolean(myUsername) && players.includes(myUsername));
+
+    const gateMin = lt.ttype >= 3 ? minRatingForTtype(lt.ttype) : 0;
+    const projectedOppR =
+      gateMin >= 1000 && gateMin < 99999
+        ? Math.max(gateMin + 30, roomAvg)
+        : Math.min(roomAvg, rating - 40);
+    const fillerRatedProb = lt.ttype >= 3 ? 1.0 : roomRatedFrac;
+
+    const oppSeats = [];
+    for (let i = 0; i < players.length && oppSeats.length < 3; i++) {
+      if (seats && seats[i] !== 1 && seats[i] !== 2) continue;
       const pName = players[i];
       if (!pName || pName === myUsername) continue;
       const meta = playerMeta.get(pName);
-      if (meta && meta.isGuest) continue;
-      if (playerRatings.has(pName)) {
-        expectedMatchElo += estimatePairwiseEloEv(rating, playerRatings.get(pName));
-        countedRated++;
+      if ((meta && meta.isGuest === true) || /^guest/i.test(pName)) {
+        oppSeats.push({ rating: 1200, ratedProb: 0 });
+      } else if (playerRatings.has(pName)) {
+        oppSeats.push({ rating: playerRatings.get(pName), ratedProb: 1.0 });
+      } else {
+        oppSeats.push({ rating: projectedOppR, ratedProb: fillerRatedProb });
       }
     }
-    // Fallback if per-seat ratings weren't matched individually but live.avgRating exists
-    if (countedRated === 0 && live.ratedCount > 0 && live.avgRating !== null) {
-      expectedMatchElo += live.ratedCount * estimatePairwiseEloEv(rating, live.avgRating);
-    }
-    // Guests award 0 PlayOK rating and dilute the match with noise/wait
-    expectedMatchElo -= live.guestCount * 2.2;
 
-    // Project unfilled seats (after we take 1 open seat) using rating gate or room average
-    const openAfterUs = Math.max(0, 3 - lt.filledCount);
-    if (openAfterUs > 0) {
-      const gateMin = lt.ttype >= 3 ? minRatingForTtype(lt.ttype) : 0;
-      const projectedOppR =
-        gateMin >= 1000 && gateMin < 99999 ? Math.max(gateMin + 40, roomAvg) : roomAvg;
-      const fillerRatedProb = lt.ttype >= 3 ? 1.0 : roomRatedFrac;
-      expectedMatchElo +=
-        openAfterUs * fillerRatedProb * estimatePairwiseEloEv(rating, projectedOppR) * 0.82;
+    // Open seats remaining after we occupy 1 seat (or 0 additional seats if already seated)
+    const openAfterUs = isAlreadySeated
+      ? Math.max(0, 4 - lt.filledCount)
+      : Math.max(0, 3 - lt.filledCount);
+    while (oppSeats.length < 3) {
+      oppSeats.push({ rating: projectedOppR, ratedProb: fillerRatedProb });
     }
 
-    // Expected total minutes = expected match duration + expected fill wait
+    const targetScore = lt.targetScore || 100;
+    const expectedMatchElo = estimateWtaMatchEloEv(rating, oppSeats, targetScore);
+
+    // Empirical wall-clock durations (+ 1.1m match turnover + fill wait)
     const baseGameMin =
-      lt.targetScore <= 75 ? 7.5 : lt.targetScore <= 100 ? 10.5 : 15.5;
+      targetScore <= 75 ? 11.5 : targetScore <= 100 ? 14.2 : 20.0;
+    const timeMin = lt.timeMin || 10;
     const clockFactor =
-      lt.timeMin <= 7 ? 0.92 : lt.timeMin <= 10 ? 1.0 : 1.18;
+      timeMin <= 7 ? 0.95 : timeMin <= 10 ? 1.1 : 1.25;
     const busyScale = currentRoomCount >= 25 ? 0.85 : currentRoomCount >= 12 ? 1.0 : 1.25;
     const baseWaitMin =
-      lt.filledCount >= 3 ? 0.35 : lt.filledCount === 2 ? 1.35 : 2.6;
-    const totalMin = baseGameMin * clockFactor + baseWaitMin * busyScale;
+      openAfterUs === 0 ? 0.35 : openAfterUs === 1 ? 1.35 : 2.6;
+    const turnoverMin = 1.1;
+    const totalMin = baseGameMin * clockFactor + turnoverMin + baseWaitMin * busyScale;
     return {
       eloPerHour: (expectedMatchElo / Math.max(1, totalMin)) * 60,
       expectedMatchElo,
@@ -1870,12 +1954,13 @@
 
   function configureHostTableForMaxElo(t) {
     if (!t) return;
-    // Standard Hearts (jr=0), Rated (gtype=1), 75pt fast Elo grind (nop=75), fast 7m clock (tg=7)
+    // Standard Hearts (jr=0), Rated (gtype=1), 100pt max-Elo/hr (nop=100), fast 7m clock (tg=7)
     if (!autoJoinConfig.allowJack) {
       sendWsOption(t.tableId, "jr", 0);
     }
     sendWsOption(t.tableId, "gtype", 1);
-    sendWsOption(t.tableId, "nop", 75);
+    t.targetScore = 100;
+    sendWsOption(t.tableId, "nop", 100);
     const fastTg = pickFastHostGameTime();
     t.timeMin = fastTg;
     sendWsOption(t.tableId, "tg", fastTg);
@@ -1886,7 +1971,7 @@
     let targetTtype = 0;
     for (let tt = 9; tt >= 3; tt--) {
       const minR = minRatingForTtype(tt);
-      const minPool = tt >= 5 ? 6 : 5;
+      const minPool = tt === 5 || tt === 6 ? 4 : 5;
       if (minR < 99999 && rating >= minR && countRoomRatedAtLeast(minR) >= minPool) {
         targetTtype = tt;
         break;
@@ -1894,7 +1979,76 @@
     }
     t.hostTtype = targetTtype;
     t.hostGateRelaxed = false;
+    t.hostGateRelaxedAt = 0;
     sendWsOption(t.tableId, "ttype", targetTtype);
+  }
+
+  function passesEloFloorForTable(lt, rating, { isSeated = false, idleMs = 0 } = {}) {
+    if (!lt) return false;
+    const live = computeTableLiveStats(lt);
+    const isNumberedRoom = /^#\d/.test(currentRoomName || "");
+    const nonTournRooms = roomsList.filter((r) => !r.isTournament).length;
+    const roomHasRated = countRoomRatedAtLeast(500) > 0;
+    // Only allow a guest-only fallback in a synthetic 1-room environment with zero rated players below 1400 Elo
+    const allowSoloGuestFallback =
+      !isNumberedRoom && nonTournRooms <= 1 && !roomHasRated && rating < 1400;
+
+    // 1. Reject tables with guests once myRating >= 1250
+    if (rating >= 1250 && live.guestCount > 0 && !allowSoloGuestFallback) {
+      return false;
+    }
+
+    // 2. Hard opponent-Elo floor at 1400+ (relaxed slightly at 1650+)
+    if (rating >= 1400 && live.ratedCount > 0) {
+      const avgFloor = rating >= 1650 ? rating - 110 : rating - 75;
+      const minFloor = rating >= 1650 ? rating - 220 : rating - 180;
+      if (live.avgRating !== null && live.avgRating < avgFloor) return false;
+      if (live.minRating !== null && live.minRating < minFloor) return false;
+    }
+
+    // 3. Hard positive Elo/hour floor (<5/hr when idle >45s, <8/hr normally)
+    if (!allowSoloGuestFallback) {
+      const minEloPerHour = idleMs > 45000 ? 5 : 8;
+      const est = estimateTableEloPerHour(lt, rating, isSeated);
+      if (est.eloPerHour < minEloPerHour) return false;
+    }
+
+    return true;
+  }
+
+  function passesSeatedEloGate(t, rating) {
+    if (!t) return false;
+    if (t.isUnrated) return false;
+    if (t.jackMinus10 && !autoJoinConfig.allowJack) return false;
+    const lt = lobbyTables.get(t.tableId);
+    const isSeated = t.mySeat >= 0;
+    const live = lt ? computeTableLiveStats(lt) : computePlayersLiveStats(t.players, null);
+    if (!lt && live.ratedCount === 0 && live.guestCount === 0) {
+      return true; // No lobby/player roster observed yet
+    }
+    const effectiveLt = lt || {
+      tableId: t.tableId,
+      ttype: t.hostTtype || 0,
+      players: Array.isArray(t.players) ? t.players : ["", "", "", ""],
+      seats: null,
+      filledCount: Math.max(1, (Array.isArray(t.players) ? t.players : []).filter(Boolean).length),
+      targetScore: t.targetScore || 100,
+      timeMin: t.timeMin || 10,
+      isUnrated: t.isUnrated,
+      isJackMinus10: t.jackMinus10,
+    };
+    const idleMs = lobbyIdleSince > 0 ? Math.max(0, Date.now() - lobbyIdleSince) : 0;
+    return passesEloFloorForTable(effectiveLt, rating, { isSeated, idleMs });
+  }
+
+  function shouldBlockAutoStart(t, rating) {
+    if (!t || (t.ja & 1) !== 0) return false;
+    if (t.leaveAttemptedAt > 0) return true;
+    if (t.isUnrated) return true;
+    if (t.jackMinus10 && !autoJoinConfig.allowJack) return true;
+    if (t.matchEndedAt > 0 && shouldSkipPostMatchRematch(t, rating)) return true;
+    if (!passesSeatedEloGate(t, rating)) return true;
+    return false;
   }
 
   function isTableEligible(lt, allowJack, rating) {
@@ -1911,11 +2065,15 @@
       const minR = minRatingForTtype(lt.ttype);
       if (rating < minR) return false;
     }
+    const idleMs = lobbyIdleSince > 0 ? Math.max(0, now - lobbyIdleSince) : 0;
+    if (!passesEloFloorForTable(lt, rating, { isSeated: false, idleMs })) {
+      return false;
+    }
     return true;
   }
 
-  function scoreLobbyTableForMaxElo(lt, rating) {
-    const est = estimateTableEloPerHour(lt, rating);
+  function scoreLobbyTableForMaxElo(lt, rating, alreadySeated = false) {
+    const est = estimateTableEloPerHour(lt, rating, alreadySeated);
     const live = est.live;
     lt.avgRating = live.avgRating;
     lt.estEloPerHour = Math.round(est.eloPerHour);
@@ -1925,7 +2083,7 @@
     if (live.ratedCount === 0 && live.guestCount > 0) {
       score -= 1500;
     }
-    // Protect Elo against severe low-Elo anchors (e.g. 900-rated players at 1400+ Elo)
+    // Protect Elo against severe low-Elo anchors (e.g. 900-rated players at <1400 Elo)
     if (live.ratedCount > 0 && live.minRating !== null) {
       if (live.minRating < rating - 220) score -= 200;
       if (live.minRating < rating - 320) score -= 200;
@@ -1947,6 +2105,10 @@
     const roomHasRatedPool = currentRoomCount >= 4 || countRoomRatedAtLeast(Math.max(1000, rating - 150)) >= 3;
     const strongerRoom = findStrongerAlternateRoom(rating, Date.now());
 
+    // Hard seated Elo / guest / EV gate
+    if (!passesSeatedEloGate(t, rating)) {
+      return true;
+    }
     // Never blindly rematch an all-guest or guest-contaminated table when rated alternatives exist
     if (live.guestCount > 0 && (hasRatedAlternative || roomHasRatedPool || live.ratedCount === 0 || strongerRoom)) {
       return true;
@@ -1960,10 +2122,14 @@
     ) {
       return true;
     }
+    // At 1350+, leave #200.../#300... post-match if #100... is available
+    if (rating >= 1350 && isLowerNumberedRoom(currentRoomName) && strongerRoom) {
+      return true;
+    }
     // If a clearly higher Elo/hr table is already open in the lobby, hop instead of rematching
     if (ltSelf && better) {
-      const selfScore = scoreLobbyTableForMaxElo(ltSelf, rating);
-      const betterScore = scoreLobbyTableForMaxElo(better, rating);
+      const selfScore = scoreLobbyTableForMaxElo(ltSelf, rating, true);
+      const betterScore = scoreLobbyTableForMaxElo(better, rating, false);
       if (betterScore >= selfScore + 250) {
         return true;
       }
@@ -1979,7 +2145,7 @@
       if (lt.tableId === excludeTableId) continue;
       if (lt.filledCount < minFilled) continue;
       if (!isTableEligible(lt, allowJack, rating)) continue;
-      const sc = scoreLobbyTableForMaxElo(lt, rating);
+      const sc = scoreLobbyTableForMaxElo(lt, rating, false);
       if (sc > bestScore) {
         bestScore = sc;
         best = lt;
@@ -1999,6 +2165,32 @@
     return cnt;
   }
 
+  function findRoom100Candidate(now = Date.now()) {
+    syncRoomsFromDomFallback();
+    for (const r of roomsList) {
+      if (r.isTournament || !r.name || r.name === currentRoomName) continue;
+      if (!isTopRoom100(r.name)) continue;
+      if (r.count < 4) continue;
+      const hist = roomHistory.get(r.name);
+      if (hist && hist.cooldownUntil > now) continue;
+      return r;
+    }
+    return null;
+  }
+
+  function canEvictFromRoom100(candidateRoom, curAvg, myR, now) {
+    if (!candidateRoom || candidateRoom.isTournament || !candidateRoom.name) return false;
+    const hist = roomHistory.get(candidateRoom.name);
+    if (!hist || hist.cooldownUntil > now) return false;
+    const isFresh =
+      now - hist.lastVisitedAt < 1800000 &&
+      hist.observedRatedPlayers >= 15 &&
+      Boolean(hist.observedAvgElo);
+    if (!isFresh) return false;
+    const minReqAvg = Math.max((curAvg !== null ? curAvg : myR) + 80, myR - 20);
+    return hist.observedAvgElo >= minReqAvg;
+  }
+
   function scoreRoomCandidate(room, myR, now) {
     if (!room || room.isTournament || !room.name || room.name === currentRoomName) return -Infinity;
     const hist = roomHistory.get(room.name);
@@ -2008,21 +2200,39 @@
     if (room.count >= 25) score += 120;
     else if (room.count >= 12) score += 80;
     else if (room.count < 4) score -= 260;
+
+    // Strong tier prior for #100... when myRating >= 1350 (highest-Elo PlayOK Hearts room)
+    if (myR >= 1350) {
+      const tier = getNumberedRoomTier(room.name);
+      if (tier === 100) score += 500;
+      else if (tier === 200) score -= 120;
+      else if (tier !== null && tier >= 300) score -= 200;
+    }
+
     if (hist && now - hist.lastVisitedAt < 1800000) {
       if (hist.observedRatedPlayers > 0 && hist.observedAvgElo) {
-        // Score visited rooms by Expected Elo/hr + Elo differential
-        const roomEloEv = estimatePairwiseEloEv(myR, hist.observedAvgElo) * 3;
+        const totalObs = hist.observedRatedPlayers + (hist.observedGuestPlayers || 0);
+        const frac = totalObs > 0 ? hist.observedRatedPlayers / totalObs : 0.85;
+        const roomEloEv = estimateWtaMatchEloEv(
+          myR,
+          [
+            { rating: hist.observedAvgElo, ratedProb: frac },
+            { rating: hist.observedAvgElo, ratedProb: frac },
+            { rating: hist.observedAvgElo, ratedProb: frac },
+          ],
+          100
+        );
         score += Math.max(
           -450,
           Math.min(
             900,
-            roomEloEv * 18 + (hist.observedAvgElo - myR) * 1.6 + Math.min(20, hist.observedRatedPlayers) * 4
+            roomEloEv * 22 + (hist.observedAvgElo - myR) * 1.6 + Math.min(20, hist.observedRatedPlayers) * 4
           )
         );
       }
       score += Math.min(120, hist.observedOpenTables * 40);
       score -= hist.emptyStrikes * 90;
-    } else if (room.count >= 14) {
+    } else if (room.count >= 14 && !(myR >= 1350 && isTopRoom100(currentRoomName))) {
       // Proactive exploration bonus for active rooms we haven't scouted in the last 30 min
       score += 220;
     }
@@ -2037,10 +2247,34 @@
       curHist && curHist.observedRatedPlayers > 0 && curHist.observedAvgElo
         ? curHist.observedAvgElo
         : null;
+
+    // Lock into #100...: NEVER evict to an unscouted room or #200.../#300... unless freshly proven much stronger!
+    if (isTopRoom100(currentRoomName)) {
+      let bestProven = null;
+      let bestProvenScore = -Infinity;
+      for (const r of roomsList) {
+        if (r.isTournament || !r.name || r.name === currentRoomName) continue;
+        if (r.count < 12) continue;
+        if (!canEvictFromRoom100(r, curAvg, myR, now)) continue;
+        const sc = scoreRoomCandidate(r, myR, now);
+        if (sc > bestProvenScore) {
+          bestProvenScore = sc;
+          bestProven = r;
+        }
+      }
+      return bestProven;
+    }
+
+    // At 1350+ in #200.../#300..., proactively promote straight to #100...!
+    if (myR >= 1350 && isLowerNumberedRoom(currentRoomName)) {
+      const room100 = findRoom100Candidate(now);
+      if (room100) return room100;
+    }
+
     let bestKnown = null;
     let bestKnownScore = -Infinity;
     let bestScout = null;
-    let bestScoutCount = 0;
+    let bestScoutScore = -Infinity;
 
     for (const r of roomsList) {
       if (r.isTournament || !r.name || r.name === currentRoomName) continue;
@@ -2059,8 +2293,9 @@
           }
         }
       } else if (!isFresh && r.count >= 15) {
-        if (r.count > bestScoutCount) {
-          bestScoutCount = r.count;
+        const sc = scoreRoomCandidate(r, myR, now);
+        if (sc > bestScoutScore) {
+          bestScoutScore = sc;
           bestScout = r;
         }
       }
@@ -2073,11 +2308,22 @@
     if (roomsList.length < 2) return null;
     const now = Date.now();
     const myR = readMyRatingFromDom();
+    const lockedInRoom100 =
+      myR >= 1350 &&
+      isTopRoom100(currentRoomName) &&
+      Math.max(currentRoomCount, roomPlayers.size) >= 8;
+    const curHist = currentRoomName ? roomHistory.get(currentRoomName) : null;
+    const curAvg =
+      curHist && curHist.observedRatedPlayers > 0 && curHist.observedAvgElo
+        ? curHist.observedAvgElo
+        : null;
+
     let best = null;
     let bestScore = -Infinity;
     for (const r of roomsList) {
       if (r.isTournament || r.name === currentRoomName) continue;
       if (r.count < minPlayers) continue;
+      if (lockedInRoom100 && !canEvictFromRoom100(r, curAvg, myR, now)) continue;
       const sc = scoreRoomCandidate(r, myR, now);
       if (sc > bestScore) {
         bestScore = sc;
@@ -2118,6 +2364,8 @@
       currentRoomCount = targetRoom.count;
       roomEnteredAt = now;
       sawLobbySnapshotInRoom = false;
+      sawPlayersSnapshotInRoom = false;
+      awaitingPlayersSnapshot = true;
     }
     publishState(true);
     return sent;
@@ -2620,14 +2868,39 @@
         return;
       }
 
-      // 2c. All 4 seats ready -> click Start!
+      // 2c. All 4 seats ready -> verify Elo/EV/guest gate BEFORE clicking Start!
       if (canClickStart && !t.startClickedAt) {
+        if (!passesSeatedEloGate(t, rating)) {
+          autoJoinStatus = `Aborting low-EV start #${t.tableId} → leaving`;
+          lastJoinActionAt = now;
+          emitBridgeEvent("auto_start_blocked", {
+            tableId: t.tableId,
+            isRematch: t.matchEndedAt > 0,
+            rating,
+          });
+          leaveTable(t.tableId, 45000);
+          publishState(true);
+          return;
+        }
         t.startClickedAt = now;
         lastJoinActionAt = now;
         autoJoinStatus = `Starting #${t.tableId}…`;
         emitBridgeEvent("ready_send", { tableId: t.tableId, sent: sendWsInts([85, t.tableId]) });
         publishState(false);
         return;
+      }
+
+      // 2c-bis. Pre-game seated guard: if a guest or low-Elo player snuck in while waiting, leave immediately!
+      if (!alreadyClickedStart && !recentlyClickedStart && !t.startClickedAt && !t.matchEndedAt) {
+        const ltCur = lobbyTables.get(t.tableId);
+        const curLive = ltCur ? computeTableLiveStats(ltCur) : computePlayersLiveStats(t.players, null);
+        if ((curLive.ratedCount > 0 || curLive.guestCount > 0) && !passesSeatedEloGate(t, rating)) {
+          autoJoinStatus = `Leaving low-EV table #${t.tableId}…`;
+          lastJoinActionAt = now;
+          leaveTable(t.tableId, 45000);
+          publishState(true);
+          return;
+        }
       }
 
       // 2d. Clicked start, waiting on others > 15s -> leave & find fresh game!
@@ -2646,8 +2919,8 @@
       if (waitedMs > 6000 && myFilled < 4 && !alreadyClickedStart && !recentlyClickedStart) {
         const better = findBestJoinableTable(autoJoinConfig.allowJack, 1, t.tableId);
         if (better) {
-          const selfScore = ltSelf ? scoreLobbyTableForMaxElo(ltSelf, rating) : myFilled * 500;
-          const betterScore = scoreLobbyTableForMaxElo(better, rating);
+          const selfScore = ltSelf ? scoreLobbyTableForMaxElo(ltSelf, rating, true) : myFilled * 500;
+          const betterScore = scoreLobbyTableForMaxElo(better, rating, false);
           if (betterScore >= selfScore + 250) {
             autoJoinStatus = `Hopping #${t.tableId} (${myFilled}/4) → #${better.tableId} (${better.filledCount}/4)`;
             lastJoinActionAt = now;
@@ -2659,15 +2932,42 @@
         }
       }
 
-      // 2e-bis. If we created a rating-gated table and nobody joined after 30s, relax gate to public (0)
-      if (isHost && myFilled <= 1 && waitedMs > 30000 && t.hostTtype >= 3 && !t.hostGateRelaxed) {
-        t.hostGateRelaxed = true;
-        t.hostTtype = 0;
-        lastJoinActionAt = now;
-        sendWsOption(t.tableId, "ttype", 0);
-        autoJoinStatus = `Relaxed #${t.tableId} gate → public`;
-        publishState(false);
-        return;
+      // 2e-bis. Host waiting relaxation:
+      // - At 1350+ Elo: after 40s still 1/4, step down ONE rating tier (ttype = Math.max(4, t.hostTtype - 1));
+      //   NEVER drop straight to public ttype=0! After another 35s at ttype=4, leave and re-check lobby.
+      // - Below 1350 Elo: after 30s still 1/4, relax gate to public (ttype=0).
+      if (isHost && myFilled <= 1 && t.hostTtype >= 3) {
+        if (rating >= 1350) {
+          const sinceStepMs = t.hostGateRelaxedAt > 0 ? now - t.hostGateRelaxedAt : waitedMs;
+          if (t.hostTtype > 4 && sinceStepMs > 40000) {
+            const nextTtype = Math.max(4, t.hostTtype - 1);
+            t.hostTtype = nextTtype;
+            t.hostGateRelaxed = true;
+            t.hostGateRelaxedAt = now;
+            lastJoinActionAt = now;
+            sendWsOption(t.tableId, "ttype", nextTtype);
+            autoJoinStatus = `Stepped #${t.tableId} gate → ttype ${nextTtype} (${minRatingForTtype(nextTtype)}+)`;
+            publishState(false);
+            return;
+          }
+          const atFloorTimeoutMs = t.hostGateRelaxedAt > 0 ? 35000 : 40000;
+          if (t.hostTtype <= 4 && sinceStepMs > atFloorTimeoutMs) {
+            autoJoinStatus = `Leaving unfilled gated #${t.tableId} → re-checking lobby`;
+            lastJoinActionAt = now;
+            leaveTable(t.tableId, 30000);
+            publishState(false);
+            return;
+          }
+        } else if (waitedMs > 30000 && !t.hostGateRelaxed) {
+          t.hostGateRelaxed = true;
+          t.hostGateRelaxedAt = now;
+          t.hostTtype = 0;
+          lastJoinActionAt = now;
+          sendWsOption(t.tableId, "ttype", 0);
+          autoJoinStatus = `Relaxed #${t.tableId} gate → public`;
+          publishState(false);
+          return;
+        }
       }
 
       // 2f. Alone at table > 40s -> check lobby OR switch to a better/busier server room!
@@ -2682,7 +2982,12 @@
           publishState(false);
           return;
         }
-        if (waitedMs > roomHopThresholdMs && now - lastRoomSwitchAt >= 18000) {
+        const hostSteppingLadderActive =
+          isHost &&
+          rating >= 1350 &&
+          t.hostTtype >= 4 &&
+          (!t.hostGateRelaxedAt || now - t.hostGateRelaxedAt <= 35000);
+        if (!hostSteppingLadderActive && waitedMs > roomHopThresholdMs && now - lastRoomSwitchAt >= 18000) {
           const altRoom = findBestAlternateRoom(4);
           if (altRoom) {
             const leavingTid = t.tableId;
@@ -2734,14 +3039,19 @@
         return;
       }
       const lt = lobbyTables.get(t.tableId);
-      if (lt && isTableEligible(lt, autoJoinConfig.allowJack, rating) && lt.openSeats.length > 0) {
+      if (
+        lt &&
+        isTableEligible(lt, autoJoinConfig.allowJack, rating) &&
+        lt.openSeats.length > 0 &&
+        passesSeatedEloGate(t, rating)
+      ) {
         lastJoinActionAt = now;
         autoJoinStatus = `Sitting at #${t.tableId}…`;
         sendWsInts([83, t.tableId, lt.openSeats[0]]);
         publishState(false);
         return;
       }
-      // Spectating full or wrong-rule table -> close it so we can join a real game
+      // Spectating full, wrong-rule, or low-EV/guest table -> close it so we can join a real game
       lastJoinActionAt = now;
       autoJoinStatus = `Leaving #${t.tableId}…`;
       leaveTable(t.tableId, 35000);
@@ -2754,6 +3064,24 @@
     const timeInRoomMs = now - roomEnteredAt;
     if (currentRoomName && roomPlayers.size > 0) {
       getCurrentRoomQuality();
+    }
+
+    // 4-pre. At 1350+ Elo, if we are in a lower numbered room (#200..., #300...),
+    // proactively hop to #100... instead of sitting at lower-room tables!
+    if (rating >= 1350 && isLowerNumberedRoom(currentRoomName) && now - lastRoomSwitchAt >= 18000) {
+      const room100 = findRoom100Candidate(now);
+      if (room100 && switchToRoom(room100, "promote_to_room_100", 120000)) {
+        return;
+      }
+    }
+
+    // Wait for op=27 player ratings snapshot (or 4s timeout) in a fresh room before joining tables
+    const playersReady =
+      !awaitingPlayersSnapshot || sawPlayersSnapshotInRoom || timeInRoomMs >= 4000;
+    if (!playersReady) {
+      autoJoinStatus = `${roomTag}Scanning players…`;
+      publishState(false);
+      return;
     }
 
     // 4a. Check if there is a great joinable table right here!
@@ -2776,14 +3104,20 @@
         }
       }
       // Proactive high-Elo room hunt: if the best table here is significantly below our rating
-      // (or diluted by guests) while a known stronger room or unscouted busy room exists, move up!
+      // (or diluted by guests) while a known stronger room exists, move up!
+      // (Never bypass hard Elo/EV floors during the 18s post-switch window — isTableEligible already enforces them.)
       const bestIsLowEloForUs =
         (bestStats.ratedCount > 0 && bestStats.avgRating !== null && bestStats.avgRating < rating - 80) ||
         bestStats.guestCount > 0;
-      if (canConsiderRoomHop && bestIsLowEloForUs) {
+      if (bestIsLowEloForUs) {
         const strongerRoom = findStrongerAlternateRoom(rating, now);
         if (strongerRoom) {
-          switchToRoom(strongerRoom, "hunt_higher_elo_room", 120000);
+          if (canConsiderRoomHop) {
+            switchToRoom(strongerRoom, "hunt_higher_elo_room", 120000);
+          } else {
+            autoJoinStatus = `${roomTag}Skipping low-Elo #${best.tableId} → waiting to hop to ${strongerRoom.name}`;
+            publishState(false);
+          }
           return;
         }
       }
@@ -2819,13 +3153,13 @@
       }
     }
 
-    // 4c. Already in the best available room (or only 1 room exists) -> create our own public standard rated table!
+    // 4c. Already in the best available room (or only 1 room exists) -> create our own standard rated 100pt table!
     if (sawLobbySnapshotInRoom || timeInRoomMs >= 6000) {
       lastJoinActionAt = now;
       pendingCreateTableAt = now;
       createdByUsTableId = null;
       lobbyIdleSince = 0;
-      autoJoinStatus = `${roomTag}Creating standard rated 75pt table…`;
+      autoJoinStatus = `${roomTag}Creating standard rated 100pt table…`;
       sendWsInts([71]);
       publishState(false);
     } else {
@@ -2913,9 +3247,10 @@
 
     let phase = "waiting";
     let legalMoves = [];
+    const autoStartBlocked = !inGame && autoJoinConfig.enabled && shouldBlockAutoStart(t, rating);
 
     if (!inGame) {
-      phase = canClickStart ? "deal" : "waiting_table";
+      phase = canClickStart && !autoStartBlocked ? "deal" : "waiting_table";
     } else if (canClickStart) {
       phase = "hand_over";
     } else if (isMyTurn) {
@@ -2971,7 +3306,7 @@
         seat: rel,
         username: uname,
         rating: uname && playerRatings.has(uname) ? playerRatings.get(uname) : null,
-        is_guest: meta ? Boolean(meta.isGuest) : false,
+        is_guest: meta ? Boolean(meta.isGuest) : /^guest/i.test(uname),
       });
     }
 
@@ -3022,6 +3357,7 @@
       lobby_std_open: openStdCount,
       auto_join_status: autoJoinStatus,
       auto_join_paused: Boolean(autoJoinPausedByTab),
+      auto_start_blocked: Boolean(autoStartBlocked),
       hand: t.myHandCodes.slice(),
       legal_moves: legalMoves,
       passed_out: t.passedOut.slice(),
@@ -3130,6 +3466,28 @@
   function executeDealOrNext() {
     const t = selectActiveTable();
     if (!t || t.mySeat < 0 || Date.now() < t.busyUntil) return;
+    const inGame = (t.ja & 1) !== 0;
+    if (!inGame && autoJoinConfig.enabled) {
+      const rating = readMyRatingFromDom();
+      if (shouldBlockAutoStart(t, rating)) {
+        const now = Date.now();
+        lastJoinActionAt = now;
+        autoJoinStatus =
+          t.matchEndedAt > 0
+            ? `Blocked low-EV rematch #${t.tableId} → leaving`
+            : `Blocked low-EV start #${t.tableId} → leaving`;
+        emitBridgeEvent("auto_start_blocked", {
+          tableId: t.tableId,
+          isRematch: t.matchEndedAt > 0,
+          rating,
+        });
+        if (!t.leaveAttemptedAt) {
+          leaveTable(t.tableId, 45000);
+        }
+        publishState(true);
+        return;
+      }
+    }
     const snap = snapshotState();
     if (snap.phase !== "deal" && snap.phase !== "hand_over") return;
     t.busyUntil = Date.now() + 400;

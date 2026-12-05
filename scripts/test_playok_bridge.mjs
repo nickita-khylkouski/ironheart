@@ -321,7 +321,7 @@ function encodeCardRaw(rankIdx, suitIdx) {
   assert.equal(h.latestState.my_rating, 1420, "op=33 urank should set my_rating");
   assert.equal(h.latestState.room_name, "amsterdam", "op=32 should set current room_name");
   assert.equal(h.latestState.room_count, 45, "op=32 should set current room_count");
-  assert.equal(h.latestState.lobby_std_open, 2, "only #106 and #107 should be eligible at 1420");
+  assert.equal(h.latestState.lobby_std_open, 1, "only #106 should be eligible at 1420 (#107 has guests)");
 
   const joinPkt = h.sentPackets.find((p) => p.i[0] === 72);
   assert.ok(joinPkt, "should send join table packet [72, tid, 1]");
@@ -472,7 +472,7 @@ function encodeCardRaw(rankIdx, suitIdx) {
   );
   assert.equal(opts.get("jr"), 0, "host config must set jr=0");
   assert.equal(opts.get("gtype"), 1, "host config must set gtype=1 (rated)");
-  assert.equal(opts.get("nop"), 75, "host config must set nop=75");
+  assert.equal(opts.get("nop"), 100, "host config must set nop=100");
   assert.equal(opts.get("ttype"), 0, "at Elo 1134, host config must keep ttype=0 (public)");
   console.log("PASS Test 5: BUG 2 fix verified — fast op=73/88 immediately configures host table");
 }
@@ -1657,7 +1657,7 @@ const playState = {
   const optsLow = new Map(hLowRoom.sentPackets.filter(p => p.i[0] === 82 && p.i[1] === 410).map(p => [p.s[0], p.i[2]]));
   assert.equal(optsLow.get("ttype"), 0, "must NOT gate ttype>0 when 0 players in room meet 1200+ gate");
   assert.equal(optsLow.get("tg"), 7, "host config must set fast 7m clock (tg=7)");
-  assert.equal(optsLow.get("nop"), 75, "host config must set nop=75");
+  assert.equal(optsLow.get("nop"), 100, "host config must set nop=100");
 
   // Case B: Rating=1550 with 6 players >= 1500 in room -> MUST gate ttype=5 and set tg=7!
   const hHighRoom = createHarness();
@@ -1946,4 +1946,400 @@ const playState = {
   assert.ok(clicksZombie >= 1, `expected CONNECT click even on zombie OPEN socket, got ${clicksZombie}`);
   console.log("PASS Test 48: Unconditional CONNECT watchdog handles failed initial handshake and zombie OPEN sockets");
 }
-console.log("All 48 PlayOK simulation tests passed");
+{
+  // Test 49: Upgrade 1 — Exact PlayOK WTA K=32 EV model prefers 100pt over 75pt at equal Elo/clock,
+  // persists observedGuestPlayers for real roomRatedFrac, and uses alreadySeated when scoring own table.
+  const shared = new Map();
+  const h = createHarness(shared);
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h.serverSend({ i: [33, 1520] });
+  h.serverSend({ i: [32, 0], s: ["#100... (60)"] });
+  h.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 1520,
+      0, 901, 1550, 0, 901, 1550, 0, 901, 1550,
+      0, 902, 1550, 0, 902, 1550, 0, 902, 1550,
+      2, 0, 1200, 2, 0, 1200, 2, 0, 1200,
+    ],
+    s: ["nickitak", "a1", "a2", "a3", "b1", "b2", "b3", "g1", "g2", "g3"],
+  });
+  // Verify observedGuestPlayers persisted to room history (3 guests out of 9 non-self players)
+  const savedHist = JSON.parse(shared.get("ironheart_playok_room_history_v1"));
+  assert.equal(savedHist["#100..."].observedRatedPlayers, 6, "room history must persist 6 rated players");
+  assert.equal(savedHist["#100..."].observedGuestPlayers, 3, "room history must persist 3 observedGuestPlayers");
+
+  // Identical 3/4 1550-avg 7m tables: #901 is 75pt, #902 is 100pt -> WTA K=32 must pick 100pt #902!
+  h.serverSend({ i: [70, 901, 0, 1, 1, 1, 0], s: ["75, 7m", "a1", "a2", "a3", ""] });
+  h.serverSend({ i: [70, 902, 0, 1, 1, 1, 0], s: ["100, 7m", "b1", "b2", "b3", ""] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  const joinPkt = h.sentPackets.find((p) => p.i[0] === 72);
+  assert.ok(joinPkt, "must join one of the strong tables");
+  assert.equal(joinPkt.i[1], 902, "WTA K=32 EV model must prefer 100pt/7m (#902) over identical 75pt/7m (#901)");
+
+  // Also verify alreadySeated open-seat accounting in Case 2e:
+  // Seated 2/4 at #903 with 1 opponent (1520) -> 2 seats still open; 3/4 100pt/7m #904 (1680-avg) must trigger hop!
+  const h2 = createHarness();
+  h2.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h2.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h2.serverSend({ i: [33, 1500] });
+  h2.serverSend({ i: [32, 0], s: ["#100... (60)"] });
+  h2.serverSend({
+    i: [
+      27, 3, 0,
+      0, 903, 1500, 0, 903, 1520,
+      0, 904, 1670, 0, 904, 1680, 0, 904, 1690,
+    ],
+    s: ["nickitak", "mate1", "s1", "s2", "s3"],
+  });
+  h2.serverSend({ i: [70, 903, 0, 1, 1, 0, 0], s: ["75, 7m", "nickitak", "mate1", "", ""] });
+  h2.serverSend({ i: [73, 903] });
+  h2.serverSend({ i: [88, 903, 4, 4, 0] });
+  h2.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h2.serverSend({ i: [70, 904, 0, 1, 1, 1, 0], s: ["100, 7m", "s1", "s2", "s3", ""] });
+  h2.clearSent();
+  h2.advance(8000);
+  assert.ok(h2.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 903), "must hop from 2/4 75pt #903 to 3/4 100pt 1680-avg #904");
+  console.log("PASS Test 49: WTA K=32 EV prefers 100pt over 75pt, persists observedGuestPlayers, and fixes alreadySeated open seats");
+}
+{
+  // Test 50: Upgrade 2 — Hard Elo/EV/Guest Floor rejects #218 (1174-avg) at 1502 Elo (even right after room switch),
+  // rejects guests at 1250+, relaxes appropriately at 1650+, and blocks low-Elo/guest sneak-ins in Case 2c & Case 3.
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h.serverSend({ i: [33, 1502] });
+  h.serverSend({ i: [32, 0], s: ["#100... (120)\n#200... (90)"] });
+  h.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 1502,
+      0, 218, 1150, 0, 218, 1180, 0, 218, 1192,
+      0, 219, 1600, 0, 219, 1620, 2, 219, 1200,
+    ],
+    s: ["nickitak", "w1", "w2", "w3", "hi1", "hi2", "g1"],
+  });
+  h.serverSend({ i: [70, 218, 0, 1, 1, 1, 0], s: ["75, 7m", "w1", "w2", "w3", ""] });
+  h.serverSend({ i: [70, 219, 0, 1, 1, 1, 0], s: ["100, 7m", "hi1", "hi2", "g1", ""] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h.advance(3000);
+  assert.equal(h.latestState.lobby_std_open, 0, "both #218 (1174-avg) and #219 (guest) must be ineligible at 1502 Elo");
+  assert.equal(h.sentPackets.some((p) => p.i[0] === 72), false, "must NEVER join #218 or guest table #219 at 1502 Elo");
+
+  // 1650+ relaxed floor: at 1680 Elo, #221 [1480, 1680, 1690] (avg 1617, min 1480 = -200) passes relaxed
+  // floor (-110 avg / -220 min) & >=8 Elo/hr, while #220 [1450, 1710, 1710] (min 1450 = -230) fails
+  const h1680 = createHarness();
+  h1680.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h1680.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h1680.serverSend({ i: [33, 1680] });
+  h1680.serverSend({ i: [32, 0], s: ["#100... (120)"] });
+  h1680.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 1680,
+      0, 220, 1450, 0, 220, 1710, 0, 220, 1710,
+      0, 221, 1480, 0, 221, 1680, 0, 221, 1690,
+    ],
+    s: ["nickitak", "m1", "m2", "m3", "r1", "r2", "r3"],
+  });
+  h1680.serverSend({ i: [70, 220, 0, 1, 1, 1, 0], s: ["100, 7m", "m1", "m2", "m3", ""] });
+  h1680.serverSend({ i: [70, 221, 0, 1, 1, 1, 0], s: ["100, 7m", "r1", "r2", "r3", ""] });
+  h1680.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.equal(h1680.latestState.lobby_std_open, 1, "at 1680 Elo, #221 (min 1480 = -200) passes relaxed floor while #220 (min 1450 = -230) fails");
+  assert.equal(h1680.sentPackets.find((p) => p.i[0] === 72)?.i[1], 221);
+
+  // Case 2c pre-game gate: low-Elo player sneaks into seat 3 before Start -> abort [85] and leave [73]!
+  const h2c = createHarness();
+  h2c.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h2c.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h2c.serverSend({ i: [33, 1502] });
+  h2c.serverSend({ i: [32, 0], s: ["#100... (120)"] });
+  h2c.serverSend({
+    i: [27, 3, 0, 0, 222, 1502, 0, 222, 1550, 0, 222, 1540, 0, 222, 1120],
+    s: ["nickitak", "ok1", "ok2", "sneak1120"],
+  });
+  h2c.serverSend({ i: [70, 222, 0, 1, 1, 1, 1], s: ["100, 7m", "nickitak", "ok1", "ok2", "sneak1120"] });
+  h2c.serverSend({ i: [73, 222] });
+  h2c.serverSend({ i: [88, 222, 4, 8, 0] }); // 4/4 canClickStart = true
+  h2c.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h2c.advance(2500);
+  assert.equal(h2c.sentPackets.some((p) => p.i[0] === 85 && p.i[1] === 222), false, "Case 2c must NOT send Start [85] when 1120 player snuck in");
+  assert.ok(h2c.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 222), "Case 2c must immediately leave [73] when 1120 player snuck in");
+
+  // Case 3 spectator sit-down gate: guest snuck in before sit -> leave [73], never send [83]!
+  const h3 = createHarness();
+  h3.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h3.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h3.serverSend({ i: [33, 1502] });
+  h3.serverSend({ i: [32, 0], s: ["#100... (120)"] });
+  h3.serverSend({
+    i: [27, 3, 0, 0, 0, 1502, 0, 223, 1550, 2, 223, 1200],
+    s: ["nickitak", "ok1", "g999"],
+  });
+  h3.serverSend({ i: [70, 223, 0, 1, 1, 0, 0], s: ["100, 7m", "ok1", "g999", "", ""] });
+  h3.serverSend({ i: [73, 223] });
+  h3.serverSend({ i: [88, 223, 0, 4, -1] }); // spectating open table with guest
+  h3.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h3.advance(2500);
+  assert.equal(h3.sentPackets.some((p) => p.i[0] === 83 && p.i[1] === 223), false, "Case 3 must NOT sit [83] when guest is at table");
+  assert.ok(h3.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 223), "Case 3 must leave [73] when guest is at table");
+  console.log("PASS Test 50: Hard Elo/EV/guest floors reject #218 1174-avg, guests at 1250+, and sneak-ins in Cases 2c & 3");
+}
+{
+  // Test 51: Upgrade 3 — Close 400ms content.js rematch bypass race:
+  // snapshotState emits phase='waiting_table' (not 'deal') when pre-game/rematch gate fails,
+  // executeDealOrNext aborts [85] and calls leaveTable [73], and content.js blocks DEAL_OR_NEXT when auto_start_blocked=true.
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h.serverSend({ i: [33, 1502] });
+  h.serverSend({ i: [32, 0], s: ["#100... (120)"] });
+  h.serverSend({
+    i: [27, 3, 0, 0, 218, 1502, 0, 218, 1150, 0, 218, 1180, 0, 218, 1192],
+    s: ["nickitak", "w1", "w2", "w3"],
+  });
+  h.serverSend({ i: [70, 218, 0, 1, 1, 1, 1], s: ["75, 7m", "nickitak", "w1", "w2", "w3"] });
+  h.serverSend({ i: [73, 218] });
+  h.serverSend({ i: [88, 218, 4, 1, 0] }); // active game
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h.advance(1000);
+  h.clearSent();
+
+  // Match ends -> canClickStart turns on immediately (ja=8, Ka=4)
+  h.serverSend({ i: [88, 218, 4, 8, 0] });
+  assert.equal(h.latestState.phase, "waiting_table", "snapshotState must emit waiting_table (NOT deal) for blocked rematch");
+  assert.equal(h.latestState.auto_start_blocked, true, "snapshotState must flag auto_start_blocked=true");
+
+  // Simulate racing 400ms DEAL_OR_NEXT arriving BEFORE 2200ms autoJoinTick!
+  h.advance(400);
+  h.hudSend({ type: "DEAL_OR_NEXT" });
+  assert.equal(h.sentPackets.some((p) => p.i[0] === 85 && p.i[1] === 218), false, "executeDealOrNext must NEVER send Start [85] on blocked rematch");
+  assert.ok(h.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 218), "executeDealOrNext must immediately call leaveTable [73, 218]");
+  assert.ok(h.postedEvents.some((e) => e.event === "auto_start_blocked" && e.tableId === 218), "must emit auto_start_blocked event");
+
+  // Also test content.js directly with autoDeal=true: auto_start_blocked=true must suppress DEAL_OR_NEXT!
+  {
+    const posted = [], timers = new Map(), listeners = {};
+    let tid = 0;
+    const win = {
+      location: { hostname: "www.playok.com" },
+      addEventListener(type, fn) { listeners[type] = fn; },
+      postMessage(msg) { posted.push(msg); },
+    };
+    const chrome = {
+      storage: {
+        local: {
+          get(_keys, cb) {
+            cb({ ironheart_settings: { autoDeal: true, autoPlay: true, allowJack: false, upgradedToUltraV42: true, upgradedToV5Engine: true } });
+          },
+          set() {},
+        },
+      },
+      runtime: { id: "test", sendMessage() {} },
+    };
+    const fakeEl = () => ({ style: {}, classList: { add() {}, toggle() {} }, addEventListener() {}, appendChild() {} });
+    vm.runInNewContext(fs.readFileSync("extension/content.js", "utf8"), {
+      window: win, chrome, crypto: globalThis.crypto, console,
+      document: {
+        getElementById: () => null,
+        createElement: () => ({ ...fakeEl(), querySelector: fakeEl }),
+        body: { appendChild() {} },
+      },
+      setTimeout(fn, ms) { timers.set(++tid, { fn, ms }); return tid; },
+      clearTimeout(id) { timers.delete(id); },
+      setInterval() { return 1; },
+    });
+    await new Promise((r) => setImmediate(r));
+    posted.length = 0;
+    listeners.message({
+      source: win,
+      data: {
+        source: "IRONHEART_PAGE",
+        type: "STATE",
+        payload: { ...playState, phase: "deal", auto_start_blocked: true },
+      },
+    });
+    for (const t of timers.values()) t.fn();
+    assert.equal(posted.some((m) => m.type === "DEAL_OR_NEXT"), false, "content.js must NOT auto-DEAL_OR_NEXT when auto_start_blocked=true");
+  }
+  console.log("PASS Test 51: 400ms DEAL_OR_NEXT rematch race blocked in snapshotState, executeDealOrNext, and content.js");
+}
+{
+  // Test 52: Upgrade 4 — #100... lock-in, full-room room_count fix, op=27 player-snapshot wait,
+  // and proactive #200.../#300... -> #100... promotion.
+  // Part A: Full-room count parsing ("#100... (180) [full]" & "#200... (full)") never produces 0,
+  // and op=70 before op=27 in a fresh room waits for op=27 instead of blindly joining!
+  const hA = createHarness();
+  hA.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hA.serverSend({ i: [31], s: ["set_cols", "5"] });
+  hA.serverSend({ i: [30], s: [] }); // fresh room entry -> awaits op=27
+  hA.serverSend({ i: [33, 1520] });
+  hA.serverSend({ i: [32, 0], s: ["#100... (180) [full]\n#200... (full)\n#300... (95)"] });
+  assert.equal(hA.latestState.room_count, 180, "full/marked #100... room_count must parse as 180, not 0");
+
+  // Single op=70 arrives BEFORE op=27 -> must NOT join yet!
+  hA.serverSend({ i: [70, 910, 0, 1, 1, 1, 0], s: ["100, 7m", "p1", "p2", "p3", ""] });
+  hA.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hA.advance(2500);
+  assert.equal(hA.sentPackets.some((p) => p.i[0] === 72), false, "must wait for op=27 (or 4s) before joining in fresh room");
+
+  // op=27 arrives showing p1/p2/p3 are strong 1580-avg -> now joins #910 immediately!
+  hA.serverSend({
+    i: [27, 3, 0, 0, 0, 1520, 0, 910, 1570, 0, 910, 1580, 0, 910, 1590],
+    s: ["nickitak", "p1", "p2", "p3"],
+  });
+  hA.advance(2500);
+  assert.equal(hA.sentPackets.find((p) => p.i[0] === 72)?.i[1], 910, "joins #910 cleanly once op=27 ratings arrive");
+
+  // Part B: Lock into #100... — with 0 open tables and busy #200... (180) / unscouted amsterdam (160),
+  // NEVER evict out of #100...; instead stay and create our own 100pt table!
+  const hB = createHarness();
+  hB.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hB.serverSend({ i: [31], s: ["set_cols", "5"] });
+  hB.serverSend({ i: [30], s: [] });
+  hB.serverSend({ i: [33, 1520] });
+  hB.serverSend({ i: [32, 0], s: ["#100... (full)\n#200... (180)\namsterdam (160)"] });
+  hB.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 1520, 0, 0, 1550, 0, 0, 1580, 0, 0, 1600, 0, 0, 1620,
+      0, 0, 1510, 0, 0, 1530, 0, 0, 1560, 0, 0, 1590,
+    ],
+    s: ["nickitak", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"],
+  });
+  hB.serverSend({ i: [71, -1, 0], s: [] }); // 0 open tables
+  hB.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hB.advance(25000);
+  assert.equal(hB.sentPackets.some((p) => p.i[0] === 20), false, "MUST NEVER evict from #100... to unscouted room or #200...");
+  assert.ok(hB.sentPackets.some((p) => p.i.length === 1 && p.i[0] === 71), "stays in #100... and creates own table [71]");
+
+  // Part C: At 1500 Elo landing in #200... (140) with #100... (180) [full] available -> proactively hops to #100...!
+  const hC = createHarness();
+  hC.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hC.serverSend({ i: [31], s: ["set_cols", "5"] });
+  hC.serverSend({ i: [30], s: [] });
+  hC.serverSend({ i: [33, 1500] });
+  hC.serverSend({ i: [32, 1], s: ["#100... (180) [full]\n#200... (140)"] });
+  hC.serverSend({
+    i: [27, 3, 0, 0, 0, 1500, 0, 920, 1520, 0, 920, 1530, 0, 920, 1510],
+    s: ["nickitak", "x1", "x2", "x3"],
+  });
+  hC.serverSend({ i: [70, 920, 0, 1, 1, 1, 0], s: ["100, 7m", "x1", "x2", "x3", ""] });
+  hC.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  hC.advance(2500);
+  const promoPkt = hC.sentPackets.find((p) => p.i[0] === 20 && p.s && p.s[0] === "/join #100...");
+  assert.ok(promoPkt, "at 1500 Elo in #200..., must proactively hop /join #100...");
+  assert.equal(hC.sentPackets.some((p) => p.i[0] === 72 && p.i[1] === 920), false, "must NOT sit in #200... before hopping to #100...");
+  console.log("PASS Test 52: #100... lock-in, full-room room_count=180, op=27 wait gate, and #200...->#100... promotion");
+}
+{
+  // Test 53: Upgrade 5 — Host creates 100pt/7m with minPool=4 for ttype=5/6,
+  // and 2e-bis steps down ONE tier every 40s (6->5->4), NEVER drops to ttype=0 at 1350+, then leaves after +35s at ttype=4.
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({
+    i: [31],
+    s: ["set_cols", "5", "set_rank", "999 0 1199 1 1499 2 1799 3", "set_tab_gt", "5 7 10 15"],
+  });
+  h.serverSend({ i: [33, 1680] });
+  h.serverSend({ i: [32, 0], s: ["#100... (120)"] });
+  // Exactly 4 players >= 1650 (previously required 6 -> would have missed ttype=6!)
+  h.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 1680,
+      0, 0, 1660, 0, 0, 1700, 0, 0, 1720, 0, 0, 1750,
+    ],
+    s: ["nickitak", "p1", "p2", "p3", "p4"],
+  });
+  h.serverSend({ i: [71, -1, 0], s: [] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  h.advance(3000);
+  h.clearSent();
+  h.serverSend({ i: [73, 930] });
+  h.serverSend({ i: [70, 930, 6, 1, 0, 0, 0], s: ["100, 7m", "nickitak", "", "", ""] });
+  h.serverSend({ i: [88, 930, 5, 4, 0] }); // host + seated alone
+
+  const initOpts = new Map(h.sentPackets.filter((p) => p.i[0] === 82 && p.i[1] === 930).map((p) => [p.s[0], p.i[2]]));
+  assert.equal(initOpts.get("nop"), 100, "host must set nop=100");
+  assert.equal(initOpts.get("tg"), 7, "host must set tg=7");
+  assert.equal(initOpts.get("gtype"), 1, "host must set gtype=1 (rated)");
+  assert.equal(initOpts.get("jr"), 0, "host must set jr=0 (standard)");
+  assert.equal(initOpts.get("ttype"), 6, "minPool=4 must unlock ttype=6 (1650+) with 4 eligible players");
+
+  // After 42s still 1/4 -> step down 6 -> 5 (NOT 0!)
+  h.clearSent();
+  h.advance(42000);
+  const step1 = h.sentPackets.find((p) => p.i[0] === 82 && p.s && p.s[0] === "ttype");
+  assert.ok(step1, "must step down ttype after 40s at 1/4");
+  assert.equal(step1.i[2], 5, "first step-down must be 6 -> 5, NOT public 0");
+  assert.equal(h.sentPackets.some((p) => p.i[0] === 82 && p.s?.[0] === "ttype" && p.i[2] === 0), false);
+
+  // After another 42s still 1/4 -> step down 5 -> 4 (NOT 0!)
+  h.clearSent();
+  h.advance(42000);
+  const step2 = h.sentPackets.find((p) => p.i[0] === 82 && p.s && p.s[0] === "ttype");
+  assert.ok(step2, "must step down ttype 5 -> 4 after another 40s at 1/4");
+  assert.equal(step2.i[2], 4, "second step-down must be 5 -> 4, NOT public 0");
+  assert.equal(h.sentPackets.some((p) => p.i[0] === 82 && p.s?.[0] === "ttype" && p.i[2] === 0), false);
+
+  // After another 37s at ttype=4 still 1/4 -> leave table [73, 930] and NEVER drop to ttype=0!
+  h.clearSent();
+  h.advance(37000);
+  assert.equal(h.sentPackets.some((p) => p.i[0] === 82 && p.s?.[0] === "ttype" && p.i[2] === 0), false, "MUST NEVER drop to public ttype=0 at 1350+ Elo");
+  assert.ok(h.sentPackets.some((p) => p.i[0] === 73 && p.i[1] === 930), "must leave unfilled ttype=4 table after 35s to re-check lobby");
+  console.log("PASS Test 53: Host 100pt/7m, minPool=4 for ttype=6, and 6->5->4->leave ladder (never ttype=0)");
+}
+{
+  // Test 54: Upgrade 6 — Rated Google-OAuth accounts like 'gpt878g' (1512) are NOT falsely flagged as guests,
+  // unknown accounts without flags&2 are not flagged as guests, while flags&2 and /^guest/i ARE flagged as guests.
+  const h = createHarness();
+  h.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  h.serverSend({ i: [31], s: ["set_cols", "5"] });
+  h.serverSend({ i: [33, 1500] });
+  h.serverSend({ i: [32, 0], s: ["#100... (100)"] });
+  h.serverSend({
+    i: [
+      27, 3, 0,
+      0, 0, 1500,
+      0, 950, 1512, // Google-OAuth rated player gpt878g (flags=0!)
+      0, 950, 1580,
+      0, 950, 1540,
+      0, 951, 1560, // table #951 also has guest4242 (no op=27 meta, matches /^guest/i)
+      0, 951, 1570,
+    ],
+    s: ["nickitak", "gpt878g", "alice", "bob", "c1", "c2"],
+  });
+  h.serverSend({ i: [70, 950, 0, 1, 1, 1, 0], s: ["100, 7m", "gpt878g", "alice", "bob", ""] });
+  h.serverSend({ i: [70, 951, 0, 1, 1, 1, 0], s: ["100, 7m", "c1", "c2", "guest4242", ""] });
+  h.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+
+  assert.equal(h.latestState.lobby_std_open, 1, "only #950 (with gpt878g) must be eligible; #951 (guest4242) must be rejected");
+  assert.equal(h.sentPackets.find((p) => p.i[0] === 72)?.i[1], 950, "must join #950 with rated Google-OAuth player gpt878g");
+
+  // Sit at #950 and verify opponents metadata for gpt878g
+  h.serverSend({ i: [73, 950] });
+  h.serverSend({ i: [88, 950, 4, 1, 3] });
+  const gptOpp = h.latestState.opponents.find((o) => o.username === "gpt878g");
+  assert.ok(gptOpp, "gpt878g must appear in opponents");
+  assert.equal(gptOpp.is_guest, false, "gpt878g must NOT be flagged is_guest=true");
+  assert.equal(gptOpp.rating, 1512, "gpt878g must retain rating 1512");
+
+  // Also test gpt878g when NOT yet in op=27 (unknown, not flagged guest!) after 4s timeout
+  const hUnk = createHarness();
+  hUnk.serverSend({ i: [18, 1], s: ["nickitak", "en"] });
+  hUnk.serverSend({ i: [31], s: ["set_cols", "5"] });
+  hUnk.serverSend({ i: [33, 1500] });
+  hUnk.serverSend({ i: [32, 0], s: ["#100... (100)"] });
+  hUnk.serverSend({
+    i: [27, 3, 0, 0, 0, 1500, 0, 952, 1600, 0, 952, 1610],
+    s: ["nickitak", "r1", "r2"],
+  });
+  hUnk.serverSend({ i: [70, 952, 0, 1, 1, 1, 0], s: ["100, 7m", "r1", "r2", "gpt878g", ""] });
+  hUnk.hudSend({ type: "SET_AUTO_JOIN", enabled: true, allowJack: false });
+  assert.equal(hUnk.latestState.lobby_std_open, 1, "unknown gpt878g (without flags&2) must NOT be falsely rejected as guest");
+  assert.equal(hUnk.sentPackets.find((p) => p.i[0] === 72)?.i[1], 952, "must join #952 instead of falsely rejecting gpt878g");
+  console.log("PASS Test 54: Google-OAuth gpt878g is not falsely flagged as guest; /^guest/i and flags&2 are rejected");
+}
+console.log("All 54 PlayOK simulation tests passed");

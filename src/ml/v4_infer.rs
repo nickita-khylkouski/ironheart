@@ -98,7 +98,8 @@ use crate::ml::ihbn::{
 };
 use crate::ml::obs::{
     CanonicalObs, ModelRules, NUM_STUDENT_SCORE_CTX, NUM_TEACHER_GLOBAL_FEATURES,
-    build_student_score_ctx, build_v4_teacher_global_feats,
+    build_student_score_ctx, build_student_score_ctx_v13, build_v4_teacher_global_feats,
+    build_v4_teacher_global_feats_v13,
 };
 
 /// Utility residual composition mode (mirrors `compose_utility_residual` in `ml/arch_v4_transformer.py`).
@@ -633,10 +634,24 @@ pub struct V4TransformerNet {
     pub arch: V4TransformerArch,
     pub cfg: V4TransformerConfig,
     pub v4c_cfg: Option<V4cAxialConfig>,
+    util_res_flags: u32,
+    grid_feat_dim: usize,
     layout: TransformerLayoutKind,
 }
 
 impl V4TransformerNet {
+    /// Utility residual & score-context mode flag (`0` = legacy v12 standalone, `1` = v13 detached `base_u` residual + `2*tanh` clamp).
+    #[inline]
+    pub const fn util_res_flags(&self) -> u32 {
+        self.util_res_flags
+    }
+
+    /// V4C per-card grid feature width (`19` for legacy v12, `20` for v13 with `is_2c_active`; `0` for V4A).
+    #[inline]
+    pub const fn grid_feat_dim(&self) -> usize {
+        self.grid_feat_dim
+    }
+
     pub fn from_ihbn_bytes(bytes: &[u8]) -> Result<Self, String> {
         let model = IhbnModel::load(bytes).map_err(|e| e.0)?;
         if model.model_kind != MODEL_KIND_PLAY_TRANSFORMER {
@@ -1051,8 +1066,12 @@ impl V4TransformerNet {
         if meta[0] != 1 {
             return Err(format!("v4_transformer: unsupported format_rev {}", meta[0]));
         }
-        if meta[13..16].iter().any(|&v| v != 0) {
-            return Err("v4_transformer: reserved meta words [13..16] must be zero".into());
+        let util_res_flags = match meta[13] {
+            0 | 1 => meta[13],
+            v => return Err(format!("v4_transformer: invalid util_res_flags {v}")),
+        };
+        if meta[14..16].iter().any(|&v| v != 0) {
+            return Err("v4_transformer: reserved meta words [14..16] must be zero".into());
         }
         let d_model = meta[1] as usize;
         let n_heads = meta[2] as usize;
@@ -1182,6 +1201,8 @@ impl V4TransformerNet {
             arch: V4TransformerArch::V4A,
             cfg,
             v4c_cfg: None,
+            util_res_flags,
+            grid_feat_dim: 0,
             layout: TransformerLayoutKind::V4A(TransformerLayout {
                 suit_emb,
                 rank_emb,
@@ -1222,8 +1243,17 @@ impl V4TransformerNet {
         if meta[0] != 1 {
             return Err(format!("v4c_axial: unsupported format_rev {}", meta[0]));
         }
-        if meta[16..20].iter().any(|&v| v != 0) {
-            return Err("v4c_axial: reserved meta words [16..20] must be zero".into());
+        let util_res_flags = match meta[16] {
+            0 | 1 => meta[16],
+            v => return Err(format!("v4c_axial: invalid util_res_flags {v}")),
+        };
+        let grid_feat_dim = match meta[17] {
+            0 | 19 => 19usize,
+            20 => 20usize,
+            v => return Err(format!("v4c_axial: unsupported grid_feat_dim {v} (expected 0, 19, or 20)")),
+        };
+        if meta[18..20].iter().any(|&v| v != 0) {
+            return Err("v4c_axial: reserved meta words [18..20] must be zero".into());
         }
         let d_model = meta[1] as usize;
         let n_heads = meta[2] as usize;
@@ -1310,8 +1340,14 @@ impl V4TransformerNet {
             Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 14, d, "card_trick_emb")?;
         let card_pos_emb =
             Self::take_desc(&model, &mut cursor, OP_EMBED_BAG, 5, d, "card_pos_emb")?;
-        let grid_in_proj =
-            Self::take_desc(&model, &mut cursor, OP_AFFINE, d, 19, "grid_in_proj")?;
+        let grid_in_proj = Self::take_desc(
+            &model,
+            &mut cursor,
+            OP_AFFINE,
+            d,
+            grid_feat_dim,
+            "grid_in_proj",
+        )?;
         let global_inv_enc_0 = Self::take_desc(
             &model,
             &mut cursor,
@@ -1606,6 +1642,8 @@ impl V4TransformerNet {
             arch: V4TransformerArch::V4C,
             cfg,
             v4c_cfg: Some(v4c_cfg),
+            util_res_flags,
+            grid_feat_dim,
             layout: TransformerLayoutKind::V4C(V4cAxialLayout {
                 suit_role_emb,
                 rank_emb,
@@ -4226,7 +4264,11 @@ impl V4TransformerNet {
         let s_c = self.cfg.card_seq_len();
 
         // Token 0: [GLOBAL] = global_enc.3(silu(rmsnorm(global_enc.0(global_feats_66))))
-        let gfeats = build_v4_teacher_global_feats(obs);
+        let gfeats = if self.util_res_flags != 0 {
+            build_v4_teacher_global_feats_v13(obs)
+        } else {
+            build_v4_teacher_global_feats(obs)
+        };
         self.linear_i8_batched::<false>(
             layout.global_enc_0,
             &gfeats,
@@ -4542,7 +4584,11 @@ impl V4TransformerNet {
         let s_c = self.cfg.card_seq_len();
 
         // Split 66-dim global_feats -> 46-dim suit-invariant global + [4, 5] per-suit features
-        let gfeats = build_v4_teacher_global_feats(obs);
+        let gfeats = if self.util_res_flags != 0 {
+            build_v4_teacher_global_feats_v13(obs)
+        } else {
+            build_v4_teacher_global_feats(obs)
+        };
         let mut g_inv = [0.0f32; V4C_NUM_GLOBAL_INV];
         g_inv[0..13].copy_from_slice(&gfeats[0..13]);
         g_inv[13..25].copy_from_slice(&gfeats[29..41]);
@@ -4587,14 +4633,17 @@ impl V4TransformerNet {
             }
         }
 
-        // 19-dim per-cell grid features: card_bin(7) + domain_mask(3) + suit_feats(5) + grid_static(4)
+        // 19-dim (legacy) or 20-dim (v13: + is_2c_active) per-cell grid features:
+        // card_bin(7) + domain_mask(3) + suit_feats(5) + grid_static(4) [+ is_2c_active(1)]
         let trick_idx = obs.globals[45];
         let trick_len = obs.globals[46].min(3);
         let start_ord = trick_idx.saturating_mul(4).saturating_add(1);
         let end_ord = trick_idx.saturating_mul(4).saturating_add(trick_len);
         let cur_win_rel = obs.globals[52];
 
-        let mut grid_in = [0.0f32; 52 * 19];
+        let gdim = self.grid_feat_dim;
+        debug_assert!(gdim == 19 || gdim == 20);
+        let mut grid_in = [0.0f32; 52 * 20];
         for c in 0..52usize {
             let s = c / 13;
             let r = c % 13;
@@ -4604,7 +4653,7 @@ impl V4TransformerNet {
             let in_cur = trick_len > 0 && ord >= start_ord && ord <= end_ord;
             let is_win = in_cur && cur_win_rel < 4 && row[4].saturating_sub(1) == cur_win_rel;
             let dom = row[6];
-            let off = c * 19;
+            let off = c * gdim;
             grid_in[off] = f32::from(row[0] != 0);
             grid_in[off + 1] = f32::from(row[1] != 0);
             grid_in[off + 2] = f32::from(row[2] != 0);
@@ -4620,11 +4669,14 @@ impl V4TransformerNet {
             grid_in[off + 16] = if s == 2 { 1.0 } else { 0.0 };
             grid_in[off + 17] = if s == 3 { 1.0 } else { 0.0 };
             grid_in[off + 18] = (r as f32) / 12.0;
+            if gdim == 20 {
+                grid_in[off + 19] = if c == 0 && trick_idx == 0 { 1.0 } else { 0.0 };
+            }
         }
 
         self.linear_i8_batched::<false>(
             layout.grid_in_proj,
-            &grid_in,
+            &grid_in[..52 * gdim],
             52,
             &mut scratch.q_act,
             &mut scratch.s_act,
@@ -5056,9 +5108,21 @@ impl V4TransformerNet {
 
         // Head 3: Direct Match-Utility Residual Head
         let (utility_residual, value_rel) = match cache {
-            Some(c) if c.objective() != self.rules.objective() => ([0.0f32; 4], base_u_rel),
+            Some(c)
+                if UtilityComposeMode::for_objective(c.objective())
+                    != UtilityComposeMode::for_objective(self.rules.objective()) =>
+            {
+                ([0.0f32; 4], base_u_rel)
+            }
             _ => {
-                let score_ctx = build_student_score_ctx(obs, cache.map(|_| base_u_rel));
+                let is_v13 = self.util_res_flags != 0;
+                let score_ctx = if is_v13 {
+                    build_student_score_ctx_v13(obs, cache.map(|_| base_u_rel))
+                } else {
+                    // Legacy v12 models were trained with base_u=None (score_ctx[0..4]=0.25)
+                    // and standalone softmax(residual) / sigmoid(residual).
+                    build_student_score_ctx(obs, None)
+                };
                 scratch.util_in[..d].copy_from_slice(&scratch.pooled);
                 scratch.util_in[d..d + NUM_STUDENT_SCORE_CTX].copy_from_slice(&score_ctx);
                 self.linear_i8_batched::<false>(
@@ -5085,8 +5149,20 @@ impl V4TransformerNet {
                 let mode = cache
                     .map(|c| UtilityComposeMode::for_objective(c.objective()))
                     .unwrap_or(self.cfg.utility_mode);
-                let composed = compose_utility_residual(residual, base_u_rel, mode);
-                (residual, composed)
+                if is_v13 {
+                    for r in &mut residual {
+                        *r = 2.0 * r.tanh();
+                    }
+                    let composed = compose_utility_residual(residual, base_u_rel, mode);
+                    (residual, composed)
+                } else {
+                    let uniform_base = match mode {
+                        UtilityComposeMode::Simplex => [0.25; 4],
+                        UtilityComposeMode::Logit => [0.5; 4],
+                    };
+                    let composed = compose_utility_residual(residual, uniform_base, mode);
+                    (residual, composed)
+                }
             }
         };
         (value_logits, base_u_rel, utility_residual, value_rel)
@@ -5568,11 +5644,21 @@ pub(crate) mod tests {
     use crate::ml::ihbn::{IhbnWriteDesc, dot_i8_scalar, write_ihbn_bytes};
     use rand::{RngCore, SeedableRng, rngs::SmallRng};
 
-    /// Build a valid synthetic `PlayBeliefTransformerV4` `.ihbn` binary for any config.
+    /// Build a valid synthetic `PlayBeliefTransformerV4` `.ihbn` binary for any config (legacy `util_res_flags = 0`).
     pub(crate) fn build_synthetic_v4_transformer(
         cfg: &V4TransformerConfig,
         rules: ModelRules,
         zero_util_out: bool,
+        seed: u64,
+    ) -> Vec<u8> {
+        build_synthetic_v4_transformer_with_flags(cfg, rules, zero_util_out, 0, seed)
+    }
+
+    fn build_synthetic_v4_transformer_with_flags(
+        cfg: &V4TransformerConfig,
+        rules: ModelRules,
+        zero_util_out: bool,
+        util_res_flags: u32,
         seed: u64,
     ) -> Vec<u8> {
         let mut rng = SmallRng::seed_from_u64(seed);
@@ -5647,7 +5733,7 @@ pub(crate) mod tests {
                 u32::from(cfg.use_tactical_modulation),
                 u32::from(cfg.has_belief_head),
                 cfg.n_reg_tokens as u32,
-                0,
+                util_res_flags,
                 0,
                 0,
             ],
@@ -5860,8 +5946,10 @@ pub(crate) mod tests {
                 has_belief_head: true,
                 n_reg_tokens,
             };
-            let bytes = build_synthetic_v4_transformer(&cfg, ModelRules::CardGamesIo100, true, 42);
+            let bytes =
+                build_synthetic_v4_transformer_with_flags(&cfg, ModelRules::CardGamesIo100, true, 1, 42);
             let net = V4TransformerNet::from_ihbn_bytes(&bytes).unwrap();
+            assert_eq!(net.util_res_flags(), 1);
             assert_eq!(net.cfg.card_seq_len(), 53 + n_reg_tokens);
             let cache =
                 UtilityExpectationCache::new([25, 42, 68, 55], 100, ModelRules::CardGamesIo100);
@@ -5921,8 +6009,13 @@ pub(crate) mod tests {
             has_belief_head: true,
             n_reg_tokens: 3,
         };
-        let bytes_logit =
-            build_synthetic_v4_transformer(&cfg_logit, ModelRules::PlayOk75Pairwise, true, 43);
+        let bytes_logit = build_synthetic_v4_transformer_with_flags(
+            &cfg_logit,
+            ModelRules::PlayOk75Pairwise,
+            true,
+            1,
+            43,
+        );
         let net_logit = V4TransformerNet::from_ihbn_bytes(&bytes_logit).unwrap();
         let cache_pw =
             UtilityExpectationCache::new([25, 42, 68, 55], 75, ModelRules::PlayOk75Pairwise);
@@ -6556,12 +6649,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// Build a valid synthetic native `V4C` (`SuitEquivariantAxialHybrid`, Layout C, `0x0001_0007`) `.ihbn` binary.
+    /// Build a valid synthetic native `V4C` (`SuitEquivariantAxialHybrid`, Layout C, `0x0001_0007`) `.ihbn` binary (legacy `util_res_flags=0, grid_feat_dim=19`).
     pub(crate) fn build_synthetic_v4c_axial(
         cfg: &V4TransformerConfig,
         v4c: &V4cAxialConfig,
         rules: ModelRules,
         zero_util_out: bool,
+        seed: u64,
+    ) -> Vec<u8> {
+        build_synthetic_v4c_axial_with_flags(cfg, v4c, rules, zero_util_out, 0, 19, seed)
+    }
+
+    fn build_synthetic_v4c_axial_with_flags(
+        cfg: &V4TransformerConfig,
+        v4c: &V4cAxialConfig,
+        rules: ModelRules,
+        zero_util_out: bool,
+        util_res_flags: u32,
+        grid_feat_dim: usize,
         seed: u64,
     ) -> Vec<u8> {
         let mut rng = SmallRng::seed_from_u64(seed);
@@ -6628,6 +6733,7 @@ pub(crate) mod tests {
             IhbnWriteDesc::F32Tensor { rows, cols, values }
         };
 
+        let meta_grid_dim: u32 = if grid_feat_dim == 19 { 0 } else { grid_feat_dim as u32 };
         let mut descs = Vec::new();
         descs.push(IhbnWriteDesc::MetaU32 {
             values: vec![
@@ -6647,8 +6753,8 @@ pub(crate) mod tests {
                 u32::from(cfg.use_tactical_modulation),
                 u32::from(cfg.has_belief_head),
                 cfg.n_reg_tokens as u32,
-                0,
-                0,
+                util_res_flags,
+                meta_grid_dim,
                 0,
                 0,
             ],
@@ -6660,7 +6766,7 @@ pub(crate) mod tests {
         descs.push(mk_emb(&mut rng, 5, d));    // card_actor_emb
         descs.push(mk_emb(&mut rng, 14, d));   // card_trick_emb
         descs.push(mk_emb(&mut rng, 5, d));    // card_pos_emb
-        descs.push(mk_aff(&mut rng, d, 19, true, false));                  // grid_in_proj
+        descs.push(mk_aff(&mut rng, d, grid_feat_dim, true, false));       // grid_in_proj
         descs.push(mk_aff(&mut rng, d, V4C_NUM_GLOBAL_INV, true, false));  // global_inv_enc_0
         descs.push(mk_rms(&mut rng, d));                                   // global_inv_enc_1
         descs.push(mk_aff(&mut rng, d, d, true, false));                   // global_inv_enc_3
@@ -6834,8 +6940,18 @@ pub(crate) mod tests {
                 n_axial_layers: 1,
                 strict_cd_equivariance: true,
             };
-            let bytes = build_synthetic_v4c_axial(&cfg, &v4c_cfg, ModelRules::PlayOk75Wta, true, 1337);
+            let bytes = build_synthetic_v4c_axial_with_flags(
+                &cfg,
+                &v4c_cfg,
+                ModelRules::PlayOk75Wta,
+                true,
+                1,
+                19,
+                1337,
+            );
             let net = V4TransformerNet::from_ihbn_bytes(&bytes).unwrap();
+            assert_eq!(net.util_res_flags(), 1);
+            assert_eq!(net.grid_feat_dim(), 19);
             assert_eq!(net.arch, V4TransformerArch::V4C);
             assert_eq!(net.v4c_cfg, Some(v4c_cfg));
             assert_eq!(net.cfg.card_seq_len(), 53 + n_reg_tokens);
@@ -7146,6 +7262,108 @@ pub(crate) mod tests {
             println!("  Stage 3 (History 1L)        : {:7.1} us ({:5.1}%)", us_hist * inv, 100.0 * us_hist * inv / total_us);
             println!("  Stage 4 (Card Cross 3L)     : {:7.1} us ({:5.1}%)", us_card_blocks * inv, 100.0 * us_card_blocks * inv / total_us);
             println!("  Readout heads (Pol/Val/Bel) : {:7.1} us ({:5.1}%)", us_readout * inv, 100.0 * us_readout * inv / total_us);
+        }
+    }
+
+    #[test]
+    fn v4c_legacy_v12_standalone_vs_v13_residual_wta_compat_and_is_2c_active() {
+        let cfg = V4TransformerConfig {
+            d_model: 64,
+            n_heads: 4,
+            head_dim: 16,
+            d_ff: 128,
+            n_hist_layers: 1,
+            n_card_layers: 1,
+            max_history_len: 52,
+            qk_norm: true,
+            utility_hidden: 32,
+            utility_mode: UtilityComposeMode::Simplex,
+            use_tactical_modulation: true,
+            has_belief_head: true,
+            n_reg_tokens: 3,
+        };
+        let v4c = V4cAxialConfig {
+            n_stem_blocks: 1,
+            n_axial_layers: 1,
+            strict_cd_equivariance: true,
+        };
+        let obs26 = sample_obs_at_ply(26);
+        let cache_shared =
+            UtilityExpectationCache::new([25, 42, 68, 55], 75, ModelRules::PlayOk75Wta);
+        let cache_wta =
+            UtilityExpectationCache::new([25, 42, 68, 55], 100, ModelRules::CardGamesIo100);
+        let cache_pw =
+            UtilityExpectationCache::new([25, 42, 68, 55], 75, ModelRules::PlayOk75Pairwise);
+
+        // 1. Legacy v12 (util_res_flags=0, grid_feat_dim=19): standalone softmax(residual), NO p^2 squaring!
+        let bytes_v12 =
+            build_synthetic_v4c_axial_with_flags(&cfg, &v4c, ModelRules::PlayOk75Wta, false, 0, 19, 901);
+        let net_v12 = V4TransformerNet::from_ihbn_bytes(&bytes_v12).unwrap();
+        assert_eq!(net_v12.util_res_flags(), 0);
+        assert_eq!(net_v12.grid_feat_dim(), 19);
+        let out_v12 = net_v12.forward(&obs26, Some(&cache_shared), 0);
+        let expected_standalone =
+            compose_utility_residual(out_v12.utility_residual, [0.25; 4], UtilityComposeMode::Simplex);
+        for s in 0..4 {
+            assert!(
+                (out_v12.value_rel[s] - expected_standalone[s]).abs() < 1e-6,
+                "legacy v12 must compose against uniform [0.25;4] (no p^2 squaring): {} vs {}",
+                out_v12.value_rel[s],
+                expected_standalone[s]
+            );
+        }
+
+        // 2. v13 (util_res_flags=1, grid_feat_dim=20): clamped 2*tanh residual + live base_u,
+        //    Simplex cross-objective compatible (PlayOk75Wta <-> CardGamesIo100), Pairwise still bypasses!
+        let bytes_v13 =
+            build_synthetic_v4c_axial_with_flags(&cfg, &v4c, ModelRules::PlayOk75Wta, false, 1, 20, 902);
+        let net_v13 = V4TransformerNet::from_ihbn_bytes(&bytes_v13).unwrap();
+        assert_eq!(net_v13.util_res_flags(), 1);
+        assert_eq!(net_v13.grid_feat_dim(), 20);
+        let out_shared = net_v13.forward(&obs26, Some(&cache_shared), 0);
+        let out_wta = net_v13.forward(&obs26, Some(&cache_wta), 0);
+        let out_pw = net_v13.forward(&obs26, Some(&cache_pw), 0);
+        for s in 0..4 {
+            assert!(out_shared.utility_residual[s].abs() <= 2.0 + 1e-6);
+            assert!(out_wta.utility_residual[s].abs() <= 2.0 + 1e-6);
+        }
+        // Cross-Simplex WTA (CardGamesIo100) runs utility_res_net (non-zero residual!)
+        assert!(out_wta.utility_residual.iter().any(|&v| v.abs() > 1e-4));
+        let expected_wta =
+            compose_utility_residual(out_wta.utility_residual, out_wta.base_u_rel, UtilityComposeMode::Simplex);
+        for s in 0..4 {
+            assert!((out_wta.value_rel[s] - expected_wta[s]).abs() < 1e-6);
+        }
+        // Logit Pairwise cache STILL bypasses Simplex residual without halving
+        assert_eq!(out_pw.utility_residual, [0.0; 4]);
+        assert_eq!(out_pw.value_rel, out_pw.base_u_rel);
+
+        // 3. grid_feat_dim=20 (`is_2c_active`): breaks C<->D symmetry at ply 0 (trick_idx==0),
+        //    preserves C<->D equivariance at ply 26 (trick_idx >= 1)!
+        let obs0 = sample_obs_at_ply(0);
+        let obs0_sw = swap_cd_obs(&obs0);
+        let o0 = net_v13.forward(&obs0, Some(&cache_shared), 0);
+        let o0_sw = net_v13.forward(&obs0_sw, Some(&cache_shared), 0);
+        let mut max_t0_diff = 0.0f32;
+        for c in 0..52usize {
+            let cs = swap_cd_card_idx(c);
+            max_t0_diff = max_t0_diff.max((o0.policy_logits[c] - o0_sw.policy_logits[cs]).abs());
+        }
+        assert!(
+            max_t0_diff > 1e-4,
+            "is_2c_active at trick 0 must distinguish 2C from 2D (diff={max_t0_diff})"
+        );
+
+        let obs26_sw = swap_cd_obs(&obs26);
+        let o26 = net_v13.forward(&obs26, Some(&cache_shared), 0);
+        let o26_sw = net_v13.forward(&obs26_sw, Some(&cache_shared), 0);
+        for c in 0..52usize {
+            let cs = swap_cd_card_idx(c);
+            let dp = (o26.policy_logits[c] - o26_sw.policy_logits[cs]).abs();
+            assert!(
+                dp < 0.03,
+                "at trick >= 1 (ply 26), is_2c_active==0 so C<->D equivariance must hold: c={c} diff={dp}"
+            );
         }
     }
 }

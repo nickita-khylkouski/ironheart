@@ -831,26 +831,54 @@ pub fn calibrate_utility_table(outcomes: &[([u8; 4], f64)]) -> Vec<u8> {
 /// terminal payoffs taken from `objective` (win/loss vs pairwise rank score).
 /// The PlayOK table is produced with the same Gen7 hand-outcome distribution
 /// via the `calibrate-utility --objective playok_pairwise` CLI.
+///
+/// Under PlayOK objectives (`PlayOkSharedFirst` / `PlayOkPairwise`), enables
+/// the optimal `-26` vs `+26` moon branch via [`calibrate_utility_table_with_rules`].
 pub fn calibrate_utility_table_with_objective(
     outcomes: &[([u8; 4], f64)],
     objective: MatchObjective,
 ) -> Vec<u8> {
-    // 1. Aggregate into canonical sorted multisets (normalizing raw moons to [0, 26, 26, 26]).
+    let allow_moon_minus_26 = matches!(
+        objective,
+        MatchObjective::PlayOkSharedFirst | MatchObjective::PlayOkPairwise
+    );
+    calibrate_utility_table_with_rules(outcomes, objective, allow_moon_minus_26)
+}
+
+/// Rules-aware utility table calibrator. When `allow_moon_minus_26` is true,
+/// moon outcomes evaluate BOTH `+26` (to the other 3 seats) and `-26` (from
+/// the shooter) at every `(r, g1, d2, d3)` state, picking the shooter's higher
+/// post-hand utility branch and solving the coupled `nr > r` transitions via
+/// outer Gauss-Seidel value iteration.
+pub fn calibrate_utility_table_with_rules(
+    outcomes: &[([u8; 4], f64)],
+    objective: MatchObjective,
+    allow_moon_minus_26: bool,
+) -> Vec<u8> {
+    // 1. Aggregate into canonical sorted multisets. When `allow_moon_minus_26`
+    //    is true, separate moon outcomes so each shooter evaluates -26 vs +26.
     let mut canonical: BTreeMap<[u8; 4], f64> = BTreeMap::new();
+    let mut moon_w_total = 0.0f64;
     let mut total_w = 0.0f64;
     for &(pts, w) in outcomes {
         if !w.is_finite() || w <= 0.0 {
             continue;
         }
         let sum = pts[0] as u16 + pts[1] as u16 + pts[2] as u16 + pts[3] as u16;
-        let key = if sum == 26 && pts.contains(&26) {
-            [0u8, 26, 26, 26]
+        let is_moon = (sum == 26 && pts.contains(&26))
+            || (sum == 78 && pts.iter().filter(|&&p| p == 26).count() == 3 && pts.contains(&0));
+        if is_moon && allow_moon_minus_26 {
+            moon_w_total += w;
         } else {
-            let mut s = pts;
-            s.sort_unstable();
-            s
-        };
-        *canonical.entry(key).or_insert(0.0) += w;
+            let key = if is_moon {
+                [0u8, 26, 26, 26]
+            } else {
+                let mut s = pts;
+                s.sort_unstable();
+                s
+            };
+            *canonical.entry(key).or_insert(0.0) += w;
+        }
         total_w += w;
     }
 
@@ -874,6 +902,12 @@ pub fn calibrate_utility_table_with_objective(
         return buf;
     }
 
+    let moon_w_per_seat = if allow_moon_minus_26 {
+        (moon_w_total / total_w) / 4.0
+    } else {
+        0.0
+    };
+
     // 2. Exact permutation averaging over all 24 seat permutations, deduplicated.
     let mut ordered_map: BTreeMap<[u8; 4], f64> = BTreeMap::new();
     for (tup, w) in canonical {
@@ -884,7 +918,7 @@ pub fn calibrate_utility_table_with_objective(
         }
     }
 
-    let mut all_outcomes: Vec<([i32; 4], f64)> = Vec::with_capacity(ordered_map.len());
+    let mut all_outcomes: Vec<([i32; 4], f64)> = Vec::with_capacity(ordered_map.len() + 4);
     let mut outcomes_x3_pos: Vec<([i32; 4], f64)> = Vec::new();
     let mut outcomes_x3_zero: Vec<([i32; 4], f64)> = Vec::new();
     for (x, w) in ordered_map {
@@ -894,6 +928,15 @@ pub fn calibrate_utility_table_with_objective(
             outcomes_x3_pos.push((xi, w));
         } else {
             outcomes_x3_zero.push((xi, w));
+        }
+    }
+    // In sudden death (r = 0), adding +26 to opponents and subtracting -26 from
+    // the shooter yield identical relative score gaps, so include moons in `all_outcomes`.
+    if moon_w_per_seat > 0.0 {
+        for shooter in 0..4 {
+            let mut m = [26i32; 4];
+            m[shooter] = 0;
+            all_outcomes.push((m, moon_w_per_seat));
         }
     }
 
@@ -1019,6 +1062,44 @@ pub fn calibrate_utility_table_with_objective(
         ),
     };
 
+    let eval_post_scores = |raw: [i32; 4], planes: &[Vec<[f64; 4]>]| -> [f64; 4] {
+        let (ns, ord) = sort4_i32(raw);
+        let pay = if ns[3] >= 100 {
+            settled_fractions(ns, &planes[0])
+        } else {
+            let nr = (100 - ns[3]).clamp(0, 100) as usize;
+            let plane_idx = nr.min(planes.len() - 1);
+            interp_3d_dp(
+                &planes[plane_idx],
+                &g1_lut,
+                &d2_lut,
+                &d3_lut,
+                ns[1] - ns[0],
+                ns[2] - ns[1],
+                ns[3] - ns[2],
+            )
+        };
+        let mut out = [0.0f64; 4];
+        for k in 0..4 {
+            out[ord[k]] = pay[k];
+        }
+        out
+    };
+
+    // Initial backward pass for r = 1..=100 (when allow_moon_minus_26 == false,
+    // this single pass is exact; when true, it bootstraps v[1..=100] with +26 moons
+    // before coupled -26/+26 outer value iteration).
+    let mut init_x3_pos = outcomes_x3_pos.clone();
+    let mut init_x3_zero = outcomes_x3_zero.clone();
+    if moon_w_per_seat > 0.0 {
+        for shooter in 0..3 {
+            let mut m = [26i32; 4];
+            m[shooter] = 0;
+            init_x3_pos.push((m, moon_w_per_seat));
+        }
+        init_x3_zero.push(([26, 26, 26, 0], moon_w_per_seat));
+    }
+
     for r in 1..=100usize {
         let d_val = 100 - r as i32;
         let mut vr = v[r - 1].clone();
@@ -1032,7 +1113,7 @@ pub fn calibrate_utility_table_with_objective(
             let mut acc = [0.0f64; 4];
 
             // Outcomes with x[3] > 0 strictly decrease r (nr < r).
-            for &(x, w) in &outcomes_x3_pos {
+            for &(x, w) in &init_x3_pos {
                 let (ns, ord) =
                     sort4_i32([a_val + x[0], b_val + x[1], c_val + x[2], d_val + x[3]]);
                 if ns[3] >= 100 {
@@ -1060,7 +1141,7 @@ pub fn calibrate_utility_table_with_objective(
 
             // Outcomes with x[3] == 0 may stay at nr == r.
             let mut self_trans: Vec<SelfTrans> = Vec::new();
-            for &(x, w) in &outcomes_x3_zero {
+            for &(x, w) in &init_x3_zero {
                 let (ns, ord) = sort4_i32([a_val + x[0], b_val + x[1], c_val + x[2], d_val]);
                 if ns[3] >= 100 {
                     let pay = settled_fractions(ns, &v[0]);
@@ -1134,6 +1215,92 @@ pub fn calibrate_utility_table_with_objective(
         }
 
         v.push(vr);
+    }
+
+    // 4b. Coupled -26 vs +26 moon value iteration across r = 1..=100.
+    //     When shooter == 3 chooses -26, max(scores) drops so nr > r; outer
+    //     Gauss-Seidel sweeps converge rapidly to the exact Bellman fixed point.
+    if allow_moon_minus_26 && moon_w_per_seat > 0.0 {
+        let mut next_vr = vec![[0.0f64; 4]; STRIDE_R];
+        for _outer in 0..60 {
+            let mut outer_max_diff = 0.0f64;
+            for r in 1..=100usize {
+                let d_val = 100 - r as i32;
+                for &(_, idx, g1, d2, d3) in &cells {
+                    let c_val = d_val - d3;
+                    let b_val = c_val - d2;
+                    let a_val = b_val - g1;
+                    let base_s = [a_val, b_val, c_val, d_val];
+                    let mut acc = [0.0f64; 4];
+
+                    for &(x, w) in &outcomes_x3_pos {
+                        let u = eval_post_scores(
+                            [a_val + x[0], b_val + x[1], c_val + x[2], d_val + x[3]],
+                            &v,
+                        );
+                        for k in 0..4 {
+                            acc[k] += w * u[k];
+                        }
+                    }
+                    for &(x, w) in &outcomes_x3_zero {
+                        let u = eval_post_scores(
+                            [a_val + x[0], b_val + x[1], c_val + x[2], d_val],
+                            &v,
+                        );
+                        for k in 0..4 {
+                            acc[k] += w * u[k];
+                        }
+                    }
+
+                    // Each shooter optimally picks +26 (to others) or -26 (from self).
+                    for shooter in 0..4 {
+                        let mut s_plus = base_s;
+                        for k in 0..4 {
+                            if k != shooter {
+                                s_plus[k] += 26;
+                            }
+                        }
+                        let mut s_minus = base_s;
+                        s_minus[shooter] -= 26;
+
+                        let u_plus = eval_post_scores(s_plus, &v);
+                        let u_minus = eval_post_scores(s_minus, &v);
+
+                        let diff = u_plus[shooter] - u_minus[shooter];
+                        let pick_plus = if diff > 1e-9 {
+                            true
+                        } else if diff < -1e-9 {
+                            false
+                        } else {
+                            let min_opp = (0..4)
+                                .filter(|&i| i != shooter)
+                                .map(|i| base_s[i])
+                                .min()
+                                .unwrap_or(base_s[shooter]);
+                            base_s[shooter] <= min_opp
+                        };
+                        let chosen = if pick_plus { u_plus } else { u_minus };
+                        for k in 0..4 {
+                            acc[k] += moon_w_per_seat * chosen[k];
+                        }
+                    }
+
+                    let res = enforce_symmetry_dp(acc, g1, d2, d3);
+                    let old = v[r][idx];
+                    for k in 0..4 {
+                        let diff = (res[k] - old[k]).abs();
+                        if diff > outer_max_diff {
+                            outer_max_diff = diff;
+                        }
+                    }
+                    next_vr[idx] = res;
+                }
+                v[r].copy_from_slice(&next_vr);
+            }
+            if outer_max_diff < 1e-8 {
+                break;
+            }
+        }
     }
 
     // 5. Extract the 16 R_AXIS slices and pack little-endian [u16; 3] per cell.
@@ -1578,5 +1745,45 @@ mod tests {
                 assert_eq!(delta, [-26, 0, 0, 0], "scores={scores:?}");
             }
         }
+    }
+
+    #[test]
+    fn calibrate_playok_minus_26_moon_branch() {
+        let outcomes = [
+            ([26u8, 0, 0, 0], 0.15),
+            ([0, 0, 13, 13], 0.25),
+            ([0, 4, 9, 13], 0.30),
+            ([2, 6, 8, 10], 0.30),
+        ];
+        let table_plus =
+            calibrate_utility_table_with_rules(&outcomes, MatchObjective::PlayOkPairwise, false);
+        let table_minus =
+            calibrate_utility_table_with_rules(&outcomes, MatchObjective::PlayOkPairwise, true);
+        assert_eq!(table_minus.len(), UTILITY_TABLE_BYTES);
+
+        // At [10, 60, 88, 92] (target 100), trailing players shooting the moon prefer -26
+        // instead of +26 (which busts themselves / hands 1st place to seat 0).
+        // Under allow_moon_minus_26, trailing seats gain comeback equity vs +26-only!
+        let u_plus = lookup_utility_with_table(
+            &table_plus,
+            [10, 60, 88, 92],
+            100,
+            MatchObjective::PlayOkPairwise,
+        );
+        let u_minus = lookup_utility_with_table(
+            &table_minus,
+            [10, 60, 88, 92],
+            100,
+            MatchObjective::PlayOkPairwise,
+        );
+        let sum_minus: f32 = u_minus.iter().sum();
+        assert!(
+            (99.80..=100.001).contains(&sum_minus),
+            "Live PlayOkPairwise utilities must satisfy Korf [99.80, 100.0] invariant: {u_minus:?} (sum={sum_minus})"
+        );
+        assert!(
+            u_minus[3] > u_plus[3] + 0.05,
+            "Trailer should benefit from -26 moon option: minus={u_minus:?} vs plus={u_plus:?}"
+        );
     }
 }

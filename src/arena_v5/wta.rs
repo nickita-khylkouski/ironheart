@@ -1623,7 +1623,7 @@ mod tests {
         assert!(
             !control.engine.cfg.belief_mix_adaptive && candidate.engine.cfg.belief_mix_adaptive
         );
-        assert!(control.engine.cfg.belief_mix_linear && candidate.engine.cfg.belief_mix_linear);
+        assert!(!control.engine.cfg.belief_mix_linear && candidate.engine.cfg.belief_mix_linear);
         let mut linear_off = Arm {
             engine: production_gm("gm", WTA, true, true),
             moon: choose_moon_option,

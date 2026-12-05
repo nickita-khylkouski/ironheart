@@ -1,6 +1,7 @@
 """Fast CPU unit tests (<5s) for `PassSetTransformerV4` Teacher & `PassNetV4Student`."""
 from __future__ import annotations
 
+import math
 import sys
 import time
 from pathlib import Path
@@ -93,10 +94,15 @@ def test_286_triple_lexicographic_and_permutation_parity():
 
 
 def test_pass_v4_exact_cd_suit_equivariance():
-    """Verify `PassSetTransformerV4` is strictly mathematically equivariant under Clubs <-> Diamonds swap."""
+    """Verify `PassSetTransformerV4` is strictly equivariant under Clubs <-> Diamonds swap:
+    - All 52 cards when `strict_cd_equivariant=True, include_is_2c=False` (legacy v12 ABI), and
+    - All hands without 2♣/2♦ when `strict_cd_equivariant=True, include_is_2c=True` (PassV5 default).
+    """
     torch.manual_seed(23)
-    cfg = pv4.PassV4TeacherConfig(d_model=256, n_heads=4, d_ff=768, n_layers=3, strict_cd_equivariant=True)
-    model = pv4.PassSetTransformerV4(cfg).eval()
+    cfg_52 = pv4.PassV4TeacherConfig(
+        d_model=256, n_heads=4, d_ff=768, n_layers=3, strict_cd_equivariant=True, include_is_2c=False
+    )
+    model_52 = pv4.PassSetTransformerV4(cfg_52).eval()
 
     # Craft diverse hands including 2♣, 2♦, club void, diamond void, Q♠, and random deals
     pre_hands, pass_dir, match_scores = _make_pass_batch(batch_size=12, seed=99)
@@ -114,8 +120,8 @@ def test_pass_v4_exact_cd_suit_equivariance():
     )
 
     with torch.no_grad():
-        out_orig = model(t_inp)
-        out_swp = model(swp_inp)
+        out_orig = model_52(t_inp)
+        out_swp = model_52(swp_inp)
 
     aligned_scores = out_swp.scores.gather(1, tri_perm)
     aligned_centered = out_swp.centered_scores.gather(1, tri_perm)
@@ -131,9 +137,27 @@ def test_pass_v4_exact_cd_suit_equivariance():
     assert util_err < 1e-5, f"C<->D util_pred equivariance err={util_err}"
     assert ctx_err < 1e-5, f"C<->D ctx_emb invariance err={ctx_err}"
 
+    # PassV5 default (include_is_2c=True): exact C<->D equivariance on hands without 2♣ (0) or 2♦ (13)
+    model_v5 = pv4.PassSetTransformerV4(
+        pv4.PassV4TeacherConfig(d_model=128, n_heads=2, d_ff=256, n_layers=2, strict_cd_equivariant=True, include_is_2c=True)
+    ).eval()
+    h_no2 = torch.tensor([[1, 2, 10, 14, 15, 24, 26, 27, 36, 39, 40, 49, 51]], dtype=torch.long)
+    swp_no2, _, perm_no2 = pv4.swap_cd_hand_and_triple_perm(h_no2)
+    mk_inp = lambda h: pv4.PassTeacherInputs(
+        hand_cards_13=h,
+        pass_dir=torch.tensor([1]),
+        scores_rel=torch.tensor([[15.0, 25.0, 40.0, 55.0]]),
+        target_score=torch.tensor([75.0]),
+        rules_id=torch.tensor([3]),
+        allow_moon_minus_26=torch.tensor([1.0]),
+        qs_breaks_hearts=torch.tensor([1.0]),
+    )
+    with torch.no_grad():
+        o1 = model_v5(mk_inp(h_no2))
+        o2 = model_v5(mk_inp(swp_no2))
+    assert (o1.scores - o2.scores.gather(1, perm_no2)).abs().max().item() < 1e-5
+
     # Verify non-trivial minor-suit discrimination: swapping ONLY one card's minor suit changes scores!
-    # Construct two hands that differ ONLY by moving K♣ -> K♦ (same minor counts? no, test C-C vs C-D pair!)
-    # Hand A: 2♣, 3♣, 4♦, 5♦ + 9 spades/hearts; Hand B: 2♣, 5♣, 4♦, 3♦ + same 9 spades/hearts
     h_a = torch.tensor([[0, 1, 15, 16, 26, 27, 28, 29, 36, 39, 40, 41, 42]], dtype=torch.long)
     h_b = torch.tensor([[0, 3, 14, 15, 26, 27, 28, 29, 36, 39, 40, 41, 42]], dtype=torch.long)
     inp_a = pv4.PassTeacherInputs(
@@ -155,7 +179,7 @@ def test_pass_v4_exact_cd_suit_equivariance():
         qs_breaks_hearts=inp_a.qs_breaks_hearts,
     )
     with torch.no_grad():
-        diff_same_vs_cross = (model(inp_a).scores - model(inp_b).scores).abs().max().item()
+        diff_same_vs_cross = (model_52(inp_a).scores - model_52(inp_b).scores).abs().max().item()
     assert diff_same_vs_cross > 1e-3, "SuitPoolMix must distinguish same-minor vs cross-minor holdings"
 
 
@@ -396,7 +420,319 @@ def test_parameter_counts_and_sizes():
     assert sc_bytes < 800_000, f"Compat student .ihbn too large: {sc_bytes}"
 
 
+def test_pass_v5_is_2c_distinguishability():
+    """Verify PassV5 default (`include_is_2c=True`) distinguishes 2♣ from 2♦ even when `strict_cd_equivariant=True`."""
+    torch.manual_seed(77)
+    cfg = pv4.PassV4TeacherConfig(
+        d_model=128, n_heads=2, d_ff=256, n_layers=2, strict_cd_equivariant=True, include_is_2c=True
+    )
+    model = pv4.PassSetTransformerV4(cfg).eval()
+
+    # Hand with 2♣ (0) and NO 2♦ (13); C<->D swap turns 2♣ -> 2♦!
+    h_with_2c = torch.tensor([[0, 2, 5, 14, 16, 26, 27, 36, 39, 40, 41, 49, 51]], dtype=torch.long)
+    h_with_2d, _, tri_perm = pv4.swap_cd_hand_and_triple_perm(h_with_2c)
+    assert bool((h_with_2c == 0).any()) and not bool((h_with_2d == 0).any())
+    assert bool((h_with_2d == 13).any())
+
+    def _mk(h: torch.Tensor) -> pv4.PassTeacherInputs:
+        return pv4.PassTeacherInputs(
+            hand_cards_13=h,
+            pass_dir=torch.tensor([0]),
+            scores_rel=torch.tensor([[10.0, 20.0, 30.0, 40.0]]),
+            target_score=torch.tensor([75.0]),
+            rules_id=torch.tensor([3]),
+            allow_moon_minus_26=torch.tensor([1.0]),
+            qs_breaks_hearts=torch.tensor([1.0]),
+        )
+
+    with torch.no_grad():
+        out_2c = model(_mk(h_with_2c))
+        out_2d = model(_mk(h_with_2d))
+    diff = (out_2c.scores - out_2d.scores.gather(1, tri_perm)).abs().max().item()
+    assert diff > 1e-3, f"PassV5 must distinguish 2♣ from 2♦, got max_diff={diff}"
+
+
+def test_pass_v5_abs_gap_non_redundancy():
+    """Verify `_build_score_context_feats` replaces redundant `rel_gap==-rel_s` with non-redundant `abs_gap` + `bust_danger`."""
+    torch.manual_seed(88)
+    model = pv4.PassSetTransformerV4(
+        pv4.PassV4TeacherConfig(d_model=128, n_heads=2, d_ff=256, n_layers=2, use_abs_gap_score_ctx=True)
+    ).eval()
+
+    hc13 = torch.tensor([[0, 2, 5, 14, 16, 26, 27, 36, 39, 40, 41, 49, 51]], dtype=torch.long)
+    # Identical relative score differences [-7.5, -2.5, +2.5, +7.5], totally different bust proximity at tgt=75!
+    inp_early = pv4.PassTeacherInputs(
+        hand_cards_13=hc13,
+        pass_dir=torch.tensor([1]),
+        scores_rel=torch.tensor([[0.0, 5.0, 10.0, 15.0]]),
+        target_score=torch.tensor([75.0]),
+        rules_id=torch.tensor([3]),
+        allow_moon_minus_26=torch.tensor([1.0]),
+        qs_breaks_hearts=torch.tensor([1.0]),
+    )
+    inp_bust = pv4.PassTeacherInputs(
+        hand_cards_13=hc13,
+        pass_dir=torch.tensor([1]),
+        scores_rel=torch.tensor([[55.0, 60.0, 65.0, 70.0]]),
+        target_score=torch.tensor([75.0]),
+        rules_id=torch.tensor([3]),
+        allow_moon_minus_26=torch.tensor([1.0]),
+        qs_breaks_hearts=torch.tensor([1.0]),
+    )
+
+    f_early = model._build_score_context_feats(inp_early)
+    f_bust = model._build_score_context_feats(inp_bust)
+    assert f_early.shape == (1, pv4.NUM_SCORE_CTX_FEATS) == (1, 20)
+
+    # Confirm rel_s (dims 4:8) is identical while abs_gap (dims 8:12) and bust_danger (dims 12:16) differ strongly!
+    assert torch.allclose(f_early[:, 4:8], f_bust[:, 4:8], atol=1e-6)
+    assert not torch.allclose(f_early[:, 8:12], -f_early[:, 4:8], atol=1e-2), "abs_gap must NOT equal -rel_s!"
+    assert (f_early[:, 8:12] - f_bust[:, 8:12]).abs().min().item() > 0.4
+    assert torch.equal(f_early[:, 12:16], torch.zeros((1, 4)))
+    assert torch.equal(f_bust[:, 12:16], torch.ones((1, 4)))
+
+    with torch.no_grad():
+        s_early = model(inp_early).scores
+        s_bust = model(inp_bust).scores
+    assert (s_early - s_bust).abs().max().item() > 1e-3
+
+
+def test_pass_v5_post_pass_delta_features():
+    """Analytically spot-check exact 286-triple post-pass structural delta features Δ(i,j,k)."""
+    # Hand (13 cards):
+    #   Clubs (2):    2♣ (0), 5♣ (3)
+    #   Diamonds (2): 3♦ (14), K♦ (24)
+    #   Spades (4):   2♠ (26), Q♠ (36), K♠ (37), A♠ (38)  (only 1 spade below Q♠!)
+    #   Hearts (5):   2♥ (39), J♥ (48), Q♥ (49), K♥ (50), A♥ (51)
+    hc13 = torch.tensor([[0, 3, 14, 24, 26, 36, 37, 38, 39, 48, 49, 50, 51]], dtype=torch.long)
+    deltas = pv4.compute_post_pass_delta_features(hc13, include_is_2c=True)
+    assert deltas.shape == (1, 286, pv4.NUM_POST_PASS_DELTA_FEATS)
+    assert torch.isfinite(deltas).all()
+
+    # Case 1: Pass (2♣, 5♣, Q♠) -> clubs newly void (1 void), passed_2c=1, passed_qs=1, kept A♠/K♠ unprotected (1 low spade < 2)!
+    t1 = int(pv4.canonical_triple_index_of_cards(hc13, torch.tensor([[0, 3, 36]])).item())
+    d1 = deltas[0, t1]
+    assert abs(float(d1[0]) - 1.0 / 3.0) < 1e-6  # n_voids_created / 3
+    assert float(d1[1]) == 1.0                   # minor_void_created (C void)
+    assert float(d1[2]) == 1.0                   # non_spade_void_created
+    assert float(d1[4]) == 0.0 and float(d1[5]) == 1.0  # kept_2c=0, passed_2c=1
+    assert float(d1[7]) == 1.0                   # passed_qs=1
+    assert float(d1[8]) == 0.0                   # kept_qs_unprot=0
+    assert float(d1[9]) == 1.0 and float(d1[10]) == 1.0  # kept_as_unprot=1, kept_ks_unprot=1 (only 1 low spade!)
+    assert float(d1[11]) > 0.9                   # spade_guard_deficit = clamp((4-1)/3, 0, 1) = 1.0
+
+    # Case 2: Pass (5♣, 3♦, K♦) -> diamonds void + kept 2♣ as singleton club!
+    t2 = int(pv4.canonical_triple_index_of_cards(hc13, torch.tensor([[3, 14, 24]])).item())
+    d2 = deltas[0, t2]
+    assert float(d2[1]) == 1.0                   # diamond void
+    assert float(d2[4]) == 1.0                   # kept_2c=1
+    assert float(d2[6]) == 1.0                   # kept_2c_singleton_club=1!
+    assert float(d2[8]) == 1.0                   # kept Q♠ with only 1 low spade (<3) -> unprotected!
+
+    # Case 3: Pass (Q♥, K♥, A♥) -> high-heart delta == -1.0, kept_hi_hearts == 0, kept_hi_heart_exposure == 0
+    t3 = int(pv4.canonical_triple_index_of_cards(hc13, torch.tensor([[49, 50, 51]])).item())
+    d3 = deltas[0, t3]
+    assert abs(float(d3[13]) - 0.0) < 1e-6       # kept_hi_hearts = 0
+    assert abs(float(d3[15]) - 0.0) < 1e-6       # kept_hi_heart_exposure = 0
+    assert abs(float(d3[16]) - (-1.0)) < 1e-6    # delta_hi_hearts = -3/3 = -1.0
+
+    # Case 4: Pass (2♣, 5♣, 2♥) -> kept hearts are ALL high (J♥, Q♥, K♥, A♥, zero 2♥..8♥) + high moon viability!
+    t4 = int(pv4.canonical_triple_index_of_cards(hc13, torch.tensor([[0, 3, 39]])).item())
+    d4 = deltas[0, t4]
+    assert float(d4[17]) == 1.0                  # kept_hearts_all_high=1
+    assert float(d4[21]) == 1.0                  # kept_heart_honor_ctrl = 4/4
+    assert float(d4[22]) == 1.0                  # kept_spade_boss_ctrl = 3/3
+    assert float(d4[23]) > 0.75                  # high moon_viability_score!
+
+    # Case 5: include_is_2c=False zeroes dims 4..6 for strict 52-card C<->D equivariance
+    deltas_no2c = pv4.compute_post_pass_delta_features(hc13, include_is_2c=False)
+    assert torch.equal(deltas_no2c[:, :, 4:7], torch.zeros((1, 286, 3)))
+
+
+def test_pass_v5_trainer_cpu_smoke(tmp_path: Path | None = None):
+    """End-to-end fast CPU smoke test of `train_pass_v5.py` (CRN Q♠-stratified + V4C + Student .ihbn + Diagnostics)."""
+    import tempfile
+    import train_pass_v5 as tp5
+
+    # 1) Verify Q♠-stratified CRN world placement (exact 1/3 per opponent seat when seat 0 lacks Q♠)
+    dev = torch.device("cpu")
+    gen = torch.Generator(device=dev).manual_seed(123)
+    pre_hands, _, _ = deal_hands_gpu(16, dev, rules_id=3, target_score=75, generator=gen)
+    my_hands = pre_hands[:, 0, :]
+    worlds = tp5.sample_qs_stratified_crn_worlds(my_hands, n_worlds=12, generator=gen)
+    assert worlds.shape == (16, 12, 4, 52)
+    assert torch.equal(worlds.sum(dim=3), torch.full((16, 12, 4), 13))
+    assert torch.equal(worlds.sum(dim=2), torch.ones((16, 12, 52), dtype=torch.long))
+    for b in range(16):
+        if not bool(my_hands[b, pv4.QS_INDEX]):
+            qs_counts = worlds[b, :, 1:, pv4.QS_INDEX].sum(dim=0).tolist()
+            assert qs_counts == [4, 4, 4], f"Expected exact [4, 4, 4] Q♠ stratification, got {qs_counts}"
+
+    # 2) Verify 24-candidate selection returns strictly distinct indices per deal
+    pdir = torch.arange(16, dtype=torch.long) % 3
+    mscores = tp5.sample_realistic_match_scores(16, 75, dev, generator=gen)
+    _, _, _, hc13 = pv4.extract_pass_v4_inputs(pre_hands, 0, pdir, mscores)
+    cands = tp5.select_pass_v5_candidates(
+        hc13, torch.randn((16, 286)), pdir, k_model=12, k_tactical=6, k_random=6, explore_eps=0.1, generator=gen
+    )
+    assert cands.shape == (16, 24)
+    for b in range(16):
+        assert len(set(cands[b].tolist())) == 24
+
+    # 3) Run full PassV5 CPU smoke pipeline -> verify Teacher ckpt, Student .ihbn (ARCH_ID_PASS_V4), and diagnostics
+    work_dir = Path(tmp_path) if tmp_path is not None else Path(tempfile.mkdtemp(prefix="pass_v5_test_"))
+    cfg = tp5.build_smoke_config(seed=321)
+    summary = tp5.train_pass_v5(
+        cfg,
+        v4c_ckpt=None,
+        human_bundle_path=None,
+        out_dir=work_dir,
+        out_ihbn=work_dir / "pass_v5_smoke.ihbn",
+        smoke=True,
+        device=dev,
+    )
+    assert math.isfinite(summary["initial_loss"]) and math.isfinite(summary["final_loss"])
+    assert (work_dir / "pass_v5_teacher.pt").exists()
+    ihbn_file = work_dir / "pass_v5_smoke.ihbn"
+    assert ihbn_file.exists()
+    parsed = pv4.read_ihbn_pass_v4(ihbn_file.read_bytes())
+    assert parsed["arch_id"] == pv4.ARCH_ID_PASS_V4
+    assert len(parsed["descriptors"]) == 8
+    assert summary["distill"]["int8_parity_max_diff"] < 1e-4
+    for d_name in ("Left", "Right", "Across"):
+        assert d_name in summary["validation"]["teacher_dir_diag"]
+        assert d_name in summary["validation"]["student_dir_diag"]
+        for key in ("qs_pass_rate", "qs_unprot_pass_rate", "as_unprot_pass_rate", "ks_unprot_pass_rate"):
+            assert key in summary["validation"]["student_dir_diag"][d_name]
+
+
+def test_export_v4_ihbn_distill_primitives():
+    """Verify export_v4_ihbn.py Phase 0C-2 fixes: detached base_u parity, C<->D trick>=1 swap, value support masks, OP_META_U32[16]/[17]."""
+    import export_v4_ihbn as ev4
+    from arch_v4_transformer import PlayNetV4Student, V4StudentConfig
+    from arch_v4_variants import SuitEquivariantAxialHybrid, V4CConfig
+    from gpu_env import (
+        apply_passes_gpu,
+        encode_play_obs_gpu,
+        heuristic_pass_gpu,
+        heuristic_play_gpu,
+        legal_mask_gpu,
+        step_gpu,
+    )
+    from gpu_search import GPUUtilityTable, outcome_context_gpu
+
+    dev = torch.device("cpu")
+    torch.manual_seed(19)
+
+    # 1) Detached base_u forward matches INT8 Rust-mirror v4_student_int8_forward with exact parity
+    util_table = GPUUtilityTable().to(dev)
+    pre_hands, pdir, mscores = deal_hands_gpu(4, dev, rules_id=3, target_score=75)
+    passes = heuristic_pass_gpu(pre_hands, pdir)
+    state = apply_passes_gpu(pre_hands, pdir, passes, mscores, rules_id=3, target_score=75)
+    for _ in range(4):
+        step_gpu(state, heuristic_play_gpu(state, legal_mask_gpu(state)))
+    actor = state.current_actor
+    octx = outcome_context_gpu(state, seat=actor)
+
+    student = PlayNetV4Student(
+        V4StudentConfig(bag_d=64, trick_bag_d=64, h1=64, h2=64, h3=64, util_hidden=64, util_res_flags=1)
+    ).eval()
+    student.qat = True
+    raw, meta_s = ev4.export_v4_student_ihbn(student, rules_id=3)
+    parsed = ev4.read_ihbn_v4(raw)
+    assert meta_s["util_res_flags"] == 1
+    assert parsed["arch_id"] == ev4.ARCH_ID_PLAY_V4
+    assert int(parsed["descriptors"][-1]["words"][0]) == 1 if parsed["descriptors"][-1]["op"] == ev4.OP_META_U32 else True
+
+    legal = legal_mask_gpu(state)
+    d208, s106, tac24, _ = encode_play_obs_gpu(state, seat=actor, legal_mask=legal)
+    tr_sp = torch.zeros((4, 52), dtype=torch.long)
+    sctx = torch.randn((4, 16))
+    sctx_orig = sctx.clone()
+    scores_rel = mscores.float()
+    dom_b = torch.ones((4, 52, 3), dtype=torch.bool)
+
+    with torch.no_grad():
+        s_out, base_u = ev4._forward_v4_student_with_base_u(
+            student,
+            d208,
+            s106,
+            tac24,
+            tr_sp=tr_sp,
+            sctx=sctx,
+            octx=octx,
+            scores_rel=scores_rel,
+            target_score=75,
+            util_table=util_table,
+            rules_id=3,
+            legal_mask=legal,
+            domain_mask=dom_b,
+            use_base_u=True,
+            n_u_samples=16,
+        )
+        assert base_u is not None and base_u.shape == (4, 4)
+        assert not base_u.requires_grad
+        assert torch.equal(sctx, sctx_orig), "Input score_ctx must not be mutated in-place"
+        assert (s_out.utility_pred >= 0.0).all() and (s_out.utility_pred <= 1.0).all()
+
+    # 2) Value support masks properly disallow impossible moon seats when 2 players have hearts
+    octx_two = {k: v.clone() for k, v in octx.items()}
+    octx_two["h"] = torch.tensor([[2, 1, 0, 0], [0, 0, 0, 0], [0, 5, 0, 0], [1, 0, 1, 0]], dtype=torch.long)
+    octx_two["table_hearts"] = torch.zeros(4, dtype=torch.long)
+    octx_two["queen_completed"] = torch.tensor([-1, -1, 1, -1], dtype=torch.long)
+    octx_two["queen_bundled"] = torch.zeros(4, dtype=torch.bool)
+    cls_ok, comp_ok = ev4.compute_value_support_masks(octx_two, ev4.ValueLossGPU().to(dev))
+    assert cls_ok.shape == (4, 5) and comp_ok.shape == (4, 144)
+    assert cls_ok[0].tolist() == [True, False, False, False, False]
+    assert cls_ok[3].tolist() == [True, False, False, False, False]
+    assert cls_ok[2].tolist() == [True, False, True, False, False]
+
+    # 3) _swap_cd_distill_student_batch: trick==0 untouched, trick>=1 exact involution!
+    B = 4
+    dom_u8 = torch.full((B, 52), 7, dtype=torch.uint8)
+    owner = torch.zeros((B, 52), dtype=torch.long)
+    t_pol = torch.randn((B, 52))
+    t_bel = torch.randn((B, 52, 3))
+    trick_idx = torch.tensor([0, 0, 3, 7], dtype=torch.long)
+    flip_all = torch.ones((B,), dtype=torch.bool)
+    swp1 = ev4._swap_cd_distill_student_batch(
+        d208, s106, tac24, tr_sp, legal, dom_b, dom_u8, owner, t_pol, t_bel, trick_idx, flip_all
+    )
+    # Trick 0 rows (0, 1) must be 100% untouched!
+    assert torch.equal(swp1[0][:2], d208[:2])
+    assert torch.equal(swp1[8][:2], t_pol[:2])
+    # Trick >= 1 rows (2, 3) must be an exact involution under a second C<->D swap!
+    swp2 = ev4._swap_cd_distill_student_batch(*swp1, trick_idx, flip_all)
+    assert torch.allclose(swp2[0], d208)
+    assert torch.equal(swp2[1], s106)
+    assert torch.allclose(swp2[2], tac24)
+    assert torch.equal(swp2[4], legal)
+    assert torch.allclose(swp2[8], t_pol)
+    assert torch.allclose(swp2[9], t_bel)
+
+    # 4) export_v4c_axial_ihbn writes OP_META_U32[16]=util_res_flags and [17]=grid_feat_dim
+    v4c = SuitEquivariantAxialHybrid(
+        V4CConfig(
+            d_model=64,
+            n_heads=1,
+            d_ff=128,
+            n_stem_blocks=1,
+            n_axial_layers=1,
+            n_hist_layers=1,
+            n_card_layers=1,
+            utility_hidden=64,
+        )
+    ).eval()
+    v4c.use_base_u_residual = True
+    raw_v4c, meta_v4c = ev4.export_v4c_axial_ihbn(v4c, rules_id=3)
+    parsed_v4c = ev4.read_ihbn_v4(raw_v4c)
+    meta_u32 = parsed_v4c["descriptors"][0]["words"]
+    assert int(meta_u32[16]) == 1 and meta_v4c["util_res_flags"] == 1
+    assert int(meta_u32[17]) == int(v4c.grid_in_proj.weight.shape[1]) and meta_v4c["grid_feat_dim"] == int(v4c.grid_in_proj.weight.shape[1])
+
+
 if __name__ == "__main__":
+    import math
     t0 = time.perf_counter()
     tests = [
         test_286_triple_lexicographic_and_permutation_parity,
@@ -406,6 +742,11 @@ if __name__ == "__main__":
         test_student_warm_start_qat_and_ihbn_parity,
         test_pass_v4_smoke_loss_and_gradients,
         test_parameter_counts_and_sizes,
+        test_pass_v5_is_2c_distinguishability,
+        test_pass_v5_abs_gap_non_redundancy,
+        test_pass_v5_post_pass_delta_features,
+        test_pass_v5_trainer_cpu_smoke,
+        test_export_v4_ihbn_distill_primitives,
     ]
     for fn in tests:
         fn()

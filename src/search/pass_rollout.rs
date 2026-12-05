@@ -697,25 +697,11 @@ pub(crate) fn eval_candidates_root_tf(
         let out = tf.eval_root_tl(&obs, Some(&cache), view.seat);
         let utility = f64::from(out.value_rel[0]) * scale;
 
-        // Extract predicted self-moon and opp-moon probabilities from the 5-way moon head.
-        let vl = &out.value_logits[..5];
-        let m = vl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let (own_moon_prob, conc_moon_prob) = if m.is_finite() {
-            let mut exps = [0.0f64; 5];
-            let mut sum = 0.0f64;
-            for i in 0..5 {
-                let e = f64::from((vl[i] - m).exp());
-                exps[i] = e;
-                sum += e;
-            }
-            if sum > 0.0 {
-                (exps[1] / sum, (exps[2] + exps[3] + exps[4]) / sum)
-            } else {
-                (0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0)
-        };
+        // Extract calibrated self-moon and opp-moon probabilities masked by moon_eligible().
+        let ctx = crate::bots::nnue::outcome_context_from_view_precise(&pv);
+        let probs = crate::search::pimc::masked_moon_class_probs(&out.value_logits[..5], &ctx);
+        let own_moon_prob = probs[1];
+        let conc_moon_prob = probs[2] + probs[3] + probs[4];
 
         RootTfWorldOutcome {
             utility,
@@ -910,7 +896,13 @@ fn eval_single_rollout(
                         let proved = bot.leaf_exact_sweep(&pv);
                         if bot.cfg.neural_value_exact_sweep {
                             if let Some(u) = proved {
-                                return finish(u[seat] as f64, None, false, false, None, t0_val);
+                                let rem: u8 = 26u8.saturating_sub(st.hand_points.iter().sum());
+                                let mut raw = st.hand_points;
+                                raw[st.trick_leader] = raw[st.trick_leader].saturating_add(rem);
+                                let (_, shooter) = score_hand(raw);
+                                let own_m = shooter == Some(seat);
+                                let conc_m = shooter.is_some_and(|s| s != seat);
+                                return finish(u[seat] as f64, None, own_m, conc_m, None, t0_val);
                             }
                         }
                         let v = eval_neural_value_utility(net, &pv, seat);
@@ -927,7 +919,8 @@ fn eval_single_rollout(
                 if let Some(vals) =
                     with_thread_local_solver(2_000, |solver| solver.solve_value_fast(&eg, 2_000))
                 {
-                    return finish(vals[seat] as f64, None, false, false, leaf_val, t0_val);
+                    let (own_m, conc_m) = dd_leaf_moon_flags(&st, seat, vals);
+                    return finish(vals[seat] as f64, None, own_m, conc_m, leaf_val, t0_val);
                 }
             }
             if st.trick_idx == 11 {
@@ -936,7 +929,8 @@ fn eval_single_rollout(
                 if let Some(vals) =
                     with_thread_local_solver(3_000, |solver| solver.solve_value_fast(&eg, 3_000))
                 {
-                    return finish(vals[seat] as f64, None, false, false, leaf_val, t0_val);
+                    let (own_m, conc_m) = dd_leaf_moon_flags(&st, seat, vals);
+                    return finish(vals[seat] as f64, None, own_m, conc_m, leaf_val, t0_val);
                 }
             }
         }
@@ -991,6 +985,185 @@ fn eval_single_rollout(
         leaf_val,
         t0_val,
     )
+}
+
+/// Recover exact `(own_moon, conc_moon)` flags at an endgame DD leaf (`trick_idx == 10` or `11`).
+/// Fast path returns `(false, false)` whenever `>= 2` seats have already scored or when `vals`
+/// does not match any eligible shooter's moon settlement vector. Only on a live moon match does
+/// it step the remaining `<= 3` tricks under exact `EndgameSolver::best_move`.
+pub(crate) fn dd_leaf_moon_flags(st: &HandState, seat: usize, vals: [f32; 4]) -> (bool, bool) {
+    let mut scorers = 0usize;
+    let mut sole = 0usize;
+    for s in 0..4 {
+        if st.hand_points[s] > 0 {
+            scorers += 1;
+            sole = s;
+        }
+    }
+    if scorers >= 2 {
+        return (false, false);
+    }
+    let mut any_match = false;
+    for shooter in 0..4 {
+        if scorers == 1 && shooter != sole {
+            continue;
+        }
+        let mut raw = [0u8; 4];
+        raw[shooter] = 26;
+        let moon_u = hand_outcome_utility_with_rules(
+            st.match_scores,
+            raw,
+            st.target_score,
+            st.objective,
+            st.allow_moon_minus_26,
+        );
+        if (0..4).all(|p| (vals[p] - moon_u[p]).abs() < 1e-3) {
+            any_match = true;
+            break;
+        }
+    }
+    if !any_match {
+        return (false, false);
+    }
+    let mut cur = st.clone();
+    let solved = with_thread_local_solver(4_000, |solver| {
+        while !cur.is_finished() {
+            let p = cur.current_player();
+            let pv = cur.view_for(p);
+            let eg = EndgameState::from_determinized(&pv, cur.hands);
+            solver.reset_nodes();
+            let Some((mv, _)) = solver.best_move(&eg) else {
+                return false;
+            };
+            cur.play_card(mv);
+        }
+        true
+    });
+    if solved {
+        let (_, shooter) = score_hand(cur.hand_points);
+        (shooter == Some(seat), shooter.is_some_and(|s| s != seat))
+    } else if scorers == 1 {
+        (sole == seat, sole != seat)
+    } else {
+        (false, false)
+    }
+}
+
+/// Paired control-variate / correlation-discounted fusion inputs for MC rollouts (`N` worlds)
+/// and RootTF (`M` worlds) evaluated on overlapping CRN worlds `0..min(N, M)`.
+///
+/// Eliminates double-counting of shared worlds:
+/// - When `M > N`: returns CV-adjusted `cv_mc` with variance-reduced `eff_n`, and `tf_means = None, adj_tf_w = 0.0`.
+/// - When `0 < M <= N`: returns `mc_means`, `N`, sampling-drift-corrected `cv_tf`, and
+///   correlation-discounted `adj_tf_w = tf_equiv_worlds * (1 - rho^2 * M / N).max(0.0)`.
+pub(crate) fn paired_cv_fusion_inputs(
+    active: &[usize],
+    mc_u_vals: &[Vec<f64>],
+    tf_u_vals: Option<&[Vec<f64>]>,
+    tf_equiv_worlds: f64,
+    num_cands: usize,
+) -> (Vec<f64>, usize, Option<Vec<f64>>, f64) {
+    let mc_means: Vec<f64> = (0..num_cands)
+        .map(|c| mean_unweighted(&mc_u_vals[c]))
+        .collect();
+    let n_mc = active
+        .iter()
+        .map(|&c| mc_u_vals[c].len())
+        .min()
+        .unwrap_or(0);
+
+    let Some(tf_vals) = tf_u_vals else {
+        return (mc_means, n_mc, None, 0.0);
+    };
+    if tf_equiv_worlds <= 0.0 {
+        return (mc_means, n_mc, None, 0.0);
+    }
+    let m_tf = active
+        .iter()
+        .map(|&c| tf_vals[c].len())
+        .min()
+        .unwrap_or(0);
+    if m_tf == 0 {
+        return (mc_means, n_mc, None, 0.0);
+    }
+    let tf_means_full: Vec<f64> = (0..num_cands)
+        .map(|c| mean_unweighted(&tf_vals[c]))
+        .collect();
+    if n_mc == 0 {
+        return (mc_means, 0, Some(tf_means_full), tf_equiv_worlds);
+    }
+
+    let k = n_mc.min(m_tf);
+    let m_act = active.len();
+
+    // Estimate pooled within-candidate correlation on candidate-centered contrasts (or raw when m_act == 1).
+    let (rho_sq, beta, gamma) = if k >= 3 && m_act >= 1 {
+        let mut world_avg_x = vec![0.0f64; k];
+        let mut world_avg_y = vec![0.0f64; k];
+        if m_act >= 2 {
+            let inv_m = 1.0 / m_act as f64;
+            for w in 0..k {
+                let mut sx = 0.0;
+                let mut sy = 0.0;
+                for &c in active {
+                    sx += mc_u_vals[c][w];
+                    sy += tf_vals[c][w];
+                }
+                world_avg_x[w] = sx * inv_m;
+                world_avg_y[w] = sy * inv_m;
+            }
+        }
+        let mut cov = 0.0f64;
+        let mut var_x = 0.0f64;
+        let mut var_y = 0.0f64;
+        let inv_k = 1.0 / k as f64;
+        for &c in active {
+            let mut mx = 0.0;
+            let mut my = 0.0;
+            for w in 0..k {
+                mx += mc_u_vals[c][w] - world_avg_x[w];
+                my += tf_vals[c][w] - world_avg_y[w];
+            }
+            mx *= inv_k;
+            my *= inv_k;
+            for w in 0..k {
+                let dx = (mc_u_vals[c][w] - world_avg_x[w]) - mx;
+                let dy = (tf_vals[c][w] - world_avg_y[w]) - my;
+                cov += dx * dy;
+                var_x += dx * dx;
+                var_y += dy * dy;
+            }
+        }
+        if cov > 0.0 && var_x > 1e-12 && var_y > 1e-12 {
+            let r2 = ((cov * cov) / (var_x * var_y)).clamp(0.0, 1.0);
+            let b = (cov / var_y).clamp(0.0, 1.5);
+            let g = (cov / var_x).clamp(0.0, 1.5);
+            (r2, b, g)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    if m_tf > n_mc {
+        let mut cv_mc = mc_means.clone();
+        for &c in active {
+            let y_k = mean_unweighted(&tf_vals[c][..k]);
+            cv_mc[c] = mc_means[c] - beta * (y_k - tf_means_full[c]);
+        }
+        let var_factor = (1.0 - rho_sq * ((m_tf - n_mc) as f64 / m_tf as f64)).clamp(0.25, 1.0);
+        let eff_n = ((n_mc as f64) / var_factor).round().max(n_mc as f64) as usize;
+        (cv_mc, eff_n, None, 0.0)
+    } else {
+        let mut cv_tf = tf_means_full.clone();
+        for &c in active {
+            let x_k = mean_unweighted(&mc_u_vals[c][..k]);
+            cv_tf[c] = tf_means_full[c] - gamma * (x_k - mc_means[c]);
+        }
+        let adj_tf_w = (tf_equiv_worlds * (1.0 - rho_sq * (m_tf as f64 / n_mc as f64))).max(0.0);
+        (mc_means, n_mc, Some(cv_tf), adj_tf_w)
+    }
 }
 
 /// Fuse centered Rollout EV, centered RootTF EV, and centered PassV4 Prior via
@@ -1219,6 +1392,7 @@ pub fn evaluate_pass_topk(
     let mut own_moons: Vec<usize> = vec![0; num_cands];
     let mut conc_moons: Vec<usize> = vec![0; num_cands];
     let mut tf_means: Option<Vec<f64>> = None;
+    let mut tf_u_vals: Option<Vec<Vec<f64>>> = None;
     let mut tf_own_m: Vec<f64> = vec![0.0; num_cands];
     let mut tf_conc_m: Vec<f64> = vec![0.0; num_cands];
     let mut total_mc_w = 0usize;
@@ -1236,13 +1410,16 @@ pub fn evaluate_pass_topk(
             cfg.root_tf_trick,
         ) {
             let mut means = vec![0.0; num_cands];
+            let mut u_vals = vec![Vec::new(); num_cands];
             for (a_pos, &c_idx) in active.iter().enumerate() {
                 let n = tf_res[a_pos].len().max(1) as f64;
-                means[c_idx] = tf_res[a_pos].iter().map(|r| r.utility).sum::<f64>() / n;
+                u_vals[c_idx] = tf_res[a_pos].iter().map(|r| r.utility).collect();
+                means[c_idx] = u_vals[c_idx].iter().sum::<f64>() / n;
                 tf_own_m[c_idx] = tf_res[a_pos].iter().map(|r| r.own_moon_prob).sum::<f64>() / n;
                 tf_conc_m[c_idx] = tf_res[a_pos].iter().map(|r| r.conc_moon_prob).sum::<f64>() / n;
             }
             tf_means = Some(means);
+            tf_u_vals = Some(u_vals);
         }
     }
 
@@ -1263,18 +1440,19 @@ pub fn evaluate_pass_topk(
     };
 
     let rank_active = |act: &[usize],
-                       mc_m: &[f64],
-                       mc_w: usize,
-                       tfm: Option<&[f64]>,
+                       mc_u: &[Vec<f64>],
+                       tf_u: Option<&[Vec<f64>]>,
                        tf_eq: f64,
                        cr: &[f64]|
      -> Vec<(usize, f64)> {
+        let (mc_m, mc_w_eff, tfm_cv, tf_w_eff) =
+            paired_cv_fusion_inputs(act, mc_u, tf_u, tf_eq, num_cands);
         let fused = compute_eb_fused_scores(
             act,
-            mc_m,
-            mc_w,
-            tfm,
-            tf_eq,
+            &mc_m,
+            mc_w_eff,
+            tfm_cv.as_deref(),
+            tf_w_eff,
             &priors,
             cfg.prior_pseudo_worlds,
             prior_scale_wta,
@@ -1341,13 +1519,11 @@ pub fn evaluate_pass_topk(
         }
     };
 
-    let mc_m1 = mc_means_now(&mc_u_vals);
     let cr1 = conc_rates_now(&mc_u_vals, &conc_moons, &tf_conc_m);
     let s1_order = rank_active(
         &active,
-        &mc_m1,
-        total_mc_w,
-        tf_means.as_deref(),
+        &mc_u_vals,
+        tf_u_vals.as_deref(),
         tf_equiv_now(&tf_means),
         &cr1,
     );
@@ -1414,13 +1590,11 @@ pub fn evaluate_pass_topk(
         );
         total_mc_w += w2;
 
-        let mc_m2 = mc_means_now(&mc_u_vals);
         let cr2 = conc_rates_now(&mc_u_vals, &conc_moons, &tf_conc_m);
         let s2_order = rank_active(
             &active,
-            &mc_m2,
-            total_mc_w,
-            tf_means.as_deref(),
+            &mc_u_vals,
+            tf_u_vals.as_deref(),
             tf_equiv_now(&tf_means),
             &cr2,
         );
@@ -1488,9 +1662,8 @@ pub fn evaluate_pass_topk(
     // Finalist-Only Rao-Blackwellized RootTF: run ONLY on genuinely close finalists (`< 2.6 SE`)
     // that survived 3-stage MC racing, reusing the exact `0..tf_target` CRN worlds!
     if !done && defer_tf_to_finalists && active.len() >= 2 {
-        let mc_pre_tf = mc_means_now(&mc_u_vals);
         let cr_pre_tf = conc_rates_now(&mc_u_vals, &conc_moons, &tf_conc_m);
-        let pre_order = rank_active(&active, &mc_pre_tf, total_mc_w, None, 0.0, &cr_pre_tf);
+        let pre_order = rank_active(&active, &mc_u_vals, None, 0.0, &cr_pre_tf);
         let l = pre_order[0].0;
         let r = pre_order[1].0;
         let gap12 = pre_order[0].1 - pre_order[1].1;
@@ -1535,15 +1708,18 @@ pub fn evaluate_pass_topk(
                 cfg.root_tf_trick,
             ) {
                 let mut means = vec![0.0; num_cands];
+                let mut u_vals = vec![Vec::new(); num_cands];
                 for (a_pos, &c_idx) in active.iter().enumerate() {
                     let n = tf_res[a_pos].len().max(1) as f64;
-                    means[c_idx] = tf_res[a_pos].iter().map(|r| r.utility).sum::<f64>() / n;
+                    u_vals[c_idx] = tf_res[a_pos].iter().map(|r| r.utility).collect();
+                    means[c_idx] = u_vals[c_idx].iter().sum::<f64>() / n;
                     tf_own_m[c_idx] =
                         tf_res[a_pos].iter().map(|r| r.own_moon_prob).sum::<f64>() / n;
                     tf_conc_m[c_idx] =
                         tf_res[a_pos].iter().map(|r| r.conc_moon_prob).sum::<f64>() / n;
                 }
                 tf_means = Some(means);
+                tf_u_vals = Some(u_vals);
             }
         }
     }
@@ -1553,12 +1729,19 @@ pub fn evaluate_pass_topk(
     // --- Final CRN Drift-Calibrated Empirical-Bayes Ranking ---
     let mc_final = mc_means_now(&mc_u_vals);
     let cr_final = conc_rates_now(&mc_u_vals, &conc_moons, &tf_conc_m);
+    let (mc_fused_in, mc_w_eff, tf_fused_in, tf_w_eff) = paired_cv_fusion_inputs(
+        &active,
+        &mc_u_vals,
+        tf_u_vals.as_deref(),
+        tf_equiv_total,
+        num_cands,
+    );
     let final_fused = compute_eb_fused_scores(
         &active,
-        &mc_final,
-        total_mc_w,
-        tf_means.as_deref(),
-        tf_equiv_total,
+        &mc_fused_in,
+        mc_w_eff,
+        tf_fused_in.as_deref(),
+        tf_w_eff,
         &priors,
         cfg.prior_pseudo_worlds,
         prior_scale_wta,
@@ -1859,5 +2042,84 @@ mod tests {
             // Verify Top-1 exact parity when pure-MC matches v12 parameters.
             assert_eq!(r12[0].cards, r13[0].cards, "seed={seed}: v12 vs v13 pure-MC mismatch");
         }
+    }
+
+    #[test]
+    fn paired_cv_eliminates_correlated_world_double_counting() {
+        let active = [0usize, 1];
+        // Case 1: M == N and Y == X + const (rho^2 == 1.0) -> adj_tf_w must be exactly 0.0.
+        let mc_eq = vec![
+            vec![10.0, 20.0, 30.0, 12.0, 28.0, 20.0],
+            vec![14.0, 16.0, 22.0, 18.0, 20.0, 24.0],
+        ];
+        let tf_eq = vec![
+            mc_eq[0].iter().map(|v| v + 5.0).collect::<Vec<_>>(),
+            mc_eq[1].iter().map(|v| v + 5.0).collect::<Vec<_>>(),
+        ];
+        let (_, n_out, _, adj_w) =
+            paired_cv_fusion_inputs(&active, &mc_eq, Some(&tf_eq), 40.0, 2);
+        assert_eq!(n_out, 6);
+        assert!(
+            adj_w.abs() < 1e-9,
+            "expected 0.0 adj_tf_w when M==N and rho^2==1, got {adj_w}"
+        );
+
+        // Case 2: M > N (M=12, N=4) and Y == X (rho^2 == 1.0) -> CV recovers exact M-world mean
+        // with variance-reduced eff_n == 12 and tf_means == None, adj_tf_w == 0.0.
+        let full_x0 = vec![10.0, 30.0, 12.0, 28.0, 40.0, 42.0, 38.0, 44.0, 36.0, 46.0, 34.0, 40.0];
+        let full_x1 = vec![20.0, 20.0, 22.0, 18.0, 10.0, 12.0, 14.0, 16.0, 12.0, 10.0, 14.0, 12.0];
+        let mc_sub = vec![full_x0[..4].to_vec(), full_x1[..4].to_vec()];
+        let tf_full = vec![full_x0.clone(), full_x1.clone()];
+        let (cv_mc, eff_n, tf_opt, adj_w2) =
+            paired_cv_fusion_inputs(&active, &mc_sub, Some(&tf_full), 80.0, 2);
+        assert!(tf_opt.is_none());
+        assert_eq!(adj_w2, 0.0);
+        assert_eq!(eff_n, 12);
+        let true_m0 = mean_unweighted(&full_x0);
+        let true_m1 = mean_unweighted(&full_x1);
+        assert!((cv_mc[0] - true_m0).abs() < 1e-9);
+        assert!((cv_mc[1] - true_m1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dd_leaf_moon_flags_detects_forced_moon_and_ignores_busted() {
+        use crate::core::card::{Rank, Suit};
+        // Construct a 1-trick (trick_idx == 12 / trick 11) hand where seat 2 has 25 pts
+        // and holds A♥ (last heart) to guarantee a 26-pt moon sweep!
+        let mut hands = [CardSet::EMPTY; 4];
+        hands[0].insert(Card::new(Suit::Clubs, Rank::Two));
+        hands[1].insert(Card::new(Suit::Clubs, Rank::Three));
+        hands[2].insert(Card::new(Suit::Hearts, Rank::Ace));
+        hands[3].insert(Card::new(Suit::Clubs, Rank::Four));
+
+        let mut st = HandState::new(Deal { hands }, PassDirection::Hold, [0; 4], 75);
+        st.trick_idx = 12;
+        st.trick_leader = 2;
+        st.trick_len = 0;
+        st.hearts_broken = true;
+        st.hand_points = [0, 0, 25, 0];
+        st.played = CardSet::FULL
+            .difference(hands[0])
+            .difference(hands[1])
+            .difference(hands[2])
+            .difference(hands[3]);
+
+        let mut raw_moon = [0u8; 4];
+        raw_moon[2] = 26;
+        let moon_vals = hand_outcome_utility_with_rules(
+            st.match_scores,
+            raw_moon,
+            st.target_score,
+            st.objective,
+            st.allow_moon_minus_26,
+        );
+        // From seat 0's perspective: opponent (seat 2) shot the moon -> (own=false, conc=true).
+        assert_eq!(dd_leaf_moon_flags(&st, 0, moon_vals), (false, true));
+        // From seat 2's perspective: own moon -> (own=true, conc=false).
+        assert_eq!(dd_leaf_moon_flags(&st, 2, moon_vals), (true, false));
+
+        // If two seats already scored, moon is impossible -> fast-path (false, false).
+        st.hand_points = [1, 0, 24, 0];
+        assert_eq!(dd_leaf_moon_flags(&st, 0, moon_vals), (false, false));
     }
 }

@@ -456,7 +456,7 @@ class GPUHumanCloneZoo:
         pre_hands_h: torch.Tensor,
         pass_dir_h: torch.Tensor,
         match_scores_h: torch.Tensor,
-        target_score: int,
+        target_score: int | torch.Tensor,
         *,
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
@@ -471,11 +471,11 @@ class GPUHumanCloneZoo:
             sl = self._neural_pass_sl
             tb = _EnvTables.get(self.device)
             p_rid = int(getattr(self.human_pass_neural, "ihbn_rules_id", 2))
-            B_np = sl.stop - sl.start
+            ts_sl = target_score[sl] if isinstance(target_score, torch.Tensor) else target_score
             for seat in range(4):
                 h52, g54, hc13 = encode_pass_obs_gpu(
                     pre_hands_h[sl], seat, pass_dir_h[sl], match_scores_h[sl],
-                    target_score=target_score, rules_id=p_rid,
+                    target_score=ts_sl, rules_id=p_rid,
                 )
                 scores = self.human_pass_neural(h52, g54, hc13, pass_dir_h[sl]).float()
                 u = torch.empty_like(scores).uniform_(1e-6, 1.0 - 1e-6, generator=generator)
@@ -651,7 +651,7 @@ def compute_multistep_rnad_targets(
     u_end: torch.Tensor,                     # [B, 4] exact terminal WTA match utility (absolute seats)
     final_hearts_abs: torch.Tensor,          # [B, 4] terminal hearts taken (0..13)
     final_queen_abs: torch.Tensor,           # [B] terminal Q♠ captor seat (0..3)
-    final_hand_pts_abs: torch.Tensor,        # [B, 4] terminal effective hand points (0..26, moon-adjusted)
+    final_hand_pts_abs: torch.Tensor,        # [B, 4] terminal hand points (raw or moon-adjusted; unified below)
     buf_actor: torch.Tensor,                 # [48, B] acting seat 0..3
     buf_v_base: torch.Tensor,                # [48, B] critic baseline V(s) for acting seat (rel 0)
     buf_v_all4: torch.Tensor | None = None,  # optional [48, B, 4] critic baseline for all 4 relative seats
@@ -665,6 +665,10 @@ def compute_multistep_rnad_targets(
     rnad_eta: float = 0.05,
     rnad_clip: float = 4.0,
     zero_sum_center: bool = True,
+    match_scores_abs: torch.Tensor | None = None,  # optional [B, 4] pre-hand match scores for -26 moon target
+    util_table=None,
+    target_score: int | torch.Tensor = 75,
+    rules_id: int = 3,
 ) -> dict[str, torch.Tensor]:
     """Compute trajectory-level multi-step R-NaD advantages, TD(λ)/MC WTA targets, & exact hand-pt targets.
 
@@ -680,9 +684,10 @@ def compute_multistep_rnad_targets(
             `G_k^(λ) = v_k[p, b] + gae_k`  (exact Sutton & Barto λ-return!)
         - Value target `target_u01_v13 [48, B, 4]` (relative frame):
             * `"mc"`: exact terminal `u_end`
-            * `"td_lambda"`: multi-step `G_t^(λ)` across all 4 seats (simplex-clamped)
+            * `"td_lambda"`: strict forward-looking `G_t^(λ)` bootstrapping from `V(s_{t+1})` (`u_end` at `t=47`)
             * `"td_lambda_mc"`: `(1 - mc_blend) * G_t^(λ) + mc_blend * u_end` (simplex-clamped)
     """
+    _ = final_hand_pts_abs  # Unified moon-adjusted eff_pts computed directly from hearts & queen below (P0-3)
     P, B = buf_actor.shape
     assert P == 48, f"Expected 48 decision plies (tricks 0..11), got {P}"
     dev = buf_actor.device
@@ -751,20 +756,20 @@ def compute_multistep_rnad_targets(
         target_u01_v13 = target_u01_mc
     else:
         # Map per-trick 4-seat TD(λ) returns `[12, 4, B]` -> per-ply `[48, B, 4]` (absolute seats)
-        # If `buf_v_all4` is provided (exact 4-seat oracle prediction at every ply), compute exact
-        # per-ply 4-seat λ-return; else broadcast trick-level 4-seat λ-return cleanly to all 4 plies!
+        # If `buf_v_all4` is provided (exact 4-seat oracle prediction at every ply), compute strict
+        # forward-looking per-ply 4-seat λ-return (bootstrapping from t+1, NEVER self-bootstrapping t!).
         if buf_v_all4 is not None:
             # Convert relative buf_v_all4 [48, B, 4] -> absolute seat order [48, B, 4]
             inv_rel = (arange4.view(1, 1, 4) - buf_actor.unsqueeze(2)) & 3
             v_abs_all = buf_v_all4.float().gather(2, inv_rel)  # [48, B, 4]
-            # Exact backward 4-seat TD(λ) over all 48 plies (lambda_ply = lambda^(1/4))
+            # P0-4 FIX: g_abs[t] bootstraps from v_abs_all[t+1] (u_end at t==P-1), NEVER v_abs_all[t]!
             lam_ply = lam ** 0.25 if lam > 0.0 else 0.0
             g_abs = torch.empty((P, B, 4), device=dev, dtype=torch.float32)
             g_next = u_end.float()
             for t in range(P - 1, -1, -1):
-                g_next = (1.0 - lam_ply) * v_abs_all[t] + lam_ply * g_next
                 g_abs[t] = g_next
-            # Anchor t=47 directly to terminal u_end + lambda blend
+                if t > 0:
+                    g_next = (1.0 - lam_ply) * v_abs_all[t] + lam_ply * g_next
             td_lam_rel = g_abs.gather(2, abs_of_rel_all)
         else:
             # Broadcast `[12, B, 4]` -> `[48, B, 4]`
@@ -782,17 +787,36 @@ def compute_multistep_rnad_targets(
             target_u01_v13 = alpha_mc * target_u01_mc + (1.0 - alpha_mc) * td_lam_rel
 
     # 4. Exact per-seat raw taken points (/26), moon-adjusted effective points (/26), & 5-class moon label
-    q_oh_abs = F.one_hot(final_queen_abs.long().clamp(0, 3), 4).float()  # [B, 4]
+    # P0-3 FIX: unify eff_pts_abs from (final_hearts_abs, final_queen_abs) so BOTH raw and scored inputs
+    # produce identical moon-adjusted targets: 0.0 for shooter, 1.0 (26/26) for all 3 opponents!
+    q_idx_abs = final_queen_abs.long().clamp(0, 3)
+    q_oh_abs = F.one_hot(q_idx_abs, 4).float()                           # [B, 4]
     raw_pts_abs = (final_hearts_abs.float() + 13.0 * q_oh_abs) / 26.0    # [B, 4] in [0, 1], sum == 1
-    eff_pts_abs = final_hand_pts_abs.float() / 26.0                       # [B, 4] in [0, 1] (moon: 0 vs 1,1,1)
+    moon_abs = final_hearts_abs.gather(1, q_idx_abs.unsqueeze(1)).squeeze(1) >= 13
+    eff_pts_abs = torch.where(moon_abs.unsqueeze(1), 1.0 - q_oh_abs, raw_pts_abs)  # [B, 4] in [0, 1]
 
     raw_pts_rel = raw_pts_abs.unsqueeze(0).expand(P, B, 4).gather(2, abs_of_rel_all)  # [48, B, 4]
     eff_pts_rel = eff_pts_abs.unsqueeze(0).expand(P, B, 4).gather(2, abs_of_rel_all)  # [48, B, 4]
 
     hearts_rel = final_hearts_abs.to(torch.uint8).unsqueeze(0).expand(P, B, 4).gather(2, abs_of_rel_all)
-    queen_rel = (final_queen_abs.long().clamp(0, 3).unsqueeze(0) - buf_actor) & 3
+    queen_rel = (q_idx_abs.unsqueeze(0) - buf_actor) & 3
     is_moon = hearts_rel.gather(2, queen_rel.unsqueeze(2)).squeeze(2) >= 13
     moon_cls = torch.where(is_moon, queen_rel + 1, torch.zeros_like(queen_rel))
+
+    # P0-3: optimal -26 vs +26 moon-choice binary target [48, B] (1.0 iff shooter prefers -26 on moon)
+    if match_scores_abs is not None and util_table is not None and rules_id != 1:
+        ms = match_scores_abs.to(device=dev, dtype=torch.int32).clamp(-32768, 32767)
+        q_oh_i32 = F.one_hot(q_idx_abs, 4).to(torch.int32)
+        plus_next = (ms + (1 - q_oh_i32) * 26).clamp(-32768, 32767)
+        minus_next = (ms - q_oh_i32 * 26).clamp(-32768, 32767)
+        targets_2 = target_score.repeat(2) if isinstance(target_score, torch.Tensor) else target_score
+        both_u = util_table.match_scores_utility(torch.cat([plus_next, minus_next], dim=0), targets_2, rules_id)
+        sh_plus = both_u[:B].gather(1, q_idx_abs.unsqueeze(1)).squeeze(1)
+        sh_minus = both_u[B:].gather(1, q_idx_abs.unsqueeze(1)).squeeze(1)
+        pick_minus_b = (moon_abs & (sh_minus > sh_plus)).float()
+        moon_minus26 = pick_minus_b.unsqueeze(0).expand(P, B).clone()
+    else:
+        moon_minus26 = torch.zeros((P, B), device=dev, dtype=torch.float32)
 
     return {
         "adv": buf_adv,
@@ -804,6 +828,7 @@ def compute_multistep_rnad_targets(
         "hearts_rel": hearts_rel,
         "queen_rel": queen_rel,
         "moon_cls": moon_cls,
+        "moon_minus26": moon_minus26,
         "rnad_reg_abs_mean": step_reg_12.abs().mean(),
     }
 
@@ -849,9 +874,8 @@ class AuxHandValueHeads(nn.Module):
     """Zero-graph-break training-only auxiliary heads for exact hand points & calibrated moon probability.
 
     Reads `[value_logits (149), utility_residual (4), score_ctx (16)]` (`in_dim = 169`) directly from
-    `V4ModelOutput`, backpropagating rich hand-point & moon-probability gradients straight into the
-    V4 Transformer backbone without modifying `arch_v4_transformer.py`, `arch_v4_variants.py`,
-    `best_v12.pt` model keys, or Rust `.ihbn` export layouts!
+    `V4ModelOutput`, backpropagating rich hand-point, moon-probability, and `-26 vs +26` moon-choice
+    gradients straight into the V4 Transformer backbone without modifying Rust `.ihbn` export layouts.
     """
 
     IN_DIM = NUM_VALUE_LOGITS + 4 + 16  # 149 + 4 + 16 = 169
@@ -866,21 +890,27 @@ class AuxHandValueHeads(nn.Module):
             nn.Linear(h, h),
             nn.SiLU(),
         )
-        self.raw_pts_head = nn.Linear(h, 4)    # predicts exact raw taken points / 26.0 (softmax simplex)
-        self.eff_pts_head = nn.Linear(h, 4)    # predicts moon-adjusted effective points / 26.0 (sigmoid)
-        self.moon_prob_head = nn.Linear(h, 5)  # calibrated 5-class moon outcome logits
+        self.raw_pts_head = nn.Linear(h, 4)        # predicts exact raw taken points / 26.0 (softmax simplex)
+        self.eff_pts_head = nn.Linear(h, 4)        # predicts moon-adjusted effective points / 26.0 (sigmoid)
+        self.moon_prob_head = nn.Linear(h, 5)      # 4x moon-upweighted auxiliary 5-class moon outcome logits
+        self.moon_minus26_head = nn.Linear(h, 1)   # training-only -26 vs +26 optimal moon-choice logit
 
     def forward(
         self,
         value_logits: torch.Tensor,
         utility_residual: torch.Tensor,
         score_ctx: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        *,
+        return_minus26: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         x = torch.cat([value_logits.float(), utility_residual.float(), score_ctx.float()], dim=-1)
         h = self.trunk(x)
         raw_pts_pred = F.softmax(self.raw_pts_head(h), dim=-1)    # sums to 1.0 (= 26/26)
         eff_pts_pred = torch.sigmoid(self.eff_pts_head(h))        # [0, 1] per seat
         moon_logits = self.moon_prob_head(h)                      # [B, 5]
+        if return_minus26:
+            minus26_logit = self.moon_minus26_head(h).squeeze(-1) # [B]
+            return raw_pts_pred, eff_pts_pred, moon_logits, minus26_logit
         return raw_pts_pred, eff_pts_pred, moon_logits
 
 
@@ -893,35 +923,62 @@ def compute_v13_aux_value_losses(
     eff_pts_rel: torch.Tensor,
     moon_cls: torch.Tensor,
     sample_weights: torch.Tensor,
+    *,
+    class_allowed: torch.Tensor | None = None,
+    moon_minus26_target: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute auxiliary exact-hand-points Huber loss and calibrated 5-class moon-probability Brier/focal loss.
+    """Compute auxiliary exact-hand-points Huber loss and strictly proper live + aux moon losses.
+
+    P0-2 FIX: The live `value_logits[:, :5]` head uses strictly proper UNWEIGHTED masked Brier
+    (respecting `class_allowed` when provided) so live moon probabilities stay calibrated; the 4x
+    positive moon upweighting lives strictly on training-only `AuxHandValueHeads.moon_prob_head`.
+    P0-3 FIX: Includes training-only `-26 vs +26` optimal moon-choice BCE on moon rows.
 
     Returns `(loss_hand_pts, loss_moon_brier)`.
     """
     w = sample_weights.float()
     w_denom = w.sum().clamp_min(1.0)
     y_moon = F.one_hot(moon_cls.long().clamp(0, 4), 5).float()
-    moon_upw = torch.where(moon_cls > 0, 4.0, 1.0) * w
-    moon_denom = moon_upw.sum().clamp_min(1.0)
 
-    # 1. Direct calibrated Moon-Probability Brier + Focal CE on main V4 `value_logits[:, :5]`
-    p_moon_main = F.softmax(value_logits.float()[:, :5], dim=-1)
+    # 1. Strictly proper UNWEIGHTED masked Brier on live V4 `value_logits[:, :5]` (P0-2!)
+    cls_logits = value_logits.float()[:, :5]
+    if class_allowed is not None:
+        ca_safe = class_allowed.bool().clone()
+        ca_safe[:, 0] = ca_safe[:, 0] | (~ca_safe.any(dim=1))
+        cls_logits = cls_logits.masked_fill(~ca_safe, -1e9)
+    p_moon_main = F.softmax(cls_logits, dim=-1)
     brier_main = (p_moon_main - y_moon).square().sum(dim=-1)
-    loss_moon = (brier_main * moon_upw).sum() / moon_denom
+    loss_moon = (brier_main * w).sum() / w_denom
 
-    # 2. Training-only AuxHandValueHeads (exact raw taken points + moon-adjusted effective points + aux moon)
+    # 2. Training-only AuxHandValueHeads (raw pts + moon-adjusted eff pts + 4x upweighted aux moon + -26 choice)
     if aux_heads is not None:
-        raw_pred, eff_pred, aux_moon_logits = aux_heads(value_logits, utility_residual, score_ctx)
+        raw_pred, eff_pred, aux_moon_logits, minus26_logit = aux_heads(
+            value_logits, utility_residual, score_ctx, return_minus26=True
+        )
         raw_huber = F.smooth_l1_loss(raw_pred, raw_pts_rel.float(), beta=0.08, reduction="none").mean(dim=-1)
         eff_huber = F.smooth_l1_loss(eff_pred, eff_pts_rel.float(), beta=0.08, reduction="none").mean(dim=-1)
         loss_hand_pts = ((raw_huber + eff_huber) * w).sum() / w_denom
 
+        # 4x positive moon upweighting lives ONLY on the training-only auxiliary head!
+        moon_upw = torch.where(moon_cls > 0, 4.0, 1.0) * w
+        moon_denom = moon_upw.sum().clamp_min(1.0)
         p_moon_aux = F.softmax(aux_moon_logits, dim=-1)
         brier_aux = (p_moon_aux - y_moon).square().sum(dim=-1)
         ce_aux = F.cross_entropy(aux_moon_logits, moon_cls.long().clamp(0, 4), reduction="none")
         pt_aux = p_moon_aux.gather(1, moon_cls.long().clamp(0, 4).unsqueeze(1)).squeeze(1).clamp(1e-6, 1.0)
         focal_aux = ((1.0 - pt_aux) ** 1.5) * ce_aux
         loss_moon = loss_moon + 0.5 * ((brier_aux + 0.25 * focal_aux) * moon_upw).sum() / moon_denom
+
+        # Training-only -26 vs +26 optimal moon-choice BCE (masked to moon rows; 0*logit keeps DDP grad graph live)
+        if moon_minus26_target is not None:
+            m_mask = (moon_cls > 0).float() * w
+            bce_m26 = F.binary_cross_entropy_with_logits(
+                minus26_logit, moon_minus26_target.float(), reduction="none"
+            )
+            loss_m26 = (bce_m26 * m_mask).sum() / m_mask.sum().clamp_min(1.0)
+            loss_moon = loss_moon + 0.25 * loss_m26 + 0.0 * minus26_logit.sum()
+        else:
+            loss_moon = loss_moon + 0.0 * minus26_logit.sum()
     else:
         loss_hand_pts = value_logits.new_zeros(())
 

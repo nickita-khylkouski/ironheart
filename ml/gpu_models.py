@@ -444,15 +444,24 @@ class _ResBlock(nn.Module):
         return x + self.fc2(h)
 
 
+ORACLE_COHORT_DIM = 8  # 4-dim cohort one-hot + 4-dim relative learner_seat_mask
+
+
 class OracleCriticGPU(nn.Module):
     """Training-only PerfectDou Asymmetric Critic predicting all 4 seats' regularized returns.
 
-    Takes lossless 528-dim perfect-information state (all 4 hands, explicit lead card/suit,
-    DP baselines, suit masters/losers, key cards, pass tells) -> unbounded `[B, 4]` outputs
-    (initialized at +0.5 bias so iter-0 predictions start centered on PlayOK75 neutral u01).
+    Takes lossless 528-dim perfect-information state (optionally concatenated with 8-dim
+    `[cohort_one_hot(4), learner_seat_mask_rel(4)]` = 536 dims for multi-cohort league RL)
+    -> unbounded `[B, 4]` outputs (initialized at +0.25 bias for PlayOK75 WTA neutral u01).
     """
 
-    def __init__(self, in_dim: int = ORACLE_DIM, hidden: int = 384, n_blocks: int = 3):
+    def __init__(
+        self,
+        in_dim: int = ORACLE_DIM,
+        hidden: int = 384,
+        n_blocks: int = 3,
+        init_bias: float = 0.25,
+    ):
         super().__init__()
         self.in_dim = in_dim
         self.in_proj = nn.Linear(in_dim, hidden)
@@ -461,7 +470,7 @@ class OracleCriticGPU(nn.Module):
         self.head = nn.Linear(hidden, 4)
         with torch.no_grad():
             self.head.weight.mul_(0.1)
-            self.head.bias.fill_(0.5)
+            self.head.bias.fill_(float(init_bias))
 
     def forward(self, oracle_x: torch.Tensor) -> torch.Tensor:
         h = F.silu(self.in_proj(oracle_x))
@@ -705,6 +714,33 @@ class ValueLossGPU(nn.Module):
         self.register_buffer("eye4", torch.eye(4, dtype=torch.bool))                                   # [4, 4]
         self.register_buffer("eye4_f", torch.eye(4, dtype=torch.float32))                              # [4, 4]
 
+    def compute_class_allowed(
+        self,
+        h: torch.Tensor,
+        table_hearts: torch.Tensor,
+        candidate_w: torch.Tensor,
+        queen_completed: torch.Tensor,
+        queen_bundled: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return `[B, 5]` bool mask `[normal_allowed, moon_0..3_allowed]` matching `ValueLossGPU`."""
+        with torch.amp.autocast(device_type=h.device.type, enabled=False):
+            B = h.shape[0]
+            h_f = h.float()
+            th_tab = table_hearts.float()
+            b = h_f[:, None, :] + self.eye4_f[None, :, :] * th_tab[:, None, None]
+            b_sum = h_f.sum(dim=1) + th_tab
+            R_int = (13.0 - b_sum).round().clamp(0, 13).long()
+            done = queen_completed >= 0
+            q_done_safe = queen_completed.long().clamp(0, 3)
+            q_allowed = (~done[:, None, None]) | self.eye4[q_done_safe][:, None, :]
+            q_allowed = torch.where(queen_bundled[:, None, None], self.eye4[None], q_allowed)
+            allowed_wq = candidate_w[:, :, None] & q_allowed
+            conc = (b_sum[:, None, None] - b) == 0.0
+            m_gt = (~conc[:, :, :, None]) | (self.one_minus_pow[R_int][:, None, :, :] > 1e-12)
+            any_comp = (allowed_wq[:, :, :, None] & m_gt).reshape(B, 144).any(dim=1)
+            moon_elig = (allowed_wq & conc).any(dim=1)
+            return torch.cat([any_comp.unsqueeze(1), moon_elig], dim=1)
+
     def forward(
         self,
         value_logits: torch.Tensor,
@@ -806,6 +842,127 @@ class ValueLossGPU(nn.Module):
                 err_q = (p_q - F.one_hot(tq, 4)).square().sum(1)
                 return -logp, err_moon + err_q
             return -logp
+
+
+_EXPECTED_U01_TABLES: dict[torch.device, dict[str, torch.Tensor]] = {}
+
+
+def _get_expected_u01_tables(device: torch.device) -> dict[str, torch.Tensor]:
+    dev = torch.device(device)
+    t = _EXPECTED_U01_TABLES.get(dev)
+    if t is None:
+        hp = HEART_P_NP.astype(np.float64)
+        r_vals = np.arange(14, dtype=np.float64)[:, None, None]
+        one_minus_p = np.clip(1.0 - (hp.T[None, :, :] ** r_vals), 0.0, 1.0)
+        eye4_f = torch.eye(4, device=dev, dtype=torch.float32)
+        t = {
+            "heart_p": torch.from_numpy(hp.astype(np.float32)).to(dev),             # [9, 4]
+            "one_minus_pow": torch.from_numpy(one_minus_p.astype(np.float32)).to(dev),  # [14, 4, 9]
+            "eye4": torch.eye(4, device=dev, dtype=torch.bool),
+            "eye4_f": eye4_f,
+            "q_pts_4": eye4_f * 13.0,                                               # [4, 4]
+            "moon_pts_4": (torch.eye(4, device=dev, dtype=torch.int32) * 26),       # [4, 4]
+        }
+        _EXPECTED_U01_TABLES[dev] = t
+    return t
+
+
+@torch.no_grad()
+def value_head_expected_u01_gpu(
+    value_logits: torch.Tensor,
+    scores_rel: torch.Tensor,
+    h: torch.Tensor,
+    table_hearts: torch.Tensor,
+    candidate_w: torch.Tensor,
+    queen_completed: torch.Tensor,
+    queen_bundled: torch.Tensor,
+    util_table,
+    target_score: int | torch.Tensor = 75,
+    rules_id: int = 3,
+) -> torch.Tensor:
+    """Compute detached `[B, 4]` expected match utility in `[0, 1]` from the 149-dim value head.
+
+    Exact vectorized GPU counterpart to Rust `compose_value` (`src/bots/nnue.rs`) for P0-1
+    detached `base_u` residual composition: evaluates all 36 `(queen_captor, heart_mode)` normal
+    branches + all 4 exact `-26/+26` moon branches through `GPUUtilityTable`.
+    """
+    dev = value_logits.device
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        tbl = _get_expected_u01_tables(dev)
+        vl = value_logits.detach().float()
+        B = vl.shape[0]
+        eye4 = tbl["eye4"]
+        eye4_f = tbl["eye4_f"]
+
+        h_f = h.to(device=dev, dtype=torch.float32)
+        th_tab = table_hearts.to(device=dev, dtype=torch.float32)
+        b = h_f[:, None, :] + eye4_f[None, :, :] * th_tab[:, None, None]             # [B, 4, 4]
+        b_sum = h_f.sum(dim=1) + th_tab                                              # [B]
+        R_int = (13.0 - b_sum).round().clamp(0, 13).long()                           # [B]
+
+        done = queen_completed >= 0
+        q_done_safe = queen_completed.long().clamp(0, 3)
+        q_allowed = (~done[:, None, None]) | eye4[q_done_safe][:, None, :]
+        q_allowed = torch.where(queen_bundled[:, None, None], eye4[None], q_allowed)
+        allowed_wq = candidate_w[:, :, None] & q_allowed                             # [B, 4, 4]
+
+        conc = (b_sum[:, None, None] - b) == 0.0                                     # [B, 4, 4]
+        m_gt = (~conc[:, :, :, None]) | (tbl["one_minus_pow"][R_int][:, None, :, :] > 1e-12)
+        comp_allowed = allowed_wq[:, :, :, None] & m_gt                              # [B, 4, 4, 9]
+        comp_allowed_flat = comp_allowed.reshape(B, 144)
+        any_comp = comp_allowed_flat.any(dim=1)
+
+        moon_elig = (allowed_wq & conc).any(dim=1)                                   # [B, 4]
+        class_allowed = torch.cat([any_comp.unsqueeze(1), moon_elig], dim=1)         # [B, 5]
+        class_allowed_safe = class_allowed.clone()
+        class_allowed_safe[:, 0] = class_allowed[:, 0] | (~class_allowed.any(dim=1))
+        p_cls = F.softmax(vl[:, :5].masked_fill(~class_allowed_safe, -1e9), dim=1)
+        p_normal = p_cls[:, 0]                                                       # [B]
+        p_moon = p_cls[:, 1:]                                                        # [B, 4]
+
+        comp_allowed_safe = comp_allowed_flat.clone()
+        comp_allowed_safe[:, 0] = comp_allowed_flat[:, 0] | (~any_comp)
+        alpha = F.softmax(vl[:, 5:].masked_fill(~comp_allowed_safe, -1e9), dim=1).view(B, 4, 4, 9)
+
+        # 36 (q, k) normal branches with conditional expected bundled hearts b_qk
+        w_qk = alpha.sum(dim=1)                                                      # [B, 4, 9]
+        b_qk = (alpha.unsqueeze(-1) * b[:, :, None, None, :]).sum(dim=1) / w_qk.clamp_min(1e-12).unsqueeze(-1)
+        rem_h = R_int.float()[:, None, None, None] * tbl["heart_p"][None, None, :, :]
+        pts_qk = (b_qk + rem_h + tbl["q_pts_4"][None, :, None, :]).round().to(torch.int32)
+        scores_i32 = scores_rel.to(device=dev, dtype=torch.int32)
+        s_qk = (scores_i32[:, None, None, :] + pts_qk).reshape(B * 36, 4)
+
+        # 4 exact moon branches (-26 vs +26 handled by util_table.u01_hand_outcome)
+        s_moon = scores_i32[:, None, :].expand(B, 4, 4).reshape(B * 4, 4)
+        rp_moon = tbl["moon_pts_4"][None, :, :].expand(B, 4, 4).reshape(B * 4, 4)
+
+        if isinstance(target_score, torch.Tensor):
+            t_vec = target_score.to(device=dev, dtype=torch.int32).reshape(B)
+            t36 = t_vec.repeat_interleave(36)
+            t4 = t_vec.repeat_interleave(4)
+            if rules_id == 2 and B > 1:
+                u_qk_flat = torch.empty((B * 36, 4), device=dev, dtype=torch.float32)
+                u_moon_flat = torch.empty((B * 4, 4), device=dev, dtype=torch.float32)
+                for tv in t_vec.unique().tolist():
+                    m36 = t36 == tv
+                    u_qk_flat[m36] = util_table.u01_from_scores(s_qk[m36], int(tv), rules_id)
+                    m4 = t4 == tv
+                    u_moon_flat[m4] = util_table.u01_hand_outcome(s_moon[m4], rp_moon[m4], int(tv), rules_id)
+                u_qk = u_qk_flat.view(B, 4, 9, 4)
+                u_moon = u_moon_flat.view(B, 4, 4)
+            else:
+                t_arg36 = int(t_vec[0].item()) if (rules_id == 2 and B == 1) else t36
+                t_arg4 = int(t_vec[0].item()) if (rules_id == 2 and B == 1) else t4
+                u_qk = util_table.u01_from_scores(s_qk, t_arg36, rules_id).view(B, 4, 9, 4)
+                u_moon = util_table.u01_hand_outcome(s_moon, rp_moon, t_arg4, rules_id).view(B, 4, 4)
+        else:
+            t_i = int(target_score)
+            u_qk = util_table.u01_from_scores(s_qk, t_i, rules_id).view(B, 4, 9, 4)
+            u_moon = util_table.u01_hand_outcome(s_moon, rp_moon, t_i, rules_id).view(B, 4, 4)
+
+        u_normal = (w_qk.unsqueeze(-1) * u_qk).sum(dim=(1, 2))                         # [B, 4]
+        base_u = p_normal.unsqueeze(1) * u_normal + (p_moon.unsqueeze(-1) * u_moon).sum(dim=1)
+        return base_u.clamp(0.0, 1.0)
 
 
 @contextmanager

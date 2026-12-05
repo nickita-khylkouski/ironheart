@@ -115,6 +115,8 @@ pub struct PreparedBelief {
     pub dp: Vec<f32>,
     pub dp_c0: usize,
     pub dp_c1: usize,
+    pub dp_c2: usize,
+    pub dead_cap: usize,
     pub log_z: f32,
     pub opp_seats: [u8; 3],
 }
@@ -207,12 +209,13 @@ impl PreparedBelief {
         if view.trick_len > 3 {
             return ierr("trick_len > 3");
         }
-        if view.trick_idx != view.history_len {
+        if view.trick_idx < view.history_len {
             return ierr(format!(
-                "trick_idx {} != history_len {}",
+                "trick_idx {} < history_len {}",
                 view.trick_idx, view.history_len
             ));
         }
+        let missing_tricks = view.trick_idx - view.history_len;
         if view.trick_idx >= 13 {
             return ierr("belief requires a remaining decision");
         }
@@ -258,20 +261,21 @@ impl PreparedBelief {
                 return ierr("current trick leader != previous winner");
             }
         }
-        if view.history_len == 0 && view.trick_len == 0 && view.trick_idx != 0 {
-            return ierr("trick_idx nonzero with empty history");
-        }
         for pos in 0..view.trick_len as usize {
             plays.push(Play {
                 card: view.trick_cards[pos].0,
                 actor: (view.trick_leader + pos) & 3,
             });
         }
-        if plays.first().is_some_and(|p| p.card != TWO_CLUBS_INDEX) {
-            return ierr("opening play must be 2C");
-        }
-        if plays.is_empty() && (view.hand.contains(Card::TWO_CLUBS) != (view.trick_leader == my)) {
-            return ierr("opening hand and leader disagree about 2C");
+        if missing_tricks == 0 {
+            if plays.first().is_some_and(|p| p.card != TWO_CLUBS_INDEX) {
+                return ierr("opening play must be 2C");
+            }
+            if plays.is_empty()
+                && (view.hand.contains(Card::TWO_CLUBS) != (view.trick_leader == my))
+            {
+                return ierr("opening hand and leader disagree about 2C");
+            }
         }
         // Public play set equals sequential plays, actors match played_by.
         let mut seq_bits = 0u64;
@@ -301,7 +305,7 @@ impl PreparedBelief {
             let mut leader = 0usize;
             for (i, p) in plays.iter().enumerate() {
                 let pos = i % 4;
-                let trick_idx = (i / 4) as u8;
+                let trick_idx = (i / 4) as u8 + missing_tricks;
                 if pos == 0 {
                     leader = p.actor;
                 }
@@ -314,9 +318,16 @@ impl PreparedBelief {
                             penalty_recon[p.actor] = true;
                         }
                     }
-                } else if trick_idx >= 1 && !hearts && card.suit_idx() == Suit::Hearts as usize {
+                } else if missing_tricks == 0
+                    && trick_idx >= 1
+                    && !hearts
+                    && card.suit_idx() == Suit::Hearts as usize
+                {
                     crate::core::rules::record_unbroken_heart_lead(
-                        &mut voids_recon[p.actor], &mut penalty_recon[p.actor], view.qs_breaks_hearts);
+                        &mut voids_recon[p.actor],
+                        &mut penalty_recon[p.actor],
+                        view.qs_breaks_hearts,
+                    );
                 }
                 if crate::core::rules::breaks_hearts(card, view.qs_breaks_hearts) {
                     hearts = true;
@@ -328,34 +339,57 @@ impl PreparedBelief {
                 }
             }
         }
-        if voids_recon != view.void_mask {
-            return ierr(format!(
-                "void_mask mismatch: supplied {:?} replayed {voids_recon:?}",
-                view.void_mask
-            ));
+        if missing_tricks == 0 {
+            if voids_recon != view.void_mask {
+                return ierr(format!(
+                    "void_mask mismatch: supplied {:?} replayed {voids_recon:?}",
+                    view.void_mask
+                ));
+            }
+            if penalty_recon != view.only_penalty_trick0 {
+                return ierr("only_penalty_trick0 mismatch with replay");
+            }
+            if hearts != view.hearts_broken {
+                return ierr("hearts_broken mismatch with replay");
+            }
+            if points_recon != view.hand_points {
+                return ierr(format!(
+                    "hand_points mismatch: supplied {:?} replayed {points_recon:?}",
+                    view.hand_points
+                ));
+            }
+        } else {
+            for s in 0..4 {
+                if (view.void_mask[s] & voids_recon[s]) != voids_recon[s] {
+                    return ierr(format!(
+                        "void_mask[{s}] missing replayed voids: supplied {:?} replayed {voids_recon:?}",
+                        view.void_mask
+                    ));
+                }
+                if penalty_recon[s] && !view.only_penalty_trick0[s] {
+                    return ierr("only_penalty_trick0 missing replayed flag");
+                }
+                if view.hand_points[s] < points_recon[s] {
+                    return ierr(format!(
+                        "hand_points[{s}]={} < replayed {}",
+                        view.hand_points[s], points_recon[s]
+                    ));
+                }
+            }
+            if hearts && !view.hearts_broken {
+                return ierr("hearts_broken false despite replayed heart break");
+            }
         }
-        if penalty_recon != view.only_penalty_trick0 {
-            return ierr("only_penalty_trick0 mismatch with replay");
-        }
-        if hearts != view.hearts_broken {
-            return ierr("hearts_broken mismatch with replay");
-        }
-        if points_recon != view.hand_points {
-            return ierr(format!(
-                "hand_points mismatch: supplied {:?} replayed {points_recon:?}",
-                view.hand_points
-            ));
-        }
-        // Remaining sizes: exactly 13 - plays by each seat.
+        // Remaining sizes: exactly 13 - plays - missing_tricks by each seat.
         let mut play_counts = [0u8; 4];
         for p in &plays {
             play_counts[p.actor] += 1;
         }
         for s in 0..4 {
-            let expect = 13u8.saturating_sub(play_counts[s]);
+            let expect = 13u8.saturating_sub(play_counts[s].saturating_add(missing_tricks));
             if view.hand_sizes[s] != expect {
                 return ierr(format!(
-                    "hand_sizes[{s}]={} != 13-plays ({expect})",
+                    "hand_sizes[{s}]={} != 13-plays-missing ({expect})",
                     view.hand_sizes[s]
                 ));
             }
@@ -390,28 +424,30 @@ impl PreparedBelief {
         let mut base = [CardSet::EMPTY; 4];
         base[my] = view.hand;
         let mut locks: Vec<(u8, usize)> = Vec::new(); // (card, abs seat)
-        if let Some(to) = view.passed_to {
-            for c in view.passed_out.iter() {
-                if !view.played.contains(c) {
-                    locks.push((c.0, to));
+        if missing_tricks == 0 {
+            if let Some(to) = view.passed_to {
+                for c in view.passed_out.iter() {
+                    if !view.played.contains(c) {
+                        locks.push((c.0, to));
+                    }
                 }
             }
-        }
-        // Publicly known 2C leader.
-        let opening_leader: Option<usize> = if view.history_len > 0 {
-            Some(view.history[0].leader as usize)
-        } else if view.trick_idx == 0 {
-            Some(view.trick_leader)
-        } else {
-            None
-        };
-        let two_clubs = Card(TWO_CLUBS_INDEX);
-        if let Some(leader) = opening_leader {
-            if !view.played.contains(two_clubs) && !view.hand.contains(two_clubs) {
-                if leader == my {
-                    return ierr("opening leader is me but 2C is unseen (I do not hold it)");
+            // Publicly known 2C leader.
+            let opening_leader: Option<usize> = if view.history_len > 0 {
+                Some(view.history[0].leader as usize)
+            } else if view.trick_idx == 0 {
+                Some(view.trick_leader)
+            } else {
+                None
+            };
+            let two_clubs = Card(TWO_CLUBS_INDEX);
+            if let Some(leader) = opening_leader {
+                if !view.played.contains(two_clubs) && !view.hand.contains(two_clubs) {
+                    if leader == my {
+                        return ierr("opening leader is me but 2C is unseen (I do not hold it)");
+                    }
+                    locks.push((TWO_CLUBS_INDEX, leader));
                 }
-                locks.push((TWO_CLUBS_INDEX, leader));
             }
         }
         // Coalesce / conflict-check locks, check hard restrictions BEFORE pooling.
@@ -459,13 +495,23 @@ impl PreparedBelief {
             let last = free_cards.len() - 1;
             free_cards.swap(qs_pos, last);
         }
-        if free_cards.len() != caps.iter().sum::<usize>() {
+        let cap_sum: usize = caps.iter().sum();
+        if missing_tricks == 0 {
+            if free_cards.len() != cap_sum {
+                return ierr(format!(
+                    "free pool {} != sum capacities {:?}",
+                    free_cards.len(),
+                    caps
+                ));
+            }
+        } else if free_cards.len() < cap_sum {
             return ierr(format!(
-                "free pool {} != sum capacities {:?}",
+                "free pool {} < sum capacities {:?}",
                 free_cards.len(),
                 caps
             ));
         }
+        let dead_cap = free_cards.len() - cap_sum;
         // Allowed + logits.
         // Encoding indexes by card, seat and trick. Run the model after validating those fields.
         let logits = infer()?;
@@ -475,6 +521,22 @@ impl PreparedBelief {
         let mut masks = vec![0u8; n];
         for (t, &card_idx) in free_cards.iter().enumerate() {
             let c = Card(card_idx);
+            // When `dead_cap > 0` (mid-hand reconnect with missing tricks), normalize each card's
+            // opponent logits by subtracting lse3(raw) so sum_{j<3} exp(lg[t][j]) = 1.0, balanced
+            // against the dead-bin logit 0.0.
+            let row_norm = if dead_cap > 0 {
+                let raw = logits[card_idx as usize];
+                let mut f_raw = [f32::NEG_INFINITY; 3];
+                for j in 0..3 {
+                    if raw[j].is_finite() {
+                        f_raw[j] = raw[j];
+                    }
+                }
+                let nrm = lse3(f_raw);
+                if nrm.is_finite() { nrm } else { 0.0 }
+            } else {
+                0.0
+            };
             for j in 0..3 {
                 // Residual capacity zero forbids the edge.
                 let mut ok = caps[j] > 0;
@@ -484,6 +546,18 @@ impl PreparedBelief {
                 if view.only_penalty_trick0[opps[j]] && !c.is_penalty() {
                     ok = false;
                 }
+                if missing_tricks > 0 {
+                    // Unseen 2♣ must have been played on trick 0 (dead bin only).
+                    if card_idx == TWO_CLUBS_INDEX {
+                        ok = false;
+                    }
+                    // Outgoing pass cards can only belong to `passed_to` (or dead bin).
+                    if let Some(to) = view.passed_to {
+                        if view.passed_out.contains(c) && opps[j] != to {
+                            ok = false;
+                        }
+                    }
+                }
                 allowed[t][j] = ok;
                 if ok {
                     masks[t] |= 1u8 << j;
@@ -491,7 +565,7 @@ impl PreparedBelief {
                     if !v.is_finite() {
                         return ierr("non-finite logit");
                     }
-                    lg[t][j] = v;
+                    lg[t][j] = v - row_norm;
                 }
             }
         }
@@ -573,23 +647,62 @@ impl PreparedBelief {
         scratch: Option<&mut Vec<f32>>,
     ) -> Result<Self, InconsistentObservation> {
         let n = free_cards.len();
-        let (c0, c1) = (caps[0], caps[1]);
-        let sb = c1 + 1;
+        let (c0, c1, c2) = (caps[0], caps[1], caps[2]);
+        let dead_cap = n.saturating_sub(c0 + c1 + c2);
+        if dead_cap == 0 {
+            let sb = c1 + 1;
+            let sa = (c0 + 1) * sb;
+            let total = (n + 1) * sa;
+            // Compute the DP directly in the caller's scratch when supplied so
+            // repeated calls avoid workspace churn, then snapshot the owned DP table.
+            let dp = if let Some(s) = scratch {
+                s.clear();
+                s.resize(total, f32::NEG_INFINITY);
+                compute_dp_into(s, &lg, &allowed, caps, n, sb, sa);
+                s.clone()
+            } else {
+                let mut dp = vec![f32::NEG_INFINITY; total];
+                compute_dp_into(&mut dp, &lg, &allowed, caps, n, sb, sa);
+                dp
+            };
+            let log_z = dp[n * sa + c0 * sb + c1];
+            if !log_z.is_finite() {
+                return ierr("infeasible: no assignment satisfies all hard constraints");
+            }
+            return Ok(Self {
+                my_seat: my as u8,
+                base_hands: base,
+                free_cards,
+                capacities_rel: caps,
+                allowed_masks: masks,
+                logits: lg,
+                dp,
+                dp_c0: c0,
+                dp_c1: c1,
+                dp_c2: 0,
+                dead_cap: 0,
+                log_z,
+                opp_seats: [0, 0, 0],
+            });
+        }
+
+        // Exact 4-bin DP for mid-hand reconnects (`dead_cap > 0`):
+        // state `(t, a, b, c)` with `d = t - a - b - c <= dead_cap`.
+        let sc = c2 + 1;
+        let sb = (c1 + 1) * sc;
         let sa = (c0 + 1) * sb;
         let total = (n + 1) * sa;
-        // Compute the DP directly in the caller's scratch when supplied so
-        // repeated calls avoid workspace churn, then snapshot the owned DP table.
         let dp = if let Some(s) = scratch {
             s.clear();
             s.resize(total, f32::NEG_INFINITY);
-            compute_dp_into(s, &lg, &allowed, caps, n, sb, sa);
+            compute_dp4_into(s, &lg, &allowed, caps, dead_cap, n, sc, sb, sa);
             s.clone()
         } else {
             let mut dp = vec![f32::NEG_INFINITY; total];
-            compute_dp_into(&mut dp, &lg, &allowed, caps, n, sb, sa);
+            compute_dp4_into(&mut dp, &lg, &allowed, caps, dead_cap, n, sc, sb, sa);
             dp
         };
-        let log_z = dp[n * ((c0 + 1) * sb) + c0 * sb + c1];
+        let log_z = dp[n * sa + c0 * sb + c1 * sc + c2];
         if !log_z.is_finite() {
             return ierr("infeasible: no assignment satisfies all hard constraints");
         }
@@ -603,6 +716,8 @@ impl PreparedBelief {
             dp,
             dp_c0: c0,
             dp_c1: c1,
+            dp_c2: c2,
+            dead_cap,
             log_z,
             opp_seats: [0, 0, 0],
         })
@@ -612,6 +727,13 @@ impl PreparedBelief {
         let sb = self.dp_c1 + 1;
         let sa = (self.dp_c0 + 1) * sb;
         t * sa + a * sb + b
+    }
+
+    fn dp4_index(&self, t: usize, a: usize, b: usize, c: usize) -> usize {
+        let sc = self.dp_c2 + 1;
+        let sb = (self.dp_c1 + 1) * sc;
+        let sa = (self.dp_c0 + 1) * sb;
+        t * sa + a * sb + b * sc + c
     }
 
     /// Draw one iid world (backward ancestral sampling).
@@ -637,6 +759,92 @@ impl PreparedBelief {
         let (c0, c1) = (self.dp_c0, self.dp_c1);
         let c2 = self.capacities_rel[2];
         let mut hands = self.base_hands;
+        if self.dead_cap > 0 {
+            let mut a = c0;
+            let mut b = c1;
+            let mut c = c2;
+            for t in (1..=n).rev() {
+                let d = t - a - b - c;
+                let mask = self.allowed_masks[t - 1];
+                let mut v = [f32::NEG_INFINITY; 4];
+                if a > 0 && (mask & 1) != 0 {
+                    let p = self.dp[self.dp4_index(t - 1, a - 1, b, c)];
+                    if p.is_finite() {
+                        v[0] = p + self.logits[t - 1][0];
+                    }
+                }
+                if b > 0 && (mask & 2) != 0 {
+                    let p = self.dp[self.dp4_index(t - 1, a, b - 1, c)];
+                    if p.is_finite() {
+                        v[1] = p + self.logits[t - 1][1];
+                    }
+                }
+                if c > 0 && (mask & 4) != 0 {
+                    let p = self.dp[self.dp4_index(t - 1, a, b, c - 1)];
+                    if p.is_finite() {
+                        v[2] = p + self.logits[t - 1][2];
+                    }
+                }
+                if d > 0 {
+                    let p = self.dp[self.dp4_index(t - 1, a, b, c)];
+                    if p.is_finite() {
+                        v[3] = p;
+                    }
+                }
+                scratch.pred = v;
+                let m = v[0].max(v[1]).max(v[2]).max(v[3]);
+                debug_assert!(m.is_finite());
+                let mut e = [0.0f32; 4];
+                let mut sum = 0.0f32;
+                let mut last_positive = 3usize;
+                for j in 0..4 {
+                    if v[j].is_finite() {
+                        e[j] = (v[j] - m).exp();
+                        sum += e[j];
+                        last_positive = j;
+                    }
+                }
+                let r = if t == n {
+                    if let Some(u) = first_u {
+                        u * sum.max(f32::MIN_POSITIVE)
+                    } else {
+                        rng.gen_range(0.0..sum.max(f32::MIN_POSITIVE))
+                    }
+                } else {
+                    rng.gen_range(0.0..sum.max(f32::MIN_POSITIVE))
+                };
+                let mut cum = 0.0f32;
+                let mut chosen = last_positive;
+                for j in 0..4 {
+                    if e[j] > 0.0 {
+                        cum += e[j];
+                        if r < cum {
+                            chosen = j;
+                            break;
+                        }
+                    }
+                }
+                match chosen {
+                    0 => {
+                        a -= 1;
+                        hands[self.opp_seats[0] as usize].insert(Card(self.free_cards[t - 1]));
+                    }
+                    1 => {
+                        b -= 1;
+                        hands[self.opp_seats[1] as usize].insert(Card(self.free_cards[t - 1]));
+                    }
+                    2 => {
+                        c -= 1;
+                        hands[self.opp_seats[2] as usize].insert(Card(self.free_cards[t - 1]));
+                    }
+                    _ => {
+                        // Dead bin: card was played during a missing trick.
+                    }
+                }
+                scratch.counts = [a, b, c];
+            }
+            return SampledWorld { hands, weight: 1.0 };
+        }
         let mut a = c0;
         let mut b = c1;
         // owner per free card index
@@ -757,6 +965,83 @@ impl PreparedBelief {
             self.capacities_rel[1],
             self.capacities_rel[2],
         );
+        if self.dead_cap > 0 {
+            let dead_cap = self.dead_cap;
+            let sc = c2 + 1;
+            let sb = (c1 + 1) * sc;
+            let sa = (c0 + 1) * sb;
+            let idx = |t: usize, a: usize, b: usize, c: usize| t * sa + a * sb + b * sc + c;
+            let mut h = vec![f32::NEG_INFINITY; (n + 1) * sa];
+            h[idx(n, c0, c1, c2)] = 0.0;
+            for t in (0..n).rev() {
+                for a in 0..=c0.min(t) {
+                    for b in 0..=c1.min(t - a) {
+                        let rem = t - a - b;
+                        let c_min = rem.saturating_sub(dead_cap);
+                        let c_max = c2.min(rem);
+                        for c in c_min..=c_max {
+                            let d = rem - c;
+                            let mut v = [f32::NEG_INFINITY; 4];
+                            for j in 0..3 {
+                                if (self.allowed_masks[t] & (1u8 << j)) == 0 {
+                                    continue;
+                                }
+                                let na = a + (j == 0) as usize;
+                                let nb = b + (j == 1) as usize;
+                                let nc = c + (j == 2) as usize;
+                                if na > c0 || nb > c1 || nc > c2 {
+                                    continue;
+                                }
+                                let nxt = h[idx(t + 1, na, nb, nc)];
+                                if nxt.is_finite() {
+                                    v[j] = self.logits[t][j] + nxt;
+                                }
+                            }
+                            if d + 1 <= dead_cap {
+                                let nxt = h[idx(t + 1, a, b, c)];
+                                if nxt.is_finite() {
+                                    v[3] = nxt;
+                                }
+                            }
+                            h[idx(t, a, b, c)] = lse4(v);
+                        }
+                    }
+                }
+            }
+            let mut out = vec![[0.0f32; 3]; n];
+            for t in 0..n {
+                for a in 0..=c0.min(t) {
+                    for b in 0..=c1.min(t - a) {
+                        let rem = t - a - b;
+                        let c_min = rem.saturating_sub(dead_cap);
+                        let c_max = c2.min(rem);
+                        for c in c_min..=c_max {
+                            let ft = self.dp[idx(t, a, b, c)];
+                            if !ft.is_finite() {
+                                continue;
+                            }
+                            for j in 0..3 {
+                                if (self.allowed_masks[t] & (1u8 << j)) == 0 {
+                                    continue;
+                                }
+                                let na = a + (j == 0) as usize;
+                                let nb = b + (j == 1) as usize;
+                                let nc = c + (j == 2) as usize;
+                                if na > c0 || nb > c1 || nc > c2 {
+                                    continue;
+                                }
+                                let hn = h[idx(t + 1, na, nb, nc)];
+                                if !hn.is_finite() {
+                                    continue;
+                                }
+                                out[t][j] += (ft + self.logits[t][j] + hn - self.log_z).exp();
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
+        }
         let sb = c1 + 1;
         let sa = (c0 + 1) * sb;
         let idx = |t: usize, a: usize, b: usize| t * sa + a * sb + b;
@@ -821,6 +1106,21 @@ impl PreparedBelief {
     }
 }
 
+#[inline]
+fn lse4(v: [f32; 4]) -> f32 {
+    let m = v[0].max(v[1]).max(v[2]).max(v[3]);
+    if !m.is_finite() {
+        return f32::NEG_INFINITY;
+    }
+    let mut sum = 0.0f32;
+    for x in v {
+        if x.is_finite() {
+            sum += (x - m).exp();
+        }
+    }
+    m + sum.ln()
+}
+
 fn compute_dp_into(
     f: &mut [f32],
     logits: &[[f32; 3]],
@@ -863,6 +1163,66 @@ fn compute_dp_into(
                     }
                 }
                 f[idx(t, a, b)] = lse3(v);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_dp4_into(
+    f: &mut [f32],
+    logits: &[[f32; 3]],
+    allowed: &[[bool; 3]],
+    caps: [usize; 3],
+    dead_cap: usize,
+    n: usize,
+    sc: usize,
+    sb: usize,
+    sa: usize,
+) {
+    let (c0, c1, c2) = (caps[0], caps[1], caps[2]);
+    let idx = |t: usize, a: usize, b: usize, c: usize| t * sa + a * sb + b * sc + c;
+    for x in f.iter_mut() {
+        *x = f32::NEG_INFINITY;
+    }
+    f[idx(0, 0, 0, 0)] = 0.0;
+    for t in 1..=n {
+        let a_max = c0.min(t);
+        for a in 0..=a_max {
+            let b_max = c1.min(t - a);
+            for b in 0..=b_max {
+                let rem = t - a - b;
+                let c_min = rem.saturating_sub(dead_cap);
+                let c_max = c2.min(rem);
+                for c in c_min..=c_max {
+                    let d = rem - c;
+                    let mut v = [f32::NEG_INFINITY; 4];
+                    if a > 0 && allowed[t - 1][0] {
+                        let p = f[idx(t - 1, a - 1, b, c)];
+                        if p.is_finite() {
+                            v[0] = p + logits[t - 1][0];
+                        }
+                    }
+                    if b > 0 && allowed[t - 1][1] {
+                        let p = f[idx(t - 1, a, b - 1, c)];
+                        if p.is_finite() {
+                            v[1] = p + logits[t - 1][1];
+                        }
+                    }
+                    if c > 0 && allowed[t - 1][2] {
+                        let p = f[idx(t - 1, a, b, c - 1)];
+                        if p.is_finite() {
+                            v[2] = p + logits[t - 1][2];
+                        }
+                    }
+                    if d > 0 {
+                        let p = f[idx(t - 1, a, b, c)];
+                        if p.is_finite() {
+                            v[3] = p;
+                        }
+                    }
+                    f[idx(t, a, b, c)] = lse4(v);
+                }
             }
         }
     }
@@ -1138,6 +1498,114 @@ mod tests {
             if let Some(to) = view.passed_to {
                 for c in view.known_passed_remaining().iter() {
                     assert!(w.hands[to].contains(c), "outbound lock violated");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_tricks_reconnect_4bin_dp_and_sampling() {
+        let mut hands = [CardSet::EMPTY; 4];
+        for i in 0..52u8 {
+            hands[(i % 4) as usize].insert(Card(i));
+        }
+        let deal = Deal { hands };
+        let mut st = HandState::new(deal, PassDirection::Left, [0; 4], 100);
+        let passes: [[Card; 3]; 4] = [
+            [Card(4), Card(8), Card(12)],
+            [Card(1), Card(5), Card(9)],
+            [Card(2), Card(6), Card(10)],
+            [Card(3), Card(7), Card(11)],
+        ];
+        st.apply_passes(passes);
+        // Play 3 complete tricks (12 cards) plus 1 card of trick 3.
+        for _ in 0..13 {
+            let c = st.legal_moves_for_current().first().unwrap();
+            st.play_card(c);
+        }
+        let full_view = st.view_for(st.current_player());
+        // Simulate a reconnect where the first 2 tricks (8 cards) were lost from history:
+        // only trick 2 is in history (history_len = 1) while trick_idx = 3 (missing_tricks = 2).
+        let mut recon = full_view.clone();
+        let kept_trick = full_view.history[2];
+        recon.history = [crate::core::CompletedTrick::default(); 13];
+        recon.history[0] = kept_trick;
+        recon.history_len = 1;
+        recon.played = CardSet::EMPTY;
+        recon.played_by = [CardSet::EMPTY; 4];
+        for pos in 0..4 {
+            let actor = (kept_trick.leader as usize + pos) & 3;
+            let c = kept_trick.cards[pos];
+            recon.played.insert(c);
+            recon.played_by[actor].insert(c);
+        }
+        for pos in 0..recon.trick_len as usize {
+            let actor = (recon.trick_leader + pos) & 3;
+            let c = recon.trick_cards[pos];
+            recon.played.insert(c);
+            recon.played_by[actor].insert(c);
+        }
+        // Keep received/passed_out coherent with missing tricks (unknown if passed_out was played).
+        recon.received = CardSet::EMPTY;
+        recon.received_from = None;
+        recon.only_penalty_trick0 = [false; 4];
+
+        let mut logits = [[0.0f32; 3]; 52];
+        let mut rng = SmallRng::seed_from_u64(42);
+        for row in logits.iter_mut() {
+            *row = [
+                rng.gen_range(-1.0..1.0),
+                rng.gen_range(-1.0..1.0),
+                rng.gen_range(-1.0..1.0),
+            ];
+        }
+        let prep = PreparedBelief::prepare(&recon, &logits)
+            .expect("missing_tricks > 0 reconnect view should prepare cleanly");
+        assert!(prep.log_z.is_finite());
+        assert_eq!(prep.dead_cap, 8, "2 missing tricks = 8 dead cards");
+
+        let marg = prep.owner_marginals();
+        assert_eq!(marg.len(), prep.free_cards.len());
+        // Sum of marginals per opponent column must equal residual capacity.
+        for j in 0..3 {
+            let col_sum: f32 = marg.iter().map(|r| r[j]).sum();
+            assert!(
+                (col_sum - prep.capacities_rel[j] as f32).abs() < 1e-2,
+                "opp {j} marginal sum {col_sum} != cap {}",
+                prep.capacities_rel[j]
+            );
+        }
+
+        let worlds = prep.sample_worlds_stratified(500, &mut rng);
+        assert_eq!(worlds.len(), 500);
+        for w in &worlds {
+            assert_eq!(w.hands[recon.seat], recon.hand);
+            let mut union = 0u64;
+            for s in 0..4 {
+                assert_eq!(w.hands[s].len() as u8, recon.hand_sizes[s]);
+                assert_eq!(union & w.hands[s].0, 0, "hands must be disjoint");
+                assert_eq!(w.hands[s].0 & recon.played.0, 0, "no played cards in hands");
+                union |= w.hands[s].0;
+                for suit in Suit::ALL {
+                    if recon.is_void(s, suit) {
+                        assert!(!w.hands[s].has_suit(suit), "void violated seat {s}");
+                    }
+                }
+            }
+            // Unseen 2♣ must never be placed in any opponent's live hand (it's dead on trick 0).
+            if !recon.played.contains(Card::TWO_CLUBS) && !recon.hand.contains(Card::TWO_CLUBS) {
+                for s in 0..4 {
+                    assert!(!w.hands[s].contains(Card::TWO_CLUBS));
+                }
+            }
+            // Passed-out cards can only appear in passed_to's hand (or dead bin), never other opps.
+            if let Some(to) = recon.passed_to {
+                for c in recon.passed_out.iter() {
+                    for s in 0..4 {
+                        if s != to && s != recon.seat {
+                            assert!(!w.hands[s].contains(c), "passed_out leaked to non-recipient");
+                        }
+                    }
                 }
             }
         }
