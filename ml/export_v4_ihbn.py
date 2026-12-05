@@ -2001,7 +2001,8 @@ def distill_and_export(
 
     util_table = GPUUtilityTable(core_dir).to(device)
     play_v10 = frozen_ihbn((mdir / "play.ihbn").read_bytes(), device)
-    pass_v10 = frozen_ihbn((mdir / "pass.ihbn").read_bytes(), device)
+    from v13_league_zoo import load_frozen_pass_ihbn
+    pass_v10 = load_frozen_pass_ihbn((mdir / "pass.ihbn").read_bytes(), device)
     human_play = (
         frozen_ihbn(Path(human_play_path).read_bytes(), device)
         if (human_play_path and Path(human_play_path).is_file())
