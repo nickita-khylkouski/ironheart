@@ -1,8 +1,111 @@
-# IronHeart ♠️♥️
+# IronHeart
 
-**A Rust Hearts engine combining heuristics, learned models and search, with CardGames.io and PlayOK rule profiles.**
+IronHeart plays Hearts, a four-player card game. Its peak PlayOK rating of **2,632** placed it **4th among 5,866 players** in the December sample.
 
-Current production uses v6 play, v7 belief and v5 pass. See the [experiment log](docs/EXPERIMENT_LOG.md) for what we tried, why, how, the results, PlayOK observations and our next goal. The v4 description and benchmark sections below are historical; their non-neural architecture and results do not describe the current PlayOK deployment.
+[Play in the terminal](#play-in-the-terminal) · [Chrome extension](extension/) · [Training code](ml/gpu_train.py) · [Experiment log](docs/EXPERIMENT_LOG.md)
+
+![The ten and six of spades are on the table. IronHeart chooses the eight from four options in 175 milliseconds.](docs/images/eight-of-spades.png)
+
+In Hearts, you usually want to avoid taking the pile. The eight is the highest card IronHeart can play here without beating the ten. That saves the seven for later.
+
+## Play in the terminal
+
+With [Rust](https://rustup.rs/) installed, run these commands to play against three bots. Type `hint` to see what IronHeart would play.
+
+```sh
+git clone https://github.com/nickita-khylkouski/ironheart.git
+cd ironheart
+cargo run --release -- play --bot gm-fast --advisor gm --seed 42
+```
+
+## How it learns
+
+During a game, IronHeart sees its own hand and the cards played so far. It [estimates who holds the remaining cards](src/search/neural_belief.rs) and [plays out possible moves](src/search/pimc.rs).
+
+During training, a [second model](ml/gpu_models.py) can see all four hands. It estimates how likely the bot is to win, so a surprise win earns more credit than an easy one. The simulator played **1.28 billion cards in under two hours** across the [v7](docs/experiments/v7_train_summary.json) and [v8](docs/experiments/v8_train_summary.json) training runs.
+
+## PlayOK results
+
+In PlayOK Hearts, only first place gains rating. If a safe move guarantees second, the bot will risk finishing last for a chance to win.
+
+![Distribution of peak PlayOK ratings. IronHeart sits at 2,632 on the far right, with three accounts above it.](docs/images/playok-ratings.png)
+
+Each dot represents one account’s highest observed rating from December 4–30, 2026. The sample includes players from recorded PlayOK games.
+
+## Technical reference
+
+<details>
+<summary>Terminal commands, benchmarks and Chrome setup</summary>
+
+### 1. Play with hints on every turn
+
+```sh
+cargo run --release -- play --bot gm --advisor gm-deep --explain
+```
+
+### 2. Live CardGames.io Advisor
+
+Use IronHeart side-by-side while playing on [cardgames.io/hearts](https://cardgames.io/hearts/):
+
+```bash
+./target/release/ironheart advise --bot gm-deep
+```
+
+Enter current match scores (`0 0 0 0`), pass direction (`L`/`R`/`A`/`H`), and your 13-card hand (e.g. `QS KS 4S 2S AH KH 8H 3H AD KD 6D AC 2C`) to get ranked pass and play EV recommendations in real time.
+
+### 3. Run Duplicate-Deal Benchmarks
+
+```bash
+# 4,000 matches (1,000 duplicate sets) of Gen 7 Champion vs 3x Greedy
+./target/release/ironheart arena --challenger heuristic --defender greedy --sets 1000 --seed 990101
+
+# Compare Grandmaster v4 against Gen 7 Champion (with single-hand breakdown)
+./target/release/ironheart arena --challenger gm --defender gen7 --sets 250 --single-hand --seed 990112
+```
+
+Available bots: `random`, `greedy`, `gen1`, `gen2`, `gen5`, `gen6`, `gen7` / `heuristic` (`Gen 7 Champion` default), `gm-fast`, `gm`, `gm-deep`.
+
+### 4. Forensics, Utility Calibration & Self-Play Evolution
+
+```bash
+# Move-by-move & pass-by-pass EV-regret forensics (student vs teacher)
+./target/release/ironheart diff --student gen7 --teacher gm --opponents gen7 --matches 120
+
+# Deep blunder & mirror diagnostics (Q♠ rates, moons, bust-helps, worst hands)
+./target/release/ironheart analyze --bot gen7 --opponents gen7 --matches 3000
+
+# Recalibrate the 4D Markov DP match-win utility table from self-play hands
+./target/release/ironheart calibrate-utility --bot gen7 --hands 500000 --out src/core/utility_table.bin
+
+# Evolve heuristic weights (Mirrored sep-CMA-ES) or search belief weights
+./target/release/ironheart tune --mode cma --iters 60 --sets 250 --confirm-sets 1000 --out-weights weights/custom.json
+./target/release/ironheart tune --mode search --iters 30 --sets 60 --out-weights weights/search_custom.json
+
+# Measure raw bitboard simulation throughput across all CPU cores
+./target/release/ironheart bench --hands 200000 --bot gen7
+```
+
+### 5. Chrome Extension for CardGames.io Hearts (Standalone WASM + Auto-Play)
+
+Play or get live EV highlights directly on [cardgames.io/hearts](https://cardgames.io/hearts/) with **zero external program required** — the entire IronHeart v4 Rust engine compiles to a single **WebAssembly binary** ([`extension/wasm/ironheart.wasm`](extension/wasm/ironheart.wasm)):
+
+1. Open `chrome://extensions/` and enable **Developer mode**.
+2. Click **Load unpacked** and select [`extension/`](extension/).
+3. Visit **[https://cardgames.io/hearts/](https://cardgames.io/hearts/)** — use **Advisor Mode** (card glow + EV rankings) or toggle **Auto-Play** / **Auto-Deal** across all 4 tiers (`Gen 7`, `gm-fast`, `gm`, `gm-deep`).
+
+For optional multi-core native acceleration on `gm-deep`:
+
+```bash
+./target/release/ironheart serve --port 7878
+# Then switch Engine → Local Native (:7878) in the extension HUD
+```
+
+</details>
+
+<details>
+<summary>Engine architecture and original v4 benchmarks</summary>
+
+These benchmarks cover the earlier v4 engine. The [experiment log](docs/EXPERIMENT_LOG.md) describes the later PlayOK setup with v6 play, v7 belief and v5 pass models.
 
 IronHeart v4 combines zero-allocation 64-bit bitboard simulation (**~215k–294k hands/sec**, ~2.8M+ tricks/sec), an **80-parameter `Gen 7 Champion`** heuristic evolved across 1.08M+ distributed Mirrored sep-CMA-ES self-play matches, an exact **4D Markov DP Match-Win Utility Table** calibrated on 500,000 self-play hands, a tuned **21-parameter Posterior Bitboard Metropolis-Hastings PIMC** engine (`SearchWeights::v4_champion()`), a 3-Stage CRN Paired-Racing MC-Passer with 1/3 stratified Q♠ placement, and an **exact 7-trick Double-Dummy $\text{Max}^n$ endgame solver** with canonical rank-squashed transposition table and zero-point early cutoff.
 
@@ -143,98 +246,23 @@ Tuned across **48,000 duplicate `gm-fast` matches** vs `Gen 7 Champion` (Round-1
 - **`dd_uncertain_blend = 1.0`** (up from 0.50): Full strategy-fusion blend with rollout EV when DD worlds disagree prevents overcommitting to a single optimistic world.
 - **Play-history clues ×1.45, pass clues ×0.80**: Stronger Bayesian inference from observed ducks, sloughs, and free-sheds; softer pass priors prevent over-penalizing deceptive opponent passes.
 
----
+</details>
 
-## Quick Start
-
-### Build & Test
-
-```bash
-cargo build --release
-cargo test --release   # 39 / 39 unit + integration tests
-```
-
-### 1. Play Interactive Hearts in the Terminal
-
-```bash
-# Play against 3x gm-fast bots with a gm advisor available via 'hint'
-./target/release/ironheart play --bot gm-fast --advisor gm --seed 42
-
-# Show top-3 move recommendations automatically on every turn
-./target/release/ironheart play --bot gm --advisor gm-deep --explain
-```
-
-### 2. Live CardGames.io Advisor
-
-Use IronHeart side-by-side while playing on [cardgames.io/hearts](https://cardgames.io/hearts/):
-
-```bash
-./target/release/ironheart advise --bot gm-deep
-```
-
-Enter current match scores (`0 0 0 0`), pass direction (`L`/`R`/`A`/`H`), and your 13-card hand (e.g. `QS KS 4S 2S AH KH 8H 3H AD KD 6D AC 2C`) to get ranked pass and play EV recommendations in real time.
-
-### 3. Run Duplicate-Deal Benchmarks
-
-```bash
-# 4,000 matches (1,000 duplicate sets) of Gen 7 Champion vs 3x Greedy
-./target/release/ironheart arena --challenger heuristic --defender greedy --sets 1000 --seed 990101
-
-# Compare Grandmaster v4 against Gen 7 Champion (with single-hand breakdown)
-./target/release/ironheart arena --challenger gm --defender gen7 --sets 250 --single-hand --seed 990112
-```
-
-Available bots: `random`, `greedy`, `gen1`, `gen2`, `gen5`, `gen6`, `gen7` / `heuristic` (`Gen 7 Champion` default), `gm-fast`, `gm`, `gm-deep`.
-
-### 4. Forensics, Utility Calibration & Self-Play Evolution
-
-```bash
-# Move-by-move & pass-by-pass EV-regret forensics (student vs teacher)
-./target/release/ironheart diff --student gen7 --teacher gm --opponents gen7 --matches 120
-
-# Deep blunder & mirror diagnostics (Q♠ rates, moons, bust-helps, worst hands)
-./target/release/ironheart analyze --bot gen7 --opponents gen7 --matches 3000
-
-# Recalibrate the 4D Markov DP match-win utility table from self-play hands
-./target/release/ironheart calibrate-utility --bot gen7 --hands 500000 --out src/core/utility_table.bin
-
-# Evolve heuristic weights (Mirrored sep-CMA-ES) or search belief weights
-./target/release/ironheart tune --mode cma --iters 60 --sets 250 --confirm-sets 1000 --out-weights weights/custom.json
-./target/release/ironheart tune --mode search --iters 30 --sets 60 --out-weights weights/search_custom.json
-
-# Measure raw bitboard simulation throughput across all CPU cores
-./target/release/ironheart bench --hands 200000 --bot gen7
-```
-
-### 5. Chrome Extension for CardGames.io Hearts (Standalone WASM + Auto-Play)
-
-Play or get live EV highlights directly on [cardgames.io/hearts](https://cardgames.io/hearts/) with **zero external program required** — the entire IronHeart v4 Rust engine compiles to a single **483 KB WebAssembly binary** ([`extension/wasm/ironheart.wasm`](extension/wasm/ironheart.wasm)):
-
-1. Open `chrome://extensions/` and enable **Developer mode**.
-2. Click **Load unpacked** and select [`extension/`](extension/).
-3. Visit **[https://cardgames.io/hearts/](https://cardgames.io/hearts/)** — use **Advisor Mode** (card glow + EV rankings) or toggle **Auto-Play** / **Auto-Deal** across all 4 tiers (`Gen 7`, `gm-fast`, `gm`, `gm-deep`).
-
-For optional multi-core native acceleration on `gm-deep`:
-
-```bash
-./target/release/ironheart serve --port 7878
-# Then switch Engine → Local Native (:7878) in the extension HUD
-```
-
----
-
-## Repository Layout
+<details>
+<summary>Repository layout</summary>
 
 - [`src/core/`](src/core/) — 64-bit `CardSet` bitboards, exact CardGames.io rules, match runner, `PlayClues` belief state, and 4D Markov DP match-win utility ([`utility.rs`](src/core/utility.rs) + 500k-hand calibrated [`utility_table.bin`](src/core/utility_table.bin)).
 - [`src/bots/`](src/bots/) — `RandomBot`, `GreedyBot`, and the 80-parameter `HeuristicBot` (embedded `Gen 1`, `Gen 2`, `Gen 5`, `Gen 6`, and `Gen 7 Champion` weights).
 - [`src/search/`](src/search/) — 21-param Posterior Bitboard MH-Sampler (`SearchWeights::v4_champion()`), 3-Stage CRN Racing MC-Passer, Heterogeneous Ensemble PIMC (`GrandmasterBot v4`), and 7-trick exact Double-Dummy $\text{Max}^n$ endgame solver with canonical TT (`EndgameSolver`).
 - [`src/api.rs`](src/api.rs) & [`src/wasm.rs`](src/wasm.rs) — Stateless JSON evaluator shared by the zero-dependency WebAssembly engine (`wasm32-unknown-unknown`) and optional native server (`ironheart serve`).
-- [`extension/`](extension/) — Manifest V3 Chrome Extension for [cardgames.io/hearts](https://cardgames.io/hearts/) with embedded 483 KB `ironheart.wasm`, Advisor card highlights, and Auto-Play controller.
+- [`extension/`](extension/) — Manifest V3 Chrome Extension for [cardgames.io/hearts](https://cardgames.io/hearts/) with embedded `ironheart.wasm`, Advisor card highlights, and Auto-Play controller.
 - [`src/arena/`](src/arena/) — Rayon-parallel duplicate-deal arena, single-hand pass-direction benchmark, blunder diagnostics, and `diff` move-regret forensics.
 - [`src/tuner/`](src/tuner/) — Mirrored sep-CMA-ES, Coordinate Pattern Polish, and `SearchWeights` co-evolution tuner.
 - [`src/cli/`](src/cli/) — Interactive terminal game, live CardGames.io advisor, and optional `serve` HTTP bridge.
 - [`weights/`](weights/) — JSON weight snapshots including [`weights/gen7_champion.json`](weights/gen7_champion.json) and [`weights/search_v4_champion.json`](weights/search_v4_champion.json).
 - [`results/`](results/) — Complete unseen-seed JSON benchmark, diagnostic, and move-diff forensics reports (`v4_*.json`).
+
+</details>
 
 ## License
 
